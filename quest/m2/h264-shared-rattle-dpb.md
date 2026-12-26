@@ -30,7 +30,7 @@ Settled (2026-12-26, maintainer, `/quest-import` for
 - ✅ Build one proven native Rattle `Dpb<H>` inside `kodecs-h264` (no new
   published crates), wire both `kodecs-h264` and `kodecs-vaapi` after
   [kodecs-h265-rattle.md](/quest/m2/kodecs-h265-rattle.md) (PR #642) and
-  [vaapi-h264-dpb-rollback-and-conformance.md](/quest/m1/vaapi-h264-dpb-rollback-and-conformance.md)
+  vaapi-h264-dpb-rollback-and-conformance.md
   (PR #663), delete `kodecs-vaapi/src/codec/h264/`, and defer
   `kodecs-bitstream`, `kodecs-hevc-core`, and `kodecs-av1-core` until a second
   consumer justifies separate crates.
@@ -85,7 +85,7 @@ Implementation steps:
 2. **Preserve all `kodecs-vaapi` rollback and conformance invariants**:
    - Ensure the shared `Dpb<H>` and `kodecs-vaapi/src/decode.rs` integration
      preserve every invariant locked in by
-     [vaapi-h264-dpb-rollback-and-conformance.md](/quest/m1/vaapi-h264-dpb-rollback-and-conformance.md)
+     vaapi-h264-dpb-rollback-and-conformance.md
      (PR #663) and its mock tests (`kodecs-vaapi/src/decode/test/bounds.rs` and
      `kodecs-vaapi/src/decode/test/bounds/h264.rs`):
      - **Non-IDR rollback vs. failed IDR**: failed SPS rebuilds, failed non-IDR
@@ -168,7 +168,6 @@ Implementation steps:
 ## Required
 
 - [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes shared `snek`, R2 MIR, and offline crates.io `.rs` materialization
-- [Fix H.264 VA-API state rollback, multi-slice boundaries, gap POC wraparound, and MMCO bounds](/quest/m1/vaapi-h264-dpb-rollback-and-conformance.md) - locks in rollback, slice identity, gap POC, and MMCO invariants and mock tests before the DPB swap
 
 ## Closes
 

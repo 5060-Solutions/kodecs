@@ -30,6 +30,7 @@ pub struct ReferencePicLists {
 }
 
 /// A single entry in the DPB.
+#[derive(Clone)]
 pub struct DpbEntry<T> {
 	/// `PictureData` of the frame in this entry.
 	pub pic: PictureData,
@@ -43,6 +44,7 @@ pub struct DpbEntry<T> {
 }
 
 /// The decoded picture buffer of a progressive stream, one frame per entry.
+#[derive(Clone)]
 pub struct Dpb<T> {
 	/// List of `PictureData` and backend handles to decoded pictures.
 	entries: Vec<DpbEntry<T>>,
@@ -56,7 +58,7 @@ pub struct Dpb<T> {
 	/// than or equal to max_num_reorder_frames.
 	max_num_reorder_frames: usize,
 	/// Frames added to `max_num_reorder_frames` because the stream reordered
-	/// more than its SPS declares. Kept across repeated SPSs until a flush,
+	/// more than its SPS declares. Kept across SPS changes until a flush,
 	/// since an encoder that understates the limit once does so in every SPS it writes.
 	reorder_shortfall: usize,
 	/// The highest order count output since the DPB was last cleared.
@@ -81,6 +83,7 @@ pub enum MmcoError {
 	NoShortTermPic,
 	NoLongTermPic,
 	ExpectedExisting,
+	LongTermIndexOutOfRange,
 }
 
 impl fmt::Display for MmcoError {
@@ -95,6 +98,7 @@ impl fmt::Display for MmcoError {
 			MmcoError::ExpectedExisting => {
 				write!(f, "picture cannot be marked as nonexisting for MMCO=3")
 			}
+			MmcoError::LongTermIndexOutOfRange => write!(f, "long_term_frame_idx exceeds MaxLongTermFrameIdx"),
 		}
 	}
 }
@@ -508,7 +512,11 @@ impl<T: Clone> Dpb<T> {
 		pic: &PictureData,
 		difference_of_pic_nums_minus1: u32,
 		long_term_frame_idx: u32,
+		max_long_term_frame_idx_plus1: u32,
 	) -> Result<(), MmcoError> {
+		if long_term_frame_idx >= max_long_term_frame_idx_plus1 {
+			return Err(MmcoError::LongTermIndexOutOfRange);
+		}
 		let pic_num_x = i32::try_from(i64::from(pic.pic_num) - i64::from(difference_of_pic_nums_minus1) - 1)
 			.map_err(|_| MmcoError::NoShortTermPic)?;
 
@@ -586,7 +594,15 @@ impl<T: Clone> Dpb<T> {
 
 	/// `memory_management_control_operation` 6: makes `pic` long-term at
 	/// `long_term_frame_idx`.
-	pub fn mmco_op_6(&mut self, pic: &mut PictureData, long_term_frame_idx: u32) {
+	pub fn mmco_op_6(
+		&mut self,
+		pic: &mut PictureData,
+		long_term_frame_idx: u32,
+		max_long_term_frame_idx_plus1: u32,
+	) -> Result<(), MmcoError> {
+		if long_term_frame_idx >= max_long_term_frame_idx_plus1 {
+			return Err(MmcoError::LongTermIndexOutOfRange);
+		}
 		tracing::debug!("MMCO op 6, long_term_frame_idx: {}", long_term_frame_idx);
 
 		// When a variable LongTermFrameIdx equal to long_term_frame_idx is
@@ -596,6 +612,7 @@ impl<T: Clone> Dpb<T> {
 
 		pic.set_reference(Reference::LongTerm);
 		pic.long_term_frame_idx = long_term_frame_idx;
+		Ok(())
 	}
 
 	/// Unmarks the long-term frame at `long_term_frame_idx`, if there is one.

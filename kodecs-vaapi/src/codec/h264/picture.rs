@@ -13,7 +13,7 @@ pub enum Reference {
 }
 
 /// A progressive frame, as the reference marking and output processes see it.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct PictureData {
 	pub top_field_order_cnt: i32,
 	pub bottom_field_order_cnt: i32,

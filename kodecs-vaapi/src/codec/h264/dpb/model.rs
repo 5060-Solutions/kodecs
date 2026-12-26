@@ -103,6 +103,7 @@ struct Driver<'a> {
 	obs: Observation,
 	/// `PrevRefFrameNum`.
 	prev_ref_frame_num: u32,
+	max_long_term_frame_idx_plus1: u32,
 	sequence: usize,
 }
 
@@ -132,6 +133,7 @@ impl Driver<'_> {
 				}
 				self.sequence += 1;
 				self.prev_ref_frame_num = 0;
+				self.max_long_term_frame_idx_plus1 = u32::from(long_term);
 				pic.idr = true;
 				pic.set_reference(if long_term {
 					Reference::LongTerm
@@ -203,19 +205,16 @@ impl Driver<'_> {
 			}
 			Marking::ForgetShort => dpb.mmco_op_1(pic, 0),
 			Marking::ForgetLong => dpb.mmco_op_2(0),
-			Marking::ShortToLong => dpb.mmco_op_3(pic, 0, 0),
+			Marking::ShortToLong => dpb.mmco_op_3(pic, 0, 0, self.max_long_term_frame_idx_plus1),
 			Marking::NoLong => {
-				dpb.mmco_op_4(0);
+				self.max_long_term_frame_idx_plus1 = dpb.mmco_op_4(0);
 				Ok(())
 			}
 			Marking::ForgetAll => {
-				dpb.mmco_op_5(pic);
+				self.max_long_term_frame_idx_plus1 = dpb.mmco_op_5(pic);
 				Ok(())
 			}
-			Marking::CurrentToLong => {
-				dpb.mmco_op_6(pic, 0);
-				Ok(())
-			}
+			Marking::CurrentToLong => dpb.mmco_op_6(pic, 0, self.max_long_term_frame_idx_plus1),
 		};
 		if before.is_some() && matches!(marking, Marking::ShortToLong | Marking::CurrentToLong) && result.is_ok() {
 			self.obs.long_term_replaced |= long_term_0(dpb) != before;
@@ -326,6 +325,7 @@ impl History for Model {
 				drained: false,
 			},
 			prev_ref_frame_num: 0,
+			max_long_term_frame_idx_plus1: 0,
 			sequence: 0,
 		};
 		for &event in history {

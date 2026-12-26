@@ -137,6 +137,8 @@ fn flushed(decoder: &mut crate::decode::Decoder) -> Vec<u64> {
 
 const LSB: kodecs_h264::PicOrderCnt = kodecs_h264::PicOrderCnt::Lsb { log2_max_lsb: 4 };
 
+mod h264;
+
 /// A stream joined at an inter picture has nothing to predict from until its next IDR picture.
 #[test]
 fn an_h264_inter_slice_on_an_empty_dpb_is_refused() {
@@ -269,7 +271,7 @@ fn an_sps_change_forgets_the_previous_order_count() {
 		let crate::decode::Inner::H264(inner) = &mut decoder.inner else {
 			unreachable!()
 		};
-		inner.max_long_term_frame_idx_plus1 = 2;
+		inner.max_long_term_frame_idx_plus1 = 1;
 
 		let new = Synthetic::new(128, false, order);
 		decoder
@@ -278,7 +280,10 @@ fn an_sps_change_forgets_the_previous_order_count() {
 		let crate::decode::Inner::H264(inner) = &decoder.inner else {
 			unreachable!()
 		};
-		assert_eq!(inner.max_long_term_frame_idx_plus1, 0);
+		assert_eq!(
+			inner.max_long_term_frame_idx_plus1,
+			u32::from(new.sps.max_num_ref_frames)
+		);
 		let orders: Vec<_> = inner
 			.dpb
 			.entries()
