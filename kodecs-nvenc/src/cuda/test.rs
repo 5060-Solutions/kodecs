@@ -1,6 +1,12 @@
 use super::*;
 use mock::Mock;
 
+fn download(buffer: &Buffer) -> Result<Vec<u8>, Error> {
+	let mut out = Vec::new();
+	buffer.download(&mut out)?;
+	Ok(out)
+}
+
 /// A picture whose every sample differs from its neighbors', at `pitch` with junk between rows.
 fn picture(size: Size, pitch: u32, seed: u8) -> (Vec<u8>, Vec<u8>) {
 	let (width, pitch) = (size.width as usize, pitch as usize);
@@ -26,17 +32,17 @@ fn copies_both_planes_between_pitches() {
 	let size = Size::new(6, 4);
 	let (packed, padded) = picture(size, 10, 0);
 	let source = device.wrap(size, 10, padded);
-	assert_eq!(source.download().unwrap(), packed);
+	assert_eq!(download(&source).unwrap(), packed);
 
 	let mut copy = allocate(&device, size);
 	assert_eq!((copy.pitch(), copy.size()), (256, size));
 	copy.copy_from(&source).unwrap();
 	drop(source);
-	assert_eq!(copy.download().unwrap(), packed);
+	assert_eq!(download(&copy).unwrap(), packed);
 
 	let mut uploaded = allocate(&device, size);
 	uploaded.upload(&packed).unwrap();
-	assert_eq!(uploaded.download().unwrap(), packed);
+	assert_eq!(download(&uploaded).unwrap(), packed);
 	drop((copy, uploaded));
 	assert_eq!(device.live(), 0);
 }
@@ -76,7 +82,7 @@ fn failed_calls_are_reported() {
 		lock(&device.memory).fail.push(call);
 		assert!(matches!(copy.upload(&[0; 24]), Err(Error::Call { call: failed, .. }) if failed == call));
 		lock(&device.memory).fail.push(call);
-		assert!(matches!(copy.download(), Err(Error::Call { call: failed, .. }) if failed == call));
+		assert!(matches!(download(&copy), Err(Error::Call { call: failed, .. }) if failed == call));
 		copy.copy_from(&source).unwrap();
 	}
 	lock(&device.memory).fail.push("alloc");
@@ -91,13 +97,13 @@ fn leaks_device_memory_on_synchronization_failure() {
 	let mut destination = pool.alloc().unwrap();
 	let source = device.wrap(size, 4, vec![1; 24]);
 	let mut upload = pool.alloc().unwrap();
-	let download = pool.alloc().unwrap();
+	let downloaded = pool.alloc().unwrap();
 
 	lock(&device.memory).fail.extend(["synchronize"; 3]);
 	for result in [
 		destination.copy_from(&source),
 		upload.upload(&[0; 24]),
-		download.download().map(drop),
+		download(&downloaded).map(drop),
 	] {
 		assert!(matches!(
 			result,
@@ -107,11 +113,11 @@ fn leaks_device_memory_on_synchronization_failure() {
 			})
 		));
 	}
-	for buffer in [&destination, &source, &upload, &download] {
-		assert!(matches!(buffer.download(), Err(Error::Invalid(_))));
+	for buffer in [&destination, &source, &upload, &downloaded] {
+		assert!(matches!(download(buffer), Err(Error::Invalid(_))));
 	}
 	assert!(matches!(upload.upload(&[0; 24]), Err(Error::Invalid(_))));
-	drop((destination, source, upload, download));
+	drop((destination, source, upload, downloaded));
 	assert!(pool.alloc().unwrap().check_usable().is_ok());
 	assert_eq!(lock(&device.memory).allocated, 5, "no retired allocation was recycled");
 	drop(pool);
@@ -163,10 +169,10 @@ fn buffers_recycle_until_their_pool_drops() {
 	let device = Mock::new();
 	let buffers = Buffers::new(&device.shared(), Size::new(4, 4), 2).unwrap();
 	let (first, second) = (buffers.alloc().unwrap(), buffers.alloc().unwrap());
-	assert_ne!(first.address(), second.address());
-	let address = first.address();
+	assert_ne!(first.address().unwrap(), second.address().unwrap());
+	let address = first.address().unwrap();
 	std::thread::spawn(move || drop(first)).join().unwrap();
-	assert_eq!(buffers.alloc().unwrap().address(), address);
+	assert_eq!(buffers.alloc().unwrap().address().unwrap(), address);
 	assert_eq!(lock(&device.memory).allocated, 2);
 
 	drop(buffers);
@@ -183,5 +189,171 @@ fn open_never_panics() {
 		Ok(_) => panic!("opened CUDA device 255"),
 		Err(Error::Load(_) | Error::Call { .. }) => {}
 		Err(other) => panic!("{other}"),
+	}
+}
+
+fn pinned(device: &Arc<Mock>, bytes: &[u8]) -> Pinned {
+	let mut pinned = Pinned::with_device(device.shared(), bytes.len()).unwrap();
+	pinned.as_mut_slice().unwrap().copy_from_slice(bytes);
+	pinned
+}
+
+/// Page-locked memory not yet freed.
+fn live_pinned(device: &Mock) -> usize {
+	lock(&device.memory).pinned.len()
+}
+
+fn events(device: &Mock) -> usize {
+	lock(&device.memory).events.len()
+}
+
+/// Pinned copies return before they are done, and whatever uses either end next waits.
+#[test]
+fn pinned_copies_round_trip() {
+	let device = Mock::new();
+	let size = Size::new(6, 4);
+	let (packed, _) = picture(size, 6, 0);
+	let source = pinned(&device, &packed);
+	let mut target = Pinned::with_device(device.shared(), packed.len()).unwrap();
+	assert_eq!(
+		target.as_slice().unwrap(),
+		vec![0; packed.len()],
+		"fresh memory is zeroed"
+	);
+
+	let mut buffer = allocate(&device, size);
+	for _ in 0..3 {
+		buffer.upload_pinned(&source).unwrap();
+		buffer.download_pinned(&mut target).unwrap();
+		assert_eq!(events(&device), 1, "only the last copy is pending");
+	}
+	assert_eq!(target.as_slice().unwrap(), packed);
+	assert_eq!(events(&device), 0);
+
+	// The device side waits for one too, and either end may drop first.
+	buffer.upload_pinned(&source).unwrap();
+	assert_eq!(download(&buffer).unwrap(), packed);
+	buffer.download_pinned(&mut target).unwrap();
+	drop(buffer);
+	assert_eq!((events(&device), device.live()), (0, 0));
+	drop((source, target));
+	assert_eq!(live_pinned(&device), 0);
+}
+
+#[test]
+fn unusable_pinned_memory_is_refused() {
+	let device = Mock::new();
+	let empty = Pinned::with_device(device.shared(), 0);
+	assert!(matches!(empty, Err(Error::Invalid(_))));
+	for call in ["bind", "alloc_host"] {
+		lock(&device.memory).fail.push(call);
+		let refused = Pinned::with_device(device.shared(), 24);
+		assert!(matches!(refused, Err(Error::Call { call: failed, .. }) if failed == call));
+	}
+	let mut buffer = allocate(&device, Size::new(4, 4));
+	for (owner, len) in [(&device, 23), (&device, 25), (&Mock::other(), 24)] {
+		let mut host = Pinned::with_device(owner.shared(), len).unwrap();
+		assert!(matches!(buffer.upload_pinned(&host), Err(Error::Invalid(_))));
+		assert!(matches!(buffer.download_pinned(&mut host), Err(Error::Invalid(_))));
+	}
+	assert_eq!((events(&device), live_pinned(&device)), (0, 0));
+}
+
+/// A copy that never started costs nothing: both ends can be used again.
+#[test]
+fn a_refused_pinned_copy_can_be_tried_again() {
+	let device = Mock::new();
+	let mut host = pinned(&device, &[7; 24]);
+	let mut buffer = allocate(&device, Size::new(4, 4));
+	for call in ["bind", "create_event", "copy"] {
+		lock(&device.memory).fail.push(call);
+		let refused = buffer.upload_pinned(&host);
+		assert!(matches!(refused, Err(Error::Call { call: failed, .. }) if failed == call));
+		buffer.upload_pinned(&host).unwrap();
+		buffer.download(&mut Vec::new()).unwrap();
+		lock(&device.memory).fail.push(call);
+		assert!(buffer.download_pinned(&mut host).is_err());
+		assert_eq!(host.as_slice().unwrap(), [7; 24]);
+	}
+	drop((buffer, host));
+	assert_eq!((events(&device), device.live(), live_pinned(&device)), (0, 0, 0));
+}
+
+/// Losing track of a queued copy retires both of its ends, whichever is waited on, and the driver may
+/// still use them, so they leak.
+#[test]
+fn leaks_both_ends_of_a_failed_pinned_copy() {
+	for (call, wait) in [
+		("record_event", 0),
+		("synchronize_event", 0),
+		("synchronize_event", 1),
+		("synchronize_event", 2),
+	] {
+		let device = Mock::new();
+		let mut host = pinned(&device, &[7; 24]);
+		let mut buffer = allocate(&device, Size::new(4, 4));
+		lock(&device.memory).fail.push(call);
+		let failed = buffer.upload_pinned(&host).and_then(|()| match wait {
+			0 => host.as_slice().map(drop),
+			1 => buffer.download(&mut Vec::new()),
+			// Reusing an end waits for the copy before.
+			_ => buffer.download_pinned(&mut host),
+		});
+		assert!(matches!(failed, Err(Error::Call { call: failed, .. }) if failed == call));
+
+		// The wait would succeed now, but the failure is final.
+		for refused in [
+			host.as_slice().map(drop),
+			host.as_mut_slice().map(drop),
+			buffer.address().map(drop),
+			buffer.wait_stream(Stream::DEFAULT),
+			buffer.upload_pinned(&host),
+			buffer.download_pinned(&mut host),
+			pinned(&device, &[0; 24])
+				.as_slice()
+				.and_then(|bytes| buffer.upload(bytes)),
+		] {
+			assert!(matches!(refused, Err(Error::Invalid(_))), "{call}: {refused:?}");
+		}
+		drop((buffer, host));
+		assert_eq!((device.live(), live_pinned(&device)), (1, 1), "{call}");
+		assert_eq!(events(&device), 0);
+	}
+}
+
+/// Dropping an end is the last chance to wait, and leaks both when that fails.
+#[test]
+fn leaks_on_a_failed_wait_while_dropping() {
+	for host_first in [false, true] {
+		let device = Mock::new();
+		let host = pinned(&device, &[7; 24]);
+		let mut buffer = allocate(&device, Size::new(4, 4));
+		buffer.upload_pinned(&host).unwrap();
+		lock(&device.memory).fail.push("synchronize_event");
+		match host_first {
+			true => drop((host, buffer)),
+			false => drop((buffer, host)),
+		}
+		assert_eq!((device.live(), live_pinned(&device)), (1, 1));
+	}
+}
+
+/// Threads that wait for one failed copy at once all see it fail: none gets to wait again.
+#[test]
+fn leaks_on_a_failure_every_thread_sees() {
+	for _ in 0..20 {
+		let device = Mock::new();
+		let host = pinned(&device, &[7; 24]);
+		let mut buffer = allocate(&device, Size::new(4, 4));
+		buffer.upload_pinned(&host).unwrap();
+		lock(&device.memory).fail.push("synchronize_event");
+		std::thread::scope(|scope| {
+			for _ in 0..2 {
+				scope.spawn(|| buffer.address().unwrap_err());
+				scope.spawn(|| host.as_slice().map(drop).unwrap_err());
+			}
+		});
+		drop((buffer, host));
+		assert_eq!((device.live(), live_pinned(&device)), (1, 1));
 	}
 }

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `encode::Config::queue_depth` overlaps up to eight pictures, with `Encoder::try_receive` to poll for
+  the oldest, `Encoder::flush` to wait for all, and `Encoder::is_full`.
+- `decode::Config::queue_depth` decodes up to eight pictures ahead of their copies out.
+- `cuda::Pinned`, page-locked memory that `cuda::Buffer::upload_pinned` and `download_pinned` copy
+  through without waiting.
+
+### Changed
+
+- **Breaking:** `encode::Encoder::submit` and `receive` replace `Encoder::encode`. `receive` appends to
+  a vector, and `Encoded` holds the input instead of the bytes. See [MIGRATE.md](MIGRATE.md).
+- **Breaking:** `cuda::Buffer::download` writes to a `&mut Vec<u8>` instead of returning a new one.
+- **Breaking:** `cuda::Buffer::address` waits for a copy into the buffer and returns its error, since
+  a decoded picture may still be on its way out of the decoder.
+
 ## [0.6.1](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.6.0...kodecs-nvenc-v0.6.1) - 2026-12-24
 
 ### Other

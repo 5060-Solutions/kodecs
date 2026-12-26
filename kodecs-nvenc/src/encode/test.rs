@@ -1,11 +1,13 @@
 use super::{
 	mock::{calls, driver, API},
+	session::{Failure, Session, ENCODING, QUEUED},
 	*,
 };
 use crate::{
 	cuda::{mock::Mock, Buffers},
 	sys::nvEncodeAPI::{NVENCSTATUS, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID},
 };
+use std::{num::NonZeroUsize, sync::Mutex};
 
 const SIZE: Size = Size::new(4, 2);
 
@@ -25,14 +27,30 @@ fn config() -> Config {
 
 /// Open an encoder on a new driver, forgetting the calls that took.
 fn open(device: &Arc<Mock>) -> Encoder {
-	driver(|driver| *driver = Default::default());
-	let encoder = Encoder::with_driver(&API, device.shared(), &config()).unwrap();
+	open_ring(device, 1)
+}
+
+/// Open an encoder that queues `depth` pictures on a new driver, forgetting the calls that took.
+fn open_ring(device: &Arc<Mock>, depth: usize) -> Encoder {
+	driver(|driver| driver.reset());
+	let mut config = config();
+	config.queue_depth = NonZeroUsize::new(depth).unwrap();
+	let encoder = Encoder::with_driver(&API, device.shared(), &config).unwrap();
 	calls();
 	encoder
 }
 
-fn buffer(device: &Arc<Mock>) -> cuda::Buffer {
-	device.wrap(SIZE, 4, vec![0; 12])
+fn buffer(device: &Arc<Mock>) -> Arc<cuda::Buffer> {
+	Arc::new(device.wrap(SIZE, 4, vec![0; 12]))
+}
+
+/// Encode one picture from start to finish, returning its bytes and whether it is a keyframe.
+fn encode(encoder: &mut Encoder, input: &Arc<cuda::Buffer>, force: Force) -> Result<(Vec<u8>, bool), Error> {
+	encoder.submit(input.clone(), force)?;
+	let mut data = Vec::new();
+	let encoded = encoder.receive(&mut data)?.expect("a picture was submitted");
+	assert!(Arc::ptr_eq(&encoded.input, input));
+	Ok((data, encoded.keyframe))
 }
 
 fn fail(call: &'static str, status: NVENCSTATUS) {
@@ -41,10 +59,10 @@ fn fail(call: &'static str, status: NVENCSTATUS) {
 
 const GENERIC: NVENCSTATUS = NVENCSTATUS::NV_ENC_ERR_GENERIC;
 
-/// One call submits a picture, waits for it, and frees its input, and dropping the encoder flushes,
+/// Receiving a picture waits for it and frees its input, and dropping the encoder flushes,
 /// releases, and destroys, in that order.
 #[test]
-fn encode_returns_the_picture_it_was_given() {
+fn a_picture_comes_back_with_its_input() {
 	let device = Mock::new();
 	driver(|driver| *driver = Default::default());
 	let mut encoder = Encoder::with_driver(&API, device.shared(), &config()).unwrap();
@@ -69,16 +87,14 @@ fn encode_returns_the_picture_it_was_given() {
 	});
 
 	let input = buffer(&device);
-	let encoded = encoder.encode(&input, Force::None).unwrap();
 	assert_eq!(
-		(encoded.data.as_slice(), encoded.keyframe),
-		([1, 2, 3].as_slice(), false)
+		encode(&mut encoder, &input, Force::None).unwrap(),
+		(vec![1, 2, 3], false)
 	);
 	assert_eq!(calls(), ["register", "map", "encode", "lock", "unlock", "unmap"]);
 
 	driver(|driver| driver.picture = (Some(vec![4]), NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR));
-	let encoded = encoder.encode(&input, Force::Idr).unwrap();
-	assert_eq!((encoded.data.as_slice(), encoded.keyframe), ([4].as_slice(), true));
+	assert_eq!(encode(&mut encoder, &input, Force::Idr).unwrap(), (vec![4], true));
 	assert_eq!(calls(), ["map", "encode", "lock", "unlock", "unmap"]);
 	assert_eq!(
 		driver(|driver| driver.flags.clone()),
@@ -90,6 +106,273 @@ fn encode_returns_the_picture_it_was_given() {
 	assert_eq!(device.live(), 0);
 }
 
+/// The queue takes as many pictures as it was opened for and returns them in order, each appended
+/// to the caller's vector with the input it came from.
+#[test]
+fn a_queue_returns_pictures_in_order() {
+	let device = Mock::new();
+	let mut encoder = open_ring(&device, 3);
+	let inputs = [(); 4].map(|()| buffer(&device));
+	let mut out = vec![9];
+	assert!(encoder.receive(&mut out).unwrap().is_none());
+	assert!(encoder.try_receive(&mut out).unwrap().is_none());
+	for round in 0..3 {
+		for input in &inputs[..3] {
+			assert!(!encoder.is_full());
+			encoder.submit(input.clone(), Force::None).unwrap();
+		}
+		assert!(encoder.is_full());
+
+		// A picture refused for want of room reaches nothing, and neither its share nor force stays.
+		let calls_before = driver(|driver| driver.calls.len());
+		let refused = encoder.submit(inputs[3].clone(), Force::Idr);
+		assert!(matches!(refused, Err(Error::QueueFull)), "{refused:?}");
+		assert_eq!(driver(|driver| driver.calls.len()), calls_before);
+		assert_eq!(Arc::strong_count(&inputs[3]), 1);
+
+		for (index, input) in inputs[..3].iter().enumerate() {
+			driver(|driver| driver.picture.0 = Some(vec![round * 3 + index as u8]));
+			let encoded = match index % 2 {
+				0 => encoder.receive(&mut out),
+				_ => encoder.try_receive(&mut out),
+			};
+			let encoded = encoded.unwrap().unwrap();
+			assert!(Arc::ptr_eq(&encoded.input, input));
+			assert_eq!(Arc::strong_count(input), 2, "only the caller's and the returned share");
+		}
+		assert!(encoder.receive(&mut out).unwrap().is_none());
+	}
+	assert_eq!(out, [9, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+	assert_eq!(driver(|driver| driver.flags.clone()), [0; 9]);
+	drop((encoder, inputs));
+	assert_eq!(device.live(), 0);
+}
+
+/// A buffer the queue holds is still mapped, so it is refused until it comes back.
+#[test]
+fn a_queued_buffer_is_refused() {
+	let device = Mock::new();
+	let mut encoder = open_ring(&device, 2);
+	let input = buffer(&device);
+	encoder.submit(input.clone(), Force::None).unwrap();
+	calls();
+	let refused = encoder.submit(input.clone(), Force::None);
+	assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+	assert!(calls().is_empty());
+	encoder.receive(&mut Vec::new()).unwrap().unwrap();
+	encode(&mut encoder, &input, Force::None).unwrap();
+}
+
+/// A lock that does not wait succeeds for a picture the GPU has yet to finish, which stays queued.
+#[test]
+fn polling_leaves_an_unfinished_picture() {
+	let device = Mock::new();
+	let mut encoder = open_ring(&device, 2);
+	let input = buffer(&device);
+	encoder.submit(input.clone(), Force::None).unwrap();
+	calls();
+	driver(|driver| driver.status = [QUEUED, ENCODING].into());
+	let mut out = Vec::new();
+	for _ in 0..2 {
+		assert!(encoder.try_receive(&mut out).unwrap().is_none());
+		assert_eq!(encoder.queue.len(), 1);
+		assert_eq!(calls(), ["lock", "unlock"]);
+	}
+	fail("lock", NVENCSTATUS::NV_ENC_ERR_LOCK_BUSY);
+	assert!(encoder.try_receive(&mut out).unwrap().is_none());
+	assert_eq!(calls(), ["lock"]);
+	assert!(out.is_empty());
+
+	// Only a lock that waits is sure to hold every byte.
+	assert!(encoder.try_receive(&mut out).unwrap().is_some());
+	assert_eq!(calls(), ["lock", "unlock", "lock", "unlock", "unmap"]);
+	assert_eq!(out, [1, 2, 3]);
+	assert!(encoder.try_receive(&mut out).unwrap().is_none());
+	assert!(calls().is_empty(), "asked for a picture that is not there");
+	drop((encoder, input));
+	assert_eq!(device.live(), 0);
+}
+
+/// Only a session opened with sub-frame writes may be polled, so an encoder that has no use for them or
+/// a GPU without them refuses to, and both still wait for pictures.
+#[test]
+fn polling_takes_sub_frame_writes() {
+	for (depth, supported, polls) in [(1, 1, false), (2, 1, true), (2, 0, false), (2, -1, false)] {
+		let device = Mock::new();
+		driver(|driver| {
+			driver.reset();
+			driver.caps = vec![(NV_ENC_CAPS::NV_ENC_CAPS_SUPPORT_SUBFRAME_READBACK, supported)];
+		});
+		let mut config = config();
+		config.queue_depth = NonZeroUsize::new(depth).unwrap();
+		let mut encoder = Encoder::with_driver(&API, device.shared(), &config).unwrap();
+		encoder.set_bitrate(1_000_000).unwrap();
+		driver(|driver| {
+			for (params, _) in &driver.settings {
+				assert_eq!(params.enableSubFrameWrite(), polls.into());
+			}
+			assert_eq!(driver.settings.len(), 2);
+		});
+		encoder.submit(buffer(&device), Force::None).unwrap();
+		calls();
+		let mut out = Vec::new();
+		match encoder.try_receive(&mut out) {
+			Ok(encoded) => assert!(polls && encoded.is_some()),
+			Err(error) => {
+				assert!(!polls && matches!(error, Error::Unsupported(_)), "{error}");
+				assert!(calls().is_empty());
+				assert!(encoder.receive(&mut out).unwrap().is_some());
+			}
+		}
+		assert_eq!(out, [1, 2, 3]);
+	}
+}
+
+/// Polling reports a status it does not know, and a failure to unlock even an unfinished picture.
+#[test]
+fn leaks_on_a_failed_poll_and_ends_the_encoder() {
+	for (status, unlocks) in [(3, true), (QUEUED, false), (ENCODING, false)] {
+		let device = Mock::new();
+		let mut encoder = open_ring(&device, 2);
+		encoder.submit(buffer(&device), Force::None).unwrap();
+		driver(|driver| driver.status = [status].into());
+		if !unlocks {
+			fail("unlock", GENERIC);
+		}
+		let mut out = vec![7];
+		let ended = encoder.try_receive(&mut out);
+		assert!(matches!(ended, Err(Error::Ended { .. })), "{ended:?}");
+		assert_eq!(out, [7]);
+		drop(encoder);
+		assert_eq!(device.live(), 1);
+	}
+}
+
+/// A flush waits for every picture, leaves them to be received, and the encoder goes on.
+#[test]
+fn a_flushed_encoder_goes_on() {
+	let device = Mock::new();
+	let mut encoder = open_ring(&device, 2);
+	let inputs = [buffer(&device), buffer(&device)];
+	encoder.flush().unwrap();
+	assert!(calls().is_empty());
+	for _ in 0..2 {
+		for input in &inputs {
+			encoder.submit(input.clone(), Force::None).unwrap();
+		}
+		calls();
+		for _ in 0..2 {
+			encoder.flush().unwrap();
+		}
+		assert_eq!(calls(), ["lock", "unlock", "unmap"].repeat(2));
+		assert!(encoder.is_full());
+		let mut out = Vec::new();
+		for input in &inputs {
+			let encoded = encoder.try_receive(&mut out).unwrap().unwrap();
+			assert!(Arc::ptr_eq(&encoded.input, input));
+		}
+		assert_eq!(out, [1, 2, 3, 1, 2, 3]);
+		assert!(encoder.receive(&mut out).unwrap().is_none());
+		assert!(calls().is_empty());
+	}
+	drop((encoder, inputs));
+	assert_eq!(device.live(), 0);
+}
+
+/// The pictures before one a flush loses are still there, and the ones after it are lost too.
+#[test]
+fn leaks_on_a_failed_flush_and_keeps_finished_pictures() {
+	let device = Mock::new();
+	let mut encoder = open_ring(&device, 3);
+	let inputs = [(); 3].map(|()| buffer(&device));
+	for input in &inputs {
+		encoder.submit(input.clone(), Force::None).unwrap();
+	}
+	calls();
+	// The second picture's.
+	driver(|driver| driver.fail_after = Some((1, "lock", GENERIC)));
+	assert!(matches!(encoder.flush(), Err(Error::Ended { .. })));
+	assert_eq!(calls(), ["lock", "unlock", "unmap", "lock"]);
+
+	let mut out = Vec::new();
+	let encoded = encoder.receive(&mut out).unwrap().unwrap();
+	assert!(Arc::ptr_eq(&encoded.input, &inputs[0]));
+	assert_eq!(out, [1, 2, 3]);
+	assert!(matches!(encoder.receive(&mut out), Err(Error::Ended { .. })));
+	assert!(matches!(encoder.try_receive(&mut out), Err(Error::Ended { .. })));
+	assert!(matches!(encoder.flush(), Err(Error::Ended { .. })));
+
+	drop((encoder, encoded));
+	assert_eq!(calls(), ["eos", "unregister", "destroy_encoder"]);
+	for (input, usable) in inputs.iter().zip([true, false, false]) {
+		assert_eq!(input.address().is_ok(), usable);
+	}
+	drop(inputs);
+	assert_eq!(device.live(), 2, "the lost pictures' inputs");
+}
+
+/// Dropping an encoder waits for its pictures, even if the driver would not end the stream.
+#[test]
+fn dropping_an_encoder_finishes_its_pictures() {
+	for fails in [false, true] {
+		let device = Mock::new();
+		let mut encoder = open_ring(&device, 2);
+		for _ in 0..2 {
+			encoder.submit(buffer(&device), Force::None).unwrap();
+		}
+		calls();
+		if fails {
+			fail("eos", GENERIC);
+		}
+		drop(encoder);
+		let mut expected = vec!["eos"];
+		expected.extend(["lock", "unlock", "unmap"].repeat(2));
+		expected.extend([
+			"unregister",
+			"unregister",
+			"destroy_output",
+			"destroy_output",
+			"destroy_encoder",
+		]);
+		assert_eq!(calls(), expected);
+		assert_eq!(device.live(), 0);
+	}
+}
+
+/// A copy still queued into the input is ordered before the encode, on the stream NVENC orders after,
+/// rather than waited for here. A wait that cannot be queued retires the input.
+#[test]
+fn leaks_an_input_only_when_its_copy_cannot_be_ordered() {
+	let device = Mock::new();
+	let mut encoder = open(&device);
+	let pending = || {
+		let host = cuda::Pinned::with_device(device.shared(), 12).unwrap();
+		let mut input = Arc::into_inner(buffer(&device)).unwrap();
+		input.upload_pinned(&host).unwrap();
+		(host, Arc::new(input))
+	};
+	let (host, input) = pending();
+	cuda::lock(&device.memory).ordered.clear();
+	// Nor would it succeed, had it waited here.
+	cuda::lock(&device.memory).fail.push("synchronize_event");
+	encoder.submit(input.clone(), Force::None).unwrap();
+	assert_eq!(cuda::lock(&device.memory).ordered, [cuda::Stream::DEFAULT.addr()]);
+	cuda::lock(&device.memory).fail.clear();
+	encoder.receive(&mut Vec::new()).unwrap().unwrap();
+	drop((host, input));
+
+	let (host, input) = pending();
+	cuda::lock(&device.memory).fail.push("wait_event");
+	calls();
+	let refused = encoder.submit(input.clone(), Force::None);
+	assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+	assert!(calls().is_empty());
+	assert!(input.address().is_err());
+	encode(&mut encoder, &buffer(&device), Force::None).unwrap();
+	drop((encoder, host, input));
+	assert_eq!(device.live(), 1);
+}
+
 /// An empty output may come at a null address, and a picture type newer than the headers is no
 /// keyframe.
 #[test]
@@ -97,20 +380,22 @@ fn unusual_pictures_come_back() {
 	let device = Mock::new();
 	let mut encoder = open(&device);
 	driver(|driver| driver.picture = (Some(Vec::new()), NV_ENC_PIC_TYPE(0x7fff_0000)));
-	let encoded = encoder.encode(&buffer(&device), Force::None).unwrap();
-	assert_eq!((encoded.data.len(), encoded.keyframe), (0, false));
+	let encoded = encode(&mut encoder, &buffer(&device), Force::None).unwrap();
+	assert_eq!(encoded, (Vec::new(), false));
 }
 
 /// The driver is told the encoder's width of the whole buffer, whose rows locate its chroma.
 #[test]
 fn a_larger_buffer_registers_its_own_rows() {
 	let device = Mock::new();
+	// Without what other tests on this thread leaked.
+	driver(|driver| *driver = Default::default());
 	let mut encoder = open(&device);
-	let input = device.wrap(Size::new(6, 4), 8, vec![0; 8 * 6]);
-	encoder.encode(&input, Force::None).unwrap();
+	let input = Arc::new(device.wrap(Size::new(6, 4), 8, vec![0; 8 * 6]));
+	encode(&mut encoder, &input, Force::None).unwrap();
 	driver(|driver| {
 		let inputs: Vec<_> = driver.inputs.values().collect();
-		assert_eq!(inputs, [&((input.address(), 4, 4, 8), false)]);
+		assert_eq!(inputs, [&((input.address().unwrap(), 4, 4, 8), false)]);
 	});
 }
 
@@ -121,20 +406,20 @@ fn a_registration_lasts_as_long_as_its_memory() {
 	let mut encoder = open(&device);
 	let pool = Buffers::new(&device.shared(), SIZE, 2).unwrap();
 	for _ in 0..3 {
-		encoder.encode(&pool.alloc().unwrap(), Force::None).unwrap();
+		encode(&mut encoder, &Arc::new(pool.alloc().unwrap()), Force::None).unwrap();
 	}
 	assert_eq!(calls().iter().filter(|call| **call == "register").count(), 1);
 
 	drop(pool);
 	assert_eq!(device.live(), 1, "freed memory that is still registered");
 	let wrapped = buffer(&device);
-	encoder.encode(&wrapped, Force::None).unwrap();
+	encode(&mut encoder, &wrapped, Force::None).unwrap();
 	assert_eq!(calls()[..2], ["unregister", "register"]);
 	assert_eq!(device.live(), 1, "only the wrapped buffer");
 
 	// Memory of the same address and shape is still other memory.
 	drop(wrapped);
-	encoder.encode(&buffer(&device), Force::None).unwrap();
+	encode(&mut encoder, &buffer(&device), Force::None).unwrap();
 	assert_eq!(calls()[..2], ["unregister", "register"]);
 }
 
@@ -145,12 +430,12 @@ fn encoders_release_a_shared_input() {
 	let mut encoders = [open(&device), open(&device)];
 	let (shared, next) = (buffer(&device), buffer(&device));
 	for encoder in &mut encoders {
-		encoder.encode(&shared, Force::None).unwrap();
+		encode(encoder, &shared, Force::None).unwrap();
 	}
 	drop(shared);
 	for encoder in &mut encoders {
 		assert_eq!(device.live(), 2);
-		encoder.encode(&next, Force::None).unwrap();
+		encode(encoder, &next, Force::None).unwrap();
 	}
 	assert_eq!(device.live(), 1);
 }
@@ -171,11 +456,11 @@ fn a_refused_picture_can_be_tried_again() {
 		("encode", NVENCSTATUS::NV_ENC_ERR_ENCODER_BUSY, "NvEncEncodePicture"),
 	] {
 		fail(call, status);
-		match encoder.encode(&input, Force::None) {
+		match encode(&mut encoder, &input, Force::None) {
 			Err(Error::Call { call, .. }) => assert_eq!(call, reason),
 			other => panic!("{other:?}"),
 		}
-		encoder.encode(&input, Force::None).unwrap();
+		encode(&mut encoder, &input, Force::None).unwrap();
 	}
 	drop((encoder, input));
 	assert_eq!(device.live(), 0);
@@ -196,18 +481,18 @@ fn leaks_on_a_lost_picture_and_ends_the_encoder() {
 		let device = Mock::new();
 		let mut encoder = open(&device);
 		let (other, input) = (buffer(&device), buffer(&device));
-		encoder.encode(&other, Force::None).unwrap();
+		encode(&mut encoder, &other, Force::None).unwrap();
 		calls();
 		match call {
 			"null" => driver(|driver| driver.picture.0 = None),
 			_ => fail(call, status),
 		}
-		let ended = encoder.encode(&input, Force::None).unwrap_err();
+		let ended = encode(&mut encoder, &input, Force::None).unwrap_err();
 		assert!(matches!(ended, Error::Ended { .. }), "{call}: {ended:?}");
 		assert_eq!(calls().contains(&"unlock"), matches!(call, "unlock" | "unmap" | "null"));
 
 		for later in [
-			encoder.encode(&other, Force::None).map(drop),
+			encode(&mut encoder, &other, Force::None).map(drop),
 			encoder.set_bitrate(500_000),
 		] {
 			assert_eq!(later.unwrap_err().to_string(), ended.to_string());
@@ -227,32 +512,37 @@ fn leaks_on_a_lost_picture_and_ends_the_encoder() {
 fn leaks_on_a_lost_picture_and_retires_its_input() {
 	let device = Mock::new();
 	let pool = Buffers::new(&device.shared(), SIZE, 2).unwrap();
-	let (mut other, mut input) = (pool.alloc().unwrap(), pool.alloc().unwrap());
-	let (kept, lost) = (other.address(), input.address());
+	let (mut other, input) = (Arc::new(pool.alloc().unwrap()), Arc::new(pool.alloc().unwrap()));
+	let (kept, lost) = (other.address().unwrap(), input.address().unwrap());
 	let (mut encoder, mut next) = (open(&device), open(&device));
-	encoder.encode(&other, Force::None).unwrap();
+	encode(&mut encoder, &other, Force::None).unwrap();
 	fail("lock", GENERIC);
-	assert!(matches!(encoder.encode(&input, Force::None), Err(Error::Ended { .. })));
+	assert!(matches!(
+		encode(&mut encoder, &input, Force::None),
+		Err(Error::Ended { .. })
+	));
 
+	// Nothing can write to it either, since the lost picture keeps a share.
+	let mut input = input;
+	assert!(Arc::get_mut(&mut input).is_none());
 	for refused in [
-		input.upload(&[0; 12]),
-		input.copy_from(&other),
-		other.copy_from(&input),
-		input.download().map(drop),
+		Arc::get_mut(&mut other).unwrap().copy_from(&input),
+		input.download(&mut Vec::new()),
+		input.address().map(drop),
 	] {
 		assert!(matches!(refused, Err(cuda::Error::Invalid(_))), "{refused:?}");
 	}
 	calls();
-	let refused = next.encode(&input, Force::None);
+	let refused = encode(&mut next, &input, Force::None);
 	assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
 	assert!(calls().is_empty(), "gave the driver a retired input");
 
 	// The encoder's other inputs are as usable as ever.
-	other.upload(&[0; 12]).unwrap();
-	next.encode(&other, Force::None).unwrap();
+	Arc::get_mut(&mut other).unwrap().upload(&[0; 12]).unwrap();
+	encode(&mut next, &other, Force::None).unwrap();
 
 	drop((other, input));
-	let recycled = [pool.alloc().unwrap(), pool.alloc().unwrap()].map(|buffer| buffer.address());
+	let recycled = [pool.alloc().unwrap(), pool.alloc().unwrap()].map(|buffer| buffer.address().unwrap());
 	assert!(recycled.contains(&kept), "a buffer still in use was not recycled");
 	assert!(!recycled.contains(&lost), "recycled memory the driver may still read");
 
@@ -265,7 +555,7 @@ fn leaks_on_a_lost_picture_and_retires_its_input() {
 fn leaks_memory_on_a_failed_unregister() {
 	let device = Mock::new();
 	let mut encoder = open(&device);
-	encoder.encode(&buffer(&device), Force::None).unwrap();
+	encode(&mut encoder, &buffer(&device), Force::None).unwrap();
 	fail("unregister", GENERIC);
 	drop(encoder);
 	assert_eq!(calls().last(), Some(&"destroy_encoder"));
@@ -282,7 +572,7 @@ fn unreadable_buffers_are_refused() {
 		(device.wrap(Size::new(2, 2), 4, vec![0; 12]), "2x2"),
 		(device.wrap(SIZE, 6, vec![0; 18]), "four"),
 	] {
-		match encoder.encode(&input, Force::None) {
+		match encoder.submit(Arc::new(input), Force::None) {
 			Err(Error::Invalid(message)) => assert!(message.contains(reason), "{message}"),
 			other => panic!("{other:?}"),
 		}
@@ -291,7 +581,7 @@ fn unreadable_buffers_are_refused() {
 	tall.size = Size::new(4, 4);
 	let mut encoder = Encoder::with_driver(&API, device.shared(), &tall).unwrap();
 	calls();
-	let refused = encoder.encode(&buffer(&device), Force::None);
+	let refused = encode(&mut encoder, &buffer(&device), Force::None);
 	assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
 	assert!(calls().is_empty());
 }
@@ -408,7 +698,9 @@ fn a_failed_open_destroys_the_session() {
 		fail(call, status);
 		let error = Encoder::with_driver(&API, Mock::new().shared(), &config()).unwrap_err();
 		assert_eq!(error.to_string(), expected);
-		let calls = calls();
+		let mut calls = calls();
+		// An initialized session is flushed first.
+		calls.retain(|call| *call != "eos");
 		assert_eq!(calls[calls.len() - 2..], [call, "destroy_encoder"]);
 	}
 
@@ -417,6 +709,31 @@ fn a_failed_open_destroys_the_session() {
 	fail("open", GENERIC);
 	Encoder::with_driver(&API, Mock::new().shared(), &config()).unwrap_err();
 	assert_eq!(calls(), ["open"]);
+}
+
+/// The outputs made before one the driver refuses are destroyed, and before their session.
+#[test]
+fn a_failed_output_destroys_the_others() {
+	driver(|driver| {
+		driver.reset();
+		driver.fail_after = Some((2, "create_output", GENERIC));
+	});
+	let mut config = config();
+	config.queue_depth = NonZeroUsize::new(3).unwrap();
+	Encoder::with_driver(&API, Mock::new().shared(), &config).unwrap_err();
+	let calls = calls();
+	assert_eq!(
+		calls[calls.len() - 7..],
+		[
+			"create_output",
+			"create_output",
+			"create_output",
+			"eos",
+			"destroy_output",
+			"destroy_output",
+			"destroy_encoder"
+		]
+	);
 }
 
 /// Failing to destroy a session that failed to open is reported beside the first failure.
@@ -447,27 +764,106 @@ fn an_impossible_configuration_never_reaches_the_driver() {
 	assert!(calls().is_empty());
 }
 
+/// Held by a test on the real driver until its session is gone. Each unit test counts only its own, so
+/// nothing would park one that the driver goes on to read.
+static REAL_DRIVER: Mutex<()> = Mutex::new(());
+
 /// An encoder that ended must still close its session: one left open at exit deadlocks the driver's
 /// exit handler, so this process would never exit.
 #[test]
 #[ignore = "requires an NVIDIA GPU with NVENC and its driver"]
 fn an_ended_encoder_lets_the_process_exit() {
+	let _turn = cuda::lock(&REAL_DRIVER);
 	let cuda = cuda::open(0).expect("an NVIDIA GPU");
 	let mut config = config();
 	config.size = Size::new(320, 240);
+	config.queue_depth = NonZeroUsize::new(3).unwrap();
 	let mut encoder = Encoder::open(&cuda, &config).unwrap();
-	let mut input = cuda::Buffer::new(&cuda, config.size).unwrap();
-	input.upload(&vec![128; 320 * 240 * 3 / 2]).unwrap();
-	encoder.encode(&input, Force::None).unwrap();
+	for _ in 0..3 {
+		let mut input = cuda::Buffer::new(&cuda, config.size).unwrap();
+		input.upload(&vec![128; 320 * 240 * 3 / 2]).unwrap();
+		encoder.submit(Arc::new(input), Force::None).unwrap();
+	}
 	// SAFETY: the null output this asks the driver for is refused rather than waited on.
-	let failure = unsafe { encoder.session.read(ptr::null_mut()) }.unwrap_err();
-	encoder.end(failure, &input);
-	assert!(matches!(encoder.encode(&input, Force::None), Err(Error::Ended { .. })));
+	let failure = unsafe { encoder.session.read(ptr::null_mut(), &mut Vec::new()) }.unwrap_err();
+	encoder.end(failure);
+	assert!(matches!(encoder.receive(&mut Vec::new()), Err(Error::Ended { .. })));
+}
+
+/// A copy into an input that has not even started when it is submitted is still done before the driver
+/// reads it, rather than what was there before.
+#[test]
+#[ignore = "requires an NVIDIA GPU with NVENC, NVDEC, and its driver"]
+fn an_encode_waits_for_a_copy_that_has_not_started() {
+	unsafe extern "C" fn hold(_: *mut c_void) {
+		std::thread::sleep(std::time::Duration::from_millis(100));
+	}
+	const STALE: u8 = 60;
+	const FRESH: u8 = 180;
+	let _turn = cuda::lock(&REAL_DRIVER);
+	let cuda = cuda::open(0).expect("an NVIDIA GPU");
+	let device: Arc<dyn Device> = cuda.clone();
+	let mut config = config();
+	config.size = Size::new(1280, 720);
+	config.queue_depth = NonZeroUsize::new(3).unwrap();
+	let filled = |luma| {
+		let mut buffer = cuda::Buffer::new(&cuda, config.size).unwrap();
+		buffer.upload(&vec![luma; 1280 * 720 * 3 / 2]).unwrap();
+		buffer
+	};
+	let (source, stream) = (Arc::new(filled(FRESH)), cuda::Stream::new(&device).unwrap());
+	let mut encoder = Encoder::open(&cuda, &config).unwrap();
+	let mut decoder =
+		crate::decode::Decoder::open(&cuda, &crate::decode::Config::new(crate::decode::Codec::H264)).unwrap();
+	for round in 0..4 {
+		let mut inputs = [(); 3].map(|()| filled(STALE));
+		for input in &mut inputs {
+			let event = cuda::Event::new(&device).unwrap();
+			device.bind().unwrap();
+			// SAFETY: the context is current and owns the stream, whose callback uses nothing. The guard
+			// keeps both ends of the copy.
+			unsafe {
+				cudarc::driver::result::stream::launch_host_function(stream.raw(), hold, ptr::null_mut()).unwrap();
+				input
+					.enqueue(source.address_raw(), source.pitch(), stream.raw())
+					.unwrap();
+				let copy = input.guard(event, source.clone(), None);
+				copy.record(stream.raw()).unwrap();
+				input.set_pending(copy);
+			}
+		}
+		for input in inputs {
+			encoder.submit(Arc::new(input), Force::Idr).unwrap();
+		}
+		for _ in 0..3 {
+			let mut data = Vec::new();
+			encoder.receive(&mut data).unwrap().unwrap();
+			decoder.decode(&data, 0).unwrap();
+			let mut nv12 = Vec::new();
+			decoder
+				.receive()
+				.expect("an IDR picture")
+				.buffer
+				.download(&mut nv12)
+				.unwrap();
+			let off = nv12.iter().map(|sample| sample.abs_diff(FRESH)).max().unwrap();
+			assert!(off < 8, "round {round}: a sample is off by {off}");
+		}
+	}
 }
 
 /// Open a session on the current driver.
 fn session(device: &Arc<Mock>) -> Session {
-	Session::open(&API, device.shared()).unwrap()
+	let mut session = Session::open(&API, device.shared()).unwrap();
+	initialize(&mut session).unwrap();
+	session
+}
+
+fn initialize(session: &mut Session) -> Result<(), Failure> {
+	let mut settings = NV_ENC_CONFIG::default();
+	let mut params = initialize_params(&config(), &mut settings, false);
+	// SAFETY: `params` points at `settings`.
+	unsafe { session.initialize(&mut params) }
 }
 
 /// Take the sessions destroyed since the last time, in order.
@@ -506,6 +902,32 @@ fn a_starter_dropped_last_is_destroyed_at_once() {
 	assert_eq!(destroyed(), [b]);
 	drop(first);
 	assert_eq!(destroyed(), [a]);
+}
+
+/// The driver's worker reads the first session it initialized, not the first it opened. One it never
+/// initialized, or refused to, holds nothing up.
+#[test]
+fn the_starter_is_the_first_initialized() {
+	let device = Mock::new();
+	let open = || Session::open(&API, device.shared()).unwrap();
+	let (mut idle, mut refused, mut late) = (open(), open(), open());
+	fail("initialize", GENERIC);
+	initialize(&mut refused).unwrap_err();
+	let first = session(&device);
+	initialize(&mut late).unwrap();
+	let [i, r, l, f] = [&idle, &refused, &late, &first].map(|session| session.raw().addr());
+
+	drop(refused);
+	assert_eq!(destroyed(), [r]);
+	drop(first);
+	assert_eq!(destroyed(), [], "destroyed the session the driver goes on to read");
+	drop(late);
+	assert_eq!(destroyed(), [l, f]);
+
+	// The next generation's, though it is the oldest open.
+	initialize(&mut idle).unwrap();
+	drop((idle, session(&device)));
+	assert_eq!(destroyed().last(), Some(&i));
 }
 
 /// Once every session is gone, the next one opened is a starter again.
@@ -548,7 +970,7 @@ fn a_parked_encoder_releases_its_resources() {
 	let device = Mock::new();
 	let mut encoder = open(&device);
 	let other = session(&device);
-	encoder.encode(&buffer(&device), Force::None).unwrap();
+	encode(&mut encoder, &buffer(&device), Force::None).unwrap();
 	calls();
 	drop(encoder);
 	assert_eq!(calls(), ["eos", "unregister", "destroy_output"]);

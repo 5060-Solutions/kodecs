@@ -4,6 +4,7 @@ use core::ffi::c_ulong;
 use std::{
 	collections::VecDeque,
 	fmt,
+	num::NonZeroUsize,
 	panic::resume_unwind,
 	ptr::{self, NonNull},
 	sync::Arc,
@@ -125,7 +126,14 @@ pub struct Config {
 	pub deinterlace: Deinterlace,
 	/// Where to take a hardware decoder from, and return it to.
 	pub pool: Option<Pool>,
+	/// How many pictures the GPU may still be copying out of the decoder, 1 unless set, and at most
+	/// [`MAX_QUEUE_DEPTH`]. Each past the first lets the next picture decode without waiting for an
+	/// earlier one's copy, for one more output surface of GPU memory.
+	pub queue_depth: NonZeroUsize,
 }
+
+/// The largest [`Config::queue_depth`].
+pub const MAX_QUEUE_DEPTH: usize = 8;
 
 impl Config {
 	/// Decode 8-bit 4:2:0 `codec` at the stream's own size.
@@ -139,7 +147,24 @@ impl Config {
 			scale: None,
 			deinterlace: Deinterlace::Auto,
 			pool: None,
+			queue_depth: NonZeroUsize::MIN,
 		}
+	}
+
+	/// Refuse what no GPU or this decoder could do.
+	fn check(&self) -> Result<(), Error> {
+		if self.queue_depth.get() > MAX_QUEUE_DEPTH {
+			return Err(cuda::Error::Invalid(format!(
+				"queue depth {} is above the limit of {MAX_QUEUE_DEPTH}",
+				self.queue_depth
+			))
+			.into());
+		}
+		caps::check_format(self.chroma, self.bit_depth)?;
+		if let Some(scale) = self.scale {
+			hardware::check_scale(scale)?;
+		}
+		Ok(())
 	}
 }
 
@@ -147,7 +172,8 @@ impl Config {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Picture {
-	/// The pixels, in a buffer the decoder reuses once this drops.
+	/// The pixels, in a buffer the decoder reuses once this drops. The GPU may still be copying them
+	/// in: whatever uses the buffer waits for that, and reports it if the copy fails.
 	pub buffer: cuda::Buffer,
 	/// What [`Decoder::decode`] was given with the picture's access unit.
 	pub timestamp: u64,
@@ -181,7 +207,8 @@ pub struct Picture {
 /// // The parser holds reordered pictures until the stream ends.
 /// decoder.flush()?;
 /// while let Some(picture) = decoder.receive() {
-///     let nv12: Vec<u8> = picture.buffer.download()?;
+///     let mut nv12 = Vec::new();
+///     picture.buffer.download(&mut nv12)?;
 /// }
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -204,18 +231,15 @@ impl Decoder {
 	/// # Errors
 	///
 	/// Returns [`Error::Unsupported`] when the GPU cannot decode the configured codec, chroma, bit
-	/// depth, or size, or this decoder cannot return it, and [`Error::Cuda`] without the driver or
-	/// when `scale` is not even.
+	/// depth, or size, or this decoder cannot return it, and [`Error::Cuda`] without the driver, when
+	/// `scale` is not even, or when `queue_depth` is above [`MAX_QUEUE_DEPTH`].
 	pub fn open(cuda: &Arc<CudaContext>, config: &Config) -> Result<Self, Error> {
 		let api = cuvid::Api::get().map_err(cuda::Error::from)?;
 		Self::with_driver(api, cuda.clone(), config)
 	}
 
 	fn with_driver(api: &'static cuvid::Api, device: Arc<dyn Device>, config: &Config) -> Result<Self, Error> {
-		caps::check_format(config.chroma, config.bit_depth)?;
-		if let Some(scale) = config.scale {
-			hardware::check_scale(scale)?;
-		}
+		config.check()?;
 		device.bind()?;
 		let coded = config.size.map_or(Coded::Unknown, Coded::AtLeast);
 		// SAFETY: the context is current.
@@ -242,8 +266,9 @@ impl Decoder {
 	/// Returns [`Error::Unsupported`] when the stream has a format, or changes to one, that this
 	/// decoder or GPU cannot decode, and again for each access unit until the format changes. An
 	/// out-of-range picture index or an excessive callback batch is also unsupported for that
-	/// access unit and can recover on the next packet. Returns [`Error::Cuda`] when the driver fails.
-	/// Either way this call's pictures are dropped, and the next keyframe can decode again.
+	/// access unit and can recover on the next packet. Returns [`Error::Cuda`] when the driver
+	/// fails, or an earlier picture's copy did. Either way this call's pictures are dropped, and the
+	/// next keyframe can decode again.
 	pub fn decode(&mut self, access_unit: &[u8], timestamp: u64) -> Result<(), Error> {
 		let Ok(payload_size) = c_ulong::try_from(access_unit.len()) else {
 			return Err(cuda::Error::Invalid("the access unit is too long".into()).into());

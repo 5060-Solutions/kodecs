@@ -13,6 +13,12 @@ fn open(device: &Arc<Mock>, config: &Config) -> Decoder {
 	Decoder::with_driver(&API, device.shared(), config).expect("open")
 }
 
+fn download(buffer: &cuda::Buffer) -> Result<Vec<u8>, cuda::Error> {
+	let mut out = Vec::new();
+	buffer.download(&mut out)?;
+	Ok(out)
+}
+
 /// Give the driver a packet that makes `events`, tagged `timestamp`.
 fn feed(decoder: &mut Decoder, timestamp: u64, events: &[Event]) -> Result<(), Error> {
 	driver(|driver| driver.packets.push_back(events.to_vec()));
@@ -23,7 +29,7 @@ fn feed(decoder: &mut Decoder, timestamp: u64, events: &[Event]) -> Result<(), E
 fn take(decoder: &mut Decoder) -> Vec<(u64, Size, u8)> {
 	std::iter::from_fn(|| decoder.receive())
 		.map(|picture| {
-			let nv12 = picture.buffer.download().unwrap();
+			let nv12 = download(&picture.buffer).unwrap();
 			let (size, luma) = (picture.buffer.size(), nv12[0]);
 			let (y, uv) = nv12.split_at((size.width * size.height) as usize);
 			assert!(y == vec![luma; y.len()] && uv == vec![!luma; uv.len()]);
@@ -41,7 +47,8 @@ fn calls() -> Vec<&'static str> {
 fn assert_released(device: &Mock) {
 	driver(|driver| assert!(driver.is_empty()));
 	assert_eq!(device.live(), 0);
-	assert_eq!(cuda::lock(&device.memory).streams, 0);
+	let memory = cuda::lock(&device.memory);
+	assert_eq!((memory.streams, memory.events.len()), (0, 0));
 }
 
 /// Pictures come back in output order, each with its own access unit's timestamp, even ones that
@@ -453,7 +460,7 @@ fn a_failed_call_drops_the_packet() {
 		drop(decoder);
 		assert_released(&device);
 	}
-	for call in ["alloc", "copy"] {
+	for call in ["alloc", "create_event", "copy"] {
 		let device = reset();
 		let mut decoder = open(&device, &Config::new(H264));
 		cuda::lock(&device.memory).fail.push(call);
@@ -476,21 +483,21 @@ fn leaks_the_mapped_decoder_on_a_failed_wait() {
 	config.pool = Some(pool.clone());
 	let mut decoder = open(&device, &config);
 	let packet = [Sequence(format), decode(0, 1), Display(0)];
-	cuda::lock(&device.memory).fail.push("synchronize");
+	cuda::lock(&device.memory).fail.push("synchronize_event");
+	feed(&mut decoder, 0, &packet).unwrap();
+	let picture = decoder.receive().unwrap();
 	assert!(matches!(
-		feed(&mut decoder, 0, &packet),
-		Err(Error::Cuda(cuda::Error::Call {
-			call: "synchronize",
+		download(&picture.buffer),
+		Err(cuda::Error::Call {
+			call: "synchronize_event",
 			..
-		}))
+		})
 	));
+	drop(picture);
 	assert!(decoder.receive().is_none());
 	assert!(matches!(
-		feed(&mut decoder, 1, &[decode(0, 2)]),
-		Err(Error::Cuda(cuda::Error::Call {
-			call: "synchronize",
-			..
-		}))
+		feed(&mut decoder, 1, &packet),
+		Err(Error::Cuda(cuda::Error::Invalid(_)))
 	));
 	assert_eq!(pool.idle(), 0);
 	let failed = calls();
@@ -506,8 +513,119 @@ fn leaks_the_mapped_decoder_on_a_failed_wait() {
 	for call in ["create", "unmap", "destroy"] {
 		assert_eq!(recovered.iter().filter(|&&name| name == call).count(), 1, "{call}");
 	}
-	driver(|driver| assert_eq!(driver.mapped, 1));
+	driver(|driver| assert_eq!(driver.mapped.len(), 1));
 	assert_eq!(device.live(), 2, "both sides still live after teardown");
+}
+
+/// A copy the driver took but could not mark the end of may still run, so both ends leak at once.
+#[test]
+fn leaks_the_mapped_decoder_on_an_unmarked_copy() {
+	let device = reset();
+	let mut decoder = open(&device, &Config::new(H264));
+	let packet = [Sequence(Format::new(64, 32)), decode(0, 1), Display(0)];
+	cuda::lock(&device.memory).fail.push("record_event");
+	assert!(matches!(
+		feed(&mut decoder, 0, &packet),
+		Err(Error::Cuda(cuda::Error::Call {
+			call: "record_event",
+			..
+		}))
+	));
+	assert!(decoder.receive().is_none());
+	feed(&mut decoder, 1, &packet).unwrap();
+	assert_eq!(take(&mut decoder).len(), 1);
+	drop(decoder);
+	driver(|driver| assert_eq!((driver.created.len(), driver.mapped.len()), (2, 1)));
+	assert_eq!(device.live(), 2, "mapped source and destination");
+}
+
+/// A caller's pictures keep neither the decoder they came from nor its surfaces, however many
+/// decoders one packet asks for. Each here is too large for the one before.
+#[test]
+fn held_pictures_keep_no_decoder_alive() {
+	for depth in [1, 3] {
+		let device = reset();
+		let mut config = Config::new(H264);
+		config.queue_depth = NonZeroUsize::new(depth).unwrap();
+		let mut decoder = open(&device, &config);
+		let events: Vec<_> = (1..=12)
+			.flat_map(|step| {
+				let format = Format {
+					// Enough that the packet may display as many pictures.
+					surfaces: 12,
+					..Format::new(64 * u32::from(step), 32 * u32::from(step))
+				};
+				[Sequence(format), decode(0, step), Display(0)]
+			})
+			.collect();
+		feed(&mut decoder, 0, &events).unwrap();
+		let held: Vec<_> = std::iter::from_fn(|| decoder.receive()).collect();
+		assert_eq!(held.len(), 12);
+		driver(|driver| assert_eq!((driver.created.len(), driver.peak), (12, (1, 1))));
+		for (picture, luma) in held.iter().zip(1..) {
+			assert_eq!(download(&picture.buffer).unwrap()[0], luma);
+		}
+		drop((decoder, held));
+		assert_released(&device);
+	}
+}
+
+/// The queue depth bounds the output surfaces mapped at once, and a decoder has one more.
+#[test]
+fn held_pictures_map_no_more_than_the_queue() {
+	for depth in [1, 3] {
+		let device = reset();
+		let mut config = Config::new(H264);
+		config.queue_depth = NonZeroUsize::new(depth).unwrap();
+		let mut decoder = open(&device, &config);
+		feed(&mut decoder, 0, &[Sequence(Format::new(64, 32))]).unwrap();
+		for luma in 0..8 {
+			feed(
+				&mut decoder,
+				0,
+				&[decode((luma % 4).into(), luma), Display((luma % 4).into())],
+			)
+			.unwrap();
+		}
+		driver(|driver| {
+			assert_eq!(driver.peak, (1, depth));
+			assert_eq!(driver.created[0].ulNumOutputSurfaces, ulong(depth as u32 + 1));
+		});
+		let lumas: Vec<_> = take(&mut decoder).iter().map(|(_, _, luma)| *luma).collect();
+		assert_eq!(lumas, [0, 1, 2, 3, 4, 5, 6, 7]);
+		drop(decoder);
+		assert_released(&device);
+	}
+	let mut config = Config::new(H264);
+	config.queue_depth = NonZeroUsize::new(MAX_QUEUE_DEPTH + 1).unwrap();
+	let refused = Decoder::with_driver(&API, reset().shared(), &config);
+	assert!(matches!(refused, Err(Error::Cuda(cuda::Error::Invalid(_)))));
+}
+
+/// AV1's `show_existing_frame` queues several copies of one surface, and all must be done before the
+/// parser decodes into it again, which the driver checks.
+#[test]
+fn a_reused_surface_waits_for_every_copy_of_it() {
+	let device = reset();
+	let mut config = Config::new(Codec::Av1);
+	config.queue_depth = NonZeroUsize::new(4).unwrap();
+	let mut decoder = open(&device, &config);
+	let format = Format {
+		max: Some(Size::new(64, 32)),
+		..Format::new(64, 32)
+	};
+	feed(&mut decoder, 0, &[Sequence(format), decode(0, 1), Display(0)]).unwrap();
+	feed(&mut decoder, 1, &[decode(1, 2), Display(1)]).unwrap();
+	for timestamp in 2..4 {
+		feed(&mut decoder, timestamp, &[Display(0)]).unwrap();
+	}
+	driver(|driver| assert_eq!(driver.mapped.len(), 4));
+	feed(&mut decoder, 4, &[decode(0, 3)]).unwrap();
+	driver(|driver| assert_eq!(driver.mapped.len(), 1, "the other surface's copy need not finish"));
+	let shown: Vec<_> = take(&mut decoder).iter().map(|(at, _, luma)| (*at, *luma)).collect();
+	assert_eq!(shown, [(0, 1), (1, 2), (2, 1), (3, 1)]);
+	drop(decoder);
+	assert_released(&device);
 }
 
 /// A panic in a callback reaches the caller, not the driver, and the decoder survives it.
@@ -595,8 +713,8 @@ fn pictures_outlive_the_decoder() {
 	let picture = decoder.receive().unwrap();
 	calls();
 	drop(decoder);
-	assert_eq!(calls(), ["destroy_parser", "destroy"]);
-	std::thread::spawn(move || assert_eq!(picture.buffer.download().unwrap()[0], 5))
+	assert_eq!(calls(), ["destroy_parser", "unmap", "destroy"]);
+	std::thread::spawn(move || assert_eq!(download(&picture.buffer).unwrap()[0], 5))
 		.join()
 		.unwrap();
 	assert_released(&device);

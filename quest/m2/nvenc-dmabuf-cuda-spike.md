@@ -2,7 +2,7 @@
 
 ## Goal
 
-Build and run a focused hardware feasibility spike in `kodecs-nvenc` on an NVIDIA Linux host (`just nvidia`) after [Make kodecs-nvenc encode and decode async rings with pinned CUDA staging](/quest/m2/hw-async-pipeline/nvenc.md) (PR #639) lands to test whether Linux DMA-BUF fds from PipeWire, V4L2, or DRM-PRIME can be imported zero-copy into CUDA/NVENC via `cuImportExternalMemory`, EGLImage (`cuGraphicsEGLRegisterImage`), or Vulkan (`VK_EXT_external_memory_dma_buf`), reporting driver compatibility, modifier/tiling limits, `.so` dependency cost, and a keep/defer recommendation before designing any cross-crate `DmaBuf` or `kodecs-media` abstraction.
+Build and run a focused hardware feasibility spike in `kodecs-nvenc` on an NVIDIA Linux host (`just nvidia`) after Make kodecs-nvenc encode and decode async rings with pinned CUDA staging (PR #639) lands to test whether Linux DMA-BUF fds from PipeWire, V4L2, or DRM-PRIME can be imported zero-copy into CUDA/NVENC via `cuImportExternalMemory`, EGLImage (`cuGraphicsEGLRegisterImage`), or Vulkan (`VK_EXT_external_memory_dma_buf`), reporting driver compatibility, modifier/tiling limits, `.so` dependency cost, and a keep/defer recommendation before designing any cross-crate `DmaBuf` or `kodecs-media` abstraction.
 
 Non-goals: creating `kodecs-media`, porting FFI buffer pools (`cuda::Buffers` / `Lease`) to Rattle, or modifying `kodecs-vaapi`, `kodecs-v4l`, or `kodecs-pipewire`.
 
@@ -28,10 +28,6 @@ Spike steps:
 ## Hosts
 
 - linux - requires a native NVIDIA Linux GPU host (`nixos`, RTX 3070 Ti; not WSL2 `/dev/dxg`) with DRM/DMA-BUF and `just nvidia` validation
-
-## Required
-
-- [Make kodecs-nvenc encode and decode async rings with pinned CUDA staging](/quest/m2/hw-async-pipeline/nvenc.md) - lands the async `cuda::Buffer` / `Encoder` pipeline first (PR #639)
 
 ## Related
 

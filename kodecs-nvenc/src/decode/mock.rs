@@ -109,8 +109,11 @@ pub(super) struct Driver {
 	pub surfaces: c_int,
 	parsers: BTreeMap<usize, CUVIDPARSERPARAMS>,
 	objects: BTreeMap<usize, Object>,
-	/// Surfaces mapped and not yet unmapped.
-	pub mapped: usize,
+	/// Each output surface not yet unmapped, by address, with its decoder and the decode surface it
+	/// was made from.
+	pub mapped: BTreeMap<u64, (usize, c_int)>,
+	/// The most decoders and mapped surfaces there ever were at once.
+	pub peak: (usize, usize),
 	handles: usize,
 }
 
@@ -155,9 +158,16 @@ impl Driver {
 		self.handles
 	}
 
+	/// Whether `decoder` has a surface mapped, from decode surface `index` if given.
+	fn maps(&self, decoder: CUvideodecoder, index: Option<c_int>) -> bool {
+		self.mapped
+			.values()
+			.any(|(owner, from)| *owner == decoder.addr() && index.is_none_or(|index| index == *from))
+	}
+
 	/// Whether every object the driver handed out is gone.
 	pub(super) fn is_empty(&self) -> bool {
-		self.parsers.is_empty() && self.objects.is_empty() && self.mapped == 0
+		self.parsers.is_empty() && self.objects.is_empty() && self.mapped.is_empty()
 	}
 }
 
@@ -310,6 +320,7 @@ unsafe extern "C" fn create_decoder(decoder: *mut CUvideodecoder, info: *mut CUV
 				..Object::default()
 			};
 			driver.objects.insert(handle, object);
+			driver.peak.0 = driver.peak.0.max(driver.objects.len());
 		}
 		status
 	})
@@ -317,6 +328,10 @@ unsafe extern "C" fn create_decoder(decoder: *mut CUvideodecoder, info: *mut CUV
 
 unsafe extern "C" fn reconfigure_decoder(decoder: CUvideodecoder, info: *mut CUVIDRECONFIGUREDECODERINFO) -> Status {
 	driver(|driver| {
+		assert!(
+			!driver.maps(decoder, None),
+			"reconfigured a decoder with a surface mapped"
+		);
 		let status = driver.call("reconfigure");
 		if status == OK {
 			// SAFETY: the decoder passes a valid struct.
@@ -334,6 +349,7 @@ unsafe extern "C" fn reconfigure_decoder(decoder: CUvideodecoder, info: *mut CUV
 
 unsafe extern "C" fn destroy_decoder(decoder: CUvideodecoder) -> Status {
 	driver(|driver| {
+		assert!(!driver.maps(decoder, None), "destroyed a decoder with a surface mapped");
 		driver.objects.remove(&decoder.addr()).expect("no such decoder");
 		driver.call("destroy")
 	})
@@ -345,6 +361,10 @@ unsafe extern "C" fn decode_picture(decoder: CUvideodecoder, params: *mut CUVIDP
 		if status == OK {
 			// SAFETY: the decoder passes the parser's parameters through.
 			let (index, luma) = unsafe { ((*params).CurrPicIdx, (*params).nBitstreamDataLen) };
+			assert!(
+				!driver.maps(decoder, Some(index)),
+				"decoded into a surface still being copied out"
+			);
 			let object = driver.objects.get_mut(&decoder.addr()).expect("no such decoder");
 			object.surfaces.insert(index, luma as u8);
 		}
@@ -368,21 +388,24 @@ unsafe extern "C" fn map_video_frame(
 		};
 		let (stride, height) = (object.target.width as usize + 32, object.target.height as usize);
 		let nv12 = [vec![luma; stride * height], vec![!luma; stride * height / 2]].concat();
+		let mapped = driver.device.as_ref().unwrap().hold(nv12);
 		// SAFETY: the decoder passes valid pointers.
 		unsafe {
 			driver.processed.push(params.read());
-			*address = driver.device.as_ref().unwrap().hold(nv12);
+			*address = mapped;
 			*pitch = stride as c_uint;
 		}
-		driver.mapped += 1;
+		driver.mapped.insert(mapped, (decoder.addr(), index));
+		driver.peak.1 = driver.peak.1.max(driver.mapped.len());
 		OK
 	})
 }
 
-unsafe extern "C" fn unmap_video_frame(_: CUvideodecoder, address: c_ulonglong) -> Status {
+unsafe extern "C" fn unmap_video_frame(decoder: CUvideodecoder, address: c_ulonglong) -> Status {
 	driver(|driver| {
 		driver.device.as_ref().unwrap().release(address);
-		driver.mapped -= 1;
+		let mapped = driver.mapped.remove(&address);
+		assert!(matches!(mapped, Some((owner, _)) if owner == decoder.addr()));
 		driver.call("unmap")
 	})
 }

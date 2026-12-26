@@ -11,6 +11,8 @@ driver libraries at runtime (`libnvidia-encode` for NVENC, `libnvcuvid` for
 NVDEC). Builds need neither the CUDA toolkit nor the driver libraries.
 
 ```rust,no_run
+use std::sync::Arc;
+
 use kodecs_nvenc::cuda;
 use kodecs_nvenc::encode::{Codec, Color, Config, Encoder, Force, Framerate, Profile, Rate};
 
@@ -23,19 +25,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = cuda::Buffer::new(&cuda, size)?;
     let nv12 = vec![128; 1280 * 720 * 3 / 2];
     input.upload(&nv12)?;
-    let encoded = encoder.encode(&input, Force::None)?;
+    encoder.submit(Arc::new(input), Force::None)?;
+    let mut access_unit = Vec::new();
+    let encoded = encoder.receive(&mut access_unit)?.expect("a picture was submitted");
     assert!(encoded.keyframe);
     Ok(())
 }
 ```
 
-`encode::Encoder` turns an 8-bit NV12 `cuda::Buffer` into H.264 or H.265 in one call,
-which returns once the GPU is done. Every keyframe carries its parameter sets, and
-there are no B pictures or lookahead, so no picture waits for a later one. A GPU that
-cannot do what `Config` asks says why, such as the smallest size it encodes.
+`encode::Encoder` turns 8-bit NV12 `cuda::Buffer`s into H.264 or H.265. `submit` starts
+a picture and `receive` waits for the oldest, so a `Config::queue_depth` above its
+default of one keeps the GPU busy between them. Every keyframe carries its parameter
+sets, and there are no B pictures or lookahead, so no picture waits for a later one. A
+GPU that cannot do what `Config` asks says why, such as the smallest size it encodes.
 
 `decode::Decoder` takes H.264, H.265, and AV1 access units and returns 8-bit NV12
-`cuda::Buffer`s, in output order. They stay on the GPU: `Encoder::encode` takes one
+`cuda::Buffer`s, in output order. They stay on the GPU: `Encoder::submit` takes one
 without a copy, and `Buffer::download` copies one out. NVDEC's parser reports no left
 or top cropping, so pictures keep those columns and rows.
 

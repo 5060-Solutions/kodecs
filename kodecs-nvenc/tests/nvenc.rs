@@ -1,12 +1,41 @@
 //! NVENC on real hardware, checked by decoding: `just nvidia` runs these on an NVIDIA GPU.
 
-use std::num::NonZeroU32;
+use std::{
+	num::{NonZeroU32, NonZeroUsize},
+	sync::Arc,
+	thread,
+	time::{Duration, Instant},
+};
 
 use kodecs_nvenc::{
 	cuda::{self, Buffer, Size},
 	decode::{self, Decoder},
-	encode::{Codec, Color, Config, Encoded, Encoder, Error, Force, Framerate, Preset, Profile, Rate},
+	encode::{Codec, Color, Config, Encoder, Error, Force, Framerate, Preset, Profile, Rate},
 };
+
+fn download(buffer: &cuda::Buffer) -> Vec<u8> {
+	let mut out = Vec::new();
+	buffer.download(&mut out).unwrap();
+	out
+}
+
+/// An encoded picture.
+struct Unit {
+	data: Vec<u8>,
+	keyframe: bool,
+}
+
+/// Encode one picture from start to finish, after which `input` can be written again.
+fn encode(encoder: &mut Encoder, input: &Arc<Buffer>, force: Force) -> Unit {
+	encoder.submit(input.clone(), force).unwrap();
+	let mut data = Vec::new();
+	let keyframe = encoder.receive(&mut data).unwrap().unwrap().keyframe;
+	Unit { data, keyframe }
+}
+
+fn upload(input: &mut Arc<Buffer>, nv12: &[u8]) {
+	Arc::get_mut(input).unwrap().upload(nv12).unwrap();
+}
 
 const SIZE: Size = Size::new(320, 240);
 
@@ -22,11 +51,15 @@ fn config(codec: Codec, rate: Rate) -> Config {
 
 /// A gradient that moves with each picture, over chroma that differs by plane and column.
 fn picture(index: usize) -> Vec<u8> {
-	let (width, height) = (SIZE.width as usize, SIZE.height as usize);
+	picture_of(SIZE, index)
+}
+
+fn picture_of(size: Size, index: usize) -> Vec<u8> {
+	let (width, height) = (size.width as usize, size.height as usize);
 	let luma = (0..width * height).map(|i| ((i % width + i / width + index * 8) / 4 + 40) as u8);
 	let chroma = (0..width * height / 2).map(|i| match i % 2 {
-		0 => (90 + i % width / 8) as u8,
-		_ => (160 - i % width / 8) as u8,
+		0 => (90 + i % width / 8 % 128) as u8,
+		_ => (160 - i % width / 8 % 128) as u8,
 	});
 	luma.chain(chroma).collect()
 }
@@ -45,6 +78,21 @@ fn noise(seed: usize) -> Vec<u8> {
 	.collect()
 }
 
+/// Page-locked staging copies can be queued and then read after their event completes.
+#[test]
+#[ignore = "requires an NVIDIA GPU with CUDA and its driver"]
+fn pinned_staging_round_trips() {
+	let cuda = cuda::open(0).expect("an NVIDIA GPU");
+	let expected = picture(0);
+	let mut source = cuda::Pinned::new(&cuda, expected.len()).unwrap();
+	source.as_mut_slice().unwrap().copy_from_slice(&expected);
+	let mut target = cuda::Pinned::new(&cuda, expected.len()).unwrap();
+	let mut buffer = Buffer::new(&cuda, SIZE).unwrap();
+	buffer.upload_pinned(&source).unwrap();
+	buffer.download_pinned(&mut target).unwrap();
+	assert_eq!(target.as_slice().unwrap(), expected.as_slice());
+}
+
 /// The type of each NAL unit in an Annex B access unit, with its first payload byte.
 fn nals(codec: Codec, data: &[u8]) -> Vec<(u8, u8)> {
 	(0..data.len().saturating_sub(5))
@@ -57,7 +105,7 @@ fn nals(codec: Codec, data: &[u8]) -> Vec<(u8, u8)> {
 }
 
 /// Decode a stream on NVDEC as packed NV12.
-fn decoded(codec: Codec, units: &[Encoded]) -> Vec<Vec<u8>> {
+fn decoded(codec: Codec, units: &[Unit]) -> Vec<Vec<u8>> {
 	let codec = match codec {
 		Codec::H265 => decode::Codec::H265,
 		_ => decode::Codec::H264,
@@ -68,7 +116,7 @@ fn decoded(codec: Codec, units: &[Encoded]) -> Vec<Vec<u8>> {
 	}
 	decoder.flush().unwrap();
 	std::iter::from_fn(|| decoder.receive())
-		.map(|picture| picture.buffer.download().unwrap())
+		.map(|picture| download(&picture.buffer))
 		.collect()
 }
 
@@ -83,7 +131,6 @@ fn mean_error(a: &[u8], b: &[u8]) -> f64 {
 #[ignore = "requires an NVIDIA GPU with NVENC, NVDEC, and its driver"]
 fn every_codec_and_preset_round_trips() {
 	let cuda = cuda::open(0).expect("an NVIDIA GPU");
-	let mut input = Buffer::new(&cuda, SIZE).unwrap();
 	for (codec, profile_idc) in [
 		(Codec::H264(Profile::Baseline), 66),
 		(Codec::H264(Profile::Main), 77),
@@ -103,11 +150,12 @@ fn every_codec_and_preset_round_trips() {
 			config.preset = preset;
 			config.gop = NonZeroU32::new(5);
 			let mut encoder = Encoder::open(&cuda, &config).unwrap();
+			let mut input = Arc::new(Buffer::new(&cuda, SIZE).unwrap());
 			let units: Vec<_> = (0..12)
 				.map(|index| {
-					input.upload(&picture(index)).unwrap();
+					upload(&mut input, &picture(index));
 					let force = if index == 7 { Force::Idr } else { Force::None };
-					encoder.encode(&input, force).unwrap()
+					encode(&mut encoder, &input, force)
 				})
 				.collect();
 			let keyframes: Vec<_> = (0..units.len()).filter(|index| units[*index].keyframe).collect();
@@ -181,7 +229,6 @@ fn a_new_bitrate_takes_effect_without_a_keyframe() {
 	const HIGH: u32 = 12_000_000;
 	const PICTURES: usize = 60;
 	let cuda = cuda::open(0).expect("an NVIDIA GPU");
-	let mut input = Buffer::new(&cuda, SIZE).unwrap();
 	let buffer = HIGH / 10;
 	for rate in [
 		Rate::Constant { bitrate: HIGH, buffer },
@@ -192,12 +239,13 @@ fn a_new_bitrate_takes_effect_without_a_keyframe() {
 		},
 	] {
 		let mut encoder = Encoder::open(&cuda, &config(Codec::H265, rate)).unwrap();
+		let mut input = Arc::new(Buffer::new(&cuda, SIZE).unwrap());
 		let measured = [HIGH, HIGH / 4, HIGH].map(|bitrate| {
 			encoder.set_bitrate(bitrate).unwrap();
 			let mut bits = 0;
 			for index in 0..PICTURES {
-				input.upload(&noise(index)).unwrap();
-				let encoded = encoder.encode(&input, Force::None).unwrap();
+				upload(&mut input, &noise(index));
+				let encoded = encode(&mut encoder, &input, Force::None);
 				// The first picture is one, and the first few still answer to the last bitrate.
 				if index >= PICTURES / 2 {
 					assert!(!encoded.keyframe);
@@ -219,15 +267,96 @@ fn a_new_bitrate_takes_effect_without_a_keyframe() {
 #[ignore = "requires an NVIDIA GPU with NVENC, NVDEC, and its driver"]
 fn an_encoder_runs_on_a_thread_without_the_context() {
 	let cuda = cuda::open(0).expect("an NVIDIA GPU");
-	let mut input = Buffer::new(&cuda, SIZE).unwrap();
-	input.upload(&picture(0)).unwrap();
+	let mut input = Arc::new(Buffer::new(&cuda, SIZE).unwrap());
+	upload(&mut input, &picture(0));
 	let codec = Codec::H264(Profile::High);
 	let unit = std::thread::scope(|scope| {
 		let encode = || {
 			let mut encoder = Encoder::open(&cuda, &config(codec, QUALITY)).unwrap();
-			encoder.encode(&input, Force::None).unwrap()
+			encode(&mut encoder, &input, Force::None)
 		};
 		scope.spawn(encode).join().unwrap()
 	});
 	assert!(mean_error(&decoded(codec, &[unit])[0], &picture(0)) < 1.0);
+}
+
+/// Three pictures at a time, received only by polling, come back in order, each with its own input,
+/// and decode to what went in. The encoder takes more after a flush.
+#[test]
+#[ignore = "requires an NVIDIA GPU with NVENC, NVDEC, and its driver"]
+fn three_in_flight_poll_in_order() {
+	const PICTURES: usize = 15;
+	// The GPU encodes a smaller picture before the first poll.
+	let size = Size::new(1920, 1088);
+	let pictures: Vec<_> = (0..PICTURES).map(|index| picture_of(size, index)).collect();
+	let cuda = cuda::open(0).expect("an NVIDIA GPU");
+	for codec in [Codec::H264(Profile::High), Codec::H265] {
+		let mut config = config(codec, QUALITY);
+		config.size = size;
+		config.queue_depth = NonZeroUsize::new(3).unwrap();
+		let mut encoder = Encoder::open(&cuda, &config).unwrap();
+		let (mut units, mut submitted, mut unfinished) = (Vec::new(), Vec::new(), 0);
+		let mut poll = |encoder: &mut Encoder, submitted: &mut Vec<Arc<Buffer>>| {
+			// Appended after what is there already.
+			let mut data = vec![0xAA];
+			let started = Instant::now();
+			let encoded = loop {
+				match encoder.try_receive(&mut data).unwrap() {
+					Some(encoded) => break encoded,
+					None => unfinished += 1,
+				}
+				assert!(
+					started.elapsed() < Duration::from_secs(10),
+					"the picture never finished"
+				);
+				thread::yield_now();
+			};
+			assert!(Arc::ptr_eq(&encoded.input, &submitted.remove(0)));
+			assert_eq!(data.remove(0), 0xAA);
+			units.push(Unit {
+				data,
+				keyframe: encoded.keyframe,
+			});
+		};
+		// Uploading waits for the GPU, which would finish the pictures in flight.
+		let inputs: Vec<_> = pictures
+			.iter()
+			.map(|picture| {
+				let mut input = Arc::new(Buffer::new(&cuda, size).unwrap());
+				upload(&mut input, picture);
+				input
+			})
+			.collect();
+		for (index, input) in inputs.into_iter().enumerate() {
+			let force = if matches!(index, 7 | 8) {
+				Force::Idr
+			} else {
+				Force::None
+			};
+			encoder.submit(input.clone(), force).unwrap();
+			submitted.push(input);
+			if index == PICTURES / 2 {
+				encoder.flush().unwrap();
+				// Which takes the session's parameters again, polling included.
+				encoder.set_bitrate(20_000_000).unwrap();
+			}
+			if encoder.is_full() {
+				(0..3).for_each(|_| poll(&mut encoder, &mut submitted));
+			}
+		}
+		assert!(encoder.try_receive(&mut Vec::new()).unwrap().is_none());
+		assert!(
+			unfinished > 0,
+			"no poll found a picture unfinished, so this tested nothing"
+		);
+
+		let keyframes: Vec<_> = (0..units.len()).filter(|index| units[*index].keyframe).collect();
+		assert_eq!(keyframes, [0, 7, 8]);
+		let decoded = decoded(codec, &units);
+		assert_eq!(decoded.len(), PICTURES);
+		for (index, (decoded, picture)) in decoded.iter().zip(&pictures).enumerate() {
+			let error = mean_error(decoded, picture);
+			assert!(error < 1.0, "{codec} picture {index}: {error}");
+		}
+	}
 }

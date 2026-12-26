@@ -2,6 +2,52 @@
 
 How to update your code for each breaking change, newest first.
 
+## kodecs-nvenc 0.6 -> 0.7
+
+`Encoder::submit` and `Encoder::receive` replace `Encoder::encode`. `submit` starts a picture and
+returns; `receive` waits for the oldest one and appends its bytes to a vector you keep. Share each
+input as an `Arc<cuda::Buffer>`, which comes back once the driver is done with it.
+
+```rust
+let mut input = cuda::Buffer::new(&cuda, size)?;
+let mut access_unit = Vec::new();
+for nv12 in &frames {
+    input.upload(nv12)?;
+    encoder.submit(Arc::new(input), Force::None)?;
+    access_unit.clear(); // `receive` appends
+    let encoded = encoder.receive(&mut access_unit)?.expect("a picture was submitted");
+    send(&access_unit, encoded.keyframe);
+    input = Arc::into_inner(encoded.input).expect("nothing else shares it");
+}
+```
+
+| 0.6 | 0.7 |
+| --- | --- |
+| `encoder.encode(&buffer, force)?` | `encoder.submit(buffer, force)?`, then `encoder.receive(&mut out)?` |
+| `Encoded::data` | The vector given to `receive`. `Encoded::input` is the buffer |
+| `buffer.address()` | `buffer.address()?`, which waits for any copy into the buffer |
+| `let nv12 = buffer.download()?` | `buffer.download(&mut nv12)?`, which replaces what the vector held |
+
+`encode::Config::queue_depth` pictures can be submitted before the first is received, one unless set.
+With a deeper queue:
+
+- `submit` returns `Error::QueueFull` until a picture is received. Any error from `submit` drops the
+  `Arc` it was given and forgets the `Force`, so keep a clone to try again, or check
+  `Encoder::is_full` first.
+- `try_receive` returns `None` rather than wait. It takes a depth of at least two, and returns
+  `Error::Unsupported` otherwise.
+- A buffer still in the queue cannot be submitted again.
+- `Error::Ended` loses every picture that had not finished, and retires their inputs. Unlike
+  `kodecs-vaapi`, which recovers with a new IDR picture, this needs a new encoder.
+
+`decode::Config::queue_depth` lets NVDEC decode that many pictures ahead of their copies out. At any
+depth, `Decoder::receive` may return a picture whose copy is still running. Everything that uses the
+buffer waits for it, so a copy that fails is reported there, by `address`, `download`, or
+`Encoder::submit`, and retires the buffer.
+
+`cuda::Pinned`, with `Buffer::upload_pinned` and `Buffer::download_pinned`, copies through page-locked
+memory without waiting. Its `as_slice` and `as_mut_slice` wait for the copy, and return its error.
+
 ## kodecs-nvenc 0.5 -> 0.6
 
 One call encodes a picture, and plain options replace the driver structs. The `safe`
@@ -75,7 +121,8 @@ test's mock, must set it. Code that decodes through the raw table can move to `d
 let mut decoder = Decoder::open(&cuda::open(0)?, &Config::new(Codec::H264))?;
 decoder.decode(access_unit, timestamp)?;
 while let Some(picture) = decoder.receive() {
-    let nv12 = picture.buffer.download()?; // or `encoder.encode(&picture.buffer, Force::None)?`
+    let mut nv12 = Vec::new();
+    picture.buffer.download(&mut nv12)?; // or `encoder.encode(&picture.buffer, Force::None)?`
 }
 ```
 

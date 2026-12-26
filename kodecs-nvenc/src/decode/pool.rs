@@ -39,7 +39,8 @@ pub(super) fn pools(codec: Codec) -> bool {
 /// largest picture reconfigures the decoder too.
 ///
 /// Every decoder of the pool, idle or not, holds 20 surfaces of the largest picture: over 60 MB at
-/// 1920x1088. AV1 streams, and pictures past the largest, get a decoder of their own.
+/// 1920x1088. A stream only takes a decoder made for its own
+/// [`Config::queue_depth`](super::Config::queue_depth). AV1 streams, and pictures past the largest, get a decoder of their own.
 #[derive(Clone)]
 pub struct Pool(Arc<Inner>);
 
@@ -136,7 +137,7 @@ impl Pool {
 		device: &Arc<dyn Device>,
 		config: &Config,
 	) -> Result<bool, Error> {
-		caps::check_format(config.chroma, config.bit_depth)?;
+		config.check()?;
 		let mode = Mode {
 			codec: config.codec,
 			deinterlace: deinterlace_mode(config.deinterlace, true),
@@ -151,7 +152,8 @@ impl Pool {
 		unsafe { caps::check(api, &**device, mode.codec, Coded::Exact(max)) }?;
 		// The GPU's limits are far below `c_int`'s.
 		let geometry = Geometry::new(max, [0, 0, max.width as c_int, max.height as c_int], None)?;
-		self.give(Hardware::new(api, device, mode, geometry, max, SURFACES)?);
+		let queue_depth = config.queue_depth.get();
+		self.give(Hardware::new(api, device, mode, geometry, max, SURFACES, queue_depth)?);
 		Ok(true)
 	}
 

@@ -3,13 +3,14 @@
 
 use std::{
 	collections::BTreeMap,
+	ptr::NonNull,
 	sync::{
 		atomic::{AtomicUsize, Ordering},
 		Arc, Mutex,
 	},
 };
 
-use cudarc::driver::sys::{CUcontext, CUmemorytype, CUstream, CUDA_MEMCPY2D};
+use cudarc::driver::sys::{CUcontext, CUevent, CUmemorytype, CUstream, CUDA_MEMCPY2D};
 
 use super::{lock, Buffer, Device, Error, Raw, Size};
 use crate::cuvid::Status;
@@ -33,6 +34,13 @@ pub(crate) struct Memory {
 	pub(crate) allocated: usize,
 	/// Streams created and not destroyed.
 	pub(crate) streams: usize,
+	/// Events created and not destroyed, and whether each was recorded.
+	pub(crate) events: BTreeMap<usize, bool>,
+	created_events: usize,
+	/// Page-locked allocations not freed, by address, with their sizes.
+	pub(crate) pinned: BTreeMap<usize, usize>,
+	/// The streams made to wait for an event, in order.
+	pub(crate) ordered: Vec<usize>,
 	/// The next calls to fail, by name.
 	pub(crate) fail: Vec<&'static str>,
 	/// Panic in the next copy.
@@ -150,6 +158,20 @@ impl Device for Mock {
 		self.release(address);
 	}
 
+	unsafe fn alloc_host(&self, len: usize) -> Result<NonNull<u8>, Error> {
+		self.call("alloc_host")?;
+		let address = NonNull::new(Box::into_raw(vec![0xEE_u8; len].into_boxed_slice()).cast::<u8>()).unwrap();
+		lock(&self.memory).pinned.insert(address.addr().get(), len);
+		Ok(address)
+	}
+
+	unsafe fn free_host(&self, address: NonNull<u8>, len: usize) {
+		let held = lock(&self.memory).pinned.remove(&address.addr().get());
+		assert_eq!(held, Some(len), "freed page-locked memory that is not allocated");
+		// SAFETY: `alloc_host` made it from a box of this length, and it was not freed before.
+		drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(address.as_ptr(), len)) });
+	}
+
 	unsafe fn create_stream(&self) -> Result<CUstream, Error> {
 		self.call("create_stream")?;
 		lock(&self.memory).streams += 1;
@@ -187,5 +209,46 @@ impl Device for Mock {
 
 	unsafe fn synchronize(&self, _: CUstream) -> Result<(), Error> {
 		self.call("synchronize")
+	}
+
+	unsafe fn create_event(&self) -> Result<CUevent, Error> {
+		self.call("create_event")?;
+		let mut memory = lock(&self.memory);
+		memory.created_events += 1;
+		let event = memory.created_events;
+		memory.events.insert(event, false);
+		Ok(std::ptr::without_provenance_mut(event))
+	}
+
+	unsafe fn destroy_event(&self, event: CUevent) {
+		let destroyed = lock(&self.memory).events.remove(&event.addr());
+		assert!(destroyed.is_some(), "destroyed an unknown event");
+	}
+
+	unsafe fn record_event(&self, event: CUevent, _: CUstream) -> Result<(), Error> {
+		self.call("record_event")?;
+		*lock(&self.memory)
+			.events
+			.get_mut(&event.addr())
+			.expect("an unknown event") = true;
+		Ok(())
+	}
+
+	unsafe fn synchronize_event(&self, event: CUevent) -> Result<(), Error> {
+		assert!(
+			lock(&self.memory).events[&event.addr()],
+			"waited for an unrecorded event"
+		);
+		self.call("synchronize_event")
+	}
+
+	unsafe fn wait_event(&self, event: CUevent, stream: CUstream) -> Result<(), Error> {
+		assert!(
+			lock(&self.memory).events[&event.addr()],
+			"waited for an unrecorded event"
+		);
+		self.call("wait_event")?;
+		lock(&self.memory).ordered.push(stream.addr());
+		Ok(())
 	}
 }

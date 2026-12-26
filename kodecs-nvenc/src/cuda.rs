@@ -3,6 +3,7 @@
 use std::{
 	any::Any,
 	fmt, mem,
+	ptr::NonNull,
 	sync::{
 		atomic::{AtomicBool, Ordering},
 		Arc, Mutex, OnceLock, Weak,
@@ -10,7 +11,7 @@ use std::{
 };
 
 use cudarc::driver::{
-	sys::{CUmemorytype, CUDA_MEMCPY2D},
+	sys::{CUmemorytype, CUstream, CUDA_MEMCPY2D},
 	CudaContext,
 };
 
@@ -20,7 +21,7 @@ mod device;
 #[cfg(test)]
 pub(crate) mod mock;
 
-pub(crate) use device::{Device, Stream};
+pub(crate) use device::{Device, Event, Stream};
 
 /// A failed CUDA or NVDEC operation.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -109,18 +110,212 @@ const PITCH_ALIGN: u32 = 256;
 /// chroma, all [`pitch`](Self::pitch) bytes apart.
 ///
 /// It is plain `cuMemAlloc` memory, since NVENC refuses to register stream-ordered pool memory.
-/// [`Encoder::encode`](crate::encode::Encoder::encode) reads it without a copy. It can be used and
+/// [`Encoder::submit`](crate::encode::Encoder::submit) reads it without a copy. It can be used and
 /// dropped on any thread.
 ///
-/// If a queued copy fails to synchronize, it retires both ends of the copy. An encode that
-/// fails with [`encode::Error::Ended`](crate::encode::Error::Ended) after taking the buffer also
-/// retires it. The driver may still access retired memory, so it is never freed or reused and
-/// copying or encoding a retired buffer returns an error.
+/// The copy that fills a decoder's picture, and those [`upload_pinned`](Self::upload_pinned) and
+/// [`download_pinned`](Self::download_pinned) queue, may still run when the buffer reaches the caller.
+/// Everything that uses the buffer waits for them, or makes the GPU wait, so one that fails is only
+/// reported then.
+///
+/// If waiting for a copy fails, it retires both ends of the copy. An encode that fails with
+/// [`encode::Error::Ended`](crate::encode::Error::Ended) after taking the buffer also retires it. The
+/// driver may still access retired memory, so it is never freed or reused and copying or encoding a
+/// retired buffer returns an error.
 pub struct Buffer {
 	device: Arc<dyn Device>,
 	size: Size,
 	pitch: u32,
 	lease: Lease,
+	/// The copy from NVDEC that fills this buffer.
+	pending: Mutex<Option<Arc<PendingCopy>>>,
+	/// The last copy to or from a [`Pinned`].
+	host_pending: Mutex<Option<Arc<PendingCopy>>>,
+}
+
+/// A queued copy, which keeps what it uses until it is done.
+///
+/// Each end of the copy shares it, and whoever needs an end first waits for all of them.
+pub(crate) struct PendingCopy(Mutex<CopyState>);
+
+struct CopyState {
+	/// Recorded after the copy, and gone once the copy is done.
+	event: Option<Event>,
+	/// The memory at each end that needs releasing, or leaking if waiting fails.
+	held: Option<Box<dyn Any + Send>>,
+	/// Whether each end is retired, as [`Memory::retired`] and [`Pinned::retired`] are.
+	retired: Vec<Arc<AtomicBool>>,
+	failed: bool,
+}
+
+impl PendingCopy {
+	/// Record the copy, which was just queued on `stream`.
+	///
+	/// # Safety
+	///
+	/// As [`Event::record`].
+	pub(crate) unsafe fn record(&self, stream: CUstream) -> Result<(), Error> {
+		// SAFETY: the caller vouches for the stream.
+		self.with_event(&mut lock(&self.0), |event| unsafe { event.record(stream) })
+	}
+
+	/// Wait for the copy, and release what it used.
+	pub(crate) fn complete(&self) -> Result<(), Error> {
+		let mut state = lock(&self.0);
+		self.with_event(&mut state, Event::synchronize)?;
+		state.event = None;
+		state.held = None;
+		state.retired.clear();
+		Ok(())
+	}
+
+	/// Make everything queued on `stream` from here on wait for the copy, without waiting here.
+	fn order(&self, stream: CUstream) -> Result<(), Error> {
+		self.with_event(&mut lock(&self.0), |event| event.order(stream))
+	}
+
+	/// Run `call` on the event of a copy that is not done.
+	///
+	/// A failure is final, since the driver may go on using both ends: they are retired and leaked
+	/// before the lock lets another thread wait again, which could succeed and release them.
+	fn with_event(&self, state: &mut CopyState, call: impl FnOnce(&Event) -> Result<(), Error>) -> Result<(), Error> {
+		if state.failed {
+			return Err(Error::Invalid(
+				"an earlier wait for this copy failed: the driver may still run it".into(),
+			));
+		}
+		let Some(event) = &state.event else {
+			return Ok(());
+		};
+		call(event).inspect_err(|_| {
+			state.failed = true;
+			mem::forget(state.held.take());
+			for retired in state.retired.drain(..) {
+				retired.store(true, Ordering::Release);
+			}
+		})
+	}
+}
+
+impl Drop for PendingCopy {
+	fn drop(&mut self) {
+		// A failure leaks what the driver may still use.
+		let _ = self.complete();
+	}
+}
+
+/// Wait for the copy in `slot`, if any, and forget it.
+fn finish(slot: &Mutex<Option<Arc<PendingCopy>>>) -> Result<(), Error> {
+	let mut slot = lock(slot);
+	if let Some(copy) = &*slot {
+		copy.complete()?;
+	}
+	*slot = None;
+	Ok(())
+}
+
+/// Page-locked host memory for a packed NV12 picture.
+///
+/// The driver copies it directly, where it stages a plain slice first, and
+/// [`Buffer::upload_pinned`] and [`Buffer::download_pinned`] return without waiting. Allocating it is
+/// slow, so reuse a few.
+///
+/// A copy that fails retires it, like a [`Buffer`]. The driver may still access the memory, so it is
+/// never freed, and using it again returns an error.
+pub struct Pinned {
+	device: Arc<dyn Device>,
+	address: NonNull<u8>,
+	len: usize,
+	retired: Arc<AtomicBool>,
+	/// The last copy to or from a [`Buffer`].
+	pending: Mutex<Option<Arc<PendingCopy>>>,
+}
+
+// SAFETY: it owns the allocation, which any thread may use, and `&self` only reads it.
+unsafe impl Send for Pinned {}
+// SAFETY: as above.
+unsafe impl Sync for Pinned {}
+
+impl Pinned {
+	/// Allocate `len` bytes of zeros, `width * height * 3 / 2` for a [`Buffer`]'s picture.
+	///
+	/// # Errors
+	///
+	/// Returns [`Error::Invalid`] when `len` is zero, and [`Error::Call`] when the driver refuses.
+	pub fn new(cuda: &Arc<CudaContext>, len: usize) -> Result<Self, Error> {
+		Self::with_device(cuda.clone(), len)
+	}
+
+	pub(crate) fn with_device(device: Arc<dyn Device>, len: usize) -> Result<Self, Error> {
+		if len == 0 {
+			return Err(Error::Invalid("a pinned allocation cannot be empty".into()));
+		}
+		device.bind()?;
+		// SAFETY: the context is current, and the allocation is freed once, on drop.
+		let address = unsafe { device.alloc_host(len) }?;
+		// SAFETY: the driver just allocated `len` bytes, whose contents are unspecified.
+		unsafe { address.write_bytes(0, len) };
+		Ok(Self {
+			device,
+			address,
+			len,
+			retired: Arc::default(),
+			pending: Mutex::new(None),
+		})
+	}
+
+	/// The bytes, once any queued copy is done.
+	///
+	/// # Errors
+	///
+	/// Returns [`Error::Call`] when that copy fails, and [`Error::Invalid`] ever after.
+	pub fn as_slice(&self) -> Result<&[u8], Error> {
+		self.wait()?;
+		// SAFETY: the allocation holds `len` initialized bytes, and no copy writes them: one into them
+		// takes `&mut self`.
+		Ok(unsafe { std::slice::from_raw_parts(self.address.as_ptr(), self.len) })
+	}
+
+	/// The bytes, to write, once any queued copy is done.
+	///
+	/// # Errors
+	///
+	/// As [`as_slice`](Self::as_slice).
+	pub fn as_mut_slice(&mut self) -> Result<&mut [u8], Error> {
+		self.wait()?;
+		// SAFETY: the allocation holds `len` initialized bytes, no copy uses them, and `&mut self`
+		// excludes any other user.
+		Ok(unsafe { std::slice::from_raw_parts_mut(self.address.as_ptr(), self.len) })
+	}
+
+	fn wait(&self) -> Result<(), Error> {
+		finish(&self.pending)?;
+		self.check_usable()
+	}
+
+	fn check_usable(&self) -> Result<(), Error> {
+		match self.retired.load(Ordering::Acquire) {
+			true => Err(Error::Invalid(
+				"the pinned memory is retired: the driver may still access it".into(),
+			)),
+			false => Ok(()),
+		}
+	}
+}
+
+impl Drop for Pinned {
+	fn drop(&mut self) {
+		if self.wait().is_ok() && self.device.bind().is_ok() {
+			// SAFETY: the context is current, no copy uses the allocation, and it is freed once.
+			unsafe { self.device.free_host(self.address, self.len) };
+		}
+	}
+}
+
+impl fmt::Debug for Pinned {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("Pinned").field("len", &self.len).finish_non_exhaustive()
+	}
 }
 
 /// Device memory that buffers use one after another, and encoders register.
@@ -154,7 +349,7 @@ impl Memory {
 
 	fn is_retired(&self) -> bool {
 		// Relaxed, since writing or recycling the memory takes the buffer exclusively, which orders it
-		// after any encode that borrowed the buffer.
+		// after any encode that shared the buffer.
 		self.retired.load(Ordering::Relaxed)
 	}
 }
@@ -234,6 +429,8 @@ impl Buffer {
 			size: raw.size,
 			pitch: raw.pitch,
 			lease: Lease::new(Memory::new(raw.address, owner), Weak::new()),
+			pending: Mutex::new(None),
+			host_pending: Mutex::new(None),
 		}
 	}
 
@@ -243,6 +440,8 @@ impl Buffer {
 			size: layout.size,
 			pitch: layout.pitch,
 			lease,
+			pending: Mutex::new(None),
+			host_pending: Mutex::new(None),
 		}
 	}
 
@@ -270,12 +469,22 @@ impl Buffer {
 		self.pitch
 	}
 
-	/// The first luma byte as a `CUdeviceptr`, valid until the buffer drops.
+	/// The first luma byte as a `CUdeviceptr`, once any queued copy is done.
 	///
-	/// Finish writes through it, synchronizing their stream, before the buffer is used again. Never
-	/// touch the memory through it once a copy or encode retires the buffer.
-	#[must_use]
-	pub fn address(&self) -> u64 {
+	/// It lasts until the buffer drops. Never touch the memory through it once a copy or encode
+	/// retires the buffer.
+	///
+	/// # Errors
+	///
+	/// Returns [`Error::Call`] when the queued copy fails, and [`Error::Invalid`] when the buffer is
+	/// retired.
+	pub fn address(&self) -> Result<u64, Error> {
+		self.wait_pending()?;
+		Ok(self.address_raw())
+	}
+
+	/// [`address`](Self::address), for the GPU to use after the queued copies.
+	pub(crate) fn address_raw(&self) -> u64 {
 		self.lease.memory().address
 	}
 
@@ -292,8 +501,8 @@ impl Buffer {
 	/// Returns [`Error::Invalid`] when the sizes or devices differ or either buffer is retired, and
 	/// [`Error::Call`] when the copy fails, leaving the contents unspecified.
 	pub fn copy_from(&mut self, src: &Self) -> Result<(), Error> {
-		self.check_usable()?;
-		src.check_usable()?;
+		self.wait_pending()?;
+		src.wait_pending()?;
 		if self.size != src.size {
 			return Err(Error::Invalid(format!(
 				"copying a {} buffer into a {} one",
@@ -307,7 +516,7 @@ impl Buffer {
 		// SAFETY: the context is current and the per-thread stream always exists. Both buffers are
 		// live NV12 memory of this size at their pitches, and `&mut self` excludes other users.
 		unsafe {
-			self.enqueue(src.address(), src.pitch, Stream::PER_THREAD)?;
+			self.enqueue(src.address_raw(), src.pitch, Stream::PER_THREAD)?;
 			self.synchronize(Stream::PER_THREAD)
 				.inspect_err(|_| src.retire_and_leak())
 		}
@@ -320,12 +529,7 @@ impl Buffer {
 	/// The buffer's context must be current and own `stream`, and `src` must be readable device
 	/// memory laid out like this buffer, but at `src_pitch`. On success keep both sides alive
 	/// until [`Self::synchronize`] succeeds, even if it returns an error.
-	pub(crate) unsafe fn enqueue(
-		&mut self,
-		src: u64,
-		src_pitch: u32,
-		stream: cudarc::driver::sys::CUstream,
-	) -> Result<(), Error> {
+	pub(crate) unsafe fn enqueue(&mut self, src: u64, src_pitch: u32, stream: CUstream) -> Result<(), Error> {
 		let copy = self.write(self.size.copy_of(src, src_pitch));
 		// SAFETY: the caller vouches for both sides, the context, and the stream.
 		unsafe { self.device.copy(&copy, stream) }
@@ -337,7 +541,7 @@ impl Buffer {
 	///
 	/// The buffer's context must be current and own `stream`. The caller must retain the
 	/// other end of the copy on failure too.
-	pub(crate) unsafe fn synchronize(&self, stream: cudarc::driver::sys::CUstream) -> Result<(), Error> {
+	pub(crate) unsafe fn synchronize(&self, stream: CUstream) -> Result<(), Error> {
 		// SAFETY: the caller vouches for the context and stream.
 		unsafe { self.device.synchronize(stream) }.inspect_err(|_| self.retire_and_leak())
 	}
@@ -350,7 +554,7 @@ impl Buffer {
 	/// Returns [`Error::Invalid`] unless `nv12` holds exactly the picture, or when the buffer is
 	/// retired, and [`Error::Call`] when the copy fails, leaving the contents unspecified.
 	pub fn upload(&mut self, nv12: &[u8]) -> Result<(), Error> {
-		self.check_usable()?;
+		self.wait_pending()?;
 		let expected = self.packed_len();
 		if nv12.len() != expected {
 			return Err(Error::Invalid(format!(
@@ -375,41 +579,112 @@ impl Buffer {
 		}
 	}
 
-	/// Copy the picture to the CPU as tightly packed NV12: `width * height` luma bytes, then half
-	/// as many of interleaved chroma.
+	/// Queue a copy of the picture in `host`, laid out as [`download`](Self::download) returns one.
+	///
+	/// This waits for an earlier copy to or from `host`, or between this buffer and other pinned
+	/// memory, but not for this one. Whatever uses either end next does.
 	///
 	/// # Errors
 	///
-	/// Returns [`Error::Invalid`] when the buffer is retired, and [`Error::Call`] when the copy fails.
-	pub fn download(&self) -> Result<Vec<u8>, Error> {
-		self.check_usable()?;
+	/// Returns [`Error::Invalid`] unless `host` holds exactly the picture and belongs to the same
+	/// context, or when either end is retired, and [`Error::Call`] when an earlier copy fails or the
+	/// driver refuses this one.
+	pub fn upload_pinned(&mut self, host: &Pinned) -> Result<(), Error> {
+		let copy = CUDA_MEMCPY2D {
+			srcMemoryType: CUmemorytype::CU_MEMORYTYPE_HOST,
+			srcHost: host.address.as_ptr().cast(),
+			..self.write(self.size.copy_of(0, self.width()))
+		};
+		self.queue_host_copy(host, copy)
+	}
+
+	/// Copy the picture to the CPU as tightly packed NV12: `width * height` luma bytes, then half
+	/// as many of interleaved chroma. This replaces what `host` holds, reusing its allocation.
+	///
+	/// # Errors
+	///
+	/// Returns [`Error::Invalid`] when the buffer is retired, and [`Error::Call`] when the copy, or an
+	/// earlier one into the buffer, fails. Either way `host` is left empty.
+	pub fn download(&self, host: &mut Vec<u8>) -> Result<(), Error> {
+		host.clear();
+		self.wait_pending()?;
 		self.device.bind()?;
 		// Allocations never exceed `isize`, and a packed picture is no larger than its buffer.
-		let mut host = vec![0u8; self.packed_len()];
+		let len = self.packed_len();
+		host.reserve(len);
 		let copy = CUDA_MEMCPY2D {
 			dstMemoryType: CUmemorytype::CU_MEMORYTYPE_HOST,
-			dstHost: host.as_mut_ptr().cast(),
+			dstHost: host.spare_capacity_mut().as_mut_ptr().cast(),
 			dstPitch: self.width() as usize,
-			..self.size.copy_of(self.address(), self.pitch)
+			..self.size.copy_of(self.address_raw(), self.pitch)
 		};
 		// SAFETY: the context is current and the per-thread stream always exists. This buffer is
-		// live NV12 memory and `host` holds every packed row. After a failure the copy may still be
-		// running, so `host` is leaked rather than freed under it.
+		// live NV12 memory and `host` has room for every packed row. Should waiting fail, the driver
+		// may still write to `host`, so its allocation leaks. Otherwise it wrote every byte.
 		unsafe {
 			self.device.copy(&copy, Stream::PER_THREAD)?;
-			if let Err(error) = self.synchronize(Stream::PER_THREAD) {
-				mem::forget(host);
-				return Err(error);
+			self.synchronize(Stream::PER_THREAD)
+				.inspect_err(|_| mem::forget(mem::take(host)))?;
+			host.set_len(len);
+		}
+		Ok(())
+	}
+
+	/// Queue a copy of the picture into `host`, laid out as [`download`](Self::download) returns it.
+	/// [`Pinned::as_slice`] waits for it.
+	///
+	/// This waits for an earlier copy to or from `host`, or between this buffer and other pinned
+	/// memory, but not for this one.
+	///
+	/// # Errors
+	///
+	/// As [`upload_pinned`](Self::upload_pinned).
+	pub fn download_pinned(&self, host: &mut Pinned) -> Result<(), Error> {
+		let copy = CUDA_MEMCPY2D {
+			dstMemoryType: CUmemorytype::CU_MEMORYTYPE_HOST,
+			dstHost: host.address.as_ptr().cast(),
+			dstPitch: self.width() as usize,
+			..self.size.copy_of(self.address_raw(), self.pitch)
+		};
+		self.queue_host_copy(host, copy)
+	}
+
+	/// Queue `copy`, between this buffer and `host`.
+	fn queue_host_copy(&self, host: &Pinned, copy: CUDA_MEMCPY2D) -> Result<(), Error> {
+		self.check_pinned(host)?;
+		self.wait_stream(Stream::PER_THREAD)?;
+		// Both stay locked until they hold the new copy, so another thread sharing an end waits for it.
+		let mut slots = [lock(&self.host_pending), lock(&host.pending)];
+		for slot in &mut slots {
+			if let Some(earlier) = slot.take() {
+				earlier.complete()?;
 			}
 		}
-		Ok(host)
+		host.check_usable()?;
+		self.check_usable()?;
+		// Before the copy, so that nothing is running if this fails.
+		let event = Event::new(&self.device)?;
+		self.device.bind()?;
+		// SAFETY: the context is current and the per-thread stream always exists. `check_pinned` found
+		// both ends in this context and of the same size, and each now waits for the copy, or leaks,
+		// before anything else uses or frees it.
+		let queued = unsafe {
+			self.device.copy(&copy, Stream::PER_THREAD)?;
+			let queued = self.guard(event, (), Some(&host.retired));
+			queued.record(Stream::PER_THREAD)?;
+			queued
+		};
+		for slot in &mut slots {
+			**slot = Some(queued.clone());
+		}
+		Ok(())
 	}
 
 	/// `copy`, aimed at this buffer.
 	fn write(&self, copy: CUDA_MEMCPY2D) -> CUDA_MEMCPY2D {
 		CUDA_MEMCPY2D {
 			dstMemoryType: CUmemorytype::CU_MEMORYTYPE_DEVICE,
-			dstDevice: self.address(),
+			dstDevice: self.address_raw(),
 			dstPitch: self.pitch as usize,
 			..copy
 		}
@@ -435,7 +710,7 @@ impl Buffer {
 	}
 
 	/// Retirement prevents reuse, but the last owner would still free the memory mid-copy.
-	fn retire_and_leak(&self) {
+	pub(crate) fn retire_and_leak(&self) {
 		self.retire();
 		mem::forget(self.lease.memory().owner.clone());
 	}
@@ -450,9 +725,73 @@ impl Buffer {
 		Ok(())
 	}
 
+	/// Guard a copy just queued to or from this buffer, which `event` will record, until it is done
+	/// with `other` too.
+	pub(crate) fn guard(
+		&self,
+		event: Event,
+		other: impl Send + 'static,
+		other_retired: Option<&Arc<AtomicBool>>,
+	) -> Arc<PendingCopy> {
+		let memory = self.lease.memory();
+		Arc::new(PendingCopy(Mutex::new(CopyState {
+			event: Some(event),
+			held: Some(Box::new((other, memory.owner.clone()))),
+			retired: std::iter::once(&memory.retired).chain(other_retired).cloned().collect(),
+			failed: false,
+		})))
+	}
+
+	/// Make this buffer wait for the copy that fills it.
+	pub(crate) fn set_pending(&mut self, copy: Arc<PendingCopy>) {
+		*lock(&self.pending) = Some(copy);
+	}
+
+	/// Wait for every queued copy, and refuse a retired buffer.
+	fn wait_pending(&self) -> Result<(), Error> {
+		finish(&self.pending)?;
+		finish(&self.host_pending)?;
+		self.check_usable()
+	}
+
+	/// Make everything queued on `stream` from here on wait for every queued copy, without waiting
+	/// here, and refuse a retired buffer.
+	pub(crate) fn wait_stream(&self, stream: CUstream) -> Result<(), Error> {
+		for slot in [&self.pending, &self.host_pending] {
+			if let Some(copy) = &*lock(slot) {
+				copy.order(stream)?;
+			}
+		}
+		self.check_usable()
+	}
+
 	/// The `CUcontext` the memory belongs to.
 	pub(crate) fn context(&self) -> cudarc::driver::sys::CUcontext {
 		self.device.context()
+	}
+
+	fn check_pinned(&self, host: &Pinned) -> Result<(), Error> {
+		if host.device.context() != self.context() {
+			return Err(Error::Invalid(
+				"the pinned memory belongs to another CUDA context".into(),
+			));
+		}
+		if host.len != self.packed_len() {
+			return Err(Error::Invalid(format!(
+				"{} bytes for a {} NV12 picture, which takes {}",
+				host.len,
+				self.size,
+				self.packed_len()
+			)));
+		}
+		Ok(())
+	}
+}
+
+impl Drop for Buffer {
+	fn drop(&mut self) {
+		// Before the lease recycles the memory, which a failure keeps it from doing.
+		let _ = self.wait_pending();
 	}
 }
 

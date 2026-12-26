@@ -1,6 +1,9 @@
 //! NVDEC against independent decoders: `just nvidia` runs these on an NVIDIA GPU.
 
-use std::{num::NonZeroUsize, sync::Mutex};
+use std::{
+	num::NonZeroUsize,
+	sync::{mpsc, Arc, Mutex},
+};
 
 use kodecs_h264_harness::{
 	access_units,
@@ -14,6 +17,20 @@ use kodecs_nvenc::{
 	decode::{Codec, Config, Decoder, Deinterlace, Error, Picture, Pool},
 	encode::{self, Color, Encoder, Force, Framerate, Profile, Qp, Rate},
 };
+
+fn download(buffer: &cuda::Buffer) -> Vec<u8> {
+	let mut out = Vec::new();
+	buffer.download(&mut out).unwrap();
+	out
+}
+
+/// Encode one picture from start to finish.
+fn encode(encoder: &mut Encoder, input: Arc<cuda::Buffer>) -> Vec<u8> {
+	encoder.submit(input, Force::None).unwrap();
+	let mut data = Vec::new();
+	encoder.receive(&mut data).unwrap().unwrap();
+	data
+}
 
 /// The conformance streams NVDEC does not decode bit-exact: this one crops the left and top, which the
 /// driver's parser reports as uncropped.
@@ -50,7 +67,7 @@ fn decode<'a>(decoder: &mut Decoder, units: impl IntoIterator<Item = &'a [u8]>) 
 /// The picture as I420, with its tag and size.
 fn i420(picture: &Picture) -> (u64, Size, Vec<u8>) {
 	let size = picture.buffer.size();
-	let mut out = picture.buffer.download().unwrap();
+	let mut out = download(&picture.buffer);
 	let uv = out.split_off((size.width * size.height) as usize);
 	out.extend(uv.iter().step_by(2));
 	out.extend(uv.iter().skip(1).step_by(2));
@@ -173,7 +190,7 @@ fn check_crcs(codec: Codec, units: &[&[u8]], tags: [u64; 12], crcs: [u32; 12]) {
 			.iter()
 			.map(|picture| {
 				assert_eq!(picture.buffer.size(), Size::new(198, 162));
-				(picture.timestamp, adler32(&picture.buffer.download().unwrap()))
+				(picture.timestamp, adler32(&download(&picture.buffer)))
 			})
 			.collect();
 		assert_eq!(decoded, tags.into_iter().zip(crcs).collect::<Vec<_>>());
@@ -323,7 +340,7 @@ fn deinterlacing_changes_only_the_samples() {
 		let units = access_units(INTERLACED, true).unwrap();
 		let decoded: Vec<_> = decode(&mut open(&config), units.iter(INTERLACED))
 			.iter()
-			.map(|picture| (picture.timestamp, adler32(&picture.buffer.download().unwrap())))
+			.map(|picture| (picture.timestamp, adler32(&download(&picture.buffer))))
 			.collect();
 		assert!(decoded.iter().map(|(tag, _)| tag).eq(woven.iter().map(|(tag, _)| tag)));
 		assert_eq!(decoded == woven, same, "{deinterlace:?}");
@@ -377,7 +394,7 @@ fn decoded_pictures_encode_without_a_copy() {
 	let mut encoder = Encoder::open(&cuda::open(0).unwrap(), &config).unwrap();
 	let mut stream = Vec::new();
 	for picture in pictures {
-		stream.extend(encoder.encode(&picture.buffer, Force::None).unwrap().data);
+		stream.extend(encode(&mut encoder, Arc::new(picture.buffer)));
 	}
 	let encoded = software(&stream);
 	assert_eq!(encoded.len(), scaled.len());
@@ -408,6 +425,7 @@ fn threads_decode_beside_open_encoders() {
 				let cuda = cuda::open(0).unwrap();
 				let mut input = cuda::Buffer::new(&cuda, size).unwrap();
 				input.upload(&vec![128; 320 * 240 * 3 / 2]).unwrap();
+				let input = Arc::new(input);
 				for round in 0..15 {
 					let (encoded, decoded) = match (thread + round) % 2 {
 						0 => (encode::Codec::H265, Codec::H265),
@@ -415,9 +433,7 @@ fn threads_decode_beside_open_encoders() {
 					};
 					let config = encode::Config::new(encoded, size, Framerate::new(30, 1), rate, Color::BT601);
 					let mut encoder = Encoder::open(&cuda, &config).unwrap();
-					let units: Vec<_> = (0..5)
-						.map(|_| encoder.encode(&input, Force::None).unwrap().data)
-						.collect();
+					let units: Vec<_> = (0..5).map(|_| encode(&mut encoder, input.clone())).collect();
 					let pictures = decode(&mut open(&Config::new(decoded)), units.iter().map(Vec::as_slice));
 					assert_eq!(pictures.len(), 5);
 					for picture in &pictures {
@@ -427,4 +443,75 @@ fn threads_decode_beside_open_encoders() {
 			});
 		}
 	});
+}
+
+/// Pictures go from a decoder to an encoder on another thread while the GPU may still be copying them
+/// out, and encode to the same bytes as once they are known to be there. The decoder reuses their
+/// memory, so an encode that did not wait would read an earlier picture.
+#[test]
+#[ignore = "requires an NVIDIA GPU with NVDEC, NVENC, and its driver"]
+fn pictures_encode_on_another_thread_while_still_copying() {
+	// Large, so that the copies take a while.
+	let size = Size::new(3840, 2160);
+	let three = NonZeroUsize::new(3).unwrap();
+	let mut decode_config = Config::new(Codec::H264);
+	(decode_config.scale, decode_config.queue_depth) = (Some(size), three);
+	let rate = Rate::Quality {
+		level: 15,
+		bitrate: 100_000_000,
+		buffer: 100_000_000,
+	};
+	let codec = encode::Codec::H264(Profile::High);
+	let mut encode_config = encode::Config::new(codec, size, Framerate::new(30, 1), rate, Color::BT709);
+	encode_config.queue_depth = three;
+	let units = access_units(PATTERN, true).unwrap();
+
+	let transcode = |wait: bool| -> Vec<Vec<u8>> {
+		let (sender, receiver) = mpsc::sync_channel::<cuda::Buffer>(1);
+		std::thread::scope(|scope| {
+			let encoded = scope.spawn(|| {
+				let mut encoder = Encoder::open(&cuda::open(0).unwrap(), &encode_config).unwrap();
+				let mut encoded = Vec::new();
+				let mut take = |encoder: &mut Encoder| {
+					let mut data = Vec::new();
+					let taken = encoder.receive(&mut data).unwrap();
+					encoded.extend(taken.map(|_| data));
+				};
+				for buffer in receiver {
+					if wait {
+						buffer.address().unwrap();
+					}
+					encoder.submit(Arc::new(buffer), Force::None).unwrap();
+					if encoder.is_full() {
+						take(&mut encoder);
+					}
+				}
+				(0..3).for_each(|_| take(&mut encoder));
+				encoded
+			});
+			let mut decoder = open(&decode_config);
+			let send = |decoder: &mut Decoder| {
+				while let Some(picture) = decoder.receive() {
+					sender.send(picture.buffer).unwrap();
+				}
+			};
+			for unit in units.iter(PATTERN) {
+				decoder.decode(unit, 0).unwrap();
+				send(&mut decoder);
+			}
+			decoder.flush().unwrap();
+			send(&mut decoder);
+			drop(sender);
+			encoded.join().unwrap()
+		})
+	};
+	// The encoder is deterministic, so equal bytes are equal pixels.
+	let expected = transcode(true);
+	assert_eq!(expected.len(), 30);
+	for _ in 0..4 {
+		assert!(
+			transcode(false) == expected,
+			"a picture was encoded before it was copied"
+		);
+	}
 }

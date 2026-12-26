@@ -151,12 +151,13 @@ impl State {
 		//
 		// SAFETY: the context is current.
 		unsafe { caps::check(self.api, &*self.device, mode.codec, Coded::Exact(coded)) }?;
+		let queue_depth = self.config.queue_depth.get();
 		if let Some(active) = &mut self.active {
 			self.display_surface_limit = self
 				.display_surface_limit
 				.max(usize::try_from(active.hardware.surfaces).expect("NVDEC surfaces are non-negative") + 2);
 			// SAFETY: as this function requires.
-			if !active.failed && unsafe { active.adapt(&*self.device, mode, geometry, surfaces) }? {
+			if !active.failed && unsafe { active.adapt(&*self.device, mode, geometry, surfaces, queue_depth) }? {
 				return Ok(active.hardware.surfaces);
 			}
 		}
@@ -178,18 +179,26 @@ impl State {
 		let hardware = match pool {
 			Some(pool) => {
 				let idle = pool
-					.take(|idle| idle.fits(&*self.device, mode, coded, surfaces))
+					.take(|idle| idle.fits(&*self.device, mode, coded, surfaces, queue_depth))
 					// SAFETY: as this function requires. One that refuses is destroyed, not returned.
 					.and_then(|mut idle| unsafe { idle.reconfigure(geometry) }.is_ok().then_some(idle));
 				match idle {
 					Some(idle) => idle,
-					None => Hardware::new(self.api, &self.device, mode, geometry, pool.max_size(), pool::SURFACES)?,
+					None => Hardware::new(
+						self.api,
+						&self.device,
+						mode,
+						geometry,
+						pool.max_size(),
+						pool::SURFACES,
+						queue_depth,
+					)?,
 				}
 			}
 			None => {
 				// Room for the largest picture AV1 declares, when the GPU can decode it.
 				let max = if supports(max).is_ok() { max } else { coded };
-				Hardware::new(self.api, &self.device, mode, geometry, max, surfaces)?
+				Hardware::new(self.api, &self.device, mode, geometry, max, surfaces, queue_depth)?
 			}
 		};
 		// A pooled decoder has more surfaces than this sequence asked for, and later ones may use them.
@@ -211,7 +220,7 @@ impl State {
 	///
 	/// The context must be current, and `params` the parser's.
 	unsafe fn decode(&mut self, params: *mut CUVIDPICPARAMS) -> Result<(), Error> {
-		let Some(active) = &self.active else {
+		let Some(active) = &mut self.active else {
 			return Err(self.refused.clone().unwrap_or_else(no_sequence));
 		};
 		if self.decodes_this_call >= 16 {
@@ -229,6 +238,12 @@ impl State {
 				"NVDEC CurrPicIdx {index} is outside {surfaces} decode surfaces"
 			)));
 		}
+		// The surface may be one a queued copy of an earlier picture still reads.
+		if let Err(error) = active.hardware.wait_surface(index) {
+			self.refused = Some(Error::Cuda(error.clone()));
+			self.release();
+			return Err(error.into());
+		}
 		// SAFETY: as this function requires.
 		unsafe { active.hardware.decode(params) }?;
 		// A paired second field joins the first's picture, which keeps its own timestamp.
@@ -241,8 +256,8 @@ impl State {
 		Ok(())
 	}
 
-	/// Copy out a picture whose turn in output order has come. Its surface is free once this returns,
-	/// and a new sequence header, possibly later in the same packet, may replace the decoder.
+	/// Queue a copy of a picture whose turn in output order has come, which a new sequence header,
+	/// possibly later in the same packet, waits for before it replaces the decoder.
 	///
 	/// # Safety
 	///
@@ -261,23 +276,19 @@ impl State {
 			));
 		}
 		self.displays_this_call += 1;
+		let index = surface(info.picture_index)?;
 		let timestamp = match self.config.codec {
 			// AV1 outputs at most one picture of each access unit, at once, and it may be one an
 			// earlier access unit decoded.
 			Codec::Av1 => self
 				.current_timestamp
-				.or_else(|| {
-					let index = surface(info.picture_index).ok()?;
-					self.timestamps.get(index).copied().flatten()
-				})
+				.or_else(|| self.timestamps.get(index).copied().flatten())
 				.ok_or_else(no_sequence)?,
-			_ => {
-				let index = surface(info.picture_index)?;
-				self.timestamps
-					.get_mut(index)
-					.and_then(Option::take)
-					.ok_or_else(no_sequence)?
-			}
+			_ => self
+				.timestamps
+				.get_mut(index)
+				.and_then(Option::take)
+				.ok_or_else(no_sequence)?,
 		};
 		let progressive = info.progressive_frame != 0 && self.config.deinterlace != Deinterlace::Always;
 		// SAFETY: as this function requires. The stream is this context's, and the buffers were made
@@ -285,7 +296,7 @@ impl State {
 		let buffer = unsafe {
 			active
 				.hardware
-				.copy_out(info, progressive, &active.buffers, &self.stream)
+				.copy_out(info, index, progressive, &active.buffers, &self.stream)
 		};
 		// Detach immediately so even a callback before the next sequence cannot reuse it.
 		if active.hardware.retired {
@@ -302,16 +313,17 @@ impl State {
 	}
 
 	/// Let go of the hardware decoder, back to its pool or destroyed.
+	///
+	/// This waits for its copies first: a picture the caller holds would otherwise keep the whole
+	/// decoder alive, and a hostile stream makes a new one with every sequence header.
 	fn release(&mut self) {
-		if let Some(active) = self.active.take() {
-			if active.hardware.retired {
-				// A failed stream synchronization may still have a mapped surface in flight.
-				// Hardware::drop cannot safely destroy that decoder, so retain it forever.
-				std::mem::forget(active.hardware);
-			} else if active.pooled && !active.failed {
-				if let Some(pool) = &self.config.pool {
-					pool.give(active.hardware);
-				}
+		let Some(mut active) = self.active.take() else {
+			return;
+		};
+		let drained = active.hardware.drain();
+		if active.pooled && !active.failed && !active.hardware.retired && drained.is_ok() {
+			if let Some(pool) = &self.config.pool {
+				pool.give(active.hardware);
 			}
 		}
 	}
@@ -336,8 +348,9 @@ impl Active {
 		mode: Mode,
 		geometry: Geometry,
 		surfaces: c_int,
+		queue_depth: usize,
 	) -> Result<bool, cuda::Error> {
-		if !self.hardware.fits(device, mode, geometry.coded, surfaces) {
+		if !self.hardware.fits(device, mode, geometry.coded, surfaces, queue_depth) {
 			return Ok(false);
 		}
 		// Most keyframes repeat the same header.

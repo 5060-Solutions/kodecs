@@ -1,11 +1,11 @@
 //! The NVDEC decoder object behind a stream.
 
 use core::ffi::{c_int, c_short, c_uint, c_ulong};
-use std::{mem, ptr, sync::Arc};
+use std::{ptr, sync::Arc};
 
 use super::{ulong, Codec, Error};
 use crate::{
-	cuda::{self, check, Buffers, Device, Size, Stream},
+	cuda::{self, check, Buffers, Device, Event, PendingCopy, Size, Stream},
 	cuvid,
 	sys::{
 		cuviddec::{
@@ -101,28 +101,43 @@ pub(super) fn check_scale(size: Size) -> Result<Rect, cuda::Error> {
 	Rect::whole(size).ok_or_else(|| cuda::Error::Invalid(format!("NVDEC cannot scale to {size}")))
 }
 
-/// An NVDEC decoder object, destroyed on drop.
+/// An NVDEC decoder object and the copies out of it.
 pub(super) struct Hardware {
-	api: &'static cuvid::Api,
-	device: Arc<dyn Device>,
-	raw: CUvideodecoder,
+	object: Arc<Object>,
 	pub mode: Mode,
 	/// The largest coded picture it can be reconfigured for.
 	max: Size,
 	/// The decode surfaces it was created with, which the parser cycles through.
 	pub surfaces: c_int,
-	/// A failed copy may leave a surface mapped, so the decoder must never be destroyed.
+	/// Whether waiting for a copy failed, so an output surface stays mapped and nothing may use this
+	/// again.
 	pub retired: bool,
+	/// The copies not known to be done, oldest first, with the decode surface each one reads. Each
+	/// keeps an output surface mapped.
+	pending: Vec<(usize, Arc<PendingCopy>)>,
+	/// The most copies in flight.
+	queue_depth: usize,
+}
+
+/// The driver's decoder, destroyed once nothing maps a surface of it. A surface leaked with a copy
+/// that failed leaks it too.
+struct Object {
+	api: &'static cuvid::Api,
+	device: Arc<dyn Device>,
+	raw: CUvideodecoder,
 }
 
 // SAFETY: a decoder object belongs to its CUDA context, not to a thread, and every call on it binds
 // that context first. Only the parser is confined to a thread.
-unsafe impl Send for Hardware {}
+unsafe impl Send for Object {}
+// SAFETY: the owner of the [`Hardware`] makes every call but the unmaps, which the driver takes from
+// any thread.
+unsafe impl Sync for Object {}
 
-impl Drop for Hardware {
+impl Drop for Object {
 	fn drop(&mut self) {
 		if self.device.bind().is_ok() {
-			// SAFETY: the decoder is live, its context current, and each picture mapped was unmapped.
+			// SAFETY: the decoder is live, with nothing mapped, and nothing uses it again.
 			unsafe { (self.api.destroy_decoder)(self.raw) };
 		}
 	}
@@ -137,6 +152,7 @@ impl Hardware {
 		geometry: Geometry,
 		max: Size,
 		surfaces: c_int,
+		queue_depth: usize,
 	) -> Result<Self, cuda::Error> {
 		let Geometry { coded, crop, target } = geometry;
 		let output = geometry.output();
@@ -154,9 +170,9 @@ impl Hardware {
 			DeinterlaceMode: mode.deinterlace,
 			ulTargetWidth: ulong(output.width),
 			ulTargetHeight: ulong(output.height),
-			// Each picture is unmapped before the next is mapped, so a second surface leaves the
-			// hardware one to write meanwhile.
-			ulNumOutputSurfaces: 2,
+			// Keep one output surface available for decode while up to
+			// `queue_depth` mapped copies are still in flight.
+			ulNumOutputSurfaces: c_ulong::try_from(queue_depth + 1).expect("bounded queue depth fits C unsigned long"),
 			..Default::default()
 		};
 		info.display_area.left = crop.left;
@@ -173,20 +189,32 @@ impl Hardware {
 			(api.create_decoder)(&mut raw, &mut info)
 		})?;
 		Ok(Self {
-			api,
-			device: device.clone(),
-			raw,
+			object: Arc::new(Object {
+				api,
+				device: device.clone(),
+				raw,
+			}),
 			mode,
 			max,
 			surfaces,
 			retired: false,
+			pending: Vec::with_capacity(queue_depth),
+			queue_depth,
 		})
 	}
 
 	/// Whether [`Self::reconfigure`] can fit it to a stream.
-	pub(super) fn fits(&self, device: &dyn Device, mode: Mode, coded: Size, surfaces: c_int) -> bool {
-		self.device.context() == device.context()
+	pub(super) fn fits(
+		&self,
+		device: &dyn Device,
+		mode: Mode,
+		coded: Size,
+		surfaces: c_int,
+		queue_depth: usize,
+	) -> bool {
+		self.object.device.context() == device.context()
 			&& self.mode == mode
+			&& self.queue_depth == queue_depth
 			&& self.surfaces >= surfaces
 			&& holds(self.max, coded)
 	}
@@ -197,6 +225,7 @@ impl Hardware {
 	///
 	/// The context must be current, and the parser in its sequence callback.
 	pub(super) unsafe fn reconfigure(&mut self, geometry: Geometry) -> Result<(), cuda::Error> {
+		self.drain()?;
 		let Geometry { coded, crop, target } = geometry;
 		let output = geometry.output();
 		let mut info = CUVIDRECONFIGUREDECODERINFO {
@@ -215,7 +244,7 @@ impl Hardware {
 		info.target_rect.bottom = target.bottom;
 		// SAFETY: the decoder is live with nothing mapped, and the caller vouches for the rest.
 		check("cuvidReconfigureDecoder", unsafe {
-			(self.api.reconfigure_decoder)(self.raw, &mut info)
+			(self.object.api.reconfigure_decoder)(self.object.raw, &mut info)
 		})
 	}
 
@@ -227,11 +256,11 @@ impl Hardware {
 	pub(super) unsafe fn decode(&self, params: *mut CUVIDPICPARAMS) -> Result<(), cuda::Error> {
 		// SAFETY: the decoder is live, and the caller vouches for the rest.
 		check("cuvidDecodePicture", unsafe {
-			(self.api.decode_picture)(self.raw, params)
+			(self.object.api.decode_picture)(self.object.raw, params)
 		})
 	}
 
-	/// Copy a decoded picture out of its surface on `stream`, and wait for it.
+	/// Queue a copy of the picture in decode surface `index` on `stream`, which its buffer waits for.
 	///
 	/// # Safety
 	///
@@ -240,10 +269,13 @@ impl Hardware {
 	pub(super) unsafe fn copy_out(
 		&mut self,
 		info: &CUVIDPARSERDISPINFO,
+		index: usize,
 		progressive: bool,
 		buffers: &Buffers,
 		stream: &Stream,
 	) -> Result<cuda::Buffer, cuda::Error> {
+		// Leave an output surface for this one, even if the caller holds on to every picture.
+		self.complete_oldest(self.queue_depth - 1)?;
 		let mut params = CUVIDPROCPARAMS {
 			progressive_frame: progressive.into(),
 			second_field: 0,
@@ -255,41 +287,78 @@ impl Hardware {
 		};
 		// Output surfaces are few, so copy each picture out rather than lend it to the caller.
 		let mut buffer = buffers.alloc()?;
+		// Before the copy, so that nothing is running if this fails.
+		let event = Event::new(&self.object.device)?;
 		let (mut address, mut pitch) = (0, 0);
 		// SAFETY: the decoder is live, and the caller vouches for the picture, context, and stream.
 		check("cuvidMapVideoFrame", unsafe {
-			(self.api.map_video_frame)(self.raw, info.picture_index, &mut address, &mut pitch, &mut params)
+			(self.object.api.map_video_frame)(
+				self.object.raw,
+				info.picture_index,
+				&mut address,
+				&mut pitch,
+				&mut params,
+			)
 		})?;
 		let mapped = Mapped {
-			hardware: self,
+			object: self.object.clone(),
 			address,
 		};
-		// SAFETY: the surface holds NV12 of the target size at this pitch. Keep both ends
-		// alive if the stream cannot confirm completion, including the decoder that owns
-		// the mapped surface. An enqueue failure still unmaps through the guard.
-		unsafe {
+		// SAFETY: the surface holds NV12 of the target size at this pitch. A refused copy never
+		// runs, and otherwise the guard keeps both ends until it is done, or leaks them.
+		let copy = unsafe {
 			buffer.enqueue(address, pitch, stream.raw())?;
-			if let Err(error) = buffer.synchronize(stream.raw()) {
-				mem::forget(mapped);
-				self.retired = true;
-				return Err(error);
-			}
-		}
+			let copy = buffer.guard(event, mapped, None);
+			copy.record(stream.raw()).inspect_err(|_| self.retired = true)?;
+			copy
+		};
+		buffer.set_pending(copy.clone());
+		self.pending.push((index, copy));
 		Ok(buffer)
+	}
+
+	/// Wait for every copy that reads decode surface `index`, before the parser reuses it. AV1 can
+	/// show one picture several times.
+	pub(super) fn wait_surface(&mut self, index: usize) -> Result<(), cuda::Error> {
+		while let Some(position) = self.pending.iter().position(|(surface, _)| *surface == index) {
+			self.complete(position)?;
+		}
+		Ok(())
+	}
+
+	/// Wait for every copy, so that no caller's picture keeps a surface mapped or the decoder alive.
+	pub(super) fn drain(&mut self) -> Result<(), cuda::Error> {
+		self.complete_oldest(0)
+	}
+
+	/// Wait for the oldest copies until at most `keep` are left.
+	fn complete_oldest(&mut self, keep: usize) -> Result<(), cuda::Error> {
+		while self.pending.len() > keep {
+			self.complete(0)?;
+		}
+		Ok(())
+	}
+
+	fn complete(&mut self, position: usize) -> Result<(), cuda::Error> {
+		let (_, copy) = self.pending.remove(position);
+		copy.complete().inspect_err(|_| self.retired = true)
 	}
 }
 
-/// A mapped output surface, unmapped on drop, even by a panic. One that fails to unmap is lost to the
-/// decoder, whose next map then fails.
-struct Mapped<'a> {
-	hardware: &'a Hardware,
+/// A mapped output surface, unmapped on drop, even by a panic. One that fails
+/// to unmap is lost to the decoder, whose next map then fails.
+struct Mapped {
+	object: Arc<Object>,
 	address: u64,
 }
 
-impl Drop for Mapped<'_> {
+impl Drop for Mapped {
 	fn drop(&mut self) {
-		// SAFETY: `copy_out` just mapped it with the context current, and is done with it.
-		unsafe { (self.hardware.api.unmap_video_frame)(self.hardware.raw, self.address) };
+		let Object { api, device, raw } = &*self.object;
+		if device.bind().is_ok() {
+			// SAFETY: the surface is mapped, and its copy never ran or is done.
+			unsafe { (api.unmap_video_frame)(*raw, self.address) };
+		}
 	}
 }
 

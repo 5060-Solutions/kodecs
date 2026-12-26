@@ -2,7 +2,7 @@
 
 use std::{
 	ffi::{c_char, c_int, c_void, CStr},
-	ptr,
+	ptr, slice,
 	sync::{Arc, Mutex},
 };
 
@@ -13,14 +13,25 @@ use crate::{
 	sys::nvEncodeAPI::{
 		GUID, NVENCAPI_VERSION, NVENCSTATUS, NV_ENC_BUFFER_FORMAT, NV_ENC_CAPS, NV_ENC_CAPS_PARAM,
 		NV_ENC_CAPS_PARAM_VER, NV_ENC_CONFIG, NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER,
-		NV_ENC_CREATE_BITSTREAM_BUFFER_VER, NV_ENC_DEVICE_TYPE, NV_ENC_INPUT_RESOURCE_TYPE, NV_ENC_LOCK_BITSTREAM,
-		NV_ENC_LOCK_BITSTREAM_VER, NV_ENC_MAP_INPUT_RESOURCE, NV_ENC_MAP_INPUT_RESOURCE_VER,
+		NV_ENC_CREATE_BITSTREAM_BUFFER_VER, NV_ENC_DEVICE_TYPE, NV_ENC_INITIALIZE_PARAMS, NV_ENC_INPUT_RESOURCE_TYPE,
+		NV_ENC_LOCK_BITSTREAM, NV_ENC_LOCK_BITSTREAM_VER, NV_ENC_MAP_INPUT_RESOURCE, NV_ENC_MAP_INPUT_RESOURCE_VER,
 		NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PIC_TYPE,
 		NV_ENC_PRESET_CONFIG, NV_ENC_PRESET_CONFIG_VER, NV_ENC_REGISTER_RESOURCE, NV_ENC_REGISTER_RESOURCE_VER,
 		NV_ENC_TUNING_INFO,
 	},
 	EncodeError, ErrorKind,
 };
+
+/// [`NV_ENC_LOCK_BITSTREAM::hwEncodeStatus`] of a picture the GPU has not started, is encoding, and
+/// has finished.
+///
+/// The header calls it an interface status, but it is no [`NVENCSTATUS`]: a lock that does not wait
+/// succeeds for an unfinished picture too, and only this tells. Driver 580.196.07 on an RTX 3070 Ti
+/// counts each picture of a full queue from 0 to 2 in order, given `enableSubFrameWrite`. The next lock
+/// after 2 reports 0 again.
+pub(super) const QUEUED: u32 = 0;
+pub(super) const ENCODING: u32 = 1;
+pub(super) const FINISHED: u32 = 2;
 
 /// A failed driver call.
 #[derive(Debug, Clone)]
@@ -55,18 +66,30 @@ pub(super) struct Session {
 	pub(super) api: &'static EncodeAPI,
 	/// The session runs in its context.
 	pub(super) device: Arc<dyn Device>,
-	/// Whether it was opened while no other was.
-	starter: bool,
+	role: Role,
 }
 
-/// The sessions open in this process.
+/// What a session is to the driver's worker, which [`Sessions`] is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+	/// It is not initialized, so the worker does not know it.
+	Opened,
+	/// It was initialized while no other was, so the worker reads it.
+	Starter,
+	/// It was initialized beside others.
+	Follower,
+}
+
+/// The sessions initialized in this process.
 ///
-/// Opening the first makes the driver start a libnvcuvid worker, which reads that session about a
+/// Initializing the first makes the driver start a libnvcuvid worker, which reads that session about a
 /// second later. On driver 580.196.07 it does so even after the session is destroyed, if another is
-/// open by then (#493). So a starter dropped before the others is parked, and destroyed after them.
-/// Destroying the last session open is safe at any time, even if another opens right after.
+/// initialized by then (#493). So a starter dropped before the others is parked, and destroyed after
+/// them. Destroying the last one is safe at any time, even if another opens right after. One that is
+/// only opened, or that the driver refuses to initialize, starts no worker and is none of its business,
+/// even if it was opened first.
 ///
-/// Holding the lock while opening and destroying keeps this order the driver's own.
+/// Holding the lock while initializing and destroying keeps this order the driver's own.
 struct Sessions {
 	/// Those not yet dropped.
 	live: usize,
@@ -90,15 +113,15 @@ unsafe impl Send for Parked {}
 impl Sessions {
 	const NONE: Self = Self { live: 0, parked: None };
 
-	/// Run `f` with every other open and destroy held off.
+	/// Run `f` with every other open, initialization, and destroy held off.
 	#[cfg(not(test))]
 	fn with<R>(f: impl FnOnce(&mut Self) -> R) -> R {
 		static SESSIONS: Mutex<Sessions> = Mutex::new(Sessions::NONE);
 		f(&mut cuda::lock(&SESSIONS))
 	}
 
-	/// Each unit test's thread has a mock driver of its own, so it has its own sessions too. The one
-	/// unit test on the real driver opens a single session.
+	/// Each unit test's thread has a mock driver of its own, so it has its own sessions too. The
+	/// ones on the real driver take turns, each with a single session.
 	#[cfg(test)]
 	fn with<R>(f: impl FnOnce(&mut Self) -> R) -> R {
 		thread_local! {
@@ -117,20 +140,18 @@ impl Session {
 			device: device.context().cast(),
 			..Default::default()
 		};
-		Sessions::with(|sessions| {
+		Sessions::with(|_| {
 			let mut raw = ptr::null_mut();
 			// SAFETY: `device` keeps the context for the session, and the driver uses both pointers only
 			// during the call.
 			let opened = unsafe { (api.open_encode_session_ex)(&mut params, &mut raw) }.result();
 			let error = match opened {
 				Ok(()) => {
-					let starter = sessions.live == 0;
-					sessions.live += 1;
 					return Ok(Self {
 						raw,
 						api,
 						device,
-						starter,
+						role: Role::Opened,
 					});
 				}
 				// NVENC wants whatever a failed open left behind destroyed.
@@ -145,6 +166,27 @@ impl Session {
 				call: "NvEncOpenEncodeSessionEx",
 				error,
 			})
+		})
+	}
+
+	/// Set the session up to encode, once.
+	///
+	/// # Safety
+	///
+	/// `params` must point at live settings.
+	pub(super) unsafe fn initialize(&mut self, params: &mut NV_ENC_INITIALIZE_PARAMS) -> Result<(), Failure> {
+		debug_assert!(self.role == Role::Opened, "initialized twice");
+		Sessions::with(|sessions| {
+			// SAFETY: the session is open, and the caller vouches for `params`.
+			self.check("NvEncInitializeEncoder", unsafe {
+				(self.api.initialize_encoder)(self.raw, params)
+			})?;
+			self.role = match sessions.live {
+				0 => Role::Starter,
+				_ => Role::Follower,
+			};
+			sessions.live += 1;
+			Ok(())
 		})
 	}
 
@@ -216,40 +258,93 @@ impl Session {
 		Ok(params.bitstreamBuffer)
 	}
 
-	/// Copy out the bytes and type of the picture the driver is encoding into `output`, waiting for
-	/// it to finish.
+	/// Whether the GPU has finished the picture in `output`, so that [`read`](Self::read) hardly waits.
+	///
+	/// Only that call may read the bytes. Driver 580.196.07 can report a picture finished a few
+	/// microseconds before the last of them arrive: on an RTX 3070 Ti, polling alone read the end of 58
+	/// of 44,871 pictures too early, and a lock that waits after polling read none of 43,710 so.
+	///
+	/// # Safety
+	///
+	/// As [`read`](Self::read), on a session opened with `enableSubFrameWrite`.
+	pub(super) unsafe fn is_finished(&self, output: *mut c_void) -> Result<bool, Failure> {
+		// SAFETY: the caller vouches for `output`.
+		let lock = match unsafe { self.lock(output, false) } {
+			Ok(lock) => lock,
+			// Documented for a lock that does not wait, though that driver locks every time.
+			Err(failure) if failure.error.kind() == ErrorKind::LockBusy => return Ok(false),
+			Err(failure) => return Err(failure),
+		};
+		// SAFETY: `output` was just locked, and nothing refers to its bytes.
+		unsafe { self.unlock(output) }?;
+		match lock.hwEncodeStatus {
+			QUEUED | ENCODING => Ok(false),
+			FINISHED => Ok(true),
+			status => Err(Failure {
+				call: "NvEncLockBitstream",
+				error: EncodeError::new(
+					ErrorKind::Generic,
+					Some(format!("the picture has an unknown status of {status}")),
+				),
+			}),
+		}
+	}
+
+	/// Wait for the picture the driver is encoding into `output`, append its bytes to `data`, and return
+	/// its type. A failure leaves `data` alone.
 	///
 	/// # Safety
 	///
 	/// `output` must come from [`create_output`](Self::create_output) on this session, and hold a
-	/// picture the driver accepted.
-	pub(super) unsafe fn read(&self, output: *mut c_void) -> Result<(Vec<u8>, NV_ENC_PIC_TYPE), Failure> {
+	/// picture the driver accepted and this has not returned yet.
+	pub(super) unsafe fn read(&self, output: *mut c_void, data: &mut Vec<u8>) -> Result<NV_ENC_PIC_TYPE, Failure> {
+		// SAFETY: the caller vouches for `output`.
+		let lock = unsafe { self.lock(output, true) }?;
+		let (bytes, len) = (lock.bitstreamBufferPtr.cast::<u8>(), lock.bitstreamSizeInBytes as usize);
+		let start = data.len();
+		let picture = match len {
+			// An empty output may come with a null address, which a slice must not hold.
+			0 => Ok(lock.pictureType),
+			_ if bytes.is_null() => Err(Failure {
+				call: "NvEncLockBitstream",
+				error: EncodeError::new(ErrorKind::InvalidPtr, Some("the picture is at a null address".into())),
+			}),
+			_ => {
+				// SAFETY: the driver keeps `len` bytes there until the unlock below.
+				data.extend_from_slice(unsafe { slice::from_raw_parts(bytes, len) });
+				Ok(lock.pictureType)
+			}
+		};
+		// SAFETY: `output` was locked above, and nothing refers to its bytes any more.
+		unsafe { self.unlock(output) }.inspect_err(|_| data.truncate(start))?;
+		picture
+	}
+
+	/// # Safety
+	///
+	/// `output` must belong to this session.
+	unsafe fn lock(&self, output: *mut c_void, wait: bool) -> Result<NV_ENC_LOCK_BITSTREAM, Failure> {
 		let mut lock = NV_ENC_LOCK_BITSTREAM {
 			version: NV_ENC_LOCK_BITSTREAM_VER,
 			outputBitstream: output,
 			..Default::default()
 		};
-		// SAFETY: the session is open and `output` belongs to it.
+		lock.set_doNotWait((!wait).into());
+		// SAFETY: the session is open, and the caller vouches for `output`.
 		self.check("NvEncLockBitstream", unsafe {
 			(self.api.lock_bitstream)(self.raw, &mut lock)
 		})?;
-		let (bytes, len) = (lock.bitstreamBufferPtr.cast::<u8>(), lock.bitstreamSizeInBytes as usize);
-		let data = match (bytes.is_null(), len) {
-			// An empty output may come with a null address, which a slice must not hold.
-			(_, 0) => Some(Vec::new()),
-			(true, _) => None,
-			// SAFETY: the driver locked `len` readable bytes there until the unlock below.
-			(false, _) => Some(unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec()),
-		};
-		// SAFETY: `output` was locked above, and nothing refers to its bytes any more.
+		Ok(lock)
+	}
+
+	/// # Safety
+	///
+	/// `output` must be locked, and nothing may use its bytes again.
+	unsafe fn unlock(&self, output: *mut c_void) -> Result<(), Failure> {
+		// SAFETY: the session is open, and the caller vouches for `output`.
 		self.check("NvEncUnlockBitstream", unsafe {
 			(self.api.unlock_bitstream)(self.raw, output)
-		})?;
-		let data = data.ok_or_else(|| Failure {
-			call: "NvEncLockBitstream",
-			error: EncodeError::new(ErrorKind::InvalidPtr, Some("the picture is at a null address".into())),
-		})?;
-		Ok((data, lock.pictureType))
+		})
 	}
 
 	/// Register `buffer` as an input of pictures `width` pixels wide.
@@ -266,7 +361,7 @@ impl Session {
 			// NVENC looks for the chroma after this many rows, and encodes only the session's.
 			height: buffer.height(),
 			pitch: buffer.pitch(),
-			resourceToRegister: ptr::without_provenance_mut(buffer.address() as usize),
+			resourceToRegister: ptr::without_provenance_mut(buffer.address_raw() as usize),
 			bufferFormat: NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12,
 			..Default::default()
 		};
@@ -321,8 +416,10 @@ impl Session {
 impl Drop for Session {
 	fn drop(&mut self) {
 		Sessions::with(|sessions| {
-			sessions.live -= 1;
-			if self.starter && sessions.live > 0 {
+			if self.role != Role::Opened {
+				sessions.live -= 1;
+			}
+			if self.role == Role::Starter && sessions.live > 0 {
 				sessions.parked = Some(Parked {
 					raw: self.raw,
 					api: self.api,

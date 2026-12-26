@@ -1,6 +1,6 @@
 //! H.264 and H.265 encoding on NVENC, from [`cuda::Buffer`]s.
 
-use std::{ffi::c_void, fmt, mem, ptr, sync::Arc};
+use std::{collections::VecDeque, ffi::c_void, fmt, mem, num::NonZeroUsize, ptr, sync::Arc};
 
 use cudarc::driver::CudaContext;
 
@@ -20,7 +20,9 @@ mod config;
 mod mock;
 mod session;
 
-pub use config::{Codec, Color, Config, Framerate, Matrix, Preset, Primaries, Profile, Qp, Rate, Transfer};
+pub use config::{
+	Codec, Color, Config, Framerate, Matrix, Preset, Primaries, Profile, Qp, Rate, Transfer, MAX_QUEUE_DEPTH,
+};
 
 use api::EncodeAPI;
 use session::{Failure, Session};
@@ -52,6 +54,10 @@ pub enum Error {
 	#[error("{0}")]
 	Invalid(String),
 
+	/// [`Config::queue_depth`] pictures already wait for [`Encoder::receive`].
+	#[error("the encoder's queue is full")]
+	QueueFull,
+
 	/// The driver refused a call. An encoder that was already open still works.
 	#[error("{call}: {error}")]
 	Call {
@@ -61,8 +67,9 @@ pub enum Error {
 		error: EncodeError,
 	},
 
-	/// A call failed that may leave the driver using a picture, so the picture is lost and every
-	/// later call returns this too. Start again with a new encoder.
+	/// A call failed that may leave the driver using a picture, so it is lost with every other
+	/// picture in the queue that had not finished, and later calls return this too. Start again with a
+	/// new encoder.
 	#[error("the encoder ended when {call} failed: {error}")]
 	Ended {
 		/// The driver function.
@@ -83,27 +90,31 @@ pub enum Force {
 	Idr,
 }
 
-/// An encoded picture.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An encoded picture, whose bytes are in the vector given to [`Encoder::receive`].
+#[derive(Debug)]
 #[non_exhaustive]
 pub struct Encoded {
-	/// The access unit, as Annex B.
-	pub data: Vec<u8>,
 	/// Whether a decoder can start here: an IDR picture, with its parameter sets.
 	pub keyframe: bool,
+	/// What [`Encoder::submit`] was given, now that the driver is done with it. Once every other
+	/// share drops, [`Arc::try_unwrap`] lets the next picture be written to it.
+	pub input: Arc<cuda::Buffer>,
 }
 
-/// An NVENC encoder, returning each picture's bytes before it takes the next.
+/// An NVENC encoder, which returns pictures in the order it takes them.
+///
+/// It takes up to [`Config::queue_depth`] pictures before the first must be received. Pictures only
+/// refer to earlier ones, so none waits for a later one.
 ///
 /// It keeps each input's memory registered with the driver for as long as buffers use that memory,
 /// since registering takes a lock every process on the GPU shares. So encode from a few buffers over
 /// and over, such as those a [`Decoder`](crate::decode::Decoder) returns, rather than from new ones.
 ///
-/// Dropping an encoder closes its session, except that the driver crashes when the first of several
-/// closes before the rest. So the encoder opened while this process had no other keeps its session,
-/// with its GPU memory, until every encoder open alongside it or since is dropped. Meanwhile it counts
-/// toward the few sessions a GeForce GPU allows at once, so a process that always has an encoder open
-/// can use one fewer.
+/// Dropping an encoder waits for its pictures and closes its session, except that the driver crashes
+/// when the first of several closes before the rest. So the encoder opened while this process had no
+/// other keeps its session, with its GPU memory, until every encoder open alongside it or since is
+/// dropped. Meanwhile it counts toward the few sessions a GeForce GPU allows at once, so a process that
+/// always has an encoder open can use one fewer.
 ///
 /// The driver's session is not thread-safe, so an encoder cannot leave its thread:
 ///
@@ -115,6 +126,7 @@ pub struct Encoded {
 /// # Examples
 ///
 /// ```no_run
+/// use std::sync::Arc;
 /// use kodecs_nvenc::{cuda, encode::{Codec, Color, Config, Encoder, Force, Framerate, Profile, Rate}};
 ///
 /// # let frames: Vec<Vec<u8>> = Vec::new();
@@ -124,10 +136,14 @@ pub struct Encoded {
 /// let config = Config::new(Codec::H264(Profile::High), size, Framerate::new(30, 1), rate, Color::BT709);
 /// let mut encoder = Encoder::open(&cuda, &config)?;
 /// let mut input = cuda::Buffer::new(&cuda, size)?;
+/// let mut access_unit = Vec::new();
 /// for nv12 in &frames {
 ///     input.upload(nv12)?;
-///     let encoded = encoder.encode(&input, Force::None)?;
-///     println!("{} bytes, keyframe: {}", encoded.data.len(), encoded.keyframe);
+///     encoder.submit(Arc::new(input), Force::None)?;
+///     access_unit.clear();
+///     let encoded = encoder.receive(&mut access_unit)?.expect("a picture was submitted");
+///     println!("{} bytes, keyframe: {}", access_unit.len(), encoded.keyframe);
+///     input = Arc::into_inner(encoded.input).expect("nothing else shares it");
 /// }
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -137,11 +153,31 @@ pub struct Encoder {
 	config: Config,
 	/// The driver's settings for `config`. NVENC changes a session by taking them all again.
 	settings: Box<NV_ENC_CONFIG>,
-	/// Where the driver writes each picture.
-	output: *mut c_void,
+	/// The driver's output buffers, one for each picture the queue holds.
+	outputs: Vec<*mut c_void>,
+	/// The output the next picture goes to. They are used in turn, so it is free unless the queue is
+	/// full.
+	next_output: usize,
+	/// Pictures the driver accepted and [`Self::receive`] has not returned, oldest first.
+	queue: VecDeque<Submitted>,
 	inputs: Vec<Input>,
+	/// Whether the session can be asked for a picture without waiting for it.
+	polls: bool,
 	/// Why the session is over.
 	ended: Option<Failure>,
+}
+
+/// A picture the driver accepted.
+struct Submitted {
+	input: Arc<cuda::Buffer>,
+	stage: Stage,
+}
+
+enum Stage {
+	/// The driver uses the mapped input and the output.
+	Encoding { output: *mut c_void, mapped: *mut c_void },
+	/// The driver is done with it, and [`Encoder::flush`] read what it left.
+	Finished { data: Vec<u8>, keyframe: bool },
 }
 
 /// Memory registered with the session.
@@ -166,54 +202,76 @@ impl Encoder {
 
 	fn with_driver(api: &'static EncodeAPI, device: Arc<dyn Device>, config: &Config) -> Result<Self, Error> {
 		config.check()?;
-		let session = Session::open(api, device)?;
+		let mut session = Session::open(api, device.clone())?;
 		check_size(&session, config)?;
 		let mut settings = session.preset(config.codec.guid(), config.preset.guid(), TUNING)?;
 		config.apply(&mut settings);
+		let polls = config.queue_depth > NonZeroUsize::MIN
+			&& session.caps(config.codec.guid(), NV_ENC_CAPS::NV_ENC_CAPS_SUPPORT_SUBFRAME_READBACK)? > 0;
 
-		let mut params = initialize_params(config, &mut settings);
-		// SAFETY: the session is open, and the driver copies `params` and `settings` during the call, as
-		// `set_bitrate` relies on too.
-		session.check("NvEncInitializeEncoder", unsafe {
-			(session.api.initialize_encoder)(session.raw(), &mut params)
-		})?;
-		Ok(Self {
-			output: session.create_output()?,
+		let mut params = initialize_params(config, &mut settings, polls);
+		// SAFETY: `params` points at `settings`. The driver copies both during the call, as `set_bitrate`
+		// relies on too.
+		unsafe { session.initialize(&mut params) }?;
+		let depth = config.queue_depth.get();
+		let mut encoder = Self {
 			session,
 			config: config.clone(),
 			settings,
+			outputs: Vec::with_capacity(depth),
+			next_output: 0,
+			queue: VecDeque::with_capacity(depth),
 			inputs: Vec::new(),
+			polls,
 			ended: None,
-		})
+		};
+		// Should one fail, dropping the encoder destroys those before it.
+		for _ in 0..depth {
+			encoder.outputs.push(encoder.session.create_output()?);
+		}
+		Ok(encoder)
 	}
 
-	/// Encode the top left of `input`, which may be larger than the configured size, and return its
-	/// bytes.
+	/// Start encoding the top left of `input`, which may be larger than the configured size, without
+	/// waiting for the encode. [`receive`](Self::receive) returns the picture and `input`.
 	///
-	/// This waits for the GPU, after which `input` can be written again. When it ends the encoder
-	/// instead, the driver may still be reading `input`, so that is [retired](cuda::Buffer).
+	/// `input` can be shared, such as with the encoders of other bitrates, but this encoder takes it
+	/// again only after returning it. The driver waits for a copy still queued into it, such as the
+	/// one that fills a [`Decoder`](crate::decode::Decoder)'s picture, before it reads any of it.
 	///
 	/// # Errors
 	///
-	/// Returns [`Error::Invalid`] when `input` is smaller than the configured size, belongs to
-	/// another CUDA context, has a pitch that is not a multiple of four, or is retired, and
-	/// [`Error::Call`] when the driver does not take it. Either way the encoder still works. Returns
-	/// [`Error::Ended`] when a call fails after that, or on an encoder that already ended.
-	pub fn encode(&mut self, input: &cuda::Buffer, force: Force) -> Result<Encoded, Error> {
+	/// Any error drops this share of `input`, so keep another to try again, or check
+	/// [`is_full`](Self::is_full) first. It forgets `force` too.
+	///
+	/// Returns [`Error::QueueFull`] until a picture is received. Returns [`Error::Invalid`] when
+	/// `input` is smaller than the configured size, belongs to another CUDA context, has a pitch that
+	/// is not a multiple of four, is already in this encoder's queue, or is retired, including by a
+	/// queued copy that failed. Returns [`Error::Call`] when the driver does not take the picture. The
+	/// encoder still works after each of these.
+	///
+	/// Returns [`Error::Ended`] when a call fails that may leave the driver using the picture, or on
+	/// an encoder that already ended.
+	pub fn submit(&mut self, input: Arc<cuda::Buffer>, force: Force) -> Result<(), Error> {
 		self.check_open()?;
-		self.check_input(input)?;
-		let registered = self.register(input)?;
-		// SAFETY: `registered` was just found or made in this session. Its memory is only written
-		// through `&mut` to the buffer borrowed here, or by a caller of the `unsafe` constructors who
-		// promised to be done. Should this return without unmapping it, `end` retires the memory.
+		if self.is_full() {
+			return Err(Error::QueueFull);
+		}
+		self.check_input(&input)?;
+		let registered = self.register(&input)?;
+		// SAFETY: `registered` was just found or made in this session, and `check_input` found it not
+		// mapped. Nothing writes its memory while the queue shares the buffer, whose writers take it
+		// exclusively, except a caller of the `unsafe` constructors who promised to be done. Should
+		// it leave the queue without being unmapped, `end` retires the memory.
 		let mapped = unsafe { self.session.map(registered) }?;
+		let output = self.outputs[self.next_output];
 		let mut params = NV_ENC_PIC_PARAMS {
 			version: NV_ENC_PIC_PARAMS_VER,
 			inputWidth: self.config.size.width,
 			inputHeight: self.config.size.height,
 			inputPitch: input.pitch(),
 			inputBuffer: mapped,
-			outputBitstream: self.output,
+			outputBitstream: output,
 			bufferFmt: NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12,
 			pictureStruct: NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME,
 			// Unlike `pictureType`, the flag works while the driver decides picture types.
@@ -223,32 +281,151 @@ impl Encoder {
 			},
 			..Default::default()
 		};
-		// SAFETY: the session is open. The input stays mapped, and it and the output untouched, until
-		// `read` returns or for good.
+		// SAFETY: the session is open. The queue keeps the input mapped, and it and the output
+		// untouched, until `finish` reads the picture or for good.
 		let submitted = self.session.check("NvEncEncodePicture", unsafe {
 			(self.session.api.encode_picture)(self.session.raw(), &mut params)
 		});
-		let result = match submitted {
-			// SAFETY: the driver just accepted a picture for `output`.
-			Ok(()) => match unsafe { self.session.read(self.output) } {
-				Ok((data, picture_type)) => Ok(Encoded {
-					data,
-					keyframe: picture_type == NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR,
-				}),
-				Err(failure) => return Err(self.end(failure, input)),
-			},
-			// Accepted without an output to wait for, so the driver goes on using both buffers.
-			// Only B pictures or lookahead make it do that.
-			Err(failure) if failure.error.kind() == ErrorKind::NeedMoreInput => {
-				return Err(self.end(failure, input));
-			}
-			Err(failure) => Err(failure.into()),
-		};
-		// SAFETY: the driver finished with the input, or never took it.
-		match unsafe { self.session.unmap(mapped) } {
-			Ok(()) => result,
-			Err(failure) => Err(self.end(failure, input)),
+		if let Err(failure) = submitted {
+			// The one failure that takes the picture, leaving no output to wait for. Only B pictures
+			// or lookahead make the driver do that.
+			let refused = failure.error.kind() != ErrorKind::NeedMoreInput;
+			// SAFETY: the driver never took the input.
+			let unmapped = match refused {
+				true => unsafe { self.session.unmap(mapped) },
+				false => Err(failure.clone()),
+			};
+			let Err(lost) = unmapped else {
+				return Err(failure.into());
+			};
+			self.push(input, output, mapped);
+			return Err(self.end(lost));
 		}
+		self.push(input, output, mapped);
+		self.next_output = (self.next_output + 1) % self.outputs.len();
+		Ok(())
+	}
+
+	fn push(&mut self, input: Arc<cuda::Buffer>, output: *mut c_void, mapped: *mut c_void) {
+		let stage = Stage::Encoding { output, mapped };
+		self.queue.push_back(Submitted { input, stage });
+	}
+
+	/// Whether [`submit`](Self::submit) would return [`Error::QueueFull`].
+	#[must_use]
+	pub fn is_full(&self) -> bool {
+		self.queue.len() >= self.outputs.len()
+	}
+
+	/// Wait for the oldest submitted picture and append its access unit, as Annex B, to `out`. Returns
+	/// `None` when nothing is left to receive.
+	///
+	/// Clear `out` first to reuse it for each picture.
+	///
+	/// # Errors
+	///
+	/// Returns [`Error::Ended`] when a driver call fails, or on an encoder that already ended, leaving
+	/// `out` alone. The driver may then go on using every picture it had not finished, so their inputs
+	/// are [retired](cuda::Buffer). Where a VA-API encoder would recover with a new IDR picture, this
+	/// needs a new encoder.
+	pub fn receive(&mut self, out: &mut Vec<u8>) -> Result<Option<Encoded>, Error> {
+		self.take(out, true)
+	}
+
+	/// Like [`receive`](Self::receive), but without waiting: also returns `None` when the oldest
+	/// picture is unfinished, which stays in the queue for a later call.
+	///
+	/// # Errors
+	///
+	/// As [`receive`](Self::receive). Also returns [`Error::Unsupported`] when
+	/// [`Config::queue_depth`] is one, or on a GPU that cannot be polled.
+	pub fn try_receive(&mut self, out: &mut Vec<u8>) -> Result<Option<Encoded>, Error> {
+		if !self.polls {
+			return Err(Error::Unsupported(match self.config.queue_depth.get() {
+				1 => "polling takes a queue depth of at least two".into(),
+				_ => format!("this GPU cannot be polled for {} pictures", self.config.codec),
+			}));
+		}
+		self.take(out, false)
+	}
+
+	fn take(&mut self, out: &mut Vec<u8>, wait: bool) -> Result<Option<Encoded>, Error> {
+		let keyframe = match self.queue.front() {
+			// Even once the encoder ended.
+			Some(Submitted {
+				stage: Stage::Finished { data, keyframe },
+				..
+			}) => {
+				out.extend_from_slice(data);
+				Some(*keyframe)
+			}
+			_ => {
+				self.check_open()?;
+				if !wait && !self.is_finished()? {
+					return Ok(None);
+				}
+				self.finish(0, out)?
+			}
+		};
+		Ok(keyframe.map(|keyframe| {
+			let Submitted { input, .. } = self.queue.pop_front().expect("the picture just finished");
+			Encoded { keyframe, input }
+		}))
+	}
+
+	/// Wait for every submitted picture. They stay in the queue for [`receive`](Self::receive), and
+	/// the encoder takes more once they leave room.
+	///
+	/// # Errors
+	///
+	/// As [`receive`](Self::receive), except that the pictures before the failed one can still be
+	/// received.
+	pub fn flush(&mut self) -> Result<(), Error> {
+		self.check_open()?;
+		for index in 0..self.queue.len() {
+			let mut data = Vec::new();
+			// The driver need not return a picture twice, so keep what this read.
+			if let Some(keyframe) = self.finish(index, &mut data)? {
+				self.queue[index].stage = Stage::Finished { data, keyframe };
+			}
+		}
+		Ok(())
+	}
+
+	/// Whether the GPU is done with the oldest picture, if there is one it was still encoding.
+	fn is_finished(&mut self) -> Result<bool, Error> {
+		let Some(&Submitted {
+			stage: Stage::Encoding { output, .. },
+			..
+		}) = self.queue.front()
+		else {
+			return Ok(false);
+		};
+		// SAFETY: the driver accepted a picture for `output`, which was not read yet, and `polls` tells
+		// how the session was opened.
+		unsafe { self.session.is_finished(output) }.map_err(|failure| self.end(failure))
+	}
+
+	/// Wait for the picture at `index`, append its bytes to `out`, and let go of its input, returning
+	/// whether it is a keyframe. Returns `None` when there is no such picture or it was finished before.
+	fn finish(&mut self, index: usize, out: &mut Vec<u8>) -> Result<Option<bool>, Error> {
+		let Some(&Submitted {
+			stage: Stage::Encoding { output, mapped },
+			..
+		}) = self.queue.get(index)
+		else {
+			return Ok(None);
+		};
+		let start = out.len();
+		// SAFETY: the driver accepted a picture for `output`, and once this reads it the picture
+		// leaves the queue or is `Finished`.
+		let picture_type = unsafe { self.session.read(output, out) }.map_err(|failure| self.end(failure))?;
+		// SAFETY: the driver finished with the input.
+		if let Err(failure) = unsafe { self.session.unmap(mapped) } {
+			out.truncate(start);
+			return Err(self.end(failure));
+		}
+		Ok(Some(picture_type == NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR))
 	}
 
 	/// Hold the stream to another bitrate, or quality to another peak, from about the next picture.
@@ -269,7 +446,7 @@ impl Encoder {
 		rate.apply(&mut settings.rcParams);
 		let mut params = NV_ENC_RECONFIGURE_PARAMS {
 			version: NV_ENC_RECONFIGURE_PARAMS_VER,
-			reInitEncodeParams: initialize_params(&self.config, &mut settings),
+			reInitEncodeParams: initialize_params(&self.config, &mut settings, self.polls),
 			// SAFETY: every field is an integer or a pointer, which can be zero. The flags to reset
 			// the encoder and force a keyframe stay clear.
 			..unsafe { mem::zeroed() }
@@ -291,11 +468,12 @@ impl Encoder {
 		}
 	}
 
-	/// Refuse a retired buffer, or one the driver would read past the end of, misread, or not reach.
-	fn check_input(&self, input: &cuda::Buffer) -> Result<(), Error> {
-		input
-			.check_usable()
-			.map_err(|error| Error::Invalid(error.to_string()))?;
+	/// Refuse a retired buffer, or one the driver would read past the end of, misread, not reach, or
+	/// map twice, and order the encode after the copies queued into it.
+	fn check_input(&self, input: &Arc<cuda::Buffer>) -> Result<(), Error> {
+		if self.queue.iter().any(|queued| Arc::ptr_eq(&queued.input, input)) {
+			return Err(Error::Invalid("the buffer is already in this encoder's queue".into()));
+		}
 		let size = self.config.size;
 		if input.context() != self.session.device.context() {
 			return Err(Error::Invalid("the buffer belongs to another CUDA context".into()));
@@ -312,7 +490,11 @@ impl Encoder {
 				input.pitch()
 			)));
 		}
-		Ok(())
+		// `NvEncMapInputResource` promises that work already on the legacy default stream finishes
+		// before the encode reads the input. Driver 580.196.07 waits in that call, for every stream.
+		input
+			.wait_stream(cuda::Stream::DEFAULT)
+			.map_err(|error| Error::Invalid(error.to_string()))
 	}
 
 	/// The registration of `buffer`'s memory, made now unless an earlier picture used the memory.
@@ -333,12 +515,18 @@ impl Encoder {
 		Ok(registered)
 	}
 
-	/// End the session over `failure`, while the driver may still read `input`: retire it, and leak its
-	/// registration and memory.
-	fn end(&mut self, failure: Failure, input: &cuda::Buffer) -> Error {
-		input.retire();
-		let busy = self.inputs.extract_if(.., |busy| busy.share.is_of(input));
-		busy.for_each(mem::forget);
+	/// End the session over `failure`, while the driver may still use every picture it has not
+	/// finished: retire their inputs, and leak their registrations and memory.
+	fn end(&mut self, failure: Failure) -> Error {
+		// Pictures finish in order, so those `flush` finished come first.
+		let finished = |queued: &Submitted| matches!(queued.stage, Stage::Finished { .. });
+		let kept = self.queue.iter().take_while(|queued| finished(queued)).count();
+		for Submitted { input, .. } in self.queue.drain(kept..) {
+			input.retire();
+			let busy = self.inputs.extract_if(.., |busy| busy.share.is_of(&input));
+			busy.for_each(mem::forget);
+			mem::forget(input);
+		}
 		let Failure { call, error } = failure.clone();
 		self.ended = Some(failure);
 		Error::Ended { call, error }
@@ -370,13 +558,17 @@ impl Drop for Encoder {
 		//
 		// SAFETY: the session is open, and this holds no picture.
 		unsafe { (self.session.api.encode_picture)(self.session.raw(), &mut end_of_stream) };
+		// Without B pictures or lookahead each picture finishes on its own, even if that failed. One
+		// that does not leaks what it uses, and ends the session.
+		let _ = self.flush();
 		for input in self.inputs.drain(..) {
 			input.release(&self.session);
 		}
-		// Once ended, the driver may still write the output, so it goes with the session.
 		if self.ended.is_none() {
-			// SAFETY: no picture is in flight, and nothing uses the output again.
-			unsafe { (self.session.api.destroy_bitstream_buffer)(self.session.raw(), self.output) };
+			for output in self.outputs.drain(..) {
+				// SAFETY: every picture is finished, and nothing uses the outputs again.
+				unsafe { (self.session.api.destroy_bitstream_buffer)(self.session.raw(), output) };
+			}
 		}
 	}
 }
@@ -394,9 +586,10 @@ impl fmt::Debug for Encoder {
 /// no faster at a lower quality, and high quality failed to encode at P7.
 const TUNING: NV_ENC_TUNING_INFO = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_LOW_LATENCY;
 
-/// The parameters of a session for `config`, pointing at its `settings`.
-fn initialize_params(config: &Config, settings: &mut NV_ENC_CONFIG) -> NV_ENC_INITIALIZE_PARAMS {
-	NV_ENC_INITIALIZE_PARAMS {
+/// The parameters of a session for `config`, pointing at its `settings`, which `polls` for pictures or
+/// only waits for them.
+fn initialize_params(config: &Config, settings: &mut NV_ENC_CONFIG, polls: bool) -> NV_ENC_INITIALIZE_PARAMS {
+	let mut params = NV_ENC_INITIALIZE_PARAMS {
 		version: NV_ENC_INITIALIZE_PARAMS_VER,
 		encodeGUID: config.codec.guid(),
 		presetGUID: config.preset.guid(),
@@ -409,7 +602,12 @@ fn initialize_params(config: &Config, settings: &mut NV_ENC_CONFIG) -> NV_ENC_IN
 		enablePTD: 1,
 		encodeConfig: ptr::from_mut(settings),
 		..Default::default()
-	}
+	};
+	// The only mode the header documents polling for. Without it driver 580.196.07 answers an H.265
+	// poll once the picture is done, and gives the first picture a length of tens of megabytes. With it
+	// the pictures are the same, but the driver does not split them between several NVENC engines.
+	params.set_enableSubFrameWrite(polls.into());
+	params
 }
 
 /// Refuse a codec or size the GPU does not encode, which the driver refuses without a reason.

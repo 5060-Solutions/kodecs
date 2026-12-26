@@ -116,6 +116,32 @@ fn an_idle_decoder_serves_only_its_kind() {
 	assert_eq!((created(), pool.idle()), (4, 4));
 }
 
+/// Decoders of every queue depth are kept, each with that many output surfaces and one more, and only
+/// for streams of the same depth.
+#[test]
+fn a_pooled_decoder_serves_its_own_queue_depth() {
+	let device = reset();
+	let pool = pool(2, 128, 64);
+	let configs = [1, 3].map(|depth| Config {
+		queue_depth: NonZeroUsize::new(depth).unwrap(),
+		..config(&pool, Codec::H264)
+	});
+	assert!(pool.prewarm_with(&API, &device.shared(), &configs[1]).unwrap());
+	for config in [&configs[0], &configs[1], &configs[1], &configs[0]] {
+		stream(&device, config, Format::new(64, 32));
+	}
+	assert_eq!((created(), pool.idle()), (2, 2));
+	let surfaces = driver(|driver| [0, 1].map(|index| driver.created[index].ulNumOutputSurfaces));
+	assert_eq!(surfaces, [4, 2]);
+
+	let config = Config {
+		queue_depth: NonZeroUsize::new(9).unwrap(),
+		..configs[0].clone()
+	};
+	let refused = pool.prewarm_with(&API, &device.shared(), &config);
+	assert!(matches!(refused, Err(Error::Cuda(_))), "{refused:?}");
+}
+
 /// A decoder that failed is destroyed, and so is an idle one that will not reconfigure, which costs
 /// the stream only a new one.
 #[test]
