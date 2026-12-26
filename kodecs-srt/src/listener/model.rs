@@ -119,8 +119,6 @@ struct Run {
 	expired_cookie_ignored: bool,
 	/// Whether the listener admitted a conclusion from a caller after answering a later one.
 	late_admitted: bool,
-	/// The first rule a step broke.
-	broken: Option<&'static str>,
 }
 
 impl Run {
@@ -142,12 +140,11 @@ impl Run {
 			refused: [false; CALLERS],
 			probes: Vec::new(),
 			late_admitted: false,
-			broken: None,
 		}
 	}
 
-	fn break_rule(&mut self, rule: &'static str) {
-		self.broken.get_or_insert(rule);
+	fn require(cx: &mut ReplayCx, holds: bool, rule: &'static str) {
+		cx.require(holds, rule);
 	}
 
 	/// Whether the listener answered this caller, after which it never asks about it again.
@@ -185,7 +182,7 @@ impl Run {
 			.collect()
 	}
 
-	fn step(&mut self, event: Event) -> Result<(), Disabled> {
+	fn step(&mut self, event: Event, cx: &mut ReplayCx) -> Result<(), Disabled> {
 		match event {
 			Event::Induce(c) if c == self.callers.len() => {
 				let connect = Connect::new(
@@ -202,9 +199,9 @@ impl Run {
 					induction: induction.clone(),
 					dial: Dial::Induction(connect),
 				});
-				self.deliver(induction);
+				self.deliver(induction, cx);
 			}
-			Event::Induce(c) if c < self.callers.len() => self.deliver(self.callers[c].induction.clone()),
+			Event::Induce(c) if c < self.callers.len() => self.deliver(self.callers[c].induction.clone(), cx),
 			Event::Conclude(k) if k < self.conclusions.len() => {
 				let (sender, conclusion, minted) = self.conclusions[k].clone();
 				let held = self.held(sender);
@@ -212,7 +209,7 @@ impl Run {
 				let requests = self.requests.len();
 				// With nothing remembered at the address, only the cookie can refuse it.
 				let unknown = !self.listener.callers.contains_key(&CALLER);
-				self.deliver(conclusion);
+				self.deliver(conclusion, cx);
 				let admitted = self.requests.len() > requests;
 				let now = self.now;
 				let age = self.listener.bucket(now) - self.listener.bucket(minted);
@@ -223,7 +220,7 @@ impl Run {
 				// caller, leaves every other caller the listener answered reaching its own.
 				for (id, probe) in held {
 					if self.listener.route(CALLER, &probe).map(|s| s.id) != Some(id) {
-						self.break_rule("ConclusionDisplacesAnsweredCaller");
+						Self::require(cx, false, "ConclusionDisplacesAnsweredCaller");
 					}
 				}
 			}
@@ -239,7 +236,7 @@ impl Run {
 					Verdict::Reject => self.denied[caller] = true,
 					Verdict::Drop | Verdict::Ignore => {}
 				}
-				self.answer_request(id, verdict, lives);
+				self.answer_request(id, verdict, lives, cx);
 			}
 			Event::Remove(c)
 				if self
@@ -260,7 +257,7 @@ impl Run {
 				self.listener.handle_timeout(now);
 				assert!(self.listener.poll_timeout().is_none_or(|at| at > now), "it spins");
 				if catch_unwind(AssertUnwindSafe(|| self.listener.assert_bounded())).is_err() {
-					self.break_rule("Bounded");
+					Self::require(cx, false, "Bounded");
 				}
 			}
 			_ => return Err(Disabled),
@@ -269,7 +266,7 @@ impl Run {
 	}
 
 	/// Hand the listener a datagram from [`CALLER`], and its caller the answer.
-	fn deliver(&mut self, packet: Packet) {
+	fn deliver(&mut self, packet: Packet, cx: &mut ReplayCx) {
 		let mut bytes = Vec::new();
 		packet.serialize(&mut bytes);
 		let received = Received::new(CALLER, None, &bytes[..]);
@@ -278,22 +275,22 @@ impl Run {
 			let id = incoming.id;
 			self.unanswered.insert(id, incoming);
 			let session = self.sessions().find(|session| session.id == id).expect("it waits");
-			self.asked(id, self.caller(session.caller));
+			self.asked(id, self.caller(session.caller), cx);
 		}
 		self.send();
 	}
 
 	/// Pass the driver's `verdict` on, for a caller that `lives` or went silent since.
-	fn answer_request(&mut self, id: ConnectionId, verdict: Verdict, lives: bool) {
+	fn answer_request(&mut self, id: ConnectionId, verdict: Verdict, lives: bool, cx: &mut ReplayCx) {
 		let incoming = self.unanswered.remove(&id).expect("a token for each request");
 		match verdict {
 			Verdict::Accept => match self.listener.accept(self.now, incoming, None) {
 				Ok((_, mut connection)) if lives => match transmit(&mut connection, self.now) {
-					Some(response) => self.opened(id, parse(&response)),
-					None => self.break_rule("ResponseComesFirst"),
+					Some(response) => self.opened(id, parse(&response), cx),
+					None => Self::require(cx, false, "ResponseComesFirst"),
 				},
 				Err(AcceptError::Expired) if !lives => {}
-				_ => self.break_rule("AcceptsAWaitingCaller"),
+				_ => Self::require(cx, false, "AcceptsAWaitingCaller"),
 			},
 			Verdict::Reject => self.listener.reject(incoming, RejectReason::User(4000)),
 			Verdict::Ignore => self.listener.ignore(incoming),
@@ -316,12 +313,12 @@ impl Run {
 	}
 
 	/// The listener asked the driver about `caller`.
-	fn asked(&mut self, id: ConnectionId, caller: usize) {
+	fn asked(&mut self, id: ConnectionId, caller: usize, cx: &mut ReplayCx) {
 		if self.answered(caller) {
-			self.break_rule("AnsweredCallerAskedAgain");
+			Self::require(cx, false, "AnsweredCallerAskedAgain");
 		}
 		if std::mem::replace(&mut self.waiting[caller], true) {
-			self.break_rule("WaitingCallerAskedAgain");
+			Self::require(cx, false, "WaitingCallerAskedAgain");
 		}
 		self.requests.push(Request {
 			id,
@@ -347,11 +344,11 @@ impl Run {
 	}
 
 	/// The listener opened a connection whose first datagram is `response`.
-	fn opened(&mut self, id: ConnectionId, response: Packet) {
+	fn opened(&mut self, id: ConnectionId, response: Packet, cx: &mut ReplayCx) {
 		let caller = self.addressee(&response);
 		let shake = handshake(&response);
 		if shake.shake_type != ShakeType::Conclusion {
-			self.break_rule("ResponseComesFirst");
+			Self::require(cx, false, "ResponseComesFirst");
 		}
 		let socket = shake.socket_id;
 		self.opened[caller] = Some(Opened {
@@ -456,29 +453,21 @@ impl History for Handshakes {
 		let mut run = Run::new();
 		for event in history {
 			// Once a rule breaks, the rest of the history only extends a reported failure.
-			if run.broken.is_some() {
+			if cx.broken().is_some() {
 				break;
 			}
-			match catch_unwind(AssertUnwindSafe(|| run.step(*event))) {
+			match catch_unwind(AssertUnwindSafe(|| run.step(*event, cx))) {
 				Ok(stepped) => stepped?,
-				Err(_) => run.break_rule("NoPanic"),
-			}
-			if let Some(rule) = run.broken {
-				cx.rule(Err(rule));
-				break;
+				Err(_) => cx.rule(Err("NoPanic")),
 			}
 		}
-		if !run.hears() {
-			run.break_rule("ConnectionsHearTheirCallers");
-			cx.rule(Err("ConnectionsHearTheirCallers"));
+		if cx.broken().is_none() {
+			cx.require(run.hears(), "ConnectionsHearTheirCallers");
 		}
 		Ok(run)
 	}
 
 	fn invariant(&self, run: &Run) -> Result<(), &'static str> {
-		if let Some(rule) = run.broken {
-			return Err(rule);
-		}
 		for c in 0..CALLERS {
 			if run.opened[c].is_some() && !run.accepted[c] || run.refused[c] && !run.denied[c] {
 				return Err("AnswersFollowVerdicts");

@@ -214,7 +214,6 @@ struct Seen<R> {
 	awaiting: Awaiting,
 	/// The acknowledgement window the server announced last.
 	window: u32,
-	acks_match: bool,
 }
 
 /// Every history that continues `start`.
@@ -225,7 +224,7 @@ struct Model<R> {
 }
 
 impl<R: Driven> Model<R> {
-	fn step(&self, seen: &mut Seen<R>, event: Event, now: Duration) -> Result<(), Disabled> {
+	fn step(&self, seen: &mut Seen<R>, event: Event, now: Duration, cx: &mut ReplayCx) -> Result<(), Disabled> {
 		let mut sent = Vec::new();
 		let state = match (seen.state.take().ok_or(Disabled)?, event.op()) {
 			(State::Over, _) => return Err(Disabled),
@@ -259,7 +258,7 @@ impl<R: Driven> Model<R> {
 		let acks = seen.replies.acks.len();
 		seen.replies.receive(&sent);
 		let due = seen.window == 1 && !matches!(state, State::Over);
-		seen.acks_match &= seen.replies.acks.len() - acks == usize::from(due);
+		cx.require(seen.replies.acks.len() - acks == usize::from(due), "OneAckPerRead");
 		seen.state = Some(state);
 		Ok(())
 	}
@@ -283,7 +282,7 @@ impl<R: Driven> History for Model<R> {
 		}
 	}
 
-	fn replay(&self, history: &[Event], _cx: &mut ReplayCx) -> Result<Seen<R>, Disabled> {
+	fn replay(&self, history: &[Event], cx: &mut ReplayCx) -> Result<Seen<R>, Disabled> {
 		let mut client = pending((self.client)().poll_ready(Duration::ZERO));
 		let mut replies = Replies::default();
 		replies.receive(&flush(client.io()));
@@ -295,10 +294,12 @@ impl<R: Driven> History for Model<R> {
 			expected: Vec::new(),
 			awaiting: Some(Command::Connect),
 			window: 0,
-			acks_match: true,
 		};
 		for (index, event) in self.start.iter().chain(history).enumerate() {
-			self.step(&mut seen, *event, Duration::from_millis(index as u64 + 1))?;
+			self.step(&mut seen, *event, Duration::from_millis(index as u64 + 1), cx)?;
+			if cx.broken().is_some() {
+				break;
+			}
 		}
 		Ok(seen)
 	}
@@ -306,9 +307,6 @@ impl<R: Driven> History for Model<R> {
 	fn invariant(&self, seen: &Seen<R>) -> Result<(), &'static str> {
 		if seen.handed != seen.expected {
 			return Err("HandedWhatWasSent");
-		}
-		if !seen.acks_match {
-			return Err("OneAckPerRead");
 		}
 		// Each command goes out once, in order, as its turn comes.
 		let commands = ["connect", "createStream", &self.request.to_string(), "deleteStream"];

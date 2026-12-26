@@ -68,21 +68,12 @@ struct Observation {
 	/// Each picture's handle is its index.
 	decoded: Vec<Decoded>,
 	output: Vec<u8>,
-	/// A bump loop stopped with output still overdue, or `output_overdue` disagreed with the
-	/// count of pictures waiting for output.
-	overdue: bool,
-	/// A drain left a picture waiting for output.
-	drain_left_waiting: bool,
-	/// A full reset left a picture in the DPB.
-	reset_left_entries: bool,
 	/// The DPB was full and bumped before a picture.
 	bumped_full: bool,
 	/// A long-term reference stopped being one as another became one.
 	long_term_replaced: bool,
 	/// A drain output something.
 	drained: bool,
-	/// The DPB refused to store a picture.
-	store_refused: bool,
 }
 
 struct Driver<'a> {
@@ -94,15 +85,18 @@ struct Driver<'a> {
 impl Driver<'_> {
 	/// Checks `output_overdue` against the number of pictures waiting for output, which with no
 	/// latency limit is all that makes output overdue, and once bumping has `settled`, that none is.
-	fn check_overdue(&mut self, settled: bool) {
+	fn check_overdue(&mut self, settled: bool, cx: &mut ReplayCx) {
 		let dpb = &self.obs.dpb;
 		let waiting = dpb.pictures().filter(|pic| pic.needed_for_output).count();
 		let overdue = dpb.output_overdue(self.sps);
-		self.obs.overdue |= overdue != (waiting > usize::from(MAX_NUM_REORDER)) || (settled && overdue);
+		cx.require(
+			overdue == (waiting > usize::from(MAX_NUM_REORDER)) && (!settled || !overdue),
+			"OverdueConsistent",
+		);
 	}
 
 	/// Empties the DPB: `decode/h265.rs`'s `drain`, then `clear`, or `clear` alone to discard it.
-	fn reset(&mut self, discard: bool) {
+	fn reset(&mut self, discard: bool, cx: &mut ReplayCx) {
 		let dpb = &mut self.obs.dpb;
 		if discard {
 			for entry in dpb.entries() {
@@ -112,12 +106,12 @@ impl Driver<'_> {
 			}
 		} else {
 			let drained = dpb.drain();
-			self.obs.drain_left_waiting |= dpb.pictures().any(|pic| pic.needed_for_output);
+			cx.require(!dpb.pictures().any(|pic| pic.needed_for_output), "DrainOutputsAll");
 			self.obs.drained |= !drained.is_empty();
 			self.obs.output.extend(drained.into_iter().map(|entry| entry.1));
 		}
 		dpb.clear();
-		self.obs.reset_left_entries |= !dpb.entries().is_empty();
+		cx.require(dpb.entries().is_empty(), "ResetEmpties");
 		self.sequence += 1;
 	}
 
@@ -168,7 +162,7 @@ impl Driver<'_> {
 
 	/// Decodes a picture: `decode/h265.rs`'s `derive_rps`, `update_dpb_before_decoding`, and
 	/// `finish_picture`.
-	fn picture(&mut self, event: Event) -> Result<(), Disabled> {
+	fn picture(&mut self, event: Event, cx: &mut ReplayCx) -> Result<(), Disabled> {
 		let handle = u8::try_from(self.obs.decoded.len()).expect("a short history");
 		let mut pic = PictureData::default();
 		pic.pic_output_flag = true;
@@ -177,7 +171,7 @@ impl Driver<'_> {
 				pic.no_rasl_output_flag = true;
 				pic.no_output_of_prior_pics_flag = discard;
 				self.obs.dpb.mark_all_as_unused_for_ref();
-				self.reset(discard);
+				self.reset(discard, cx);
 			}
 			Event::Picture { poc, rps } => {
 				pic.pic_order_cnt_val = poc;
@@ -204,8 +198,11 @@ impl Driver<'_> {
 			.filter(|entry| entry.0.borrow().is_ref())
 			.map(|entry| entry.1)
 			.collect();
-		self.obs.store_refused |= dpb.store_picture(Rc::new(RefCell::new(pic)), handle).is_err();
-		self.check_overdue(false);
+		cx.require(
+			dpb.store_picture(Rc::new(RefCell::new(pic)), handle).is_ok(),
+			"StoreFits",
+		);
+		self.check_overdue(false, cx);
 		let dpb = &mut self.obs.dpb;
 		while dpb.needs_additional_bumping(self.sps) {
 			let Some(entry) = dpb.bump(false) else {
@@ -213,7 +210,7 @@ impl Driver<'_> {
 			};
 			self.obs.output.push(entry.1);
 		}
-		self.check_overdue(true);
+		self.check_overdue(true, cx);
 		self.obs.decoded.push(Decoded {
 			poc,
 			sequence: self.sequence,
@@ -256,7 +253,7 @@ impl History for Model {
 		out.push(Event::Drain);
 	}
 
-	fn replay(&self, history: &[Event], _cx: &mut ReplayCx) -> Result<Observation, Disabled> {
+	fn replay(&self, history: &[Event], cx: &mut ReplayCx) -> Result<Observation, Disabled> {
 		let mut dpb = Dpb::default();
 		dpb.set_max_num_pics(MAX_NUM_PICS);
 		let mut driver = Driver {
@@ -265,20 +262,16 @@ impl History for Model {
 				dpb,
 				decoded: Vec::new(),
 				output: Vec::new(),
-				overdue: false,
-				drain_left_waiting: false,
-				reset_left_entries: false,
 				bumped_full: false,
 				long_term_replaced: false,
 				drained: false,
-				store_refused: false,
 			},
 			sequence: 0,
 		};
 		for &event in history {
 			match event {
-				Event::Drain => driver.reset(false),
-				picture => driver.picture(picture)?,
+				Event::Drain => driver.reset(false, cx),
+				picture => driver.picture(picture, cx)?,
 			}
 		}
 		Ok(driver.obs)
@@ -288,18 +281,6 @@ impl History for Model {
 		let dpb = &obs.dpb;
 		if dpb.entries().len() > MAX_NUM_PICS {
 			return Err("WithinDpbSize");
-		}
-		if obs.overdue {
-			return Err("OverdueConsistent");
-		}
-		if obs.drain_left_waiting {
-			return Err("DrainOutputsAll");
-		}
-		if obs.reset_left_entries {
-			return Err("ResetEmpties");
-		}
-		if obs.store_refused {
-			return Err("StoreFits");
 		}
 
 		// Each handle leaves exactly once, by output, discard, or refusal, or still waits.

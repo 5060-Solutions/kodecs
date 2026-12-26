@@ -65,7 +65,6 @@ struct Run {
 	/// Whether the abort came before the caller's response left.
 	refuses: bool,
 	disconnected: bool,
-	broken: Option<&'static str>,
 }
 
 impl Run {
@@ -103,7 +102,6 @@ impl Run {
 			aborted: false,
 			refuses: false,
 			disconnected: false,
-			broken: None,
 		}
 	}
 
@@ -111,13 +109,7 @@ impl Run {
 		matches!(self.events.last(), Some(Event::Closed(_)))
 	}
 
-	fn check(&mut self, holds: bool, rule: &'static str) {
-		if !holds {
-			self.broken.get_or_insert(rule);
-		}
-	}
-
-	fn call(&mut self, call: Call) -> Result<(), Disabled> {
+	fn call(&mut self, call: Call, cx: &mut ReplayCx) -> Result<(), Disabled> {
 		let now = self.now;
 		let mut out = Vec::new();
 		match call {
@@ -128,7 +120,7 @@ impl Run {
 					None if self.events.is_empty() => Err(SendError::Connecting),
 					None => Ok(()),
 				};
-				self.check(sent == expected, "SendSaysWhy");
+				cx.require(sent == expected, "SendSaysWhy");
 			}
 			Call::Close => {
 				self.connection.close(now);
@@ -155,7 +147,7 @@ impl Run {
 				}
 			}
 			Call::Transmit | Call::Limited => {
-				if !self.transmit(&mut out, call == Call::Limited) {
+				if !self.transmit(&mut out, call == Call::Limited, cx) {
 					return Err(Disabled);
 				}
 			}
@@ -183,73 +175,87 @@ impl Run {
 				while let Some(wake) = self.connection.poll_timeout().filter(|wake| *wake < end) {
 					wakes += 1;
 					if wakes > 100 {
-						self.check(false, "NoSpin");
+						cx.require(false, "NoSpin");
 						break;
 					}
 					self.now = wake;
-					self.transmit(&mut out, false);
-					self.turn(&mut out);
+					self.transmit(&mut out, false, cx);
+					self.turn(&mut out, cx);
 				}
 				self.now = end;
 			}
 		}
-		self.turn(&mut out);
+		self.turn(&mut out, cx);
 		Ok(())
 	}
 
 	/// Send the listener everything the caller has to send, and return whether that was anything.
-	fn transmit(&mut self, out: &mut Vec<Vec<u8>>, limited: bool) -> bool {
+	fn transmit(&mut self, out: &mut Vec<Vec<u8>>, limited: bool, cx: &mut ReplayCx) -> bool {
 		let mut buf = Vec::new();
 		let mut sent = false;
 		let (budget, max) = if limited { (0, 2) } else { (u64::MAX, 1) };
 		while let Some(tx) = self.connection.poll_transmit(self.now, budget, max, &mut buf) {
 			sent = true;
-			self.check(tx.retransmitted <= budget, "RepairBudget");
+			cx.require(tx.retransmitted <= budget, "RepairBudget");
 			let datagrams = buf.chunks(tx.segment_size.unwrap_or(buf.len()));
-			self.check(datagrams.len() <= max, "BatchLimit");
+			cx.require(datagrams.len() <= max, "BatchLimit");
 			for packet in datagrams {
 				self.peer.handle(self.now, packet, out);
 			}
 		}
-		self.check(!(sent && self.disconnected), "SilentOnceDisconnected");
+		cx.require(!(sent && self.disconnected), "SilentOnceDisconnected");
 		let over = self.over();
-		self.check(!(sent && over), "ClosedComesLast");
+		cx.require(!(sent && over), "ClosedComesLast");
 		sent
 	}
 
 	/// Run both sides' timers and take everything but datagrams from the caller.
-	fn turn(&mut self, out: &mut Vec<Vec<u8>>) {
+	fn turn(&mut self, out: &mut Vec<Vec<u8>>, cx: &mut ReplayCx) {
 		self.connection.handle_timeout(self.now);
 		self.peer.drive(self.now, out);
 		self.flight.append(out);
 		while self.connection.poll_recv(self.now).is_some() {
 			self.released += 1;
 			let over = self.over();
-			self.check(!over, "ClosedComesLast");
+			cx.require(!over, "ClosedComesLast");
 		}
 		while let Some(event) = self.connection.poll_event() {
 			let first = self.events.is_empty();
 			let over = self.over();
-			self.check(!over, "ClosedOnce");
-			self.check(first || !matches!(event, Event::Connected(_)), "ConnectedFirst");
+			cx.require(!over, "ClosedOnce");
+			cx.require(first || !matches!(event, Event::Connected(_)), "ConnectedFirst");
 			if let Event::Closed(reason) = event {
-				self.check(self.reason == Some(reason), "FirstCauseWins");
+				cx.require(self.reason == Some(reason), "FirstCauseWins");
 			}
 			self.events.push(event);
 		}
 		let waits = self.connection.poll_timeout().is_some();
 		let over = self.over();
-		self.check(waits != over, "WakesUntilClosed");
+		cx.require(waits != over, "WakesUntilClosed");
 	}
 
 	/// Let everything happen until nothing is left to.
-	fn settle(&mut self) {
+	fn settle(&mut self, cx: &mut ReplayCx) {
 		for _ in 0..400 {
-			while self.call(Call::Transmit).is_ok() | self.call(Call::Arrive).is_ok() {}
+			loop {
+				let transmitted = self.call(Call::Transmit, cx).is_ok();
+				if cx.broken().is_some() {
+					return;
+				}
+				let arrived = self.call(Call::Arrive, cx).is_ok();
+				if cx.broken().is_some() {
+					return;
+				}
+				if !transmitted && !arrived {
+					break;
+				}
+			}
 			if self.over() {
 				return;
 			}
-			let _ = self.call(Call::Tick);
+			if self.call(Call::Tick, cx).is_err() || cx.broken().is_some() {
+				return;
+			}
 		}
 	}
 }
@@ -268,27 +274,25 @@ impl History for Calls {
 	fn replay(&self, history: &[Call], cx: &mut ReplayCx) -> Result<Run, Disabled> {
 		let mut run = Run::new(matches!(self, Self::Accepted));
 		if let Self::Accepted = self {
-			run.turn(&mut Vec::new());
+			run.turn(&mut Vec::new(), cx);
 			assert!(matches!(run.events[..], [Event::Connected(_)]));
 		}
 		if let Self::Dialed = self {
 			for call in [Call::Transmit, Call::Arrive, Call::Transmit, Call::Arrive] {
-				run.call(call)?;
+				run.call(call, cx)?;
+				if cx.broken().is_some() {
+					return Ok(run);
+				}
 			}
 			assert!(matches!(run.events[..], [Event::Connected(_)]));
 		}
 		for call in history {
-			run.call(*call)?;
-			if let Some(rule) = run.broken {
-				cx.rule(Err(rule));
+			run.call(*call, cx)?;
+			if cx.broken().is_some() {
 				break;
 			}
 		}
 		Ok(run)
-	}
-
-	fn invariant(&self, run: &Run) -> Result<(), &'static str> {
-		run.broken.map_or(Ok(()), Err)
 	}
 }
 
@@ -305,14 +309,13 @@ impl History for Settled {
 
 	fn replay(&self, history: &[Call], cx: &mut ReplayCx) -> Result<Run, Disabled> {
 		let mut run = self.0.replay(history, cx)?;
-		if run.reason.is_some() {
-			run.settle();
+		if run.reason.is_some() && cx.broken().is_none() {
+			run.settle(cx);
 		}
 		Ok(run)
 	}
 
 	fn invariant(&self, run: &Run) -> Result<(), &'static str> {
-		self.0.invariant(run)?;
 		if run.reason.is_some() && !run.over() {
 			return Err("ClosingCloses");
 		}
@@ -331,9 +334,14 @@ impl History for Settled {
 	}
 }
 
-fn check(start: Calls, depth: usize) {
-	let covered = klaw::history(Settled(start))
-		.up_to(depth)
+type Goal = fn(&Settled, &Run) -> bool;
+
+fn check(start: Calls, depth: usize, goals: &[(&'static str, Goal)]) {
+	let mut histories = klaw::history(Settled(start)).up_to(depth);
+	for &(name, goal) in goals {
+		histories = histories.cover(name, goal);
+	}
+	let covered = histories
 		.cover("local", |_, run| run.over() && run.reason == Some(Reason::Local))
 		.cover("aborted", |_, run| run.over() && run.reason == Some(Reason::Aborted))
 		.cover("socket", |_, run| run.over() && run.reason == Some(Reason::Socket))
@@ -344,36 +352,35 @@ fn check(start: Calls, depth: usize) {
 
 #[test]
 fn calls_in_any_order_once_dialed() {
-	check(Calls::Dialed, 5);
+	check(
+		Calls::Dialed,
+		5,
+		&[
+			("peer shutdown closes", |_, run| {
+				run.over() && run.reason == Some(Reason::Shutdown)
+			}),
+			("socket loss releases media", |_, run| {
+				run.over() && run.reason == Some(Reason::Socket) && run.released > 0
+			}),
+			("local close releases media after disconnect", |_, run| {
+				run.over() && run.reason == Some(Reason::Local) && run.disconnected && run.released > 0
+			}),
+		],
+	);
 }
 
 #[test]
 fn calls_in_any_order_while_dialing() {
-	check(Calls::Dialing, 6);
+	check(Calls::Dialing, 6, &[]);
 }
 
 #[test]
 fn calls_in_any_order_once_accepted() {
-	check(Calls::Accepted, 5);
-}
-
-#[test]
-fn calls_reach_what_they_check() {
-	let find = |goal: fn(&Run) -> bool| {
-		klaw::history(Settled(Calls::Dialed))
-			.up_to(5)
-			.find(|_, run| goal(run))
-			.unwrap()
-			.expect("a dialed connection reaches the goal");
-	};
-	// An abort still refuses a caller once a close began.
-	klaw::history(Settled(Calls::Accepted))
-		.up_to(2)
-		.find(|_, run| run.peer.refused() && run.reason == Some(Reason::Local))
-		.unwrap()
-		.expect("an abort after close refuses the caller");
-	find(|run| run.over() && run.reason == Some(Reason::Shutdown));
-	// Media that arrived before the socket was lost is still released.
-	find(|run| run.over() && run.reason == Some(Reason::Socket) && run.released > 0);
-	find(|run| run.over() && run.reason == Some(Reason::Local) && run.disconnected && run.released > 0);
+	check(
+		Calls::Accepted,
+		5,
+		&[("abort after close refuses the caller", |_, run| {
+			run.peer.refused() && run.reason == Some(Reason::Local)
+		})],
+	);
 }

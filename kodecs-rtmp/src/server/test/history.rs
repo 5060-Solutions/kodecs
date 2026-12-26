@@ -136,7 +136,7 @@ impl Expected {
 	}
 }
 
-/// What a replay saw, and the first rule a step broke.
+/// What a replay saw.
 struct Seen {
 	role: Option<Role>,
 	client: Client,
@@ -149,11 +149,10 @@ struct Seen {
 	media: Vec<u32>,
 	/// The status codes the driver's answers send.
 	statuses: Vec<&'static str>,
-	broken: Option<&'static str>,
 }
 
 impl Seen {
-	fn new() -> Self {
+	fn new(cx: &mut ReplayCx) -> Self {
 		let mut seen = Self {
 			role: Some(Role::Server(greeted())),
 			// Transaction 0 is no command's own, so no command takes it.
@@ -171,9 +170,8 @@ impl Seen {
 			window: 0,
 			media: Vec::new(),
 			statuses: Vec::new(),
-			broken: None,
 		};
-		seen.pump(Duration::ZERO);
+		seen.pump(Duration::ZERO, cx);
 		seen
 	}
 
@@ -181,13 +179,7 @@ impl Seen {
 		self.role.as_ref().expect("a role holds the connection between steps")
 	}
 
-	fn require(&mut self, rule: &'static str, holds: bool) {
-		if !holds {
-			self.broken.get_or_insert(rule);
-		}
-	}
-
-	fn step(&mut self, event: Event, now: Duration) -> Result<(), Disabled> {
+	fn step(&mut self, event: Event, now: Duration, cx: &mut ReplayCx) -> Result<(), Disabled> {
 		if matches!(self.role(), Role::Over(_)) {
 			return Err(Disabled);
 		}
@@ -200,15 +192,15 @@ impl Seen {
 			}
 		} else {
 			let role = self.role.take().expect("a role holds the connection between steps");
-			self.role = Some(self.answer(event, role, now)?);
+			self.role = Some(self.answer(event, role, now, cx)?);
 		}
-		self.pump(now);
-		self.check();
+		self.pump(now, cx);
+		self.check(cx);
 		Ok(())
 	}
 
 	/// An answer from the driver, which only a request or a playback takes.
-	fn answer(&mut self, event: Event, role: Role, now: Duration) -> Result<Role, Disabled> {
+	fn answer(&mut self, event: Event, role: Role, now: Duration, cx: &mut ReplayCx) -> Result<Role, Disabled> {
 		let (mut io, over) = match (event, role) {
 			(Event::Accept, Role::Publish(publish)) => {
 				self.statuses.push("NetStream.Publish.Start");
@@ -239,15 +231,15 @@ impl Seen {
 			([_, (_, 1, RtmpMessage::VideoData { data })], _) => *data == FRAME,
 			_ => false,
 		};
-		self.require("TheLastWordIsSent", told);
+		cx.require(told, "TheLastWordIsSent");
 		Ok(Role::Over(over))
 	}
 
 	/// Runs the driver's loop until the server reads nothing more.
-	fn pump(&mut self, now: Duration) {
+	fn pump(&mut self, now: Duration, cx: &mut ReplayCx) {
 		loop {
 			let role = self.role.take().expect("a role holds the connection between steps");
-			let mut role = self.poll(role, now);
+			let mut role = self.poll(role, now, cx);
 			let io = match &mut role {
 				Role::Server(server) => server.io(),
 				Role::Publish(publish) => publish.io(),
@@ -269,20 +261,20 @@ impl Seen {
 			} else {
 				self.role = Some(role);
 				let acks = self.replies.acks.len() - acks;
-				self.require("OneAckPerRead", acks <= usize::from(self.window == 1 || !reads));
+				cx.require(acks <= usize::from(self.window == 1 || !reads), "OneAckPerRead");
 				return;
 			}
 		}
 	}
 
 	/// Polls `role` until it has nothing more, returning what holds the connection after.
-	fn poll(&mut self, role: Role, now: Duration) -> Role {
+	fn poll(&mut self, role: Role, now: Duration, cx: &mut ReplayCx) -> Role {
 		let role = match role {
 			Role::Server(server) => match server.poll_request(now) {
 				Step::Pending(server) => return Role::Server(server),
 				Step::Request(Request::Publish(publish)) => Role::Publish(publish),
 				Step::Request(Request::Play(play)) => Role::Play(play),
-				Step::Failed { mut io, error } => return self.failed(&mut io, &error),
+				Step::Failed { mut io, error } => return self.failed(&mut io, &error, cx),
 			},
 			role => role,
 		};
@@ -291,25 +283,25 @@ impl Seen {
 				Ok(false) => Role::Publish(publish),
 				Ok(true) => {
 					self.replies.receive(&flush(publish.io()));
-					self.require(
-						"NoneAcceptsTheWithdrawn",
+					cx.require(
 						matches!(publish.accept(now), Err(Error::Closed)),
+						"NoneAcceptsTheWithdrawn",
 					);
 					Role::Over(Over::Ended)
 				}
-				Err(error) => self.failed(publish.io(), &error),
+				Err(error) => self.failed(publish.io(), &error, cx),
 			},
 			Role::Play(mut play) => match play.poll_closed(now) {
 				Ok(false) => Role::Play(play),
 				Ok(true) => {
 					self.replies.receive(&flush(play.io()));
-					self.require(
-						"NoneAcceptsTheWithdrawn",
+					cx.require(
 						matches!(play.accept(now), Err(Error::Closed)),
+						"NoneAcceptsTheWithdrawn",
 					);
 					Role::Over(Over::Ended)
 				}
-				Err(error) => self.failed(play.io(), &error),
+				Err(error) => self.failed(play.io(), &error, cx),
 			},
 			Role::Publisher(mut publisher) => loop {
 				match publisher.poll_message(now) {
@@ -319,8 +311,8 @@ impl Seen {
 						break Role::Over(Over::Ended);
 					}
 					Ok(Some(Message::Video { timestamp, .. })) => self.media.push(timestamp.value),
-					Ok(Some(_)) => self.require("OnlyWhatWasSent", false),
-					Err(error) => break self.failed(publisher.io(), &error),
+					Ok(Some(_)) => cx.require(false, "OnlyWhatWasSent"),
+					Err(error) => break self.failed(publisher.io(), &error, cx),
 				}
 			},
 			Role::Player(mut player) => match player.poll_closed(now) {
@@ -329,20 +321,20 @@ impl Seen {
 					self.replies.receive(&flush(player.io()));
 					Role::Over(Over::Ended)
 				}
-				Err(error) => self.failed(player.io(), &error),
+				Err(error) => self.failed(player.io(), &error, cx),
 			},
 			role => role,
 		}
 	}
 
-	fn failed(&mut self, io: &mut Io, error: &Error) -> Role {
+	fn failed(&mut self, io: &mut Io, error: &Error, cx: &mut ReplayCx) -> Role {
 		self.replies.receive(&flush(io));
-		self.require("OnlyRepeatedConnectFails", matches!(error, Error::RepeatedConnect));
+		cx.require(matches!(error, Error::RepeatedConnect), "OnlyRepeatedConnectFails");
 		Role::Over(Over::Failed)
 	}
 
 	/// Compares what came of the client's messages with what should.
-	fn check(&mut self) {
+	fn check(&mut self, cx: &mut ReplayCx) {
 		let command = |(_, stream, message): &(u32, u32, RtmpMessage)| match message {
 			RtmpMessage::Amf0Command {
 				command_name,
@@ -403,10 +395,10 @@ impl Seen {
 			(Some(Stage::Over(Over::Rejected | Over::Finished)), _) => true,
 			(Some(stage), expected) => held || stage == expected,
 		};
-		self.require("EveryCommandAnswered", answered);
-		self.require("OneStatusPerAnswer", told);
-		self.require("MediaInFull", streamed);
-		self.require("StagesAgree", agreed);
+		cx.require(answered, "EveryCommandAnswered");
+		cx.require(told, "OneStatusPerAnswer");
+		cx.require(streamed, "MediaInFull");
+		cx.require(agreed, "StagesAgree");
 	}
 }
 
@@ -426,19 +418,17 @@ impl History for Model {
 	}
 
 	fn replay(&self, history: &[Event], cx: &mut ReplayCx) -> Result<Seen, Disabled> {
-		let mut seen = Seen::new();
+		let mut seen = Seen::new(cx);
 		for (index, event) in self.start.iter().chain(history).enumerate() {
-			seen.step(*event, Duration::from_millis(index as u64 + 1))?;
-			if let Some(rule) = seen.broken {
-				cx.rule(Err(rule));
+			if cx.broken().is_some() {
+				break;
+			}
+			seen.step(*event, Duration::from_millis(index as u64 + 1), cx)?;
+			if cx.broken().is_some() {
 				break;
 			}
 		}
 		Ok(seen)
-	}
-
-	fn invariant(&self, seen: &Seen) -> Result<(), &'static str> {
-		seen.broken.map_or(Ok(()), Err)
 	}
 
 	fn quiet(&self, seen: &Seen) -> Result<(), &'static str> {

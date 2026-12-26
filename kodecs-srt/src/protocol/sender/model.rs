@@ -466,15 +466,6 @@ fn check(budget: Budget) {
 	assert!(stats.stats.distinct > 1_000, "{stats:?}");
 }
 
-/// Whether some state of a model with `budget` reaches `goal`.
-fn reaches(budget: Budget, goal: impl Fn(&Arq) -> bool) -> bool {
-	klaw::checker(Arq::new(budget))
-		.max_states(MAX_STATES)
-		.find(goal)
-		.unwrap()
-		.is_some()
-}
-
 /// A lost packet is recovered, by NAK or by timeout, or dropped once too late to release.
 #[test]
 fn arq_recovers_loss() {
@@ -484,10 +475,16 @@ fn arq_recovers_loss() {
 		losses: 1,
 		..Budget::default()
 	};
-	check(budget.clone());
-	let all = |m: &Arq| m.released.len() == usize::from(m.budget.packets);
-	assert!(reaches(budget.clone(), |m| m.lost_original && all(m)));
-	assert!(reaches(budget, |m| m.dropped > 0));
+	let settles = [Property::eventually("Settles", Arq::settled)];
+	let stats = klaw::checker(Arq::new(budget))
+		.max_states(MAX_STATES)
+		.cover("lost packet recovers", move |m| {
+			m.lost_original && m.released.len() == usize::from(m.budget.packets)
+		})
+		.cover("too-late packet drops", |m| m.dropped > 0)
+		.live(&settles)
+		.unwrap();
+	assert!(stats.stats.distinct > 1_000, "{stats:?}");
 }
 
 /// A packet arriving twice is released once.

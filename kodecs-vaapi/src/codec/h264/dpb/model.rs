@@ -69,8 +69,10 @@ enum Fate {
 	Live,
 	/// Dropped from the DPB by an IDR's `no_output_of_prior_pics_flag`.
 	Discarded,
-	/// Refused by its marking or by a full DPB, so never stored.
+	/// Refused by its marking, so never stored.
 	Refused,
+	/// Reference marking succeeded, but the DPB still had no room.
+	StoreRefused,
 }
 
 /// A decoded frame.
@@ -87,17 +89,12 @@ struct Observation {
 	/// Each frame's handle is its index.
 	decoded: Vec<Decoded>,
 	output: Vec<u8>,
-	/// A frame decoded behind the last output, while the reorder limit had room to grow,
-	/// left `reorder_shortfall` where it was.
-	late_unnoticed: bool,
 	/// A frame was stored or output with every frame buffer full and something bumped out first.
 	bumped_full: bool,
 	/// MMCO 3 or 6 took long-term index 0 from another frame.
 	long_term_replaced: bool,
 	/// A drain output something.
 	drained: bool,
-	/// The DPB refused a frame, which only one whose marking left too many references hits.
-	store_refused: bool,
 }
 
 /// The decoder's state around the DPB.
@@ -118,7 +115,7 @@ impl Driver<'_> {
 
 	/// Decodes a frame: `decode.rs`'s `init_current_pic`, `reference_pic_marking`, and
 	/// `finish_picture`.
-	fn frame(&mut self, event: Event) {
+	fn frame(&mut self, event: Event, cx: &mut ReplayCx) {
 		let handle = u8::try_from(self.obs.decoded.len()).expect("a short history");
 		let mut pic = PictureData::default();
 		let marking = match event {
@@ -174,11 +171,17 @@ impl Driver<'_> {
 		}
 
 		let poc = pic.pic_order_cnt;
-		let stored = marked && self.finish(pic, handle);
+		let stored = marked && self.finish(pic, handle, cx);
 		self.obs.decoded.push(Decoded {
 			poc,
 			sequence: self.sequence,
-			fate: if stored { Fate::Live } else { Fate::Refused },
+			fate: if stored {
+				Fate::Live
+			} else if marked {
+				Fate::StoreRefused
+			} else {
+				Fate::Refused
+			},
 		});
 	}
 
@@ -221,7 +224,7 @@ impl Driver<'_> {
 	}
 
 	/// Stores or outputs `pic`, returning false when the DPB refuses it.
-	fn finish(&mut self, pic: PictureData, handle: u8) -> bool {
+	fn finish(&mut self, pic: PictureData, handle: u8, cx: &mut ReplayCx) -> bool {
 		let dpb = &mut self.obs.dpb;
 		let poc = pic.pic_order_cnt;
 		let late = dpb.last_output_poc.is_some_and(|last| poc < last) && dpb.reorder_limit() < MAX_NUM_PICS;
@@ -230,10 +233,9 @@ impl Driver<'_> {
 
 		let mut output = Vec::new();
 		let stored = dpb.finish_picture(pic, handle, &mut output);
-		self.obs.late_unnoticed |= late && dpb.reorder_shortfall != shortfall + 1;
+		cx.require(!late || dpb.reorder_shortfall == shortfall + 1, "LateFrameRaisesLimit");
 		self.obs.bumped_full |= full && output.iter().any(|&out| out != handle);
 		self.obs.output.extend(output);
-		self.obs.store_refused |= stored.is_err();
 		stored.is_ok()
 	}
 }
@@ -310,7 +312,7 @@ impl History for Model {
 		out.push(Event::Drain);
 	}
 
-	fn replay(&self, history: &[Event], _cx: &mut ReplayCx) -> Result<Observation, Disabled> {
+	fn replay(&self, history: &[Event], cx: &mut ReplayCx) -> Result<Observation, Disabled> {
 		let mut dpb = Dpb::default();
 		dpb.set_limits(MAX_NUM_PICS, DECLARED_REORDER);
 		let mut driver = Driver {
@@ -319,11 +321,9 @@ impl History for Model {
 				dpb,
 				decoded: Vec::new(),
 				output: Vec::new(),
-				late_unnoticed: false,
 				bumped_full: false,
 				long_term_replaced: false,
 				drained: false,
-				store_refused: false,
 			},
 			prev_ref_frame_num: 0,
 			sequence: 0,
@@ -334,7 +334,7 @@ impl History for Model {
 					driver.drain();
 					driver.sequence += 1;
 				}
-				frame => driver.frame(frame),
+				frame => driver.frame(frame, cx),
 			}
 		}
 		Ok(driver.obs)
@@ -348,9 +348,6 @@ impl History for Model {
 		// The shortfall grows only until the limit reaches the DPB size.
 		if DECLARED_REORDER + dpb.reorder_shortfall > MAX_NUM_PICS || dpb.reorder_limit() > MAX_NUM_PICS {
 			return Err("BoundedShortfall");
-		}
-		if obs.late_unnoticed {
-			return Err("LateFrameRaisesLimit");
 		}
 
 		// Each handle leaves exactly once, by output, discard, or refusal, or still waits.
@@ -394,7 +391,7 @@ impl History for Model {
 fn conforming(decoded: &[Decoded], sequence: usize) -> bool {
 	let pocs: Vec<i32> = decoded
 		.iter()
-		.filter(|d| d.sequence == sequence && d.fate != Fate::Refused)
+		.filter(|d| d.sequence == sequence && !matches!(d.fate, Fate::Refused | Fate::StoreRefused))
 		.map(|d| d.poc)
 		.collect();
 	pocs.iter()
@@ -447,9 +444,11 @@ fn marking() {
 		.cover("long_term_replaced", |_, obs| obs.long_term_replaced)
 		.cover("drained", |_, obs| obs.drained)
 		.cover("mmco_refused", |_, obs| {
-			obs.decoded.iter().any(|d| d.fate == Fate::Refused) && !obs.store_refused
+			obs.decoded.iter().any(|d| d.fate == Fate::Refused)
 		})
-		.cover("store_refused", |_, obs| obs.store_refused)
+		.cover("store_refused", |_, obs| {
+			obs.decoded.iter().any(|d| d.fate == Fate::StoreRefused)
+		})
 		.check()
 	{
 		panic!("{err}");

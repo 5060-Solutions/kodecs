@@ -362,81 +362,81 @@ fn shutdown_closes() {
 		|model: &Shutdown| model.status.is_closed(),
 	)];
 	for stalls in [false, true] {
-		let stats = klaw::checker(Shutdown::new(stalls))
-			.max_states(MAX_STATES)
-			.live(&closes)
-			.unwrap();
+		let checker = klaw::checker(Shutdown::new(stalls)).max_states(MAX_STATES);
+		let checker = if stalls {
+			checker
+		} else {
+			checker
+				// A flushed sender can wait for playout either side of its hard deadline.
+				.cover("flushed before playout deadline", |m| {
+					m.send_flushed
+						&& m.output_empty && m.receiver_deadline.is_none()
+						&& matches!(m.status.sender, SenderStatus::Shutdown(timeout)
+						if m.playout.is_some_and(|at| m.now < at && at <= timeout))
+				})
+				.cover("flushed after playout deadline", |m| {
+					m.send_flushed
+						&& m.output_empty && m.receiver_deadline.is_none()
+						&& matches!(m.status.sender, SenderStatus::Shutdown(timeout)
+						if m.playout.is_some_and(|at| m.now < at && at > timeout))
+				})
+				// The sender drains its media, then closes the link.
+				.cover("local close after draining", |m| {
+					m.status.is_closed()
+						&& m.status.close_cause() == Some(Reason::Local)
+						&& m.receiver_deadline.is_some()
+						&& m.sender_deadline.is_some_and(|deadline| m.now < deadline)
+						&& m.send_flushed
+				})
+				// The sender's drain deadline passes with media still unacknowledged.
+				.cover("sender drain deadline", |m| {
+					m.status.is_closed()
+						&& m.status.sender == SenderStatus::Closed
+						&& m.receiver_deadline.is_some()
+						&& !m.peer_idle && !m.disconnected
+						&& !m.send_flushed
+				})
+				// The receiver's drain deadline passes after ours, with a peer that sends on.
+				.cover("receiver drain deadline", |m| {
+					m.status.is_closed()
+						&& m.status.close_cause() == Some(Reason::Local)
+						&& m.shutdown_sent && !m.peer_idle
+						&& !m.disconnected && m.receiver_deadline.is_some_and(|deadline| m.now >= deadline)
+						&& !m.receive_drained
+				})
+				// The receiver releases what it holds after the peer's SHUTDOWN.
+				.cover("peer shutdown", |m| {
+					m.status.is_closed()
+						&& m.status.close_cause() == Some(Reason::Shutdown)
+						&& m.status.sender != SenderStatus::Closed
+						&& !m.peer_idle && m.receiver_deadline.is_some()
+				})
+				// The receiver's drain deadline passes with media still held, after the peer went idle.
+				.cover("peer idle drain deadline", |m| {
+					m.status.is_closed()
+						&& m.status.close_cause() == Some(Reason::PeerIdle)
+						&& m.receiver_deadline.is_some_and(|deadline| m.now >= deadline)
+						&& !m.receive_drained
+				})
+				.cover("socket close", |m| m.status.close_cause() == Some(Reason::Socket))
+				.cover("abort close", |m| m.status.close_cause() == Some(Reason::Aborted))
+				.cover("protocol close", |m| m.status.close_cause() == Some(Reason::Protocol))
+				// A lost socket still leaves time to release what arrived, whatever else began closing.
+				.cover("disconnected while open", |m| {
+					m.disconnected && m.status.is_open() && !m.receive_drained
+				})
+				.cover("disconnected local close", |m| {
+					m.disconnected && m.status.is_closed() && m.status.close_cause() == Some(Reason::Local)
+				})
+				// An abort's SHUTDOWN outlasts the connection, until it is sent or the socket is lost.
+				.cover("queued shutdown", |m| {
+					m.status.is_closed() && m.shutdown_queued && !m.output_empty
+				})
+				.cover("peer idle local close", |m| {
+					m.peer_idle && m.status.close_cause() == Some(Reason::Local)
+				})
+		};
+		let stats = checker.live(&closes).unwrap();
 		assert!(stats.stats.distinct > 1_000, "{stats:?}");
 	}
-}
-
-/// The model reaches each way a connection closes.
-#[test]
-fn shutdown_reaches_each_close() {
-	let witness = |goal: fn(&Shutdown) -> bool| {
-		klaw::checker(Shutdown::new(false))
-			.max_states(MAX_STATES)
-			.find(goal)
-			.unwrap()
-			.is_some()
-	};
-	// A flushed sender can wait for playout either side of its hard deadline.
-	for capped in [false, true] {
-		assert!(
-			klaw::checker(Shutdown::new(false))
-				.max_states(MAX_STATES)
-				.find(|m| m.send_flushed
-					&& m.output_empty
-					&& m.receiver_deadline.is_none()
-					&& matches!(m.status.sender, SenderStatus::Shutdown(timeout)
-					if m.playout.is_some_and(|at| m.now < at && (at > timeout) == capped)))
-				.unwrap()
-				.is_some()
-		);
-	}
-	// The sender drains its media, then closes the link.
-	assert!(witness(|m| m.status.is_closed()
-		&& m.status.close_cause() == Some(Reason::Local)
-		&& m.receiver_deadline.is_some()
-		&& m.sender_deadline.is_some_and(|deadline| m.now < deadline)
-		&& m.send_flushed));
-	// The sender's drain deadline passes with media still unacknowledged.
-	assert!(witness(|m| m.status.is_closed()
-		&& m.status.sender == SenderStatus::Closed
-		&& m.receiver_deadline.is_some()
-		&& !m.peer_idle
-		&& !m.disconnected
-		&& !m.send_flushed));
-	// The receiver's drain deadline passes after ours, with a peer that sends on.
-	assert!(witness(|m| m.status.is_closed()
-		&& m.status.close_cause() == Some(Reason::Local)
-		&& m.shutdown_sent
-		&& !m.peer_idle
-		&& !m.disconnected
-		&& m.receiver_deadline.is_some_and(|deadline| m.now >= deadline)
-		&& !m.receive_drained));
-	// The receiver releases what it holds after the peer's SHUTDOWN.
-	assert!(witness(|m| m.status.is_closed()
-		&& m.status.close_cause() == Some(Reason::Shutdown)
-		&& m.status.sender != SenderStatus::Closed
-		&& !m.peer_idle
-		&& m.receiver_deadline.is_some()));
-	// The receiver's drain deadline passes with media still held, after the peer went idle.
-	assert!(witness(|m| m.status.is_closed()
-		&& m.status.close_cause() == Some(Reason::PeerIdle)
-		&& m.receiver_deadline.is_some_and(|deadline| m.now >= deadline)
-		&& !m.receive_drained));
-	assert!(witness(|m| m.status.close_cause() == Some(Reason::Socket)));
-	assert!(witness(|m| m.status.close_cause() == Some(Reason::Aborted)));
-	assert!(witness(|m| m.status.close_cause() == Some(Reason::Protocol)));
-	// A lost socket still leaves time to release what arrived, whatever else began closing.
-	assert!(witness(|m| m.disconnected && m.status.is_open() && !m.receive_drained));
-	assert!(witness(|m| m.disconnected
-		&& m.status.is_closed()
-		&& m.status.close_cause() == Some(Reason::Local)));
-	// An abort's SHUTDOWN outlasts the connection, until it is sent or the socket is lost.
-	assert!(witness(|m| m.status.is_closed()
-		&& m.shutdown_queued
-		&& !m.output_empty));
-	assert!(witness(|m| m.peer_idle && m.status.close_cause() == Some(Reason::Local)));
 }

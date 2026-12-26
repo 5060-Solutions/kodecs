@@ -74,8 +74,6 @@ struct KeyRotation {
 	/// The keystream that encrypted each packet: XORed into a known plaintext, the ciphertext
 	/// gives it back.
 	keystreams: Vec<[u8; 16]>,
-	/// How many announcements before the newest the last replay was.
-	replayed_back: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -124,7 +122,6 @@ impl KeyRotation {
 			announced: Vec::new(),
 			acknowledged: Vec::new(),
 			keystreams: Vec::new(),
-			replayed_back: None,
 		}
 	}
 
@@ -248,7 +245,6 @@ impl KeyRotation {
 			}
 			ReplayRequest(i) if i < self.announced.len() && self.budget.replays > 0 => {
 				self.budget.replays -= 1;
-				self.replayed_back = Some(self.announced.len() - 1 - i);
 				self.request(self.announced[i].clone());
 			}
 			ReplayResponse(i) if i < self.acknowledged.len() && self.budget.replays > 0 => {
@@ -361,27 +357,18 @@ impl Fair for KeyRotation {
 
 const MAX_STATES: usize = 500_000;
 
-/// Checks every rule, and that the sender switches keys unless dropped packets used up its
-/// first, returning the states it visited.
-fn check(budget: Budget) -> usize {
+type Goal = fn(&KeyRotation) -> bool;
+
+/// Checks every rule and the requested witness states, returning the states it visited.
+fn check(budget: Budget, goals: &[(&'static str, Goal)]) -> usize {
 	let rotates = [Property::eventually("Rotates", |model: &KeyRotation| {
 		model.rotations >= 1 || model.expired
 	})];
-	klaw::checker(KeyRotation::new(budget))
-		.max_states(MAX_STATES)
-		.live(&rotates)
-		.unwrap()
-		.stats
-		.distinct
-}
-
-/// Whether some state of a model with `budget` reaches `goal`.
-fn reaches(budget: Budget, goal: fn(&KeyRotation) -> bool) -> bool {
-	klaw::checker(KeyRotation::new(budget))
-		.max_states(MAX_STATES)
-		.find(goal)
-		.unwrap()
-		.is_some()
+	let mut checker = klaw::checker(KeyRotation::new(budget)).max_states(MAX_STATES);
+	for &(name, goal) in goals {
+		checker = checker.cover(name, goal);
+	}
+	checker.live(&rotates).unwrap().stats.distinct
 }
 
 /// A lost announcement or response delays a rotation, but the sender retries until answered.
@@ -392,13 +379,20 @@ fn key_rotation_survives_loss() {
 		losses: 1,
 		..Budget::default()
 	};
-	assert!(check(budget.clone()) > 1_000);
-	assert!(reaches(budget.clone(), |m| m.rotations >= 2 && m.lost > 0));
-	// The sender switches keys with packets under the previous one still in flight.
-	assert!(reaches(budget, |m| m.rotations >= 1
-		&& m.data
-			.iter()
-			.any(|data| data.message.packet.encryption != m.state().active_sek)));
+	let stats = check(
+		budget,
+		&[
+			("second rotation after loss", |m| m.rotations >= 2 && m.lost > 0),
+			// The sender switches keys with packets under the previous one still in flight.
+			("previous key remains in flight", |m| {
+				m.rotations >= 1
+					&& m.data
+						.iter()
+						.any(|data| data.message.packet.encryption != m.state().active_sek)
+			}),
+		],
+	);
+	assert!(stats > 1_000);
 }
 
 /// Key material arriving again, however old, changes neither side's keys.
@@ -409,8 +403,20 @@ fn key_rotation_ignores_replays() {
 		replays: 1,
 		..Budget::default()
 	};
-	assert!(check(budget.clone()) > 1_000);
-	assert!(reaches(budget, |m| m.replayed_back >= Some(2)));
+	let rotates = [Property::eventually("Rotates", |model: &KeyRotation| {
+		model.rotations >= 1 || model.expired
+	})];
+	let stats = klaw::checker(KeyRotation::new(budget))
+		.max_states(MAX_STATES)
+		.cover_step("old key replay", |before, event, _| {
+			matches!(event, Event::ReplayRequest(i)
+				if *i < before.announced.len() && before.announced.len() - 1 - *i >= 2)
+		})
+		.live(&rotates)
+		.unwrap()
+		.stats
+		.distinct;
+	assert!(stats > 1_000);
 }
 
 /// Packets dropped before their first send count toward a key's sequence space, so the sender
@@ -422,6 +428,6 @@ fn key_rotation_expires_before_reuse() {
 		skips: 2,
 		..Budget::default()
 	};
-	assert!(check(budget.clone()) > 1_000);
-	assert!(reaches(budget, |m| m.expired));
+	let stats = check(budget, &[("key expires before reuse", |m| m.expired)]);
+	assert!(stats > 1_000);
 }
