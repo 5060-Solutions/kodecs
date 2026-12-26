@@ -50,6 +50,11 @@ claim time if a single PR becomes too wide):
      [kodecs-h264-cabac-mc-rattle.md](/quest/m2/kodecs-h264-cabac-mc-rattle.md)'s
      CABAC and MC crates, keeping clean-room rules (`AGENTS.md`: ITU-T H.264
      spec, papers, OpenH264/edge264 only — never x264/FFmpeg source).
+     Coordinate `refs.rs` with
+     [h264-shared-rattle-dpb.md](/quest/m2/h264-shared-rattle-dpb.md) so the
+     H.264 DPB is ported to native Rattle once rather than twice (if that quest
+     has already landed, reuse its generic `Dpb<H>` and skip re-porting
+     `refs.rs`).
    - Once Rattle proves `syntax/*`, `cavlc.rs`, `refs.rs`, and `picture.rs`,
      retire the remaining `kodecs-h264/verify/` Verus proofs and update
      `kodecs-h264/README.md` (and note any `AGENTS.md` / `justfile` /
@@ -85,6 +90,7 @@ claim time if a single PR becomes too wide):
 
 ## Related
 
+- [Build a shared native Rattle H.264 DPB for kodecs-h264 and kodecs-vaapi](/quest/m2/h264-shared-rattle-dpb.md) - ports `refs.rs` as a generic `Dpb<H>` shared with `kodecs-vaapi`; coordinate so `refs.rs` is not ported twice
 - [Cache half-pel reference planes, reuse complexity ME, and use a 64-bit BitWriter in kodecs-h264](/quest/m2/kodecs-h264-encoder-speed.md) - gated on this port
 - [Parse H.264 slice headers zero-alloc via streaming EBSP reader and drop VA-API double-framing](/quest/m2/h264-streaming-slice-header.md) - gated on this port
 - [Spike: Add typed decode_access_unit, shared Yuv420, borrowed Parser units, and IDR reporting to kodecs-h264](/quest/m2/kodecs-h264-api-spike.md) - gated on this port
