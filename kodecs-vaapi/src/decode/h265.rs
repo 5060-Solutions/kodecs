@@ -46,8 +46,6 @@ pub(super) struct Decoder {
 	pub(super) bounds: Bounds,
 	parser: Parser,
 	dpb: Dpb<Handle>,
-	/// The SPS of the last picture begun, whose limits drive bumping (C.5.2).
-	sps: Option<Arc<Sps>>,
 	/// PrevTid0Pic of 8.3.1, which the next picture's order count derives from.
 	prev_tid0_pic: Option<PictureData>,
 	pub(super) first_picture_in_bitstream: bool,
@@ -60,10 +58,24 @@ pub(super) struct Decoder {
 	pub(super) sequence: Option<Rc<Sequence>>,
 	/// Pictures bumped out of the DPB, in output order, awaiting download.
 	pub(super) ready: Vec<Handle>,
-	/// A replaced VA sequence retained until picture setup succeeds, for rollback.
-	replaced_sequence: Option<Rc<Sequence>>,
 	/// Drop order: everything above borrows the display.
 	display: Display,
+}
+
+/// What to undo if the access unit fails before the picture commits.
+enum Rollback {
+	/// No picture is open (including after EOS or EOB).
+	None,
+	/// Setup and trailing pictures can change references and append to the
+	/// ready queue. The original handles keep their pending VA work alive.
+	Restore {
+		dpb: Dpb<Handle>,
+		ready_len: usize,
+		sequence: Option<Rc<Sequence>>,
+	},
+	/// Once an IRAP is admitted, its POCs can alias the old references.
+	/// Keep its RASL decision and release any output still due.
+	Drain,
 }
 
 /// The picture being assembled, held across the slices that make it up.
@@ -166,25 +178,42 @@ impl Decoder {
 			bounds: Bounds::default(),
 			parser: Parser::new(MAX_ACCESS_UNIT_BYTES),
 			dpb: Dpb::default(),
-			sps: None,
 			prev_tid0_pic: None,
 			first_picture_in_bitstream: true,
 			first_picture_after_eos: true,
 			irap_no_rasl_output_flag: false,
 			sequence: None,
 			ready: Vec::new(),
-			replaced_sequence: None,
 			display,
 		}
 	}
 
 	/// Decodes one access unit into the ready queue.
 	pub(super) fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> anyhow::Result<()> {
+		let mut rollback = Rollback::None;
+		let result = self.submit_inner(access_unit, timestamp, &mut rollback);
+		if result.is_err() {
+			match rollback {
+				Rollback::None => {}
+				Rollback::Restore {
+					dpb,
+					ready_len,
+					sequence,
+				} => {
+					self.dpb = dpb;
+					self.ready.truncate(ready_len);
+					self.sequence = sequence;
+				}
+				Rollback::Drain => self.drain(),
+			}
+		}
+		result
+	}
+
+	fn submit_inner(&mut self, access_unit: &[u8], timestamp: u64, rollback: &mut Rollback) -> anyhow::Result<()> {
 		// A skipped RASL still owns its dependent segments until the picture ends.
 		let mut current: Option<(SliceHeader, Arc<Pps>, Option<CurrentPicture>)> = None;
 		let mut started = false;
-		// Whether the picture in `current` started the bitstream, or followed an end of sequence.
-		let mut starts = (false, false);
 
 		for nalu in nalus(access_unit)? {
 			let nalu = match nalu {
@@ -218,10 +247,6 @@ impl Decoder {
 
 					if current.is_none() || slice.header.first_slice_segment_in_pic_flag {
 						if started {
-							// EOS/EOB may already have completed the picture and reset the flags.
-							if current.is_some() {
-								(self.first_picture_in_bitstream, self.first_picture_after_eos) = starts;
-							}
 							return Err(
 								anyhow!(DecodeErrorKind::Limit).context("access unit starts a second H.265 picture")
 							);
@@ -249,34 +274,26 @@ impl Decoder {
 						if slice.header.dependent_slice_segment_flag {
 							bail!("dependent slice segment without an independent segment in this picture");
 						}
-						starts = (self.first_picture_in_bitstream, self.first_picture_after_eos);
-						let picture = self.begin_picture(&slice, timestamp)?;
+						let picture = self.begin_picture(&slice, timestamp, rollback)?;
 						current = Some((slice.header.clone(), pps, picture));
 					}
 					if let Some((_, _, Some(picture))) = current.as_mut() {
-						if let Err(error) = self.decode_slice(picture, &slice) {
-							// The next picture is the first instead, so a CRA picture's RASL
-							// pictures are skipped rather than missing their references.
-							(self.first_picture_in_bitstream, self.first_picture_after_eos) = starts;
-							return Err(error);
-						}
+						self.decode_slice(picture, &slice)?;
 					}
 				}
-				NaluType::Eos => {
+				kind @ (NaluType::Eos | NaluType::Eob) => {
 					if let Some((_, _, Some(picture))) = current.take() {
 						self.finish_picture(picture)?;
 					}
+					*rollback = Rollback::None;
 					// What follows decodes without reference to anything before,
 					// so nothing before has to wait for it.
 					self.drain();
-					self.first_picture_after_eos = true;
-				}
-				NaluType::Eob => {
-					if let Some((_, _, Some(picture))) = current.take() {
-						self.finish_picture(picture)?;
+					if kind == NaluType::Eos {
+						self.first_picture_after_eos = true;
+					} else {
+						self.first_picture_in_bitstream = true;
 					}
-					self.drain();
-					self.first_picture_in_bitstream = true;
 				}
 				_ => {}
 			}
@@ -308,12 +325,11 @@ impl Decoder {
 
 	/// Applies `sps`, rebuilding the VA config, context, and surface pool if it
 	/// changes anything they depend on.
-	fn apply_sps(&mut self, sps: &Arc<Sps>) -> anyhow::Result<()> {
+	fn apply_sps(&mut self, sps: &Sps) -> anyhow::Result<()> {
 		let format = format(sps)?;
 		self.bounds
 			.check(format.coded, sps.profile_tier_level.general_level_idc)?;
 		self.dpb.set_max_num_pics(format.max_dpb_frames);
-		self.sps = Some(Arc::clone(sps));
 
 		if self.sequence.as_ref().map(|sequence| &sequence.format) == Some(&format) {
 			return Ok(());
@@ -323,16 +339,7 @@ impl Decoder {
 		// the old sequence out first. Those handles keep their own surfaces (and
 		// through them the old pool) alive until they are downloaded.
 		self.drain();
-		let previous = self.sequence.take();
-		let sequence = match Sequence::new(&self.display, format, self.bounds.depth) {
-			Ok(sequence) => sequence,
-			Err(error) => {
-				self.sequence = previous;
-				return Err(error);
-			}
-		};
-		self.replaced_sequence = previous;
-		self.sequence = Some(sequence);
+		self.sequence = Some(Sequence::new(&self.display, format, self.bounds.depth)?);
 		Ok(())
 	}
 
@@ -341,43 +348,23 @@ impl Decoder {
 	///
 	/// Returns `None` for a RASL picture whose IRAP picture started the stream
 	/// over, which may refer to pictures that were never decoded (8.1.3).
-	fn begin_picture(&mut self, slice: &Slice, timestamp: u64) -> anyhow::Result<Option<CurrentPicture>> {
-		let dpb = self.dpb.snapshot();
-		let ready = self.ready.clone();
-		let sps_before = self.sps.clone();
-		let state = (
-			self.first_picture_in_bitstream,
-			self.first_picture_after_eos,
-			self.irap_no_rasl_output_flag,
-			self.prev_tid0_pic.clone(),
-		);
-		let result = self.begin_picture_inner(slice, timestamp);
-		if result.is_err() {
-			self.dpb = dpb;
-			self.ready = ready;
-			self.sps = sps_before;
-			if let Some(sequence) = self.replaced_sequence.take() {
-				self.sequence = Some(sequence);
-			}
-			(
-				self.first_picture_in_bitstream,
-				self.first_picture_after_eos,
-				self.irap_no_rasl_output_flag,
-				self.prev_tid0_pic,
-			) = state;
-		} else {
-			self.replaced_sequence = None;
-		}
-		result
-	}
-
-	fn begin_picture_inner(&mut self, slice: &Slice, timestamp: u64) -> anyhow::Result<Option<CurrentPicture>> {
+	fn begin_picture(
+		&mut self,
+		slice: &Slice,
+		timestamp: u64,
+		rollback: &mut Rollback,
+	) -> anyhow::Result<Option<CurrentPicture>> {
 		let pps = Arc::clone(
 			self.parser
 				.get_pps(slice.header.pic_parameter_set_id)
 				.context("slice refers to an unknown PPS")?,
 		);
 		let sps = Arc::clone(&pps.sps);
+		*rollback = Rollback::Restore {
+			dpb: self.dpb.snapshot(),
+			ready_len: self.ready.len(),
+			sequence: self.sequence.clone(),
+		};
 		self.apply_sps(&sps)?;
 
 		let max_pic_order_cnt_lsb = 1 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
@@ -389,12 +376,8 @@ impl Decoder {
 			max_pic_order_cnt_lsb,
 		)
 		.context("picture order count overflows")?;
-		self.first_picture_in_bitstream = false;
-		self.first_picture_after_eos = false;
 
-		if pic.nalu_type.is_irap() {
-			self.irap_no_rasl_output_flag = pic.no_rasl_output_flag;
-		} else if pic.nalu_type.is_rasl() && self.irap_no_rasl_output_flag {
+		if pic.nalu_type.is_rasl() && self.irap_no_rasl_output_flag {
 			tracing::debug!("skipping RASL picture POC {}", pic.pic_order_cnt_val);
 			return Ok(None);
 		}
@@ -422,6 +405,10 @@ impl Decoder {
 			picture.add_buffer(create_buffer(&context, build_iq_matrix(lists))?);
 		}
 
+		if pic.nalu_type.is_irap() {
+			self.irap_no_rasl_output_flag = pic.no_rasl_output_flag;
+			*rollback = Rollback::Drain;
+		}
 		tracing::trace!("starting picture POC {}", pic.pic_order_cnt_val);
 		Ok(Some(CurrentPicture {
 			pic,
@@ -626,17 +613,20 @@ impl Decoder {
 		run(picture, current.references.iter().map(|entry| &entry.1))?;
 		tracing::trace!("decoded picture POC {}", pic.pic_order_cnt_val);
 
-		// 8.3.1
-		if pic.valid_for_prev_tid0_pic {
-			self.prev_tid0_pic = Some(pic.clone());
-		}
-
+		let prev_tid0_pic = pic.valid_for_prev_tid0_pic.then(|| pic.clone());
 		self.dpb
 			.store_picture(Rc::new(RefCell::new(pic)), handle)
 			.map_err(|e| anyhow!(DecodeErrorKind::Limit).context(format!("store picture in DPB: {e}")))?;
 
-		let sps = self.sps.as_ref().expect("SPS applied by begin_picture");
-		while self.dpb.needs_additional_bumping(sps) {
+		// Only a stored picture advances the order count (8.3.1) and consumes
+		// the stream start. A skipped RASL after a lost CRA does neither.
+		if let Some(pic) = prev_tid0_pic {
+			self.prev_tid0_pic = Some(pic);
+		}
+		self.first_picture_in_bitstream = false;
+		self.first_picture_after_eos = false;
+
+		while self.dpb.needs_additional_bumping(&current.sps) {
 			let Some(entry) = self.dpb.bump(false) else {
 				break;
 			};
@@ -1196,3 +1186,6 @@ mod tests {
 		);
 	}
 }
+
+#[cfg(test)]
+mod test;
