@@ -24,6 +24,27 @@ pub fn samples_per_frame(packet: &[u8], sample_rate: u32) -> Option<usize> {
 	Some(Toc::new(*packet.first()?).samples_per_frame(rate))
 }
 
+/// Whether the first frame advertises redundant SILK audio (RFC 6716 §4.2.3).
+/// The bit indicates presence, not whether a particular loss can be recovered.
+pub fn has_lbrr(packet: &[u8]) -> Result<bool, Error> {
+	let parsed = Packet::parse(packet)?;
+	let toc = parsed.toc();
+	if toc.mode() == Mode::Celt {
+		return Ok(false);
+	}
+	let Some(&flags) = parsed.frames().next().and_then(|frame| frame.first()) else {
+		return Ok(false);
+	};
+	let frames = (toc.samples_per_frame(SampleRate::Hz48000) / 960).max(1);
+	Ok(flags & (1 << (7 - frames)) != 0 || (toc.channels() == 2 && flags & (1 << (6 - 2 * frames)) != 0))
+}
+
+/// Validate framing and return the total number of samples per channel without allocating.
+pub fn samples(packet: &[u8], sample_rate: u32) -> Result<usize, Error> {
+	let rate = SampleRate::try_from(sample_rate)?;
+	Ok(Packet::parse(packet)?.samples(rate))
+}
+
 /// The coded size in bytes of each of `packet`'s frames, its padding parsed off.
 pub fn frame_sizes(packet: &[u8]) -> Result<Vec<usize>, Error> {
 	i32::try_from(packet.len()).map_err(|_| Error::InvalidPacket)?;

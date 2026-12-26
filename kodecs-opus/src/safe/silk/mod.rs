@@ -115,6 +115,7 @@ impl Decoder {
 		&mut self,
 		control: &Control,
 		new_packet: bool,
+		fec: bool,
 		mut range: Option<&mut range::Decoder<'_>>,
 		out: &mut [f32],
 	) -> Result<usize, Error> {
@@ -173,15 +174,23 @@ impl Decoder {
 		if let Some(range) = range.as_deref_mut()
 			&& self.channels[0].frames_decoded == 0
 		{
-			self.decode_flags(range, internal);
+			self.decode_flags(range, internal, fec);
 		}
 
 		if internal == 2 {
-			match range.as_deref_mut() {
+			let frame = self.channels[0].frames_decoded;
+			match range
+				.as_deref_mut()
+				.filter(|_| !fec || self.channels[0].lbrr_flags[frame])
+			{
 				Some(range) => {
 					ms_pred_q13 = stereo::decode_pred(range);
-					let frame = self.channels[0].frames_decoded;
-					if !self.channels[1].vad_flags[frame] {
+					let side = if fec {
+						self.channels[1].lbrr_flags[frame]
+					} else {
+						self.channels[1].vad_flags[frame]
+					};
+					if !side {
 						decode_only_middle = stereo::decode_mid_only(range);
 					}
 				}
@@ -200,10 +209,11 @@ impl Decoder {
 			side.first_frame_after_reset = true;
 		}
 
-		let has_side = if range.is_some() {
+		let has_side = if range.is_some() && !fec {
 			!decode_only_middle
 		} else {
 			!self.prev_decode_only_middle
+				|| (fec && internal == 2 && self.channels[1].lbrr_flags[self.channels[1].frames_decoded])
 		};
 
 		// Each channel's frame, with two samples of history in front for the stereo filter.
@@ -214,13 +224,25 @@ impl Decoder {
 				let index = self.channels[0].frames_decoded as isize - n as isize;
 				let coding = if index <= 0 {
 					Coding::Independent
+				} else if fec {
+					if self.channels[n].lbrr_flags[index as usize - 1] {
+						Coding::Conditional
+					} else {
+						Coding::Independent
+					}
 				} else if n > 0 && self.prev_decode_only_middle {
 					// A skipped side frame in this packet leaves the LTP state well-defined.
 					Coding::IndependentNoLtpScaling
 				} else {
 					Coding::Conditional
 				};
-				samples = self.channels[n].decode_frame(range.as_deref_mut(), &mut frame[2..], coding);
+				let present = !fec || self.channels[n].lbrr_flags[self.channels[n].frames_decoded];
+				samples = self.channels[n].decode_frame(
+					range.as_deref_mut().filter(|_| present),
+					&mut frame[2..],
+					coding,
+					fec,
+				);
 			} else {
 				frame[2..2 + samples].fill(0);
 			}
@@ -283,8 +305,8 @@ impl Decoder {
 	}
 
 	/// Decode the voice activity and redundancy flags at the start of a packet, then skip
-	/// the redundant frames.
-	fn decode_flags(&mut self, range: &mut range::Decoder<'_>, internal: usize) {
+	/// the redundant frames only when decoding the primary audio.
+	fn decode_flags(&mut self, range: &mut range::Decoder<'_>, internal: usize, fec: bool) {
 		for channel in &mut self.channels[..internal] {
 			for flag in &mut channel.vad_flags[..channel.frames_per_packet] {
 				*flag = range.bit_logp(1);
@@ -311,6 +333,9 @@ impl Decoder {
 			}
 		}
 
+		if fec {
+			return;
+		}
 		// Regular decoding skips the redundant frames.
 		for i in 0..self.channels[0].frames_per_packet {
 			for n in 0..internal {

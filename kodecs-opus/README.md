@@ -48,6 +48,36 @@ Run `cargo run -p kodecs-opus --example roundtrip` in the workspace for
   samples per channel, encode complete packets and skip that delay once at the
   start of the decoded audio. Trim the result to the original length.
 
+## In-band forward error correction
+
+Enable recovery at the sender with both an FEC policy and an estimate of
+packet loss. The codec chooses whether it can afford redundancy. CELT-only
+audio and some low-bitrate or silent frames carry none.
+
+```rust
+use kodecs_opus::{Encoder, Application, InbandFec, Decoder, Mapping};
+# fn example(next_packet: &[u8]) -> Result<(), kodecs_opus::Error> {
+let mut sender = Encoder::new(48_000, 1, Application::Voip)?;
+sender.set_bitrate(32_000)?;
+sender.set_inband_fec(InbandFec::On);
+sender.set_packet_loss_perc(10)?;
+
+let mut receiver = Decoder::new(48_000, &Mapping::family0(1)?)?;
+// Keep this decoder for the stream. Here one 20 ms frame was lost.
+let mut missing = [0i16; 960];
+let mut current = [0i16; 960];
+receiver.decode_fec(next_packet, &mut missing)?;
+receiver.decode(next_packet, &mut current)?;
+# Ok(())
+# }
+```
+
+Use the next packet only if it is already available at the playout deadline.
+Otherwise call `decode(&[], ...)` for concealment. For longer gaps the decoder
+conceals the prefix and tries to recover the final interval. The carrier
+must still be decoded normally. `packet::has_lbrr` reports the first frame's
+redundancy flags. It cannot prove that a particular gap was recovered.
+
 ## Verification and scope
 
 The crate forbids `unsafe`. The hottest loops (SILK's delayed-decision quantizer and LPC
@@ -57,8 +87,8 @@ unreordered floating point give the same result at any width, so every platform 
 libopus bit for bit.
 
 The port covers libopus's non-ML core: the 1.5 and 1.6 neural features (DRED, Deep PLC,
-OSCE, and bandwidth extension) stay out. The encoder runs at libopus's default complexity
-with variable bitrate, as `Encoder`'s settings expose.
+OSCE, and bandwidth extension) stay out. The variable bitrate encoder defaults to complexity 9.
+Use `Encoder::set_complexity` to select a level from 0 through 10.
 
 [`kodecs-opus-harness`](../kodecs-opus-harness) checks decoding and encoding bit for bit against
 scalar C libopus 1.6.1, including RFC 8251's vectors, packet loss, and differential fuzzing.

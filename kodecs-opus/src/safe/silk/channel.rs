@@ -200,14 +200,20 @@ impl Channel {
 	}
 
 	/// Decode a frame from `range`, or conceal a lost one, into `out`, returning its length.
-	pub fn decode_frame(&mut self, range: Option<&mut range::Decoder<'_>>, out: &mut [i16], coding: Coding) -> usize {
+	pub fn decode_frame(
+		&mut self,
+		range: Option<&mut range::Decoder<'_>>,
+		out: &mut [i16],
+		coding: Coding,
+		fec: bool,
+	) -> usize {
 		let len = self.frame_length();
 		let out = &mut out[..len];
 		let mut control = FrameControl::default();
 		match range {
 			Some(range) => {
 				let mut pulses = [0i16; MAX_FRAME_LENGTH];
-				self.decode_indices(range, self.frames_decoded, false, coding);
+				self.decode_indices(range, self.frames_decoded, fec, coding);
 				pulses::decode(
 					range,
 					&mut pulses,

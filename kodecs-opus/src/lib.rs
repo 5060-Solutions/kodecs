@@ -28,4 +28,4 @@ struct ReadmeDoctests;
 pub mod internals;
 mod safe;
 
-pub use safe::{Application, Decoder, Encoder, Error, Mapping, Signal, packet};
+pub use safe::{Application, Bandwidth, Decoder, Encoder, Error, InbandFec, Mapping, Signal, packet};
