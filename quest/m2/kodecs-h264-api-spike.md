@@ -17,6 +17,7 @@ Decided 2026-12-24 (maintainer, `/quest-plan` API audit):
 - ✅ Settled 2026-12-24 (maintainer, `/quest-plan` audit): return `Result<encode::Encoded, Error>` with `#[non_exhaustive] pub struct Encoded { pub keyframe: bool }` from `Encoder::encode`, keeping the caller-owned `out: &mut Vec<u8>` buffer (rejected: plain `Result<bool, Error>`; returning `Vec<u8>` inside `Encoded`), and expose a dedicated `decode::Error` (wrapping syntax `crate::Error` with `source()`) classifying `PictureLoss` vs `Stream`/`Unsupported` at the SPS vs slice decode site (rejected: adding `is_picture_loss()` on `crate::Error`).
 - ✅ Settled 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy): block behind [kodecs-h264's native Rattle port](/quest/m2/rattle-port/kodecs-h264.md) so the breaking `kodecs-h264` API spike shapes the graduated Rattle shell and `.rt` exports once instead of breaking `kodecs-h264` twice (keeping Rattle MIR proofs passing instead of Verus once the port retires Verus).
 - ✅ Settled 2026-12-25 (maintainer-delegated, `/quest-plan` untrusted-media audit): enforce at most one coded picture per access unit in `decode_access_unit` and evaluate lowering `Config::default().max_level` from `Level::L6_2` here rather than in non-breaking `m1` (rejected: breaking `Config::default().max_level` in `m1`).
+- ✅ Settled 2026-12-26 (maintainer, `/quest-import` [#653](https://github.com/moq-dev/kodecs/issues/653)): evaluate NV12 I/O support alongside `Yuv420<'a>` here rather than inside a workspace-wide `kodecs-media` crate (rejected: creating `kodecs-media` for shared frame types; ignoring NV12 altogether).
 
 Changes to build and evaluate:
 
@@ -26,6 +27,7 @@ Changes to build and evaluate:
    - Report abandoned/lost picture tags directly on `AccessUnit` and `flush()` (using the `self.building` tag `Decoder` already tracks), so `moq-video/src/decode/backend/kodecs_h264.rs:135-225` deletes its `nal[1] & 0x80` bit-peeking, 9-variant `Error` matching, and shadow `held`/`keyframe_lost` state.
 2. **Shared typed `Yuv420<'a>`** (`kodecs-h264/src/decode/picture.rs:172-270`, `kodecs-h264/src/encode/mod.rs:288`):
    - Replace panicking `Picture::plane(usize)` and `Encoder::encode`'s positional `[PlaneRef<'_>; 3]` with a shared typed `Yuv420<'a> { pub y: PlaneRef<'a>, pub cb: PlaneRef<'a>, pub cr: PlaneRef<'a> }` (e.g., `Picture::planes(&self) -> Yuv420<'_>`, plus `y()`/`cb()`/`cr()` if helpful, and `Encoder::encode(&mut self, frame: Yuv420<'_>, ...)`).
+   - Also evaluate whether `Encoder::encode` (and/or `Picture`) should support NV12 alongside `Yuv420<'a>`: `kodecs-h264` internally stores padded planar `[Plane; 3]` (`kodecs-h264/src/decode/picture.rs:97-105`), so NV12 decode output would still require chroma interleave unless MC/intra/deblock kernels change, whereas `Encoder::load` (`kodecs-h264/src/encode/mod.rs:462-488`) already copies rows into macroblock-padded planar `self.src.planes` and could deinterleave NV12 chroma in that pass without an extra caller buffer.
 3. **Report IDR from `Encoder::encode`** (`kodecs-h264/src/encode/mod.rs:288`, closing [#537](https://github.com/moq-dev/kodecs/issues/537)):
    - Return `Result<encode::Encoded, Error>` where `#[non_exhaustive] pub struct Encoded { pub keyframe: bool }`, keeping the caller-owned `out: &mut Vec<u8>` buffer (matching `kodecs_vaapi::encode::Encoded::keyframe` and `kodecs-nvenc` conventions) so `moq-video/src/encode/backend/kodecs_h264.rs` deletes its Annex-B keyframe scan. Set `keyframe: true` on the first frame and whenever `key` forces an IDR, and test that `keyframe` matches actual NAL unit type 5 in `out`.
 4. **Borrowed `Unit<'a>` and `Clone` on `Parser`** (graduated Rattle parser and thin Rust shell, formerly `kodecs-h264/src/syntax/parser.rs:48,120-210`):
@@ -34,7 +36,7 @@ Changes to build and evaluate:
 5. **Verify & evaluate**:
    - Update workspace dependents (`kodecs-vaapi`, `kodecs-mpegts`, `kodecs-h264-harness`, `kodecs-h264-reference`, fuzz targets) and run `snek` proofs, `nix develop --command just ci`, and `just reference`.
    - Port `moq-video` (`decode/backend/kodecs_h264.rs`, `encode/backend/kodecs_h264.rs`) and `moq-mux` locally via an untracked `[patch.crates-io]` override to verify the real deletion and check every edge case (leading pictures before initial keyframe, open GOP, incomplete trailing AU at flush).
-   - Report in the draft PR: net LOC delta (`kodecs` + `moq`), before/after call-site snippets, Rattle `.rt` / MIR proof impact, bug classes eliminated, and any friction discovered, then pause under PR `## Waiting` with a `Maintainer:` keep/revise/drop decision.
+   - Report in the draft PR: net LOC delta (`kodecs` + `moq`), before/after call-site snippets, Rattle `.rt` / MIR proof impact, bug classes eliminated, an NV12 keep/drop verdict for `Encoder::encode` and `Picture`, and any friction discovered, then pause under PR `## Waiting` with a `Maintainer:` keep/revise/drop decision.
 
 ## Hosts
 
@@ -53,3 +55,5 @@ Changes to build and evaluate:
 ## Related
 
 - [moq-dev/moq#14160](https://github.com/moq-dev/moq/issues/14160) - downstream `moq-video` `KodecsH264` `max_level` and single-picture access-unit fix
+- [#653](https://github.com/moq-dev/kodecs/issues/653) - closed umbrella issue that motivated the NV12 evaluation note here
+- [Spike: evaluate zero-copy DMA-BUF to CUDA import in kodecs-nvenc](/quest/m2/nvenc-dmabuf-cuda-spike.md) - companion NVIDIA DMA-BUF→CUDA feasibility spike
