@@ -10,9 +10,33 @@ permissions:
   contents: read
 
 jobs:
+  detect:
+    name: Detect Rattle
+    if: github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main' && !github.event.repository.private && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      has_rattle: ${{ steps.rattle.outputs.has_rattle }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rattle
+        shell: bash
+        run: |
+          has_rattle=false
+          if git ls-files -z -- ':(glob)rattle/**/snek.toml' ':(glob)kodecs-*/**/snek.toml' | grep -qz .; then
+            has_rattle=true
+          fi
+          echo "has_rattle=$has_rattle" >> "$GITHUB_OUTPUT"
+
   mir:
     name: Publish proven MIR
-    if: github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main' && !github.event.repository.private && !github.event.deleted
+    needs: detect
+    if: >-
+      !cancelled() && github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main' &&
+      !github.event.repository.private && !github.event.deleted && needs.detect.result == 'success' &&
+      needs.detect.outputs.has_rattle == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: mir-write
@@ -27,10 +51,6 @@ jobs:
           extra_nix_config: |
             accept-flake-config = true
             max-jobs = auto
-      # Ubuntu's AppArmor otherwise blocks bubblewrap's user namespace on this disposable runner.
-      - name: Enable the proof sandbox
-        if: hashFiles('rattle/**/snek.toml', 'kodecs-*/**/snek.toml') != ''
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Check proofs and tracked MIR hashes
         run: nix develop .#release --command just mir
       - name: Upload missing MIR (create only)
@@ -44,8 +64,13 @@ jobs:
         run: nix develop .#release --command just mir verify
 
   verify-rattle-package:
-    needs: mir
+    needs: [detect, mir]
+    if: >-
+      !cancelled() && github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main' &&
+      !github.event.repository.private && !github.event.deleted && needs.detect.result == 'success' &&
+      needs.detect.outputs.has_rattle == 'true' && needs.mir.result == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -55,9 +80,14 @@ jobs:
         run: nix develop .#release --command just rattle-package
 
   release:
-    needs: verify-rattle-package
+    needs: [detect, verify-rattle-package]
+    if: >-
+      !cancelled() && github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main' &&
+      !github.event.repository.private && !github.event.deleted && needs.detect.result == 'success' &&
+      (needs.detect.outputs.has_rattle == 'false' || needs.verify-rattle-package.result == 'success')
     name: Plz
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # Keep every verified push, including release commits whose proofs
     # finished after a newer push. Create-only MIR uploads run independently.
     concurrency:

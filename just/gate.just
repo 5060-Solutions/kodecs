@@ -118,7 +118,11 @@ lint:
 	# Doc examples compile, and run unless they need hardware (`no_run`); an ignored one drifts unseen.
 	# grep exits 1 on no match; 0 is a match and 2 an error, and both fail.
 	found=0
-	grep -rnE --include='*.rs' '```[a-z_,[:space:]]*ignore' kodecs-*/ || found=$?
+	doc_dirs=(kodecs-*/)
+	shopt -s nullglob
+	doc_dirs+=(rattle/*/src/)
+	shopt -u nullglob
+	grep -rnE --include='*.rs' '```[a-z_,[:space:]]*ignore' "${doc_dirs[@]}" || found=$?
 	if [ "$found" -ne 1 ]; then
 		echo 'use no_run, not ignore, for a doc example that cannot run here' >&2
 		exit 1
@@ -133,7 +137,7 @@ lint:
 	# name no workflow has, as after a rename, matches nothing.
 	names=$(sed -n 's/^name: //p' .github/workflows/*.yml)
 	for watcher in .github/workflows/{report,alert}.yml; do
-		watched=$(sed -n 's/^      - \([^ :]*\)$/\1/p' "$watcher")
+		watched=$(sed -n 's/^      - \([^:]*\)$/\1/p' "$watcher")
 		for workflow in $(grep -lE '^[^#]*\bschedule:' .github/workflows/*.yml); do
 			if ! grep -qxF "$(sed -n 's/^name: //p' "$workflow")" <<< "$watched"; then
 				echo "$workflow has a schedule but is missing from $watcher's workflows" >&2
@@ -163,11 +167,23 @@ lint:
 		fi
 	done
 	# Each published crate has a README link. Check every inline local link, including examples.
+	# Manifest paths are workspace-relative because native Rattle crates live under rattle/.
 	crates=$(cargo metadata --no-deps --format-version 1 --locked |
-		jq -r '.packages[] | select(.publish != []) | .name' | tr -d '\r')
-	while read -r name; do
-		if ! grep -qF "]($name/README.md)" llms.txt; then
-			echo "llms.txt is missing a README link for $name" >&2
+		python -c '
+	import json, pathlib, sys, tomllib
+	metadata = json.load(sys.stdin)
+	with open(".release-plz.toml", "rb") as stream:
+		disabled = {entry["name"] for entry in tomllib.load(stream).get("package", []) if entry.get("release") is False}
+	root = pathlib.Path(metadata["workspace_root"]).resolve()
+	for package in metadata["packages"]:
+		if package["publish"] == [] or package["name"] in disabled:
+			continue
+		path = pathlib.Path(package["manifest_path"]).resolve().parent.relative_to(root)
+		print(path.as_posix())
+	' | tr -d '\r')
+	while read -r path; do
+		if ! grep -qF "]($path/README.md)" llms.txt; then
+			echo "llms.txt is missing a README link for $path" >&2
 			exit 1
 		fi
 	done <<< "$crates"
@@ -534,6 +550,11 @@ ci *args:
 		for arg in "$@"; do
 			case "$arg" in --base|--base=*|--all) scope=(); break ;; esac
 		done
+	fi
+	# Nightly disables Quest's phase ordering. Prove any unpublished MIR into the cache before
+	# starting the concurrent full gate, so no build script looks for it too early.
+	if [[ " $* " == *" --all "* ]]; then
+		just rattle-check
 	fi
 	exec quest test --tier gate "${scope[@]}" "$@"
 

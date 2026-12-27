@@ -260,6 +260,8 @@ jobs:
 
   # Catch missing task inputs and interactions between crates the queue checked separately.
   # The full gate includes all five FFI crates under Miri.
+  # snek-v0.1.1 is bwrap-free, so hosted Ubuntu no longer needs an AppArmor
+  # user-namespace override before this gate runs.
   gate:
     name: Full Linux gate
     runs-on: *linux-runner

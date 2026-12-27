@@ -5,8 +5,8 @@
 The interim `snek-v0.1.1` pin provides bwrap-free x86-64 proving, and
 `pkgs.bubblewrap` has been removed from `flake.nix`. Complete the later
 `snek-v0.2.0` work by adding native `aarch64-linux` proving, migrating the
-`kixel-ai/rattle2` → `kixel-ai/snek` URLs, removing the `release.yml` AppArmor
-sysctl workaround, and closing [#679](https://github.com/moq-dev/kodecs/issues/679).
+  `kixel-ai/rattle2` → `kixel-ai/snek` URLs, and closing
+  [#679](https://github.com/moq-dev/kodecs/issues/679).
 
 Adopt the multi-arch `snek-v0.2.0` toolchain and verify native Rattle proving
 and offline packaging on both `aarch64-linux` (`azure-arm`) and `x86_64-linux`
@@ -44,10 +44,6 @@ release packaging.
     `quest/m2/kodecs-aac/`, `quest/m2/kodecs-rtsp/`, and `quest/m2/kodecs-aec/`)
     to reflect dual-arch Linux proving (`x86_64` and `aarch64`, including
     `azure-arm`) rather than `x86-64 Linux` only.
-- **Remove the remaining AppArmor workaround**:
-  - Remove the `Enable the proof sandbox` step
-    (`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`) from
-    `.github/workflows/release.yml`.
 - **Verify runtime proving and offline packaging**:
   - Exercise a real `.rt` crate — using an in-tree Rattle crate if one has
     landed on `main` by then, or an uncommitted overlay / open graduation
@@ -84,8 +80,7 @@ release packaging.
 - kixel-ai/rattle2: wait for the bwrap-free, multi-arch `snek-v0.2.0` release
   to ship. The `snek-v0.1.1` pin already covers bwrap removal and x86-64
   proving. The remaining upstream work is native `aarch64-linux` proving and
-  the `kixel-ai/rattle2` → `kixel-ai/snek` repository rename, followed here by
-  the `release.yml` AppArmor sysctl removal and closing
+  the `kixel-ai/rattle2` → `kixel-ai/snek` repository rename and closing
   [#679](https://github.com/moq-dev/kodecs/issues/679). Upstream chain:
   [#510](https://github.com/kixel-ai/rattle2/pull/510),
   [#521](https://github.com/kixel-ai/rattle2/pull/521), and

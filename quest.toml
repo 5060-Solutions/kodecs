@@ -36,35 +36,35 @@ phase = "fast"
 cache = false
 run = "just quest-check"
 
-# A fresh checkout needs the MIR in its own cache, including for a queue
-# candidate whose proof has no public object yet. Order Cargo after it even
-# when Nightly disables the fast phase.
+# Each Rattle crate's build.rs takes its MIR from this host's cache or over HTTPS. The fast phase
+# first proves any that the change builds but that has no public object yet, as in a queue
+# candidate or after a crate landed and before release.yml uploads it. Nightly disables phases,
+# so `just ci --all` runs it beforehand.
 [tests.rattle]
 tier = "gate"
 phase = "fast"
 cache = false
 paths = [
     "rattle/**",
-    "kodecs-*/**/*.rt",
+    "kodecs-*/",
+    # A changed manifest runs the harness tests, which build the codecs.
+    "inputs/",
     "**/snek.toml",
-    "kodecs-*/**/*.antt",
-    "kodecs-*/**/mir/**",
     "just/rattle.just",
     "just/rattle.py",
 ]
-run = "just rattle-check"
+run = "just rattle-check && just rattle-package"
 
 [tests.lint]
 tier = "gate"
 phase = "fast"
 paths = ["kodecs-*/", "rattle/**", "README.md", "llms.txt", ".rustfmt.toml"]
 # It checks the fuzz matrix and which workflows report.yml watches, and tests report-run.sh.
-inputs = [".github/"]
+inputs = [".github/", ".release-plz.toml"]
 run = "just lint"
 
 [tests.clippy]
 tier = "gate"
-after = ["rattle"]
 workspace = "cargo"
 exclude_units = ["kodecs-h264-reference"]
 # Clippy looks for its configuration above each crate, where there is none yet.
@@ -79,34 +79,26 @@ kodecs-opus-harness = ["inputs/opus.txt"]
 # Only kodecs-h264-reference needs the reference libraries and bindgen.
 [tests.clippy-reference]
 tier = "gate"
-after = ["rattle"]
 os = ["linux"]
 dev_shell = "reference-build"
-workspace = "cargo"
-exclude_units = [
-    "kodecs-alsa",
-    "kodecs-h264",
-    "kodecs-h264-harness",
-    "kodecs-h265",
-    "kodecs-mpegts",
-    "kodecs-nvenc",
-    "kodecs-opus",
-    "kodecs-opus-harness",
-    "kodecs-pipewire",
-    "kodecs-rtmp",
-    "kodecs-srt",
-    "kodecs-v4l",
-    "kodecs-vaapi",
+paths = [
+    "kodecs-h264-reference/",
+    "kodecs-h264/",
+    "kodecs-h264-harness/",
+    "kodecs-h265/",
+    "rattle/rbsp/",
+    "rattle/kodecs_h265/",
 ]
-inputs = ["clippy.toml"]
+inputs = [
+    "clippy.toml",
+    "inputs/h264-conformance.txt",
+    "inputs/h264-clips.txt",
+    "inputs/h264-sources.txt",
+]
 run = "just clippy-reference"
-
-[tests.clippy-reference.unit_inputs]
-kodecs-h264-harness = ["inputs/h264-conformance.txt", "inputs/h264-clips.txt", "inputs/h264-sources.txt"]
 
 [tests.test]
 tier = "gate"
-after = ["rattle"]
 workspace = "cargo"
 exclude_units = ["kodecs-h264-reference", "kodecs-alsa", "kodecs-pipewire"]
 # The codecs pick their SIMD kernels by the host's CPU.
@@ -122,28 +114,12 @@ kodecs-opus-harness = ["inputs/opus.txt"]
 
 [tests.test-host]
 tier = "gate"
-after = ["rattle"]
-workspace = "cargo"
-exclude_units = [
-    "kodecs-h264-reference",
-    "kodecs-h264",
-    "kodecs-h264-harness",
-    "kodecs-h265",
-    "kodecs-mpegts",
-    "kodecs-nvenc",
-    "kodecs-opus",
-    "kodecs-opus-harness",
-    "kodecs-rtmp",
-    "kodecs-srt",
-    "kodecs-v4l",
-    "kodecs-vaapi",
-]
+paths = ["kodecs-alsa/", "kodecs-pipewire/"]
 inputs = ["clippy.toml"]
-run = "just test-host $QUEST_UNITS"
+run = "just test-host"
 
 [tests.doctest]
 tier = "gate"
-after = ["rattle"]
 workspace = "cargo"
 exclude_units = ["kodecs-h264-reference"]
 cpu_features = true
@@ -179,11 +155,21 @@ run = "just miri kodecs-pipewire"
 
 [tests.miri-vaapi]
 tier = "gate"
-after = ["rattle"]
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-vaapi/"]
-inputs = ["Cargo.toml", "Cargo.lock", "kodecs-h264/tests/data/", "kodecs-h265/tests/data/"]
+inputs = [
+    "kodecs-h264/",
+    "kodecs-h265/",
+    "kodecs-h264-harness/",
+    "inputs/h264-conformance.txt",
+    "inputs/h264-clips.txt",
+    "inputs/h264-sources.txt",
+    "kodecs-h264/tests/data/",
+    "kodecs-h265/tests/data/",
+    "rattle/kodecs_h265/",
+    "rattle/rbsp/",
+]
 run = "just miri kodecs-vaapi"
 
 [tests.miri-v4l]
@@ -195,10 +181,20 @@ run = "just miri kodecs-v4l"
 
 [tests.miri-nvenc]
 tier = "gate"
-after = ["rattle"]
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-nvenc/"]
 # Miri compiles the NVDEC integration tests even though it skips the GPU tests.
-inputs = ["kodecs-h264/tests/data/"]
+inputs = [
+    "kodecs-h264/",
+    "kodecs-h265/",
+    "kodecs-h264-harness/",
+    "inputs/h264-conformance.txt",
+    "inputs/h264-clips.txt",
+    "inputs/h264-sources.txt",
+    "kodecs-h264/tests/data/",
+    "kodecs-h265/tests/data/",
+    "rattle/kodecs_h265/",
+    "rattle/rbsp/",
+]
 run = "just miri kodecs-nvenc"
