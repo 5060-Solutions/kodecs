@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>kodecs / Browser lab</title>
+  <link rel="stylesheet" href="./style.css">
+  <link rel="icon" href="./favicon.svg">
+</head>
+<body>
+<header><h1><img src="favicon.svg" alt="">kodecs <span>/ Browser lab</span></h1>
+  <a href="https://github.com/moq-dev/kodecs">View source ↗</a>
+</header>
+<main>
+  <nav aria-label="Codec demonstrations">
+    <button data-tab="inspector" data-testid="tab-inspector" aria-pressed="true">01 <b>Inspector</b></button>
+    <button data-tab="opus" data-testid="tab-opus" aria-pressed="false">02 <b>Opus playground</b></button>
+    <button data-tab="roundtrip" data-testid="tab-roundtrip" aria-pressed="false">03 <b>Round-trip</b></button>
+  </nav>
+
+  <section id="inspector" data-testid="panel-inspector">
+    <div class="title"><h2>H.264 / H.265 inspector</h2><span id="inspector-status">Loading…</span></div>
+    <div class="toolbar">
+      <button data-sample="h264">H.264 sample</button>
+      <button data-sample="h265">H.265 sample</button>
+      <label class="file">Drop or open AVC, HEVC or MP4
+        <input id="stream-file" type="file" accept=".h264,.264,.h265,.265,.hevc,.mp4">
+      </label>
+    </div>
+    <div id="video-info">
+      <div class="grid">
+        <article>
+          <h3>Rust decoder <small id="decode-time">—</small></h3>
+          <canvas id="yuv-canvas" hidden aria-label="Cropped YUV420 preview"></canvas>
+        </article>
+        <article>
+          <h3>WebCodecs diff <small id="webcodecs-status">—</small></h3>
+          <strong id="pixel-match">—</strong>
+          <dl>
+            <div><dt>Max pixel Δ</dt><dd id="pixel-delta">—</dd></div>
+            <div><dt>PSNR</dt><dd id="diff-psnr">—</dd></div>
+            <div><dt>SHA-256</dt><dd id="sha-match">—</dd></div>
+          </dl>
+          <details><summary>Inspect I420 digests</summary><pre id="hashes"></pre></details>
+        </article>
+      </div>
+      <article class="grid">
+        <div>
+          <h3>Partial-NAL delivery</h3>
+          <label>RTP payload <output id="chunk-output">1200 bytes</output>
+            <input id="chunk-slider" type="range" min="16" max="2400" step="16" value="1200">
+          </label>
+          <p>Each bar counts reconstructed macroblocks after a chunk arrives, before the decoder finishes the slice.</p>
+        </div>
+        <div>
+          <canvas id="macroblocks" width="768" height="128" aria-label="Macroblocks per push"></canvas>
+          <p id="progress">—</p>
+        </div>
+      </article>
+    </div>
+    <article>
+      <h3>NAL syntax <small id="nal-count">—</small></h3>
+      <div id="syntax-tree"></div>
+      <div id="paging" hidden><button id="prev">Previous</button> <span id="page"></span> <button id="next">Next</button></div>
+    </article>
+  </section>
+
+  <section id="opus" data-testid="panel-opus" hidden>
+    <div class="title"><h2>Safe-Rust Opus playground</h2><span id="opus-status">Ready</span></div>
+    <div class="toolbar">
+      <button id="opus-run" class="primary">Play synthetic voice</button>
+      <button id="mic">Listen to microphone</button>
+      <button id="stop" disabled>Stop</button>
+    </div>
+    <div class="grid">
+      <article>
+        <h3>Encoder &amp; packet loss</h3>
+        <label>Bitrate <output id="bitrate-output"></output><input id="bitrate" type="range" min="6" max="256" value="64"></label>
+        <label>Frame duration <output id="duration-output"></output><input id="duration" type="range" min="0" max="5" value="3"></label>
+        <label>Packet loss <output id="loss-output"></output><input id="loss" type="range" min="0" max="30" value="0"></label>
+        <label>Burst length <output id="burst-output"></output><input id="burst" type="range" min="1" max="8" value="1"></label>
+        <label><input id="dtx" type="checkbox"> Discontinuous transmission (DTX)</label>
+        <p>Listen for gaps in the voice. Enable DTX to see packets shrink during silence. Use headphones with the microphone to avoid feedback.</p>
+      </article>
+      <article>
+        <h3>Audio monitor <small id="monitor">48 kHz mono</small></h3>
+        <div class="toolbar"><button data-audio="raw" aria-pressed="false">Raw</button><button data-audio="decoded" aria-pressed="true">Decoded</button></div>
+        <canvas id="waveform" width="768" height="160" aria-label="Current PCM waveform"></canvas>
+        <strong id="range-lock">Awaiting audio</strong>
+        <dl>
+          <div><dt>Encoder range</dt><dd id="sent">—</dd></div>
+          <div><dt>Decoder range</dt><dd id="received">—</dd></div>
+          <div><dt>TOC mode / bandwidth</dt><dd id="opus-mode">—</dd></div>
+          <div><dt>Packet</dt><dd id="opus-packet">—</dd></div>
+          <div><dt>in_dtx</dt><dd id="opus-dtx">—</dd></div>
+          <div><dt>PLC</dt><dd id="opus-plc">—</dd></div>
+        </dl>
+      </article>
+    </div>
+  </section>
+
+  <section id="roundtrip" data-testid="panel-roundtrip" hidden>
+    <div class="title"><h2>Live H.264 round-trip</h2><span id="roundtrip-status">Ready</span></div>
+    <div class="grid">
+      <article>
+        <h3>Rate control</h3>
+        <div class="toolbar">
+          <button data-rate="QP" aria-pressed="true">QP</button>
+          <button data-rate="VBR" aria-pressed="false">VBR</button>
+          <button data-rate="CBR" aria-pressed="false">CBR</button>
+        </div>
+        <label id="qp-control">Quantizer <output id="qp-output">26</output><input id="qp" type="range" min="0" max="51" value="26"></label>
+        <label id="kbps-control" hidden>Target kbps <output id="kbps-output">800</output><input id="kbps" type="range" min="100" max="4000" step="100" value="800"></label>
+        <button class="primary" id="keyframe">Force keyframe</button>
+        <dl>
+          <div><dt>Last IDR</dt><dd id="last-idr">—</dd></div>
+          <div><dt>PSNR vs. source</dt><dd id="psnr">—</dd></div>
+          <div><dt>Actual bitrate</dt><dd id="actual-kbps">—</dd></div>
+          <div><dt>Access unit</dt><dd id="au-size">—</dd></div>
+        </dl>
+        <p>Bitrate averages up to one second of encoded video at 30 fps. Change rate without resetting the encoder.</p>
+      </article>
+      <article>
+        <h3>Decoded pattern <small>256 × 144</small></h3>
+        <canvas id="pattern" width="256" height="144" aria-label="Decoded moving test pattern"></canvas>
+        <h3>Annex B units</h3><p id="nal-breakdown">—</p>
+        <h3>WASM bundle</h3><p id="wasm-badge">—</p>
+      </article>
+    </div>
+  </section>
+</main>
+<footer>Processed locally in your browser <a href="./assets/NOTICE.md">Licenses &amp; fixtures</a></footer>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

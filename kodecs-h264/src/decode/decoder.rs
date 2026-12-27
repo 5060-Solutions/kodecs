@@ -195,6 +195,20 @@ impl Decoding<'_> {
 	pub fn next_picture(&mut self) -> Option<&Picture> {
 		self.decoder.next_picture()
 	}
+
+	/// Macroblocks reconstructed from this slice so far, including skipped macroblocks.
+	/// Returns zero for other units, before the slice header arrives and after an error.
+	/// This counts reconstruction, which can precede deblocking and picture output.
+	#[cfg(any(test, feature = "internals"))]
+	pub(crate) fn macroblocks_decoded(&self) -> usize {
+		let Incoming::Slice(slice) = &self.decoder.incoming else {
+			return 0;
+		};
+		slice
+			.data
+			.as_ref()
+			.map_or(0, |data| data.cursor.addr - data.header.first_mb_in_slice as usize)
+	}
 }
 
 impl Drop for Decoding<'_> {

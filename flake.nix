@@ -345,6 +345,15 @@
           '';
         };
 
+        # Browser demos only. dev-shell supplies rust-toolchain and snek-tools.
+        devShells.demo = dev-shell [
+          pkgs.wasm-bindgen-cli
+          pkgs.binaryen
+          pkgs.brotli
+          pkgs.bun
+          pkgs.chromium
+        ];
+
         # Hosted jobs that only fetch inputs or enter a recipe's own shell.
         devShells.just = pkgs.mkShellNoCC {
           packages = [

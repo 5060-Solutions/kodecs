@@ -93,6 +93,10 @@ The table describes the workspace. Releases on crates.io are versioned independe
 | [kodecs-vaapi](kodecs-vaapi) [↗](https://crates.io/crates/kodecs-vaapi "crates.io") | Encode and decode AVC/HEVC, encode AV1, import DMA-BUF | Linux, Intel/AMD | Mock driver, Miri, DPB models, GPU tests | BSD-3-Clause |
 | [kodecs-nvenc](kodecs-nvenc) [↗](https://crates.io/crates/kodecs-nvenc "crates.io") | Encode and decode AVC/HEVC, decode AV1 into CUDA buffers | Linux, NVIDIA | Mock driver, Miri, GPU tests | MIT |
 
+## Browser lab
+
+Try the static [kodecs browser lab](demo/README.md) to inspect H.264/H.265 syntax, compare H.264 with WebCodecs, exercise safe-Rust Opus PLC and `final_range`, and run a live H.264 round-trip. It runs entirely in the browser with no backend.
+
 ## Development
 
 The reproducible, on-demand performance, quality, and binary-size measurements are in

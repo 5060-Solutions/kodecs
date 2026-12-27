@@ -16,6 +16,12 @@ use crate::encode::cavlc as write_cavlc;
 use crate::syntax::BitReader;
 use crate::syntax::write::BitWriter;
 
+/// Slice macroblocks reconstructed so far, for the browser demo's partial-NAL graph.
+/// Returns zero before the header, after an error or for non-slice units.
+pub fn macroblocks_decoded(unit: &crate::Decoding<'_>) -> usize {
+	unit.macroblocks_decoded()
+}
+
 /// Every kernel set, whether or not this CPU runs it.
 pub const SETS: [Set; 5] = [Set::Scalar, Set::Portable, Set::Baseline, Set::Intrinsics, Set::Asm];
 

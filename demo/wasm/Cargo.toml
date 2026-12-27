@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "kodecs-demo-wasm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+kodecs-h264 = { path = "../../kodecs-h264", features = ["internals"] }
+kodecs-h265 = { path = "../../kodecs-h265" }
+kodecs-opus = { path = "../../kodecs-opus" }
+wasm-bindgen = "=0.2.130"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1

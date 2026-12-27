@@ -65,3 +65,31 @@ fn wrapping_gap_cycle() {
 		offset_for_ref_frame: vec![2],
 	});
 }
+
+#[test]
+fn count_reconstructed_macroblocks_while_receiving_a_slice() {
+	let mut decoder = Decoder::new();
+	let bytes = include_bytes!("../../../tests/data/bframes_64x64_pattern_30f.h264");
+	let mut stream = bytes.as_slice();
+	let mut partial = false;
+	while let Some(nal) = crate::split_annex_b(&mut stream, bytes.len()).unwrap() {
+		let mut unit = decoder.unit(0);
+		let mut count = 0;
+		for fragment in nal.chunks(64) {
+			unit.push(fragment).unwrap();
+			let now = unit.macroblocks_decoded();
+			assert!(now >= count);
+			partial |= (1..16).contains(&now);
+			count = now;
+		}
+		if nal[0] & 31 == 5 {
+			assert_eq!(count, 16);
+			unit.finish().unwrap();
+			assert!(partial);
+			return;
+		}
+		assert_eq!(count, 0);
+		unit.finish().unwrap();
+	}
+	panic!("fixture lacks an IDR");
+}

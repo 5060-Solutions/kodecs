@@ -1,0 +1,319 @@
+//! Worker bindings. Keep codec state in WASM and pass packed samples as typed arrays.
+#![forbid(unsafe_code)]
+
+use kodecs_h264::{
+	self as avc, PlaneRef,
+	encode::{Config, Rate},
+};
+use kodecs_h265 as hevc;
+use kodecs_opus as opus;
+use std::num::NonZeroU32;
+use wasm_bindgen::prelude::*;
+
+fn error(e: impl std::fmt::Display) -> JsError {
+	JsError::new(&e.to_string())
+}
+
+#[wasm_bindgen]
+pub struct Parser {
+	avc: avc::Parser,
+	hevc: hevc::Parser,
+	budget: usize,
+	pub first_mb: u32,
+	pub macroblocks: u32,
+	pub full_range: bool,
+	pub matrix: u8,
+}
+
+#[wasm_bindgen]
+impl Parser {
+	#[wasm_bindgen(constructor)]
+	pub fn new(budget: usize) -> Self {
+		Self {
+			avc: avc::Parser::new(budget),
+			hevc: hevc::Parser::new(budget),
+			budget,
+			first_mb: 0,
+			macroblocks: 0,
+			full_range: false,
+			matrix: 2,
+		}
+	}
+
+	pub fn avc(&mut self, nal: &[u8]) -> Result<String, JsError> {
+		use avc::Unit;
+		Ok(match self.avc.parse(nal).map_err(error)? {
+			Unit::Sps(s) => {
+				let scope = match s.check_decoder_scope() {
+					Ok(()) => "Supported".to_owned(),
+					Err(e) => e.to_string(),
+				};
+				format!(
+					"SPS · {:?} · {:?}\nDecoder scope  {scope}\nID  {}\nCoded  {} × {}\nCrop  {:?}\nLuma depth  {}\nVUI  {:#?}",
+					s.profile,
+					s.level,
+					s.id,
+					s.width_mbs * 16,
+					s.height_mbs * 16,
+					s.crop,
+					s.bit_depth_luma,
+					s.vui
+				)
+			}
+			Unit::Pps(p) => format!(
+				"PPS · {}\nSPS ID  {}\nEntropy  {}\nInitial QP  {}\n8×8 transform  {}",
+				p.id,
+				p.sps_id,
+				if p.entropy_coding_mode { "CABAC" } else { "CAVLC" },
+				p.pic_init_qp,
+				p.transform_8x8_mode
+			),
+			Unit::Slice { header: h, sps, .. } => {
+				let signal = sps.vui.as_ref().and_then(|v| v.video_signal);
+				self.matrix = signal.and_then(|s| s.colour).map_or(2, |c| c.matrix);
+				self.full_range = signal.is_some_and(|s| s.full_range);
+				self.first_mb = h.first_mb_in_slice;
+				self.macroblocks = sps.width_mbs * sps.height_mbs;
+				format!(
+					"{:?} slice · QP {}\nFirst MB  {}\nPPS ID  {}\nFrame number  {}\nPOC LSB  {}\nHeader bits  {}",
+					h.slice_type,
+					h.slice_qp,
+					h.first_mb_in_slice,
+					h.pps_id,
+					h.frame_num,
+					h.pic_order_cnt_lsb,
+					h.header_bit_size
+				)
+			}
+			Unit::Other(kind) => format!("{kind:?}"),
+		})
+	}
+
+	pub fn hevc(&mut self, nal: &[u8]) -> Result<String, JsError> {
+		use hevc::NaluType;
+		let n = hevc::Nalu::new(nal, self.budget).map_err(error)?;
+		Ok(match n.header.type_ {
+			NaluType::Vps => {
+				let v = self.hevc.parse_vps(&n).map_err(error)?;
+				format!(
+					"VPS · {}\nMax layer ID  {}\nTemporal nesting  {}",
+					v.video_parameter_set_id, v.max_layer_id, v.temporal_id_nesting_flag
+				)
+			}
+			NaluType::Sps => {
+				let s = self.hevc.parse_sps(&n).map_err(error)?;
+				let vui = &s.vui_parameters;
+				format!(
+					"SPS · {} × {}\nID  {}\nProfile IDC  {}\nLuma depth  {}\nVUI present  {}\nVUI time scale  {}\nVUI tick  {}",
+					s.width(),
+					s.height(),
+					s.seq_parameter_set_id,
+					s.profile_tier_level.general.profile_idc,
+					8 + s.bit_depth_luma_minus8,
+					s.vui_parameters_present_flag,
+					vui.time_scale,
+					vui.num_units_in_tick
+				)
+			}
+			NaluType::Pps => {
+				let p = self.hevc.parse_pps(&n).map_err(error)?;
+				format!(
+					"PPS · {}\nSPS ID  {}\nTiles  {}",
+					p.pic_parameter_set_id, p.seq_parameter_set_id, p.tiles_enabled_flag
+				)
+			}
+			kind if kind.is_slice() => {
+				let h = self.hevc.parse_slice_header(n).map_err(error)?.header;
+				let name = if h.dependent_slice_segment_flag {
+					"Dependent".to_string()
+				} else {
+					format!("{:?}", h.type_)
+				};
+				format!(
+					"{name} slice · {kind:?}\nPPS ID  {}\nSegment address  {}\nFirst segment  {}",
+					h.pic_parameter_set_id, h.segment_address, h.first_slice_segment_in_pic_flag
+				)
+			}
+			kind => format!("{kind:?}"),
+		})
+	}
+}
+
+#[wasm_bindgen]
+pub struct Decoder(avc::Decoder);
+
+#[wasm_bindgen]
+pub struct Frame {
+	pub width: usize,
+	pub height: usize,
+	pub tag: u32,
+	planes: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl Frame {
+	pub fn i420(self) -> Vec<u8> {
+		self.planes
+	}
+}
+
+#[wasm_bindgen]
+impl Decoder {
+	#[wasm_bindgen(constructor)]
+	pub fn new() -> Self {
+		Self(avc::Decoder::new())
+	}
+
+	// Zero selects whole NALs. Other values return the completed MB count at each push.
+	pub fn decode(&mut self, au: &[u8], tag: u32, chunk: usize) -> Result<Vec<u32>, JsError> {
+		let mut stream = au;
+		let mut counts = Vec::new();
+		while let Some(nal) = avc::split_annex_b(&mut stream, au.len()).map_err(error)? {
+			let mut unit = self.0.unit(tag.into());
+			if chunk == 0 || !matches!(nal.first().map(|b| b & 31), Some(1 | 5)) {
+				unit.finish_with(nal).map_err(error)?;
+			} else {
+				for part in nal.chunks(chunk) {
+					unit.push(part).map_err(error)?;
+					counts.push(avc::internals::macroblocks_decoded(&unit) as u32);
+				}
+				unit.finish().map_err(error)?;
+			}
+		}
+		Ok(counts)
+	}
+
+	pub fn flush(&mut self) -> Result<(), JsError> {
+		self.0.flush().map_err(error)
+	}
+
+	pub fn next(&mut self) -> Option<Frame> {
+		let picture = self.0.next_picture()?;
+		let (width, height) = (picture.width(), picture.height());
+		let mut planes = Vec::with_capacity(width * height * 3 / 2);
+		for i in 0..3 {
+			let p = picture.plane(i);
+			for row in p.data.chunks(p.stride) {
+				planes.extend_from_slice(&row[..p.width]);
+			}
+		}
+		Some(Frame {
+			width,
+			height,
+			tag: picture.tag() as u32,
+			planes,
+		})
+	}
+}
+
+#[wasm_bindgen]
+pub struct Encoder(avc::Encoder);
+
+#[wasm_bindgen]
+impl Encoder {
+	#[wasm_bindgen(constructor)]
+	pub fn new(width: u32, height: u32, fps: u32, max_bitrate: u32) -> Result<Self, JsError> {
+		let mut config = Config::new(width, height, (fps, 1));
+		config.video_signal = Some(avc::encode::Signal::LIMITED_BT709);
+		// set_rate cannot exceed the initial SPS level. Select it for the entire slider.
+		config.rate = Rate::Variable {
+			bitrate: NonZeroU32::new(max_bitrate).ok_or_else(|| error("Zero bitrate"))?,
+		};
+		avc::Encoder::new(config).map(Self).map_err(error)
+	}
+
+	pub fn set_rate(&mut self, mode: &str, value: u32) -> Result<(), JsError> {
+		let bitrate = || NonZeroU32::new(value).ok_or_else(|| error("Zero bitrate"));
+		let rate = match mode {
+			"QP" => Rate::Quantizer(value.try_into().map_err(error)?),
+			"VBR" => Rate::Variable { bitrate: bitrate()? },
+			"CBR" => Rate::Constant { bitrate: bitrate()? },
+			_ => return Err(error("Unknown rate mode")),
+		};
+		self.0.set_rate(rate).map_err(error)
+	}
+
+	pub fn encode(&mut self, i420: &[u8], key: bool) -> Result<Vec<u8>, JsError> {
+		let config = self.0.config();
+		let (w, h) = (config.width as usize, config.height as usize);
+		let n = w * h;
+		if i420.len() != n * 3 / 2 {
+			return Err(error("Bad I420 length"));
+		}
+		let plane = |offset, width, height| PlaneRef {
+			data: &i420[offset..],
+			stride: width,
+			width,
+			height,
+		};
+		let mut out = Vec::new();
+		self.0
+			.encode(
+				[plane(0, w, h), plane(n, w / 2, h / 2), plane(n + n / 4, w / 2, h / 2)],
+				key,
+				&mut out,
+			)
+			.map_err(error)?;
+		Ok(out)
+	}
+}
+
+#[wasm_bindgen]
+pub struct Opus {
+	encoder: opus::Encoder,
+	decoder: opus::Decoder,
+	pub bytes: usize,
+	pub toc: u8,
+	pub in_dtx: bool,
+	pub sent: u32,
+	pub received: u32,
+}
+
+#[wasm_bindgen]
+impl Opus {
+	#[wasm_bindgen(constructor)]
+	pub fn new() -> Result<Self, JsError> {
+		let mapping = opus::Mapping::family0(1).map_err(error)?;
+		Ok(Self {
+			encoder: opus::Encoder::new(48000, 1, opus::Application::Audio).map_err(error)?,
+			decoder: opus::Decoder::new(48000, &mapping).map_err(error)?,
+			bytes: 0,
+			toc: 0,
+			in_dtx: false,
+			sent: 0,
+			received: 0,
+		})
+	}
+
+	pub fn process(&mut self, pcm: &[f32], bitrate: u32, dtx: bool, lost: bool, loss: u8) -> Result<Vec<f32>, JsError> {
+		self.encoder.set_bitrate(bitrate).map_err(error)?;
+		self.encoder.set_dtx(dtx).map_err(error)?;
+		self.encoder.set_packet_loss_perc(loss).map_err(error)?;
+		let mut packet = [0; 4000];
+		self.bytes = self.encoder.encode_float(pcm, &mut packet).map_err(error)?;
+		self.toc = packet[0];
+		self.in_dtx = self.encoder.in_dtx().map_err(error)?;
+		self.sent = self.encoder.final_range();
+		let mut out = vec![0.; pcm.len()];
+		let data = if lost { &[][..] } else { &packet[..self.bytes] };
+		let samples = self.decoder.decode_float(data, &mut out).map_err(error)?;
+		if samples != pcm.len() {
+			return Err(error("Wrong Opus duration"));
+		}
+		self.received = self.decoder.final_range();
+		Ok(out)
+	}
+}
+
+/// Pairs of (header offset, body length) for views into the same input in JS.
+#[wasm_bindgen]
+pub fn nal_ranges(bytes: &[u8]) -> Result<Vec<usize>, JsError> {
+	let mut stream = bytes;
+	let mut ranges = Vec::new();
+	while let Some(nal) = avc::split_annex_b(&mut stream, bytes.len()).map_err(error)? {
+		if !nal.is_empty() {
+			ranges.extend([nal.as_ptr() as usize - bytes.as_ptr() as usize, nal.len()]);
+		}
+	}
+	Ok(ranges)
+}
