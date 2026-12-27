@@ -43,7 +43,7 @@ zeroize = "1.9.2"
 [dev-dependencies]
 # Model-checks the key rotation, shutdown, and ARQ state machines exhaustively, and bounded
 # histories of the listener's handshakes and an end-to-end connection.
-klaw = "0.7"
+klaw = "0.8"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 rand = "0.10.1"
 # Must speak the wire protocol of the swole CLI flake.nix pins.
