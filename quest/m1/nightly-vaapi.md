@@ -7,9 +7,10 @@ demand from the Actions tab. Pull requests never reach the GPU runner.
 
 ## Plan
 
-Decided 2026-12-21 (maintainer, `/quest-plan` audit): see
-[the NVIDIA quest](/quest/m1/nightly-nvidia.md), which this copies as
-`.github/workflows/vaapi.yml` on the runner class the dotfiles issue adds.
+Decided 2026-12-21 (maintainer, `/quest-plan` audit):
+
+- ✅ Run both the NVIDIA and VA-API tests nightly. The other options were
+  scheduling NVIDIA alone or keeping both workflows manual.
 
 Decided 2026-12-24 (maintainer, `/quest-plan` audit):
 

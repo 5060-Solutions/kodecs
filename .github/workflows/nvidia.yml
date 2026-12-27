@@ -1,7 +1,9 @@
 name: NVIDIA
 
-# Keep manual until public-nvidia admits this workflow on main.
+# MoQ shares the single public-nvidia slot. Run off the hour after Nightly and Fuzz.
 on:
+  schedule:
+    - cron: "17 10 * * *"
   workflow_dispatch:
 
 permissions:

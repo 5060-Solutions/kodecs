@@ -10,6 +10,7 @@ on:
     workflows:
       - Fuzz
       - Nightly
+      - NVIDIA
       - Release
       - nix-cache
     types: [completed]
