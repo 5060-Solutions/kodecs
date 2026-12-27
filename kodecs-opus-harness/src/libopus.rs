@@ -9,7 +9,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
 
-use crate::{Application, Decode, DecoderConfig, Encode, EncoderConfig, Error, Mapping, Signal, Version};
+use crate::{Application, Decode, DecoderConfig, Encode, EncoderConfig, Error, InbandFec, Mapping, Signal, Version};
 
 const OPUS_APPLICATION_VOIP: c_int = 2048;
 const OPUS_APPLICATION_AUDIO: c_int = 2049;
@@ -18,6 +18,8 @@ const OPUS_SIGNAL_VOICE: c_int = 3001;
 const OPUS_SIGNAL_MUSIC: c_int = 3002;
 const OPUS_SET_BITRATE_REQUEST: c_int = 4002;
 const OPUS_GET_BITRATE_REQUEST: c_int = 4003;
+const OPUS_SET_INBAND_FEC_REQUEST: c_int = 4012;
+const OPUS_SET_PACKET_LOSS_PERC_REQUEST: c_int = 4014;
 const OPUS_SET_DTX_REQUEST: c_int = 4016;
 const OPUS_SET_FORCE_CHANNELS_REQUEST: c_int = 4022;
 const OPUS_SET_SIGNAL_REQUEST: c_int = 4024;
@@ -241,27 +243,53 @@ pub struct Decoder {
 	channels: usize,
 }
 
-impl Decode for Decoder {
-	fn decode_i16(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
+impl Decoder {
+	fn int(&mut self, packet: &[u8], pcm: &mut [i16], fec: bool) -> Result<usize, Error> {
 		let len = i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
 		let frame = c_int::try_from(pcm.len() / self.channels).map_err(|_| Error::BadArg)?;
 		// SAFETY: the decoder is live, and the lengths bound reads to packet and
 		// writes to at most frame * channels interleaved samples.
 		let samples =
-			unsafe { (self.library.decode_i16)(self.inner, packet.as_ptr(), len, pcm.as_mut_ptr(), frame, 0) };
+			unsafe { (self.library.decode_i16)(self.inner, packet.as_ptr(), len, pcm.as_mut_ptr(), frame, fec.into()) };
 		Ok(check(samples)? as usize)
 	}
 
-	fn decode(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
+	fn float(&mut self, packet: &[u8], pcm: &mut [f32], fec: bool) -> Result<usize, Error> {
 		let len = i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
 		let frame_size = c_int::try_from(pcm.len() / self.channels).map_err(|_| Error::BadArg)?;
 		// A lost packet is a zero length, which libopus conceals without reading `packet`, as
 		// kodecs-opus's wrapper passes it.
 		// SAFETY: `inner` is live, libopus reads `len` bytes of `packet` and writes at most
 		// `frame_size * channels` samples, within `pcm`.
-		let samples =
-			unsafe { (self.library.decode_float)(self.inner, packet.as_ptr(), len, pcm.as_mut_ptr(), frame_size, 0) };
+		let samples = unsafe {
+			(self.library.decode_float)(
+				self.inner,
+				packet.as_ptr(),
+				len,
+				pcm.as_mut_ptr(),
+				frame_size,
+				fec.into(),
+			)
+		};
 		Ok(check(samples)? as usize)
+	}
+}
+
+impl Decode for Decoder {
+	fn decode(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
+		self.float(packet, pcm, false)
+	}
+
+	fn decode_i16(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
+		self.int(packet, pcm, false)
+	}
+
+	fn decode_fec(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
+		self.float(packet, pcm, true)
+	}
+
+	fn decode_fec_i16(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
+		self.int(packet, pcm, true)
 	}
 
 	fn reset(&mut self) -> Result<(), Error> {
@@ -388,6 +416,20 @@ impl Encode for Encoder {
 
 	fn set_dtx(&mut self, dtx: bool) -> Result<(), Error> {
 		self.ctl(OPUS_SET_DTX_REQUEST, dtx.into())
+	}
+
+	fn set_inband_fec(&mut self, mode: InbandFec) -> Result<(), Error> {
+		let value = match mode {
+			InbandFec::Off => 0,
+			InbandFec::On => 1,
+			InbandFec::ExceptMusic => 2,
+			_ => return Err(Error::Unimplemented),
+		};
+		self.ctl(OPUS_SET_INBAND_FEC_REQUEST, value)
+	}
+
+	fn set_packet_loss_perc(&mut self, loss: u8) -> Result<(), Error> {
+		self.ctl(OPUS_SET_PACKET_LOSS_PERC_REQUEST, loss.into())
 	}
 
 	fn bitrate(&self) -> Result<u32, Error> {

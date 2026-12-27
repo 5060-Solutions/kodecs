@@ -2,8 +2,8 @@
 //! decisions over the SILK and CELT encoders, with tonality analysis steering them.
 //! Copyright (c) 2010-2011 Xiph.Org Foundation, Skype Limited.
 //!
-//! Only what [`Encoder`]'s settings reach: variable bitrate at libopus's default complexity,
-//! without in-band FEC, forced modes, bandwidths, or channels, surround masking, or DRED.
+//! Only what [`Encoder`]'s settings reach: variable bitrate with optional in-band FEC,
+//! without forced modes, bandwidths, or channels, surround masking, or DRED.
 
 mod analysis;
 #[cfg(feature = "internals")]
@@ -46,7 +46,20 @@ pub enum Signal {
 	Music,
 }
 
-/// libopus's default complexity, which no setting here changes.
+/// Policy for redundant SILK audio in the following packet (`OPUS_SET_INBAND_FEC`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InbandFec {
+	/// Never request redundancy.
+	#[default]
+	Off = 0,
+	/// Permit switching to a speech mode to protect against loss.
+	On = 1,
+	/// Avoid forcing a speech mode for strongly musical input.
+	ExceptMusic = 2,
+}
+
+/// libopus's default complexity.
 const COMPLEXITY: i32 = 9;
 /// The input's resolution: the float API's `MAX_ENCODING_DEPTH`.
 const LSB_DEPTH: u32 = 24;
@@ -182,6 +195,7 @@ pub struct Encoder {
 	fs: i32,
 	use_dtx: bool,
 	signal: Signal,
+	fec: InbandFec,
 	/// `None` picks a bitrate from the rate and channels.
 	user_bitrate: Option<i32>,
 	/// The bitrate the current packet targets.
@@ -218,6 +232,7 @@ impl Encoder {
 			fs,
 			use_dtx: false,
 			signal: Signal::Auto,
+			fec: InbandFec::Off,
 			user_bitrate: None,
 			bitrate_bps: 3000 + fs * channels as i32,
 			voice_ratio: None,
@@ -297,7 +312,23 @@ impl Encoder {
 		Ok((self.fs / 400 + self.delay_compensation()) as usize)
 	}
 
-	/// Forget all history, as if newly created, keeping every setting.
+	/// Request in-band redundancy. Set an expected loss percentage as well.
+	pub fn set_inband_fec(&mut self, mode: InbandFec) {
+		self.fec = mode;
+	}
+
+	/// Set estimated network loss in percent, from 0 (default) through 100.
+	/// This also tunes CELT when FEC is off. Larger values return [`Error::BadArg`].
+	pub fn set_packet_loss_perc(&mut self, percent: u8) -> Result<(), Error> {
+		if percent > 100 {
+			return Err(Error::BadArg);
+		}
+		self.silk_mode.packet_loss_percentage = i32::from(percent);
+		self.celt.set_loss_rate(i32::from(percent));
+		Ok(())
+	}
+
+	/// Reset codec history, keeping settings and libopus's FEC rate hysteresis.
 	pub fn reset(&mut self) -> Result<(), Error> {
 		self.analysis.reset();
 		self.celt.reset();
@@ -491,7 +522,8 @@ impl Encoder {
 		let max_rate = bits_to_bitrate(max_data_bytes as i32 * 8, fs, frame_size);
 
 		// The equivalent 20 ms rate, for mode, channel, and bandwidth decisions.
-		let mut equiv_rate = compute_equiv_rate(self.bitrate_bps, channels, fs / frame_size as i32);
+		let loss = self.silk_mode.packet_loss_percentage;
+		let mut equiv_rate = compute_equiv_rate(self.bitrate_bps, channels, fs / frame_size as i32, loss, None);
 
 		let voice_est = match (self.signal, self.voice_ratio) {
 			(Signal::Voice, _) => 127,
@@ -522,7 +554,7 @@ impl Encoder {
 			self.state.stream_channels = channels;
 		}
 		let stream_channels = self.state.stream_channels;
-		equiv_rate = compute_equiv_rate(self.bitrate_bps, stream_channels, fs / frame_size as i32);
+		equiv_rate = compute_equiv_rate(self.bitrate_bps, stream_channels, fs / frame_size as i32, loss, None);
 
 		// SILK's DTX, when the Opus layer's cannot run: without analysis, or over silence.
 		self.silk_mode.use_dtx = self.use_dtx && !(analysis_info.valid || is_silence);
@@ -547,6 +579,12 @@ impl Encoder {
 		} else {
 			Mode::Silk
 		};
+		if self.fec != InbandFec::Off
+			&& loss > ((128 - voice_est) >> 4)
+			&& (self.fec != InbandFec::ExceptMusic || voice_est > 25)
+		{
+			self.state.mode = Mode::Silk;
+		}
 		// Voice with DTX that only SILK can do.
 		if self.silk_mode.use_dtx && voice_est > 100 {
 			self.state.mode = Mode::Silk;
@@ -595,7 +633,13 @@ impl Encoder {
 		}
 		let stream_channels = self.state.stream_channels;
 
-		equiv_rate = compute_equiv_rate(self.bitrate_bps, stream_channels, fs / frame_size as i32);
+		equiv_rate = compute_equiv_rate(
+			self.bitrate_bps,
+			stream_channels,
+			fs / frame_size as i32,
+			loss,
+			Some(self.state.mode),
+		);
 
 		let mut prefill = Prefill::None;
 		if self.state.mode != Mode::Celt && self.state.prev_mode == Some(Mode::Celt) {
@@ -681,7 +725,10 @@ impl Encoder {
 			self.state.detected_bandwidth = Some(detected);
 			self.state.bandwidth = self.state.bandwidth.min(detected);
 		}
-		self.silk_mode.lbrr_coded = false;
+		self.silk_mode.lbrr_coded = self.fec != InbandFec::Off
+			&& loss > 0
+			&& self.state.mode != Mode::Celt
+			&& select_fec(&mut self.state.bandwidth, equiv_rate, loss, self.silk_mode.lbrr_coded);
 		self.celt.set_lsb_depth(lsb_depth);
 
 		// CELT has no medium band.
@@ -911,6 +958,7 @@ impl Encoder {
 					total_bit_rate,
 					curr_bandwidth,
 					fs == 50 * frame_size as i32,
+					self.silk_mode.lbrr_coded,
 					stream_channels,
 				);
 				// Attenuate the high band more as it gets fewer bits.
@@ -963,6 +1011,7 @@ impl Encoder {
 					self.silk_mode.max_bits * fs / frame_size as i32,
 					curr_bandwidth,
 					fs == 50 * frame_size as i32,
+					self.silk_mode.lbrr_coded,
 					stream_channels,
 				);
 				self.silk_mode.max_bits = bitrate_to_bits(max_bit_rate, fs, frame_size);
@@ -1403,20 +1452,20 @@ fn compute_stereo_width(pcm: &[f32], frame_size: usize, fs: i32, mem: &mut Stere
 }
 
 /// The rate SILK gets of a hybrid frame's total.
-fn compute_silk_rate_for_hybrid(rate: i32, bandwidth: Bandwidth, frame20ms: bool, channels: usize) -> i32 {
-	// Total, then SILK's share at 10 and 20 ms without FEC.
-	const RATE_TABLE: [[i32; 3]; 7] = [
-		[0, 0, 0],
-		[12000, 10000, 10000],
-		[16000, 13500, 13500],
-		[20000, 16000, 16000],
-		[24000, 18000, 18000],
-		[32000, 22000, 22000],
-		[64000, 38000, 38000],
+fn compute_silk_rate_for_hybrid(rate: i32, bandwidth: Bandwidth, frame20ms: bool, fec: bool, channels: usize) -> i32 {
+	// Total, then SILK's share at 10 and 20 ms, first without and then with FEC.
+	const RATE_TABLE: [[i32; 5]; 7] = [
+		[0, 0, 0, 0, 0],
+		[12000, 10000, 10000, 11000, 11000],
+		[16000, 13500, 13500, 15000, 15000],
+		[20000, 16000, 16000, 18000, 18000],
+		[24000, 18000, 18000, 21000, 21000],
+		[32000, 22000, 22000, 28000, 28000],
+		[64000, 38000, 38000, 50000, 50000],
 	];
 	let channels = channels as i32;
 	let rate = rate / channels;
-	let entry = 1 + usize::from(frame20ms);
+	let entry = 1 + usize::from(frame20ms) + 2 * usize::from(fec);
 	let i = (1..RATE_TABLE.len())
 		.find(|&i| RATE_TABLE[i][0] > rate)
 		.unwrap_or(RATE_TABLE.len());
@@ -1439,16 +1488,35 @@ fn compute_silk_rate_for_hybrid(rate: i32, bandwidth: Bandwidth, frame20ms: bool
 	silk_rate
 }
 
-/// The rate of 20 ms frames at complexity 10 VBR equivalent to `bitrate`. Without packet
-/// loss, the mode makes no difference.
-fn compute_equiv_rate(bitrate: i32, channels: usize, frame_rate: i32) -> i32 {
+// libopus decide_fec: apply 1 kb/s hysteresis and Q16 loss scaling.
+// Above 5% loss, try narrower bands before declining redundancy.
+fn select_fec(band: &mut Bandwidth, rate: i32, loss: i32, previous: bool) -> bool {
+	let current = rank(*band);
+	let lowest = if loss > 5 { 0 } else { current };
+	for i in (lowest..=current).rev() {
+		let threshold = [12000, 14000, 16000, 20000, 22000][i] + if previous { -1000 } else { 1000 };
+		if rate > ((threshold * (125 - loss.min(25)) * 655) >> 16) {
+			*band = BANDWIDTHS[i];
+			return true;
+		}
+	}
+	false
+}
+
+/// The rate of 20 ms frames at complexity 10 VBR equivalent to the current settings.
+fn compute_equiv_rate(bitrate: i32, channels: usize, frame_rate: i32, loss: i32, mode: Option<Mode>) -> i32 {
 	let mut equiv = bitrate;
 	// Smaller frames' overhead.
 	if frame_rate > 50 {
 		equiv -= (40 * channels as i32 + 20) * (frame_rate - 50);
 	}
 	// Complexity makes about 10% difference from 0 to 10.
-	equiv * (90 + COMPLEXITY) / 100
+	equiv = equiv * (90 + COMPLEXITY) / 100;
+	match mode {
+		None => equiv - equiv * loss / (12 * loss + 20),
+		Some(Mode::Celt) => equiv,
+		Some(_) => equiv - equiv * loss / (6 * loss + 10),
+	}
 }
 
 /// Whether to send a DTX frame, counting how long the input has been inactive.

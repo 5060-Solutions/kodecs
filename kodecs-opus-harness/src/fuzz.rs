@@ -9,10 +9,10 @@
 use std::fmt::Debug;
 use std::sync::OnceLock;
 
-use crate::stream::{Mode, SPECS, Source, Spec};
+use crate::stream::{Mode, SPECS, Source, Spec, self_delimited};
 use crate::{
-	Application, DecoderConfig, Diff, Encode, EncoderConfig, Implementation, MAX_FRAME, Mapping, Signal, Version,
-	libopus,
+	Application, DecoderConfig, Diff, Encode, EncoderConfig, Implementation, InbandFec, MAX_FRAME, Mapping, Signal,
+	Version, libopus,
 };
 
 /// One fuzz target body.
@@ -126,7 +126,8 @@ fn room_byte(samples: usize, sample_rate: u32) -> u8 {
 /// - 2: a lost packet, concealing as many samples as the next byte's `room` gives, or the last
 ///   packet's duration for 0 (20 ms before any packet).
 /// - 3 to 7: a packet, decoded into as many samples as the next byte's `room` gives, or 120 ms
-///   for 0, then a little-endian 16-bit length and that many bytes.
+///   for 0, then a little-endian 16-bit length and that many bytes. Bit 4 requests
+///   FEC with a gap of 1 to 48 units of 2.5 ms, at least as long as the carrier.
 pub fn decode(data: &[u8]) {
 	let mut input = Input(data);
 	let (Some(layout), Some(setup)) = (input.byte(), input.byte()) else {
@@ -171,7 +172,27 @@ pub fn decode(data: &[u8]) {
 					(input.bytes(len.into()), room(room_byte, rate, MAX_FRAME))
 				};
 				let integer = op & 8 != 0;
-				let (ours_result, theirs_result) = if integer {
+				let fec = kind != 2 && op & 16 != 0;
+				// The C harness uses the multistream entry point even for family 0.
+				// It checks the entire carrier fits before attempting recovery.
+				let room = if fec {
+					let unit = rate as usize / 400;
+					let duration = crate::duration(packet, rate).unwrap_or(unit);
+					room.next_multiple_of(unit).max(duration).min(48 * unit)
+				} else {
+					room
+				};
+				let (ours_result, theirs_result) = if fec && integer {
+					(
+						ours.decode_fec_i16(packet, &mut ours_i16[..room * channels]),
+						theirs.decode_fec_i16(packet, &mut theirs_i16[..room * channels]),
+					)
+				} else if fec {
+					(
+						ours.decode_fec(packet, &mut ours_pcm[..room * channels]),
+						theirs.decode_fec(packet, &mut theirs_pcm[..room * channels]),
+					)
+				} else if integer {
 					(
 						ours.decode_i16(packet, &mut ours_i16[..room * channels]),
 						theirs.decode_i16(packet, &mut theirs_i16[..room * channels]),
@@ -390,7 +411,8 @@ fn both<T: PartialEq + Debug>(
 ///
 /// - 0: set the `bitrate` the next byte picks.
 /// - 1: set the signal the next byte picks.
-/// - 2: set DTX to bit 3.
+/// - 2: set DTX to bit 3, or if bit 4 is set, choose an FEC policy with the high
+///   bits and set the loss percentage to the next byte (invalid values included).
 /// - 3: reset.
 /// - 4, 5, 7: encode a float frame whose duration bits 3 on pick from `FRAMES`, from the input a
 ///   source byte picks (`fill`), into as many bytes as the next byte gives: by its low 2 bits,
@@ -461,6 +483,18 @@ pub fn encode(data: &[u8]) {
 				};
 				let signal = [Signal::Auto, Signal::Voice, Signal::Music][usize::from(choice) % 3];
 				both(ours, theirs, "set_signal", op, |encoder| encoder.set_signal(signal));
+			}
+			2 if byte & 16 != 0 => {
+				let Some(loss) = input.byte() else {
+					return;
+				};
+				let policy = [InbandFec::Off, InbandFec::On, InbandFec::ExceptMusic][usize::from(byte >> 5) % 3];
+				both(ours, theirs, "set_inband_fec", op, |encoder| {
+					encoder.set_inband_fec(policy)
+				});
+				both(ours, theirs, "set_packet_loss_perc", op, |encoder| {
+					encoder.set_packet_loss_perc(loss)
+				});
 			}
 			2 => {
 				let dtx = byte >> 3 & 1 == 1;
@@ -568,6 +602,7 @@ fn decode_seed<'a>(selector: u8, duration: usize, packets: impl Iterator<Item = 
 			// Concealed for the packet's duration.
 			0 => data.extend_from_slice(&[2 | integer, room_byte(duration, 48_000)]),
 			_ if index % 9 == 4 => data.extend_from_slice(&[2 | integer, 0]),
+			_ if index % 9 == 1 => continue,
 			_ => {
 				match index {
 					24 => data.push(0),
@@ -577,6 +612,11 @@ fn decode_seed<'a>(selector: u8, duration: usize, packets: impl Iterator<Item = 
 				}
 				// Room for 2.5 ms, too little for all but the shortest packets.
 				let room = if index == 16 { 1 } else { 0 };
+				if index % 9 == 2 {
+					data.extend_from_slice(&[3 | 16 | ((index as u8 & 1) << 3), room_byte(duration, 48_000)]);
+					data.extend_from_slice(&u16::try_from(packet.len()).unwrap().to_le_bytes());
+					data.extend_from_slice(packet);
+				}
 				data.extend_from_slice(&[3 | integer, room]);
 				data.extend_from_slice(&u16::try_from(packet.len()).unwrap().to_le_bytes());
 				data.extend_from_slice(packet);
@@ -584,23 +624,6 @@ fn decode_seed<'a>(selector: u8, duration: usize, packets: impl Iterator<Item = 
 		}
 	}
 	data
-}
-
-/// `packet`, one frame (code 0), self-delimited (RFC 6716 Appendix B) so another stream can
-/// follow it in a multistream packet.
-fn self_delimited(packet: &[u8]) -> Vec<u8> {
-	let (&toc, frame) = packet.split_first().unwrap();
-	assert_eq!(toc & 3, 0, "only one-frame packets self-delimit here");
-	let len = frame.len();
-	let mut out = vec![toc];
-	if len < 252 {
-		out.push(len as u8);
-	} else {
-		let first = 252 + (len - 252) % 4;
-		out.extend([first as u8, u8::try_from((len - first) / 4).unwrap()]);
-	}
-	out.extend_from_slice(frame);
-	out
 }
 
 /// Seeds for each target, keyed by name.
@@ -628,6 +651,23 @@ pub fn seeds() -> Vec<(&'static str, String, Vec<u8>)> {
 			.unwrap_or_else(|| panic!("no fuzz layout decodes {spec}"));
 		let data = decode_seed(selector, duration, packets.map(Vec::as_slice));
 		seeds.push(("opus_decode", spec.name.to_string(), data));
+		if spec.name == "silk-wb-stereo" || spec.name == "hybrid-fb" {
+			let mut encoder = Implementation::Libopus(Version::V1_6_1).encoder(&spec.encoder).unwrap();
+			encoder.set_inband_fec(InbandFec::On).unwrap();
+			encoder.set_packet_loss_perc(15).unwrap();
+			let mut packet = [0; 1276];
+			let protected: Vec<_> = spec
+				.pcm()
+				.chunks_exact(spec.frame * usize::from(spec.encoder.channels))
+				.take(32)
+				.map(|input| {
+					let len = encoder.encode(input, &mut packet).unwrap();
+					packet[..len].to_vec()
+				})
+				.collect();
+			let data = decode_seed(selector, duration, protected.iter().map(Vec::as_slice));
+			seeds.push(("opus_decode", format!("{}-fec", spec.name), data));
+		}
 	}
 	let celt = SPECS.iter().find(|spec| spec.name == "celt-fb").unwrap();
 	for (selector, name) in [(6, "8-mono"), (7, "8-stereo")] {
@@ -665,11 +705,13 @@ pub fn seeds() -> Vec<(&'static str, String, Vec<u8>)> {
 		let source = SOURCES.iter().position(|&source| source == spec.source).unwrap() as u8;
 		for index in 0..48 {
 			match index {
+				4 => data.extend_from_slice(&[2 | 16 | 32, 15]),
 				8 => data.extend_from_slice(&[0, (kbits / 2).max(12)]),
 				// Music for speech, and speech for music.
 				12 => data.extend_from_slice(&[1, if config.signal == Signal::Music { 1 } else { 2 }]),
 				16 => data.push(2 | u8::from(!config.dtx) << 3),
-				24 => data.extend_from_slice(&[0, kbits]),
+				24 => data.extend_from_slice(&[0, kbits, 2 | 16 | 64, 5]),
+				32 => data.extend_from_slice(&[2 | 16, 0]),
 				36 => data.push(3),
 				_ => {}
 			}

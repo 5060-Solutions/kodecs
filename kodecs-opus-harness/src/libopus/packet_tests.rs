@@ -7,6 +7,7 @@ type PacketParse = unsafe extern "C" fn(*const u8, i32, *mut u8, *mut *const u8,
 
 struct PacketApi {
 	parse: PacketParse,
+	has_lbrr: unsafe extern "C" fn(*const u8, i32) -> i32,
 	samples_per_frame: unsafe extern "C" fn(*const u8, i32) -> i32,
 }
 
@@ -17,6 +18,7 @@ impl PacketApi {
 		unsafe {
 			Self {
 				parse: symbol(library, "opus_packet_parse"),
+				has_lbrr: symbol(library, "opus_packet_has_lbrr"),
 				samples_per_frame: symbol(library, "opus_packet_get_samples_per_frame"),
 			}
 		}
@@ -85,4 +87,11 @@ fn compare(c: &PacketApi, data: &[u8]) {
 	};
 	let expected = check(status).map(|count| sizes[..count as usize].iter().map(|&size| size as usize).collect());
 	assert_eq!(packet::frame_sizes(data), expected, "{data:02x?}");
+	// libopus reads the TOC before checking the length and skips framing checks
+	// entirely for CELT. The Rust inspector validates framing in all modes.
+	let lbrr = expected.and_then(|_| {
+		// SAFETY: a parsed packet has a TOC and data.len() readable bytes.
+		check(unsafe { (c.has_lbrr)(data.as_ptr(), data.len() as i32) }).map(|flag| flag != 0)
+	});
+	assert_eq!(packet::has_lbrr(data), lbrr, "{data:02x?}");
 }

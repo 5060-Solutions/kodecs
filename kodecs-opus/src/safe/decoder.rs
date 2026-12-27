@@ -15,12 +15,15 @@ pub(super) struct Stream {
 	pub(super) gain: f32,
 	/// Soft clipping follows the coded stream, before channel mapping.
 	pub(super) clip_memory: [f32; 2],
-	rate: usize,
+	rate: SampleRate,
 	celt: celt::Decoder,
 	silk: silk::Decoder,
 	silk_control: silk::Control,
 	frame_size: usize,
 	stream_channels: usize,
+	/// libopus's `mode` follows received TOCs. PLC can change `previous_mode`
+	/// to CELT after transition redundancy without receiving a new packet.
+	packet_mode: Option<Mode>,
 	previous_mode: Option<Mode>,
 	/// The previous frame ended with SILK-to-CELT redundancy. CELT now owns the overlap.
 	previous_redundancy: bool,
@@ -31,7 +34,6 @@ pub(super) struct Stream {
 impl Stream {
 	pub(super) fn new(rate: SampleRate, channels: usize) -> Result<Self, Error> {
 		let celt = celt::Decoder::new(rate, channels)?;
-		let rate = rate as usize;
 		Ok(Self {
 			channels,
 			gain: 1.0,
@@ -46,8 +48,9 @@ impl Stream {
 				internal_rate: 0,
 				payload_ms: 0,
 			},
-			frame_size: rate / 400,
+			frame_size: rate as usize / 400,
 			stream_channels: channels,
+			packet_mode: None,
 			previous_mode: None,
 			previous_redundancy: false,
 			final_range: 0,
@@ -58,8 +61,9 @@ impl Stream {
 		self.clip_memory = [0.0; 2];
 		self.celt.reset();
 		self.silk.reset();
-		self.frame_size = self.rate / 400;
+		self.frame_size = self.rate as usize / 400;
 		self.stream_channels = self.channels;
+		self.packet_mode = None;
 		self.previous_mode = None;
 		self.previous_redundancy = false;
 		self.final_range = 0;
@@ -71,12 +75,28 @@ impl Stream {
 	}
 
 	/// Decode a validated packet, or fill `pcm` with concealment when the packet was lost.
-	pub(super) fn decode(&mut self, packet: Option<&Packet<'_>>, pcm: &mut [f32]) -> Result<(), Error> {
+	pub(super) fn decode(&mut self, packet: Option<&Packet<'_>>, pcm: &mut [f32], fec: bool) -> Result<(), Error> {
 		let Some(packet) = packet else {
 			return self.conceal(pcm);
 		};
 		let toc = packet.toc();
-		self.frame_size = pcm.len() / self.channels / packet.frames().len();
+		let frame_size = toc.samples_per_frame(self.rate);
+		let pcm = if fec {
+			let Some(start) = pcm.len().checked_sub(frame_size * self.channels) else {
+				return self.conceal(pcm);
+			};
+			if toc.mode() == Mode::Celt || self.packet_mode == Some(Mode::Celt) {
+				return self.conceal(pcm);
+			}
+			// Only the first frame can cover the loss immediately before this packet.
+			let (prefix, last) = pcm.split_at_mut(start);
+			self.conceal(prefix)?;
+			last
+		} else {
+			pcm
+		};
+		self.packet_mode = Some(toc.mode());
+		self.frame_size = frame_size;
 		self.stream_channels = toc.channels();
 		for (frame, out) in packet
 			.frames()
@@ -87,7 +107,7 @@ impl Stream {
 				// the new TOC's frame size and channel count, as for any received packet.
 				self.conceal(out)?;
 			} else {
-				self.decode_frame(Some((toc, frame)), out)?;
+				self.decode_frame(Some((toc, frame)), out, fec)?;
 			}
 		}
 		Ok(())
@@ -96,14 +116,14 @@ impl Stream {
 	fn conceal(&mut self, pcm: &mut [f32]) -> Result<(), Error> {
 		let mut written = 0;
 		while written < pcm.len() {
-			written += self.decode_frame(None, &mut pcm[written..])? * self.channels;
+			written += self.decode_frame(None, &mut pcm[written..], false)? * self.channels;
 		}
 		Ok(())
 	}
 
 	/// Decode one Opus frame, or conceal part of a loss. The caller fills any remaining gap.
-	fn decode_frame(&mut self, coded: Option<(Toc, &[u8])>, pcm: &mut [f32]) -> Result<usize, Error> {
-		let f20 = self.rate / 50;
+	fn decode_frame(&mut self, coded: Option<(Toc, &[u8])>, pcm: &mut [f32], fec: bool) -> Result<usize, Error> {
+		let f20 = self.rate as usize / 50;
 		let (f10, f5, f2_5) = (f20 / 2, f20 / 4, f20 / 8);
 		let mut samples = (pcm.len() / self.channels).min(self.frame_size);
 		let mode = if let Some((toc, _)) = coded {
@@ -140,7 +160,7 @@ impl Stream {
 		let mut transition_pcm = None;
 		if transition && mode == Mode::Celt {
 			let buf = transition_pcm.insert([0.0; MAX_5_MS_STEREO]);
-			self.decode_frame(None, &mut buf[..transition_len])?;
+			self.decode_frame(None, &mut buf[..transition_len], false)?;
 		}
 
 		let mut range = coded.map(|(_, data)| range::Decoder::new(data));
@@ -156,7 +176,7 @@ impl Stream {
 					_ => 16000,
 				};
 			}
-			self.decode_silk(range.as_mut(), pcm, samples)?;
+			self.decode_silk(range.as_mut(), pcm, samples, fec)?;
 		}
 
 		let mut celt_frame = Frame::Lost;
@@ -167,7 +187,9 @@ impl Stream {
 		let mut main_len = 0;
 		if let (Some((_, data)), Some(range)) = (coded, &mut range) {
 			main_len = data.len();
-			if let Some((celt_to_silk, bytes)) = redundancy_header(mode, range, data.len()) {
+			// FEC reads SILK flags even without LBRR. libopus reports that
+			// range for SILK and the concealed high band's range for Hybrid.
+			if !fec && let Some((celt_to_silk, bytes)) = redundancy_header(mode, range, data.len()) {
 				if let Some(len) = data
 					.len()
 					.checked_sub(bytes)
@@ -184,11 +206,13 @@ impl Stream {
 				}
 			}
 			silk_range = range.range();
-			celt_frame = Frame::Coded(range);
+			if !fec {
+				celt_frame = Frame::Coded(range);
+			}
 		}
 		if transition && mode != Mode::Celt {
 			let buf = transition_pcm.insert([0.0; MAX_5_MS_STEREO]);
-			self.decode_frame(None, &mut buf[..transition_len])?;
+			self.decode_frame(None, &mut buf[..transition_len], false)?;
 		}
 
 		if let Some((toc, _)) = coded {
@@ -280,14 +304,15 @@ impl Stream {
 		range: Option<&mut range::Decoder<'_>>,
 		pcm: &mut [f32],
 		samples: usize,
+		fec: bool,
 	) -> Result<(), Error> {
-		self.silk_control.payload_ms = (1000 * samples / self.rate).max(10) as u32;
-		if samples >= self.rate / 100 {
-			return self.decode_silk_into(range, pcm, samples);
+		self.silk_control.payload_ms = (1000 * samples / self.rate as usize).max(10) as u32;
+		if samples >= self.rate as usize / 100 {
+			return self.decode_silk_into(range, pcm, samples, fec);
 		}
 		// SILK codes at least 10 ms, so a shorter concealment decodes that much aside.
 		let mut short = [0.0; MAX_10_MS_STEREO];
-		self.decode_silk_into(range, &mut short, samples)?;
+		self.decode_silk_into(range, &mut short, samples, fec)?;
 		pcm.copy_from_slice(&short[..pcm.len()]);
 		Ok(())
 	}
@@ -298,14 +323,18 @@ impl Stream {
 		mut range: Option<&mut range::Decoder<'_>>,
 		out: &mut [f32],
 		samples: usize,
+		fec: bool,
 	) -> Result<(), Error> {
 		let mut done = 0;
 		while done < samples {
 			let offset = done * self.channels;
-			match self
-				.silk
-				.decode(&self.silk_control, done == 0, range.as_deref_mut(), &mut out[offset..])
-			{
+			match self.silk.decode(
+				&self.silk_control,
+				done == 0,
+				fec,
+				range.as_deref_mut(),
+				&mut out[offset..],
+			) {
 				Ok(n) => done += n,
 				Err(_) if range.is_none() => {
 					// A concealment failure is silent, and never fatal.
@@ -319,7 +348,7 @@ impl Stream {
 	}
 
 	fn fade(&self, pcm: &mut [f32], other: &[f32], toward_other: bool) {
-		let step = 48_000 / self.rate;
+		let step = 48_000 / self.rate as usize;
 		for (index, (pcm, other)) in pcm
 			.chunks_exact_mut(self.channels)
 			.zip(other.chunks_exact(self.channels))

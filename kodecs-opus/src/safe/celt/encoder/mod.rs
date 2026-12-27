@@ -205,6 +205,10 @@ impl Encoder {
 		self.energy_error = [0.0; 2 * BANDS];
 	}
 
+	pub(crate) fn set_loss_rate(&mut self, percent: i32) {
+		self.loss_rate = percent;
+	}
+
 	/// Search harder for better coding, from 0 to 10.
 	pub(crate) fn set_complexity(&mut self, complexity: usize) {
 		assert!(complexity <= 10, "complexity {complexity} out of range");

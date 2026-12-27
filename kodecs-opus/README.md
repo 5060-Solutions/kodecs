@@ -48,6 +48,28 @@ Run `cargo run -p kodecs-opus --example roundtrip` in the workspace for
   samples per channel, encode complete packets and skip that delay once at the
   start of the decoded audio. Trim the result to the original length.
 
+## In-band forward error correction
+
+Enable recovery at the sender with both an FEC policy and an estimate of
+packet loss. The codec chooses whether it can afford redundancy. CELT-only
+audio and some low-bitrate or silent frames carry none.
+
+Set `encoder.set_inband_fec(InbandFec::On)` and, for example,
+`encoder.set_packet_loss_perc(10)?` for 10% loss. Use `InbandFec::ExceptMusic`
+to avoid forcing music into a speech mode. The default is `InbandFec::Off`.
+
+For a missing 20 ms mono packet at 48 kHz, call
+`decoder.decode_fec(next_packet, &mut missing[..960])?`, then
+`decoder.decode(next_packet, &mut current)?` on the same decoder. Use
+`decode_fec_float` and `decode_float` for floating-point samples.
+
+Use the next packet only if it is already available at the playout deadline.
+Otherwise call `decode(&[], ...)` for concealment. For longer gaps the decoder
+conceals the prefix and tries to recover the final interval. The carrier
+must still be decoded normally. `packet::has_lbrr` reports the first frame's
+redundancy flags for single-stream packets. For multistream, pass the full
+packet to the decoder so it can recover each stream independently.
+
 ## Verification and scope
 
 The crate forbids `unsafe`. The hottest loops (SILK's delayed-decision quantizer and LPC

@@ -18,6 +18,9 @@ It therefore requires framing/range/comb and SILK.
   `#![total]` / `#![never_panics]` `.rt` modules. Keep `internals` benchmark
   hooks and public API wrappers in thin Rust shell modules with per-module
   `#[forbid(unsafe_code)]`.
+- Preserve RFC 6716 LBRR, including `InbandFec`, `set_inband_fec`,
+  `set_packet_loss_perc`, `packet::has_lbrr`, `decode_fec` and `decode_fec_float`,
+  and keep their differential tests against libopus.
 - Update `kodecs-opus/README.md` to state the Rattle MIR-proven versus tested
   boundary while preserving the crate's no-`unsafe` claim accurately around
   the isolated generated runtime and keeping the `BSD-3-Clause` attribution.
@@ -34,7 +37,3 @@ It therefore requires framing/range/comb and SILK.
 
 - [framing, range, and comb](/quest/m2/rattle-port/kodecs-opus/framing-range-and-comb.md)
 - [SILK](/quest/m2/rattle-port/kodecs-opus/silk.md)
-
-## Related
-
-- [kodecs-opus in-band FEC](/quest/m2/kodecs-opus-inband-fec.md)

@@ -17,7 +17,7 @@ pub mod fuzz;
 
 use std::fmt;
 
-pub use kodecs_opus::{Application, Error, Mapping, Signal};
+pub use kodecs_opus::{Application, Error, InbandFec, Mapping, Signal};
 
 /// Samples per channel in the longest Opus packet, 120 ms at 48 kHz.
 pub const MAX_FRAME: usize = 5760;
@@ -31,6 +31,12 @@ pub trait Decode {
 
 	/// Decode like [`Self::decode`], with soft-clipped signed 16-bit output.
 	fn decode_i16(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error>;
+
+	/// Decode the preceding gap using in-band FEC, with float output.
+	fn decode_fec(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error>;
+
+	/// Decode the preceding gap using in-band FEC, with signed 16-bit output.
+	fn decode_fec_i16(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error>;
 
 	/// Forget all history, keeping the gain.
 	fn reset(&mut self) -> Result<(), Error>;
@@ -62,6 +68,12 @@ pub trait Encode {
 
 	/// Turn discontinuous transmission on or off from the next frame on.
 	fn set_dtx(&mut self, dtx: bool) -> Result<(), Error>;
+
+	/// Set the in-band forward error correction policy.
+	fn set_inband_fec(&mut self, mode: InbandFec) -> Result<(), Error>;
+
+	/// Set the expected packet loss percentage.
+	fn set_packet_loss_perc(&mut self, loss: u8) -> Result<(), Error>;
 
 	/// The bitrate the encoder targets (`OPUS_GET_BITRATE`).
 	fn bitrate(&self) -> Result<u32, Error>;
@@ -200,6 +212,14 @@ impl Decode for KodecsDecoder {
 		self.0.decode(packet, pcm)
 	}
 
+	fn decode_fec(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
+		self.0.decode_fec_float(packet, pcm)
+	}
+
+	fn decode_fec_i16(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
+		self.0.decode_fec(packet, pcm)
+	}
+
 	fn reset(&mut self) -> Result<(), Error> {
 		self.0.reset()
 	}
@@ -238,6 +258,15 @@ impl Encode for KodecsEncoder {
 
 	fn set_dtx(&mut self, dtx: bool) -> Result<(), Error> {
 		self.0.set_dtx(dtx)
+	}
+
+	fn set_inband_fec(&mut self, mode: InbandFec) -> Result<(), Error> {
+		self.0.set_inband_fec(mode);
+		Ok(())
+	}
+
+	fn set_packet_loss_perc(&mut self, loss: u8) -> Result<(), Error> {
+		self.0.set_packet_loss_perc(loss)
 	}
 
 	fn bitrate(&self) -> Result<u32, Error> {

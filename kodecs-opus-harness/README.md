@@ -12,6 +12,10 @@ exactly. The benchmarks also run the SIMD build of C libopus.
 
 `just test` runs:
 
+- `tests/fec.rs` compares all three in-band FEC policies, loss thresholds, resets,
+  encoded bytes, decoded PCM, and final ranges. It recovers alternating and burst losses
+  in float and signed PCM, including mixed multistream packets, a mode switch, and
+  carriers without redundancy.
 - `tests/decode.rs` checks mono and stereo streams plus 5.1 and 7.1 streams that only C
   libopus encodes here. The cases cover SILK, hybrid, CELT, DTX, and packets of 2.5, 10,
   20, 40, and 60 ms. The test compares samples at every output rate,

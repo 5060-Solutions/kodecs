@@ -363,6 +363,23 @@ impl Spec {
 	}
 }
 
+/// `packet`, one frame (code 0), self-delimited (RFC 6716 Appendix B) so another stream can
+/// follow it in a multistream packet.
+pub fn self_delimited(packet: &[u8]) -> Vec<u8> {
+	let (&toc, frame) = packet.split_first().unwrap();
+	assert_eq!(toc & 3, 0, "only one-frame packets self-delimit here");
+	let len = frame.len();
+	let mut out = vec![toc];
+	if len < 252 {
+		out.push(len as u8);
+	} else {
+		let first = 252 + (len - 252) % 4;
+		out.extend([first as u8, u8::try_from((len - first) / 4).unwrap()]);
+	}
+	out.extend_from_slice(frame);
+	out
+}
+
 /// A deterministic noise source, so every run and implementation sees the same input.
 struct Noise(u32);
 

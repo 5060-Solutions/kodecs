@@ -144,7 +144,7 @@ impl Decoder {
 	/// gap takes several calls, each advancing by the count returned. Otherwise
 	/// `pcm` must hold the whole packet, up to 120 ms.
 	pub fn decode_float(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
-		self.decode_packet(packet, pcm)
+		self.decode_packet(packet, pcm, false)
 	}
 
 	/// Decode to interleaved signed 16-bit PCM, returning samples per channel.
@@ -152,10 +152,43 @@ impl Decoder {
 	/// Packet loss and buffer sizes follow [`Self::decode_float`]. Soft clipping
 	/// carries across received packets until a reset or a received float decode.
 	pub fn decode(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
-		self.decode_packet(packet, pcm)
+		self.decode_packet(packet, pcm, false)
 	}
 
-	fn decode_packet<T: Sample>(&mut self, packet: &[u8], pcm: &mut [T]) -> Result<usize, Error> {
+	/// Recover the missing interval immediately before `next_packet` into signed PCM.
+	/// Size the output to the gap (a multiple of 2.5 ms, up to 120 ms). Earlier
+	/// losses and unavailable redundancy use concealment. Decode the carrier normally next.
+	/// Like libopus, a multistream decoder requires room for the whole carrier.
+	/// Returns the number of samples written per channel.
+	///
+	/// ```
+	/// use kodecs_opus::{Application, Decoder, Encoder, InbandFec, Mapping};
+	///
+	/// let mut sender = Encoder::new(48_000, 1, Application::Voip)?;
+	/// sender.set_bitrate(32_000)?;
+	/// sender.set_inband_fec(InbandFec::On);
+	/// sender.set_packet_loss_perc(10)?;
+	/// let mut packet = [0; 4000];
+	/// // The first 20 ms packet is lost.
+	/// sender.encode(&[0; 960], &mut packet)?;
+	/// let len = sender.encode(&[0; 960], &mut packet)?;
+	/// let next = &packet[..len];
+	/// let mut receiver = Decoder::new(48_000, &Mapping::family0(1)?)?;
+	/// let mut audio = [0; 1920];
+	/// receiver.decode_fec(next, &mut audio[..960])?;
+	/// receiver.decode(next, &mut audio[960..])?;
+	/// # Ok::<(), kodecs_opus::Error>(())
+	/// ```
+	pub fn decode_fec(&mut self, next_packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
+		self.decode_packet(next_packet, pcm, true)
+	}
+
+	/// Recover a missing interval as interleaved floats. See [`Self::decode_fec`].
+	pub fn decode_fec_float(&mut self, next_packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
+		self.decode_packet(next_packet, pcm, true)
+	}
+
+	fn decode_packet<T: Sample>(&mut self, packet: &[u8], pcm: &mut [T], fec: bool) -> Result<usize, Error> {
 		let channels = self.table.len();
 		let capacity = pcm.len() / channels;
 		i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
@@ -166,19 +199,31 @@ impl Decoder {
 			return Err(Error::BadArg);
 		}
 
+		if fec
+			&& (!pcm.len().is_multiple_of(channels)
+				|| pcm.len() / channels > rate * 3 / 25
+				|| !capacity.is_multiple_of(rate / 400))
+		{
+			return Err(Error::BadArg);
+		}
 		if packet.is_empty() {
 			if !capacity.is_multiple_of(rate / 400) {
 				return Err(Error::BadArg);
 			}
-			return self.decode_streams((0..self.streams.len()).map(|_| Ok(None)), capacity, pcm);
+			return self.decode_streams((0..self.streams.len()).map(|_| Ok(None)), capacity, pcm, false);
 		}
 		if self.streams.len() == 1 {
 			let parsed = Packet::parse(packet)?;
 			let samples = parsed.samples(self.rate);
-			if samples > capacity {
+			if !fec && samples > capacity {
 				return Err(Error::BufferTooSmall);
 			}
-			return self.decode_streams(std::iter::once(Ok(Some(parsed))), samples, pcm);
+			return self.decode_streams(
+				std::iter::once(Ok(Some(parsed))),
+				if fec { capacity } else { samples },
+				pcm,
+				fec,
+			);
 		}
 
 		// Validate every elementary packet and their common duration before decoding any, then
@@ -196,8 +241,9 @@ impl Decoder {
 		}
 		self.decode_streams(
 			elementary(packet, self.streams.len()).map(|parsed| parsed.map(Some)),
-			samples,
+			if fec { capacity } else { samples },
 			pcm,
+			fec,
 		)
 	}
 
@@ -207,6 +253,7 @@ impl Decoder {
 		packets: impl Iterator<Item = Result<Option<Packet<'a>>, Error>>,
 		samples: usize,
 		pcm: &mut [T],
+		fec: bool,
 	) -> Result<usize, Error> {
 		let channels = self.table.len();
 		let pcm = &mut pcm[..samples * channels];
@@ -215,8 +262,8 @@ impl Decoder {
 			let end = first + stream.channels;
 			let scratch = &mut self.scratch[..samples * stream.channels];
 			let packet = packet?;
-			stream.decode(packet.as_ref(), scratch)?;
-			if packet.is_some() {
+			stream.decode(packet.as_ref(), scratch, fec)?;
+			if packet.is_some() && !fec {
 				T::received(scratch, &mut stream.clip_memory[..stream.channels]);
 			}
 			for (channel, &source) in self.table.iter().enumerate() {
@@ -243,9 +290,10 @@ impl Decoder {
 		Ok(samples)
 	}
 
-	/// The XOR of every stream's range coder state after the last packet, as
-	/// `OPUS_GET_FINAL_RANGE` reports it, or 0 when that packet was concealed. An encoder reports
-	/// the same value for the packets it codes, so a mismatch shows the two disagree.
+	/// The XOR of the streams' final ranges. For normal decoding this matches
+	/// the encoder's `OPUS_GET_FINAL_RANGE`. A lost packet contributes zero.
+	/// Like libopus, an FEC decode can report a nonzero range even when the
+	/// carrier has no redundancy. Use [`super::packet::has_lbrr`] for inspection.
 	pub fn final_range(&self) -> u32 {
 		self.streams
 			.iter()
