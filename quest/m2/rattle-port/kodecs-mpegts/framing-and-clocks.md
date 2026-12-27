@@ -33,11 +33,8 @@ does not need graduated `kodecs-h265`.
 
 - linux - run framing, clocks, scheduler, and Rattle proof checks here.
 
-## Required
-
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)
-
 ## Related
 
 - [demux and video timing](/quest/m2/rattle-port/kodecs-mpegts/demux-and-video-timing.md)
 - [#544](https://github.com/moq-dev/kodecs/issues/544) - closed proposal superseded by the Rattle-first policy
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)

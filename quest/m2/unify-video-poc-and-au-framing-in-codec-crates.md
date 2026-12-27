@@ -141,7 +141,6 @@ Implementation (in native Rattle once `kodecs-h265` and `kodecs-h264` graduate):
 
 - [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes native Rattle `kodecs-h265` and `rbsp`
 - [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) - establishes native Rattle `kodecs-h264` syntax so POC and boundary helpers land once in Rattle
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)
 
 ## Related
 
@@ -149,3 +148,4 @@ Implementation (in native Rattle once `kodecs-h265` and `kodecs-h264` graduate):
 - [Spike: Add typed decode_access_unit, shared Yuv420, borrowed Parser units, and IDR reporting to kodecs-h264](/quest/m2/kodecs-h264-api-spike.md) - complementary `kodecs-h264` access-unit API work
 - [PR #668](https://github.com/moq-dev/kodecs/pull/668) - shared native Rattle H.264 `Dpb<H>` driving `kodecs-h264` and `kodecs-vaapi`
 - [PR #663](https://github.com/moq-dev/kodecs/pull/663) - H.264 VA-API multi-slice boundary and gap-POC hardening in `kodecs-vaapi/src/decode.rs`
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)

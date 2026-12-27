@@ -168,10 +168,6 @@ Implementation steps:
 
 - linux - `just ci`, Verus, `just vaapi`, and Rattle proof checks run on Linux
 
-## Required
-
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving
-
 ## Closes
 
 - [#652](https://github.com/moq-dev/kodecs/issues/652)
@@ -179,3 +175,4 @@ Implementation steps:
 ## Related
 
 - [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/README.md) - coordinates so `refs.rs` is ported to native Rattle once rather than twice
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving

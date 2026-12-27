@@ -30,10 +30,7 @@ bounded loss-list expansion.
 
 - linux - run wire, handshake, interop, and Rattle proof checks here.
 
-## Required
-
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)
-
 ## Related
 
 - [ARQ, TSBPD, and engine](/quest/m2/rattle-port/kodecs-srt/arq-tsbpd-and-engine.md)
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)

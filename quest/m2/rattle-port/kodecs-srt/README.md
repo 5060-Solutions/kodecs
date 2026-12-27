@@ -28,12 +28,9 @@ isolated generated runtime, and offline plain `.rs` package verification.
 - linux - run `just ci`, libsrt interop, `klaw`, fuzz replay, and Rattle proof
   checks here.
 
-## Required
-
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)
-
 ## Related
 
 - [wire and handshake](/quest/m2/rattle-port/kodecs-srt/wire-and-handshake.md)
 - [ARQ, TSBPD, and engine](/quest/m2/rattle-port/kodecs-srt/arq-tsbpd-and-engine.md)
 - [SRT zero-copy ring](/quest/m2/kodecs-srt-zero-copy-ring.md)
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)

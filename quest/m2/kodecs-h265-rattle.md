@@ -88,10 +88,6 @@ Implementation steps:
 
 - linux - `just ci`, `just reference`, and Rattle proof checks run on Linux
 
-## Required
-
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe proving and native ARM64 proving
-
 ## Closes
 
 - [#539](https://github.com/moq-dev/kodecs/issues/539)
@@ -102,3 +98,4 @@ Implementation steps:
 - [kodecs-h264 API spike](/quest/m2/kodecs-h264-api-spike.md) - keeps `kodecs-h264`'s bit reader separate from `kodecs-h265` graduation
 - [Port pure-Rust codecs and protocols to native Rattle](/quest/m2/rattle-port/README.md) - downstream Rattle ports use the shared workspace plumbing; only H.264 syntax and MPEG-TS video timing consume this quest's graduated codec sources
 - [Enforce H.265 §7.4.3.2.1 PCM coding block size bounds in Sps::parse](/quest/m2/kodecs-h265-pcm-bounds.md) - parser fix deferred until graduation lands
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe proving and native ARM64 proving

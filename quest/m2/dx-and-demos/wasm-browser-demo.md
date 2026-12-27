@@ -49,8 +49,8 @@ Implementation:
 - [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - builds the demo against the graduated Rattle `kodecs-h264` codec
 - [Port the kodecs-h264 encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/encoder.md) - supplies the native Rattle H.264 encode-to-decode round trip
 - [Port kodecs-opus range coder, SILK, and CELT to native Rattle](/quest/m2/rattle-port/kodecs-opus/celt-and-api.md) - builds the demo against the graduated Rattle `kodecs-opus` codec
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)
 
 ## Related
 
 - [Spike: Add typed decode_access_unit, shared Yuv420, borrowed Parser units, and IDR reporting to kodecs-h264](/quest/m2/kodecs-h264-api-spike.md) - simplifies the H.264 WASM binding if landed first
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)

@@ -21,9 +21,10 @@ Imported from [#574](https://github.com/moq-dev/kodecs/issues/574), paired with
 Settled (2026-12-25, maintainer, `/quest-import` of
 [#574](https://github.com/moq-dev/kodecs/issues/574)):
 
-- ✅ Write `kodecs-rtsp` in native Rattle, split into two `[M]` quests behind
-  shared Rattle workspace plumbing and
-  [the snek pin bump](/quest/m2/rattle-snek-pin-bump.md) (rejected: bumping
+- ✅ Write `kodecs-rtsp` in native Rattle, split into two `[M]` quests on
+  shared Rattle workspace plumbing. Implementation and review may start before
+  [the snek pin bump](/quest/m2/rattle-snek-pin-bump.md) lands, while shared CI
+  and container-safe or ARM64 proving remain gated on it (rejected: bumping
   `retina`'s dependencies upstream, as `moq-dev/moq#14105` also rejected;
   closing `#574` and keeping `retina` as is; a handwritten Rust exception to
   the Rattle rule from [#575](https://github.com/moq-dev/kodecs/pull/575)).
@@ -61,13 +62,10 @@ Shared rules for both quests:
 
 - linux - `just ci` and Rattle proof checks run on Linux
 
-## Required
-
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving
-
 ## Related
 
 - [moq-dev/moq#14059](https://github.com/moq-dev/moq/issues/14059) - replaces `retina` in `moq-rtsp` once this publishes
 - [moq-dev/moq#10200](https://github.com/moq-dev/moq/issues/10200) - Opus ingest from RTSP cameras
 - [Extract sans-IO kodecs-flv](/quest/m2/kodecs-flv.md) - sibling native Rattle crate with the same pre-publish evaluation
 - [kodecs-mp4](/quest/m2/kodecs-mp4/README.md) - sibling native Rattle crate with the same pre-publish evaluation
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving

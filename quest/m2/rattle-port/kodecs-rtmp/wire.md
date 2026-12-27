@@ -27,10 +27,7 @@ Type 0 fallback and Type 0 to Type 2 interop hardening from
 
 - linux - run wire, interop, and Rattle proof checks here.
 
-## Required
-
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)
-
 ## Related
 
 - [sessions](/quest/m2/rattle-port/kodecs-rtmp/sessions.md)
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)

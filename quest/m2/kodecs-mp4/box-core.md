@@ -199,10 +199,7 @@ Implementation:
 
 - linux - `just ci` and Rattle proof checks run on Linux
 
-## Required
-
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving
-
 ## Related
 
 - [#540](https://github.com/moq-dev/kodecs/issues/540)
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving

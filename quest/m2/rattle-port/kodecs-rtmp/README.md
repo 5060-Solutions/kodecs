@@ -23,12 +23,9 @@ and plain `.rs` crates.io materialization.
 
 - linux - run `just ci`, interop, `klaw`, and Rattle proof checks here.
 
-## Required
-
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)
-
 ## Related
 
 - [wire](/quest/m2/rattle-port/kodecs-rtmp/wire.md)
 - [sessions](/quest/m2/rattle-port/kodecs-rtmp/sessions.md)
 - [RTMP throughput](/quest/m2/kodecs-rtmp-throughput.md)
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)

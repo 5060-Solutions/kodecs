@@ -33,10 +33,6 @@ Implementation:
 
 - linux - `just ci`, Verus, `just reference`, and Rattle proof checks run on Linux
 
-## Required
-
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks proving on self-hosted public runners
-
 ## Closes
 
 - [#568](https://github.com/moq-dev/kodecs/issues/568)
@@ -44,3 +40,4 @@ Implementation:
 ## Related
 
 - [kodecs-h264 native Rattle port](/quest/m2/rattle-port/kodecs-h264/README.md) - follows this quest to port the rest of `kodecs-h264` to native Rattle
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks proving on self-hosted public runners

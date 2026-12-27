@@ -31,13 +31,4 @@ release is available.
 
 ## Waiting
 
-- kixel-ai/rattle2: ship the container-safe `/proc` sandbox in `snek-v0.1.1`
-  ([#507](https://github.com/kixel-ai/rattle2/issues/507),
-  `quest/m9/snek-container-proc.md`, and
-  `quest/m9/release-snek-v0-1-1.md`). Pick up native
-  `aarch64-linux` proving from
-  `quest/m19/snek-multi-arch-proving.md` and
-  [#510](https://github.com/kixel-ai/rattle2/issues/510) when it is released
-  together or through a tiny follow-up pin bump. Clear when `snek-v0.1.1` or a
-  newer release is published on `kixel-ai/rattle2` with `SHA256SUMS` and the
-  container-safe sandbox tests passing.
+- kixel-ai/rattle2: [#510](https://github.com/kixel-ai/rattle2/issues/510) (ARM64 native `rattle` build & parity) and [#521](https://github.com/kixel-ai/rattle2/issues/521) (bwrap-free `snek` plan) are merged. [#525](https://github.com/kixel-ai/rattle2/issues/525) (drop `bwrap` completely from `snek`) is open ahead of the next `snek` release (`snek-v0.1.1` / `snek-v0.2.0`).

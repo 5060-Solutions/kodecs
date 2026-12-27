@@ -28,13 +28,10 @@ in `kodecs-opus/README.md`.
 
 - linux - run `just ci`, the Opus harness, and Rattle proof checks here.
 
-## Required
-
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)
-
 ## Related
 
 - [framing, range, and comb](/quest/m2/rattle-port/kodecs-opus/framing-range-and-comb.md)
 - [SILK](/quest/m2/rattle-port/kodecs-opus/silk.md)
 - [CELT and API](/quest/m2/rattle-port/kodecs-opus/celt-and-api.md)
 - [rattle2 float-DSP spike](https://github.com/kixel-ai/rattle2/issues/352)
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)
