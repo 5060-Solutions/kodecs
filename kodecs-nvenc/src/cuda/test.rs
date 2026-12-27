@@ -68,6 +68,23 @@ fn upload_takes_exactly_one_picture() {
 	}
 }
 
+#[test]
+fn leaks_only_the_device_on_a_failed_pinned_slice_upload() {
+	for call in ["copy", "synchronize_default"] {
+		let device = Mock::new();
+		let mut host = pinned(&device, &[7; 24]);
+		let mut buffer = allocate(&device, Size::new(4, 4));
+		// Refuse asynchronous submission as well, so switching just the wait cannot pass this test.
+		lock(&device.memory).fail.extend(["copy_async", call]);
+		let result = buffer.upload(host.as_slice().unwrap());
+		assert!(matches!(result, Err(Error::Call { call: failed, .. }) if failed == call));
+		assert!(matches!(buffer.address(), Err(Error::Invalid(_))));
+		host.as_mut_slice().unwrap().fill(0);
+		drop((buffer, host));
+		assert_eq!((live_pinned(&device), device.live()), (0, 1));
+	}
+}
+
 /// Each driver failure comes back naming its call.
 #[test]
 fn failed_calls_are_reported() {
@@ -75,12 +92,14 @@ fn failed_calls_are_reported() {
 	let size = Size::new(4, 4);
 	let source = allocate(&device, size);
 	let mut copy = allocate(&device, size);
+	// A failed bind, before the synchronous copy starts, leaves the buffer usable.
+	lock(&device.memory).fail.push("bind");
+	assert!(matches!(copy.upload(&[0; 24]), Err(Error::Call { call: "bind", .. })));
+	copy.upload(&[0; 24]).unwrap();
 	for call in ["bind", "copy"] {
 		lock(&device.memory).fail.push(call);
 		let error = copy.copy_from(&source).unwrap_err();
 		assert_eq!(error.to_string(), format!("{call}: CUDA_ERROR_UNKNOWN"));
-		lock(&device.memory).fail.push(call);
-		assert!(matches!(copy.upload(&[0; 24]), Err(Error::Call { call: failed, .. }) if failed == call));
 		lock(&device.memory).fail.push(call);
 		assert!(matches!(download(&copy), Err(Error::Call { call: failed, .. }) if failed == call));
 		copy.copy_from(&source).unwrap();

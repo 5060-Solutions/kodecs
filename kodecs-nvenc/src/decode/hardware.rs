@@ -1,7 +1,13 @@
 //! The NVDEC decoder object behind a stream.
 
 use core::ffi::{c_int, c_short, c_uint, c_ulong};
-use std::{ptr, sync::Arc};
+use std::{
+	ptr,
+	sync::{
+		atomic::{AtomicBool, Ordering},
+		Arc,
+	},
+};
 
 use super::{ulong, Codec, Error};
 use crate::{
@@ -109,9 +115,6 @@ pub(super) struct Hardware {
 	max: Size,
 	/// The decode surfaces it was created with, which the parser cycles through.
 	pub surfaces: c_int,
-	/// Whether waiting for a copy failed, so an output surface stays mapped and nothing may use this
-	/// again.
-	pub retired: bool,
 	/// The copies not known to be done, oldest first, with the decode surface each one reads. Each
 	/// keeps an output surface mapped.
 	pending: Vec<(usize, Arc<PendingCopy>)>,
@@ -125,6 +128,9 @@ struct Object {
 	api: &'static cuvid::Api,
 	device: Arc<dyn Device>,
 	raw: CUvideodecoder,
+	/// A copy or unmap can fail on the thread that received the picture. Even other decode
+	/// surfaces must stop using this decoder as soon as that happens.
+	retired: Arc<AtomicBool>,
 }
 
 // SAFETY: a decoder object belongs to its CUDA context, not to a thread, and every call on it binds
@@ -136,6 +142,11 @@ unsafe impl Sync for Object {}
 
 impl Drop for Object {
 	fn drop(&mut self) {
+		if self.retired.load(Ordering::Acquire) {
+			// A failed unmap or event wait leaves the driver owning the decoder and its
+			// mapped surface. Destroying it here would race that work.
+			return;
+		}
 		if self.device.bind().is_ok() {
 			// SAFETY: the decoder is live, with nothing mapped, and nothing uses it again.
 			unsafe { (self.api.destroy_decoder)(self.raw) };
@@ -193,14 +204,27 @@ impl Hardware {
 				api,
 				device: device.clone(),
 				raw,
+				retired: Arc::default(),
 			}),
 			mode,
 			max,
 			surfaces,
-			retired: false,
 			pending: Vec::with_capacity(queue_depth),
 			queue_depth,
 		})
+	}
+
+	pub(super) fn is_retired(&self) -> bool {
+		self.object.retired.load(Ordering::Acquire)
+	}
+
+	pub(super) fn check_usable(&self) -> Result<(), cuda::Error> {
+		if self.is_retired() {
+			return Err(cuda::Error::Invalid(
+				"the decoder has a permanently mapped surface".into(),
+			));
+		}
+		Ok(())
 	}
 
 	/// Whether [`Self::reconfigure`] can fit it to a stream.
@@ -308,8 +332,8 @@ impl Hardware {
 		// runs, and otherwise the guard keeps both ends until it is done, or leaks them.
 		let copy = unsafe {
 			buffer.enqueue(address, pitch, stream.raw())?;
-			let copy = buffer.guard(event, mapped, None);
-			copy.record(stream.raw()).inspect_err(|_| self.retired = true)?;
+			let copy = buffer.guard(event, mapped, Some(&self.object.retired));
+			copy.record(stream.raw())?;
 			copy
 		};
 		buffer.set_pending(copy.clone());
@@ -323,7 +347,8 @@ impl Hardware {
 		while let Some(position) = self.pending.iter().position(|(surface, _)| *surface == index) {
 			self.complete(position)?;
 		}
-		Ok(())
+		// Another surface's copy may have failed on the caller's thread.
+		self.check_usable()
 	}
 
 	/// Wait for every copy, so that no caller's picture keeps a surface mapped or the decoder alive.
@@ -336,17 +361,17 @@ impl Hardware {
 		while self.pending.len() > keep {
 			self.complete(0)?;
 		}
-		Ok(())
+		// Even a successful wait may have failed to unmap its surface.
+		self.check_usable()
 	}
 
 	fn complete(&mut self, position: usize) -> Result<(), cuda::Error> {
 		let (_, copy) = self.pending.remove(position);
-		copy.complete().inspect_err(|_| self.retired = true)
+		copy.complete()
 	}
 }
 
-/// A mapped output surface, unmapped on drop, even by a panic. One that fails
-/// to unmap is lost to the decoder, whose next map then fails.
+/// A mapped output surface, unmapped on drop, even by a panic.
 struct Mapped {
 	object: Arc<Object>,
 	address: u64,
@@ -354,10 +379,12 @@ struct Mapped {
 
 impl Drop for Mapped {
 	fn drop(&mut self) {
-		let Object { api, device, raw } = &*self.object;
-		if device.bind().is_ok() {
-			// SAFETY: the surface is mapped, and its copy never ran or is done.
-			unsafe { (api.unmap_video_frame)(*raw, self.address) };
+		let object = &self.object;
+		// SAFETY: after a successful bind the context is current, the surface is mapped,
+		// and its copy never ran or is done.
+		if object.device.bind().is_err() || unsafe { (object.api.unmap_video_frame)(object.raw, self.address) }.0 != 0 {
+			// Never reuse or destroy a decoder with an outstanding mapping.
+			object.retired.store(true, Ordering::Release);
 		}
 	}
 }

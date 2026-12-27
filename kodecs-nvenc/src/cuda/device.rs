@@ -69,6 +69,15 @@ pub(crate) trait Device: Send + Sync {
 	/// [`synchronize`](Self::synchronize) succeeds.
 	unsafe fn copy(&self, copy: &CUDA_MEMCPY2D, stream: CUstream) -> Result<(), Error>;
 
+	/// Copy from the host on the legacy default stream. On return the host bytes are free.
+	///
+	/// # Safety
+	///
+	/// The context must be current and `copy` must go from host to device. The source must be
+	/// readable until return. On success keep the destination until the default stream finishes.
+	/// On error, the destination may still be busy and must be retired by the caller.
+	unsafe fn copy_from_host(&self, copy: &CUDA_MEMCPY2D) -> Result<(), Error>;
+
 	/// Wait for everything queued on `stream`.
 	///
 	/// # Safety
@@ -167,6 +176,13 @@ impl Device for CudaContext {
 		unsafe { sys::cuMemcpy2DAsync_v2(copy, stream) }
 			.result()
 			.map_err(|e| error("cuMemcpy2DAsync", e))
+	}
+
+	unsafe fn copy_from_host(&self, copy: &CUDA_MEMCPY2D) -> Result<(), Error> {
+		// SAFETY: the caller vouches for the current context and both memory ranges.
+		unsafe { sys::cuMemcpy2D_v2(copy) }
+			.result()
+			.map_err(|e| error("cuMemcpy2D", e))
 	}
 
 	unsafe fn synchronize(&self, stream: CUstream) -> Result<(), Error> {

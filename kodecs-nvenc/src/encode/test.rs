@@ -365,7 +365,10 @@ fn leaks_an_input_only_when_its_copy_cannot_be_ordered() {
 	cuda::lock(&device.memory).fail.push("wait_event");
 	calls();
 	let refused = encoder.submit(input.clone(), Force::None);
-	assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+	assert!(
+		matches!(refused, Err(Error::Cuda(cuda::Error::Call { call: "wait_event", .. }))),
+		"{refused:?}"
+	);
 	assert!(calls().is_empty());
 	assert!(input.address().is_err());
 	encode(&mut encoder, &buffer(&device), Force::None).unwrap();
@@ -534,7 +537,10 @@ fn leaks_on_a_lost_picture_and_retires_its_input() {
 	}
 	calls();
 	let refused = encode(&mut next, &input, Force::None);
-	assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+	assert!(
+		matches!(refused, Err(Error::Cuda(cuda::Error::Invalid(_)))),
+		"{refused:?}"
+	);
 	assert!(calls().is_empty(), "gave the driver a retired input");
 
 	// The encoder's other inputs are as usable as ever.

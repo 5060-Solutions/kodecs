@@ -495,17 +495,14 @@ fn leaks_the_mapped_decoder_on_a_failed_wait() {
 	));
 	drop(picture);
 	assert!(decoder.receive().is_none());
-	assert!(matches!(
-		feed(&mut decoder, 1, &packet),
-		Err(Error::Cuda(cuda::Error::Invalid(_)))
-	));
 	assert_eq!(pool.idle(), 0);
 	let failed = calls();
 	assert!(!failed.contains(&"unmap") && !failed.contains(&"destroy"));
 	assert_eq!(device.live(), 2, "mapped source and destination");
 
-	feed(&mut decoder, 2, &packet).unwrap();
-	assert_eq!(take(&mut decoder), [(2, format.coded, 1)]);
+	// A repeated header can start a fresh decoder immediately, without losing this keyframe.
+	feed(&mut decoder, 1, &packet).unwrap();
+	assert_eq!(take(&mut decoder), [(1, format.coded, 1)]);
 	drop(decoder);
 	assert_eq!(pool.idle(), 1);
 	drop((pool, config));
@@ -515,6 +512,58 @@ fn leaks_the_mapped_decoder_on_a_failed_wait() {
 	}
 	driver(|driver| assert_eq!(driver.mapped.len(), 1));
 	assert_eq!(device.live(), 2, "both sides still live after teardown");
+}
+
+/// The caller can be the first to discover that a surface is lost. A different surface and
+/// room left in the queue must not let a later decode or display use the damaged decoder.
+#[test]
+fn leaks_the_decoder_as_soon_as_a_caller_loses_a_surface() {
+	for failure in ["synchronize_event", "bind", "unmap"] {
+		for next in [decode(1, 3), Display(1)] {
+			let device = reset();
+			let format = Format::new(64, 32);
+			let pool = Pool::new(NonZeroUsize::MIN, format.coded);
+			let mut config = Config::new(H264);
+			config.pool = Some(pool.clone());
+			config.queue_depth = NonZeroUsize::new(3).unwrap();
+			let mut decoder = open(&device, &config);
+			feed(
+				&mut decoder,
+				0,
+				&[Sequence(format), decode(0, 1), decode(1, 2), Display(0)],
+			)
+			.unwrap();
+			let picture = decoder.receive().unwrap();
+			calls();
+			match failure {
+				"bind" => cuda::lock(&device.memory).fail_bind_after_event = true,
+				"unmap" => driver(|driver| driver.fail.push("unmap")),
+				_ => cuda::lock(&device.memory).fail.push(failure),
+			}
+			let result = picture.buffer.address();
+			if failure == "synchronize_event" {
+				assert!(matches!(
+					result,
+					Err(cuda::Error::Call {
+						call: "synchronize_event",
+						..
+					})
+				));
+			} else {
+				// Only the unmap failed. The caller's picture finished copying.
+				result.unwrap();
+			}
+			assert_eq!(calls().contains(&"unmap"), failure == "unmap");
+			assert!(matches!(
+				feed(&mut decoder, 1, &[next]),
+				Err(Error::Cuda(cuda::Error::Invalid(_)))
+			));
+			drop((decoder, picture));
+			assert_eq!(pool.idle(), 0);
+			assert_eq!(calls(), ["parse", "destroy_parser"]);
+			driver(|driver| assert_eq!(driver.mapped.len(), 1));
+		}
+	}
 }
 
 /// A copy the driver took but could not mark the end of may still run, so both ends leak at once.
@@ -754,6 +803,18 @@ fn refuses_out_of_range_curr_pic_idx() {
 	let format = Format::new(64, 32);
 	let error = feed(&mut decoder, 0, &[Sequence(format), decode(4, 1)]).expect_err("CurrPicIdx must be bounded");
 	assert!(matches!(error, Error::Unsupported(message) if message.contains("CurrPicIdx 4")));
+	drop(decoder);
+	assert_released(&device);
+}
+
+#[test]
+fn av1_refuses_an_out_of_range_display_index_before_mapping() {
+	let device = reset();
+	let mut decoder = open(&device, &Config::new(Codec::Av1));
+	let format = Format::new(64, 32);
+	let result = feed(&mut decoder, 0, &[Sequence(format), Display(format.surfaces.into())]);
+	assert!(matches!(result, Err(Error::Unsupported(message)) if message.contains("picture_index 4")));
+	assert!(!calls().contains(&"map"));
 	drop(decoder);
 	assert_released(&device);
 }

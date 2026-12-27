@@ -91,6 +91,14 @@ fn pinned_staging_round_trips() {
 	buffer.upload_pinned(&source).unwrap();
 	buffer.download_pinned(&mut target).unwrap();
 	assert_eq!(target.as_slice().unwrap(), expected.as_slice());
+
+	// A borrowed upload permits immediate reuse of its source, even when page-locked.
+	source.as_mut_slice().unwrap().fill(42);
+	buffer.upload(source.as_slice().unwrap()).unwrap();
+	source.as_mut_slice().unwrap().fill(0);
+	drop(source);
+	buffer.download_pinned(&mut target).unwrap();
+	assert!(target.as_slice().unwrap().iter().all(|&sample| sample == 42));
 }
 
 /// The type of each NAL unit in an Annex B access unit, with its first payload byte.

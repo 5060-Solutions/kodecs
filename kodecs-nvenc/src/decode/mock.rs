@@ -333,6 +333,9 @@ unsafe extern "C" fn reconfigure_decoder(decoder: CUvideodecoder, info: *mut CUV
 			"reconfigured a decoder with a surface mapped"
 		);
 		let status = driver.call("reconfigure");
+		if !driver.device.as_ref().unwrap().is_current() {
+			return FAILED;
+		}
 		if status == OK {
 			// SAFETY: the decoder passes a valid struct.
 			let info = unsafe { *info };
@@ -403,10 +406,14 @@ unsafe extern "C" fn map_video_frame(
 
 unsafe extern "C" fn unmap_video_frame(decoder: CUvideodecoder, address: c_ulonglong) -> Status {
 	driver(|driver| {
+		let status = driver.call("unmap");
+		if status != OK {
+			return status;
+		}
 		driver.device.as_ref().unwrap().release(address);
 		let mapped = driver.mapped.remove(&address);
 		assert!(matches!(mapped, Some((owner, _)) if owner == decoder.addr()));
-		driver.call("unmap")
+		OK
 	})
 }
 

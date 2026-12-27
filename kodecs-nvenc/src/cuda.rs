@@ -348,9 +348,7 @@ impl Memory {
 	}
 
 	fn is_retired(&self) -> bool {
-		// Relaxed, since writing or recycling the memory takes the buffer exclusively, which orders it
-		// after any encode that shared the buffer.
-		self.retired.load(Ordering::Relaxed)
+		self.retired.load(Ordering::Acquire)
 	}
 }
 
@@ -547,7 +545,7 @@ impl Buffer {
 	}
 
 	/// Copy a picture from the CPU, given as [`download`](Self::download) returns one, and wait for
-	/// it.
+	/// it. Use [`upload_pinned`](Self::upload_pinned) to queue a transfer without waiting.
 	///
 	/// # Errors
 	///
@@ -569,13 +567,15 @@ impl Buffer {
 			srcHost: nv12.as_ptr().cast(),
 			..self.write(self.size.copy_of(0, self.width()))
 		};
-		// SAFETY: the context is current and the per-thread stream always exists. This buffer is
-		// live NV12 memory and `nv12` holds every packed row. Should waiting fail, the driver still
-		// never reads `nv12` once it is freed: it stages pageable memory before the copy returns
-		// (CUDA's "API synchronization behavior"), and only the driver itself frees pinned memory.
+		// SAFETY: the context is current, the destination holds the picture and nv12 covers every
+		// row. CUDA's synchronous H2D copy completes pinned reads and stages pageable reads before
+		// returning (https://docs.nvidia.com/cuda/cuda-driver-api/api-sync-behavior.html).
+		// Only the destination may still be busy, so wait for it or retire and leak it on error.
 		unsafe {
-			self.device.copy(&copy, Stream::PER_THREAD)?;
-			self.synchronize(Stream::PER_THREAD)
+			self.device
+				.copy_from_host(&copy)
+				.inspect_err(|_| self.retire_and_leak())?;
+			self.synchronize(Stream::DEFAULT)
 		}
 	}
 
@@ -706,7 +706,7 @@ impl Buffer {
 
 	/// Keep everything off the memory for good, since the driver may still access it.
 	pub(crate) fn retire(&self) {
-		self.lease.memory().retired.store(true, Ordering::Relaxed);
+		self.lease.memory().retired.store(true, Ordering::Release);
 	}
 
 	/// Retirement prevents reuse, but the last owner would still free the memory mid-copy.

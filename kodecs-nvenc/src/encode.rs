@@ -77,6 +77,10 @@ pub enum Error {
 		/// What it answered.
 		error: EncodeError,
 	},
+
+	/// A CUDA wait failed or the input buffer was retired.
+	#[error(transparent)]
+	Cuda(#[from] cuda::Error),
 }
 
 /// Whether a picture must be a keyframe.
@@ -246,9 +250,9 @@ impl Encoder {
 	///
 	/// Returns [`Error::QueueFull`] until a picture is received. Returns [`Error::Invalid`] when
 	/// `input` is smaller than the configured size, belongs to another CUDA context, has a pitch that
-	/// is not a multiple of four, is already in this encoder's queue, or is retired, including by a
-	/// queued copy that failed. Returns [`Error::Call`] when the driver does not take the picture. The
-	/// encoder still works after each of these.
+	/// is not a multiple of four, or is already in this encoder's queue. Returns [`Error::Cuda`] when
+	/// ordering a queued copy fails or the input is retired, and [`Error::Call`] when the driver
+	/// does not take the picture. The encoder still works after each of these.
 	///
 	/// Returns [`Error::Ended`] when a call fails that may leave the driver using the picture, or on
 	/// an encoder that already ended.
@@ -492,9 +496,7 @@ impl Encoder {
 		}
 		// `NvEncMapInputResource` promises that work already on the legacy default stream finishes
 		// before the encode reads the input. Driver 580.196.07 waits in that call, for every stream.
-		input
-			.wait_stream(cuda::Stream::DEFAULT)
-			.map_err(|error| Error::Invalid(error.to_string()))
+		input.wait_stream(cuda::Stream::DEFAULT).map_err(Error::Cuda)
 	}
 
 	/// The registration of `buffer`'s memory, made now unless an earlier picture used the memory.

@@ -157,11 +157,17 @@ impl State {
 				.display_surface_limit
 				.max(usize::try_from(active.hardware.surfaces).expect("NVDEC surfaces are non-negative") + 2);
 			// SAFETY: as this function requires.
-			if !active.failed && unsafe { active.adapt(&*self.device, mode, geometry, surfaces, queue_depth) }? {
+			if !active.failed
+				&& !active.hardware.is_retired()
+				&& unsafe { active.adapt(&*self.device, mode, geometry, surfaces, queue_depth) }?
+			{
 				return Ok(active.hardware.surfaces);
 			}
 		}
 		self.release();
+		// Returning our decoder to the pool can evict one from another GPU. Its destructor
+		// binds that context, so restore ours before querying caps or reconfiguring an idle one.
+		self.device.bind()?;
 
 		let supports = |size| {
 			// SAFETY: the context is current.
@@ -266,10 +272,8 @@ impl State {
 		let Some(active) = &mut self.active else {
 			return Err(self.refused.clone().unwrap_or_else(no_sequence));
 		};
-		let display_limit = self
-			.display_surface_limit
-			.max(usize::try_from(active.hardware.surfaces).expect("NVDEC surfaces are non-negative") + 2)
-			.min(34);
+		let surfaces = usize::try_from(active.hardware.surfaces).expect("NVDEC surfaces are non-negative");
+		let display_limit = self.display_surface_limit.max(surfaces + 2).min(34);
 		if self.displays_this_call >= display_limit {
 			return Err(Error::Unsupported(
 				"too many NVDEC display callbacks in one parse call".into(),
@@ -277,6 +281,11 @@ impl State {
 		}
 		self.displays_this_call += 1;
 		let index = surface(info.picture_index)?;
+		if index >= surfaces {
+			return Err(Error::Unsupported(format!(
+				"NVDEC picture_index {index} is outside {surfaces} decode surfaces"
+			)));
+		}
 		let timestamp = match self.config.codec {
 			// AV1 outputs at most one picture of each access unit, at once, and it may be one an
 			// earlier access unit decoded.
@@ -299,10 +308,9 @@ impl State {
 				.copy_out(info, index, progressive, &active.buffers, &self.stream)
 		};
 		// Detach immediately so even a callback before the next sequence cannot reuse it.
-		if active.hardware.retired {
-			if let Err(error) = &buffer {
-				self.refused = Some(Error::Cuda(error.clone()));
-			}
+		if let Err(retired) = active.hardware.check_usable() {
+			// A caller may have lost another surface while this copy was being submitted.
+			self.refused = Some(Error::Cuda(buffer.as_ref().err().cloned().unwrap_or(retired)));
 			self.release();
 		}
 		self.pictures.push(Picture {
@@ -321,7 +329,7 @@ impl State {
 			return;
 		};
 		let drained = active.hardware.drain();
-		if active.pooled && !active.failed && !active.hardware.retired && drained.is_ok() {
+		if active.pooled && !active.failed && drained.is_ok() {
 			if let Some(pool) = &self.config.pool {
 				pool.give(active.hardware);
 			}

@@ -8,8 +8,7 @@ Remove `Encoder::try_receive`, `enableSubFrameWrite`, and the reverse-engineered
 sessions keep multi-NVENC split encoding on multi-engine GPUs.
 
 Non-goals: shipping memory-safety fixes in this breaking release (already split
-into the non-breaking `0.7.1` patch
-[nvenc-pinned-dma-uaf-and-context-safety.md](/quest/m0/nvenc-pinned-dma-uaf-and-context-safety.md)),
+into the non-breaking [`0.7.1` patch](https://github.com/moq-dev/kodecs/pull/703)),
 adding a background worker thread to emulate non-blocking receive, or removing
 `kodecs-vaapi`'s documented `vaQuerySurfaceStatus`-based `try_receive`.
 
@@ -70,7 +69,3 @@ Implementation steps:
 ## Hosts
 
 - linux - run `just miri kodecs-nvenc` and real-GPU `just nvidia` verification.
-
-## Related
-
-- [Fix NVENC pinned-DMA UAF, multi-GPU context clobbering, and surface retirement (0.7.1)](/quest/m0/nvenc-pinned-dma-uaf-and-context-safety.md) - ships the non-breaking `0.7.1` soundness patch ahead of this breaking `0.8.0` cleanup

@@ -116,6 +116,39 @@ fn an_idle_decoder_serves_only_its_kind() {
 	assert_eq!((created(), pool.idle()), (4, 4));
 }
 
+/// Switching from interlaced to progressive releases the active decoder, evicting the other
+/// GPU's oldest idle decoder just before reconfiguring ours.
+#[test]
+fn pool_eviction_preserves_the_stream_context() {
+	let device = reset();
+	let pool = pool(2, 128, 64);
+	let config = config(&pool, Codec::H264);
+	assert!(pool.prewarm_with(&API, &Mock::other().shared(), &config).unwrap());
+	assert!(pool.prewarm_with(&API, &device.shared(), &config).unwrap());
+	let progressive = Format::new(64, 32);
+	let interlaced = Format {
+		progressive: false,
+		..progressive
+	};
+	let mut decoder = Decoder::with_driver(&API, device.shared(), &config).unwrap();
+	driver(|driver| {
+		driver.packets.push_back(vec![
+			Event::Sequence(interlaced),
+			Event::Sequence(progressive),
+			decode(0, 1),
+		]);
+	});
+	decoder.decode(&[1], 0).unwrap();
+	assert!(device.is_current());
+	driver(|driver| {
+		assert_eq!(driver.created.len(), 3);
+		assert_eq!(driver.reconfigured.len(), 1);
+		assert!(driver.calls.contains(&"destroy"));
+	});
+	drop((decoder, pool, config));
+	driver(|driver| assert!(driver.is_empty()));
+}
+
 /// Decoders of every queue depth are kept, each with that many output surfaces and one more, and only
 /// for streams of the same depth.
 #[test]

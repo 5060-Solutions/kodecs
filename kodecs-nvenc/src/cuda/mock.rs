@@ -2,6 +2,7 @@
 //! driver.
 
 use std::{
+	cell::Cell,
 	collections::BTreeMap,
 	ptr::NonNull,
 	sync::{
@@ -19,6 +20,10 @@ use crate::cuvid::Status;
 pub(crate) const CONTEXT: CUcontext = std::ptr::without_provenance_mut(0xc0de);
 
 const STREAM: CUstream = std::ptr::without_provenance_mut(0x57);
+
+thread_local! {
+	static CURRENT: Cell<CUcontext> = const { Cell::new(std::ptr::null_mut()) };
+}
 
 pub(crate) struct Mock {
 	ordinal: usize,
@@ -43,6 +48,8 @@ pub(crate) struct Memory {
 	pub(crate) ordered: Vec<usize>,
 	/// The next calls to fail, by name.
 	pub(crate) fail: Vec<&'static str>,
+	/// Fail the bind for unmapping, after the event wait and destruction succeeded.
+	pub(crate) fail_bind_after_event: bool,
 	/// Panic in the next copy.
 	pub(crate) panic: bool,
 }
@@ -69,6 +76,10 @@ impl Mock {
 
 	pub(crate) fn shared(self: &Arc<Self>) -> Arc<dyn Device> {
 		self.clone()
+	}
+
+	pub(crate) fn is_current(&self) -> bool {
+		CURRENT.get() == self.context()
 	}
 
 	/// Live allocations.
@@ -145,7 +156,9 @@ impl Device for Mock {
 	}
 
 	fn bind(&self) -> Result<(), Error> {
-		self.call("bind")
+		self.call("bind")?;
+		CURRENT.set(self.context());
+		Ok(())
 	}
 
 	unsafe fn alloc(&self, len: usize) -> Result<u64, Error> {
@@ -183,31 +196,22 @@ impl Device for Mock {
 	}
 
 	unsafe fn copy(&self, copy: &CUDA_MEMCPY2D, _: CUstream) -> Result<(), Error> {
-		self.call("copy")?;
-		let mut memory = lock(&self.memory);
-		if std::mem::take(&mut memory.panic) {
-			panic!("the copy panicked");
-		}
-		// From the first row's start to the last one's end.
-		let span = |pitch: usize| (copy.Height - 1) * pitch + copy.WidthInBytes;
-		let source = match copy.srcMemoryType {
-			CUmemorytype::CU_MEMORYTYPE_DEVICE => memory.bytes(copy.srcDevice, span(copy.srcPitch)).to_vec(),
-			// SAFETY: the caller passes initialized host memory for every row.
-			_ => unsafe { std::slice::from_raw_parts(copy.srcHost.cast(), span(copy.srcPitch)) }.to_vec(),
-		};
-		let target = match copy.dstMemoryType {
-			CUmemorytype::CU_MEMORYTYPE_DEVICE => memory.bytes(copy.dstDevice, span(copy.dstPitch)),
-			// SAFETY: the caller passes initialized host memory for every row, and nothing else uses
-			// it meanwhile.
-			_ => unsafe { std::slice::from_raw_parts_mut(copy.dstHost.cast(), span(copy.dstPitch)) },
-		};
-		for (from, to) in source.chunks(copy.srcPitch).zip(target.chunks_mut(copy.dstPitch)) {
-			to[..copy.WidthInBytes].copy_from_slice(&from[..copy.WidthInBytes]);
-		}
-		Ok(())
+		self.call("copy_async")?;
+		// SAFETY: this mock completes every copy immediately.
+		unsafe { self.copy_rows(copy) }
 	}
 
-	unsafe fn synchronize(&self, _: CUstream) -> Result<(), Error> {
+	unsafe fn copy_from_host(&self, copy: &CUDA_MEMCPY2D) -> Result<(), Error> {
+		assert_eq!(copy.srcMemoryType, CUmemorytype::CU_MEMORYTYPE_HOST);
+		assert_eq!(copy.dstMemoryType, CUmemorytype::CU_MEMORYTYPE_DEVICE);
+		// SAFETY: the caller vouches for both memory ranges.
+		unsafe { self.copy_rows(copy) }
+	}
+
+	unsafe fn synchronize(&self, stream: CUstream) -> Result<(), Error> {
+		if stream == super::Stream::DEFAULT {
+			self.call("synchronize_default")?;
+		}
 		self.call("synchronize")
 	}
 
@@ -221,8 +225,12 @@ impl Device for Mock {
 	}
 
 	unsafe fn destroy_event(&self, event: CUevent) {
-		let destroyed = lock(&self.memory).events.remove(&event.addr());
+		let mut memory = lock(&self.memory);
+		let destroyed = memory.events.remove(&event.addr());
 		assert!(destroyed.is_some(), "destroyed an unknown event");
+		if std::mem::take(&mut memory.fail_bind_after_event) {
+			memory.fail.push("bind");
+		}
 	}
 
 	unsafe fn record_event(&self, event: CUevent, _: CUstream) -> Result<(), Error> {
@@ -249,6 +257,33 @@ impl Device for Mock {
 		);
 		self.call("wait_event")?;
 		lock(&self.memory).ordered.push(stream.addr());
+		Ok(())
+	}
+}
+
+impl Mock {
+	unsafe fn copy_rows(&self, copy: &CUDA_MEMCPY2D) -> Result<(), Error> {
+		self.call("copy")?;
+		let mut memory = lock(&self.memory);
+		if std::mem::take(&mut memory.panic) {
+			panic!("the copy panicked");
+		}
+		// From the first row's start to the last one's end.
+		let span = |pitch: usize| (copy.Height - 1) * pitch + copy.WidthInBytes;
+		let source = match copy.srcMemoryType {
+			CUmemorytype::CU_MEMORYTYPE_DEVICE => memory.bytes(copy.srcDevice, span(copy.srcPitch)).to_vec(),
+			// SAFETY: the caller passes initialized host memory for every row.
+			_ => unsafe { std::slice::from_raw_parts(copy.srcHost.cast(), span(copy.srcPitch)) }.to_vec(),
+		};
+		let target = match copy.dstMemoryType {
+			CUmemorytype::CU_MEMORYTYPE_DEVICE => memory.bytes(copy.dstDevice, span(copy.dstPitch)),
+			// SAFETY: the caller passes initialized host memory for every row, and nothing else uses
+			// it meanwhile.
+			_ => unsafe { std::slice::from_raw_parts_mut(copy.dstHost.cast(), span(copy.dstPitch)) },
+		};
+		for (from, to) in source.chunks(copy.srcPitch).zip(target.chunks_mut(copy.dstPitch)) {
+			to[..copy.WidthInBytes].copy_from_slice(&from[..copy.WidthInBytes]);
+		}
 		Ok(())
 	}
 }

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `Buffer::upload` finishes reading the caller's slice even if the destination wait fails.
+- NVDEC restores the stream's CUDA context after pool eviction, rejects out-of-range AV1
+  display surfaces and stops using a decoder when a copy or unmap loses a surface.
+- `Encoder::submit` reports failed CUDA waits and retired inputs as `encode::Error::Cuda`.
+
 ## [0.7.0](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.6.1...kodecs-nvenc-v0.7.0) - 2026-12-27
 
 ### Added
