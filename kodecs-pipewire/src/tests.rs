@@ -1229,9 +1229,22 @@ fn unconnected_stream_has_no_node() {
 		properties! { *keys::MEDIA_TYPE => "Video", "node.loop.class" => "data.rt" },
 	)
 	.unwrap();
+	let reconnect = Rc::new(Cell::new(None));
+	let _listener = realtime
+		.add_listener_local()
+		.state_changed({
+			let reconnect = reconnect.clone();
+			move |stream, _, new| {
+				if new == StreamState::Unconnected {
+					reconnect.set(errno(stream.connect(Connect::default())));
+				}
+			}
+		})
+		.register();
 	let result = realtime.connect(Connect::default());
 	if node_loops() {
 		assert_eq!(errno(result), Some(libc::ENOTSUP));
+		assert_eq!(reconnect.get(), Some(libc::EBUSY));
 		unconnected(&realtime);
 	} else {
 		result.unwrap();

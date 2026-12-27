@@ -40,7 +40,7 @@ use crate::{error::Error, properties::PropertiesBox};
 use bitflags::bitflags;
 use std::{cell::Cell, ffi::CString, fmt::Debug, marker::PhantomData, mem, os, ptr};
 
-/// How far a stream's `connect` got, which libpipewire does not expose.
+/// The lifetime of a stream's node, which libpipewire does not expose.
 #[derive(Clone, Copy, PartialEq)]
 enum Node {
 	/// `connect` is running and emitting events, and may not have created the node yet.
@@ -48,6 +48,8 @@ enum Node {
 	/// `connect` created the node, which `is_driving`, `trigger_process`, `flush`, and
 	/// `set_control` dereference.
 	Created,
+	/// `disconnect` is still running, even if it has already emitted `Unconnected`.
+	Disconnecting,
 	/// The stream is being destroyed, which disconnects it and emits events first.
 	Destroying,
 }
@@ -328,7 +330,8 @@ impl<D: Direction> Stream<D> {
 	/// Fails with `ENOTSUP` for the same reason when PipeWire 1.1 or later puts the stream's node
 	/// on a data loop instead of the main loop, as `node.loop.class` can ask from the stream's
 	/// properties or PipeWire's `stream.rules` or `node.rules`. Fails with `EBUSY` while
-	/// connected, from a callback this call emits, or while the stream is being destroyed.
+	/// connected or while this stream is connecting, [disconnecting](Self::disconnect) or
+	/// being destroyed, including during callbacks those operations emit.
 	///
 	/// # Panics
 	/// While this thread borrows a dequeued [`Buffer`].
@@ -368,8 +371,7 @@ impl<D: Direction> Stream<D> {
 		// not the stream's. It cannot run before the loop dispatches the daemon's replies, so
 		// disconnecting now is in time.
 		if !self.on_main_loop() {
-			self.node.set(None);
-			unsafe { crate::loaded().pw_stream_disconnect(self.as_raw_ptr()) };
+			let _ = self.disconnect_node();
 			return Err(unsupported_loop());
 		}
 		Ok(())
@@ -462,18 +464,37 @@ impl<D: Direction> Stream<D> {
 
 	/// Disconnect the stream
 	///
-	/// Fails with `EBUSY` from a callback [`connect`](Self::connect) emits, or from one of this
-	/// stream's own callbacks, since libpipewire goes on using the node after emitting them.
-	/// Dropping the stream's last owner there destroys it once the callback returns instead.
+	/// Fails with `EBUSY` while connecting, disconnecting, being destroyed or running one of
+	/// this stream's callbacks, since libpipewire can still be using the node. Dropping the
+	/// stream's last owner in a callback destroys it once the callback returns.
+	///
+	/// Wait until this call returns to [reconnect](Self::connect). Reconnecting from its
+	/// `remove_buffer` or `state_changed` callbacks fails with `EBUSY`, even in the
+	/// [`Unconnected`](StreamState::Unconnected) state.
 	///
 	/// # Panics
 	/// While this thread borrows a dequeued [`Buffer`], which disconnecting would unmap.
 	pub fn disconnect(&self) -> Result<(), Error> {
 		assert_none_dequeued("disconnect a stream");
-		if matches!(self.node.get(), Some(Node::Connecting | Node::Destroying)) || self.calling.get() > 0 {
+		if !matches!(self.node.get(), None | Some(Node::Created)) || self.calling.get() > 0 {
 			return Err(busy());
 		}
-		self.node.set(None);
+		self.disconnect_node()
+	}
+
+	/// Also used to tear down a node that `connect` cannot keep on the main loop.
+	fn disconnect_node(&self) -> Result<(), Error> {
+		struct ClearNode<'a>(&'a Cell<Option<Node>>);
+
+		impl Drop for ClearNode<'_> {
+			fn drop(&mut self) {
+				self.0.set(None);
+			}
+		}
+
+		// Keep connect from building a second node until the last callback has returned.
+		self.node.set(Some(Node::Disconnecting));
+		let _clear = ClearNode(&self.node);
 		let r = unsafe { crate::loaded().pw_stream_disconnect(self.as_raw_ptr()) };
 
 		SpaResult::from_c(r).into_sync_result()?;

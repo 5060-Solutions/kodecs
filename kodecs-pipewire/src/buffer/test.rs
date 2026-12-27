@@ -34,7 +34,7 @@ use crate::{
 	stream::{
 		Connect, Direction, Input, InputStream, Output, OutputStream, Stream, StreamFlags, StreamListener, StreamState,
 	},
-	tests::{DEADLINE, Daemon, connect, setup, video_format},
+	tests::{DEADLINE, Daemon, connect, errno, setup, video_format},
 };
 
 const LARGE: Rectangle = Rectangle { width: 64, height: 64 };
@@ -601,4 +601,46 @@ fn remove_buffer_can_fire_while_streaming() {
 			.collect::<Vec<_>>()
 	);
 	drop(held);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
+fn disconnect_callbacks_cannot_reconnect() {
+	fn attempt(stream: &Stream<Input>) -> (Option<i32>, Option<i32>) {
+		(errno(stream.connect(Connect::default())), errno(stream.disconnect()))
+	}
+
+	let flags = StreamFlags::MAP_BUFFERS;
+	let mut rig = Rig::new(DataType::MemFd, memfd, flags);
+	let sink = rig.sink.as_ref().unwrap();
+	let removed = Rc::new(RefCell::new(Vec::new()));
+	let unconnected = Rc::new(RefCell::new(Vec::new()));
+	let listener = sink
+		.add_listener_local()
+		.remove_buffer({
+			let removed = removed.clone();
+			move |stream| removed.borrow_mut().push(attempt(stream))
+		})
+		.state_changed({
+			let unconnected = unconnected.clone();
+			move |stream, _, new| {
+				if new == StreamState::Unconnected {
+					unconnected.borrow_mut().push(attempt(stream));
+				}
+			}
+		})
+		.register();
+	sink.disconnect().unwrap();
+	let busy = (Some(libc::EBUSY), Some(libc::EBUSY));
+	assert_eq!(*removed.borrow(), [busy; BUFFERS]);
+	assert_eq!(*unconnected.borrow(), [busy]);
+	assert_eq!(rig.seen.buffers.get(), 0);
+	assert_eq!(sink.state(), StreamState::Unconnected);
+
+	// Once disconnect returns the same stream can carry frames again.
+	drop(listener);
+	rig.link = None;
+	rig.connect_sink(flags);
+	rig.next_frame();
+	rig.sink.as_ref().unwrap().disconnect().unwrap();
 }
