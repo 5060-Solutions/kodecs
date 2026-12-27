@@ -61,7 +61,15 @@ fi
 # Prints a saved suite's rows as TSV, failing on one without any. Its callers pipe it into their loop,
 # since a failure in `< <(...)` would leave an empty table.
 rows() {
-	jq -rn "input | if (.rows | length) == 0 then error(\"no rows\") else .rows[] end | [$2] | @tsv" "$report_dir/$1"
+	jq -rn "input | if (.rows | length) == 0 then error(\"no rows\") else .rows[] end | [$2] | map(if . == null then \"n/a\" else . end) | @tsv" "$report_dir/$1"
+}
+
+format_bd_rate() {
+	if [[ $1 == n/a ]]; then
+		printf 'n/a'
+	else
+		printf '%+0.1f%%' "$1"
+	fi
 }
 
 # Turn the structured compression output back into the human report without losing numeric data.
@@ -75,8 +83,13 @@ BD-rate against x264 `medium`. Stream hashes cover every encoded rung.
 |---|---|---|---:|---:|---:|---:|---|
 MD
 	rows h264-compression.json '.mode,.codec,.source,.threads,.psnr_percent,.ssim_percent,.vmaf_percent,.stream_hash' | while IFS=$'\t' read -r mode codec source threads psnr ssim vmaf hash; do
-		printf '| %s | %s | %s | %s | %+0.1f%% | %+0.1f%% | %+0.1f%% | %s |\n' \
-			"$mode" "$codec" "$source" "$threads" "$psnr" "$ssim" "$vmaf" "$hash"
+		printf '| %s | %s | %s | %s | ' "$mode" "$codec" "$source" "$threads"
+		format_bd_rate "$psnr"
+		printf ' | '
+		format_bd_rate "$ssim"
+		printf ' | '
+		format_bd_rate "$vmaf"
+		printf ' | %s |\n' "$hash"
 	done
 } >"$report_dir/h264-compression.md"
 

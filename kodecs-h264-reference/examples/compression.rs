@@ -43,9 +43,9 @@ struct RateRow {
 	source: String,
 	codec: String,
 	threads: String,
-	psnr_percent: f64,
-	ssim_percent: f64,
-	vmaf_percent: f64,
+	psnr_percent: Option<f64>,
+	ssim_percent: Option<f64>,
+	vmaf_percent: Option<f64>,
 	stream_hash: u64,
 }
 
@@ -258,7 +258,6 @@ fn main() {
 			let source = Source::open(name).unwrap_or_else(|err| panic!("reading {name}: {err}"));
 			let anchor = curve(ANCHOR, mode, &source, Threads::One);
 			for (codec, threads) in mode.codecs() {
-				let row = format!("{codec}/{name}/{threads}");
 				let measured;
 				let test = if codec == ANCHOR && threads == Threads::One {
 					&anchor
@@ -266,20 +265,15 @@ fn main() {
 					measured = curve(codec, mode, &source, threads);
 					&measured
 				};
-				let rate = |anchor: &[Point], test: &[Point], measure: &str| {
-					let rate = metrics::bd_rate(anchor, test).unwrap_or_else(|| {
-						panic!("{row}: no {measure} BD-rate, as a curve keeps under two points or they don't overlap: {test:?} against {anchor:?}")
-					});
-					100.0 * rate
-				};
+				let rate = |anchor: &[Point], test: &[Point]| metrics::bd_rate(anchor, test).map(|rate| 100.0 * rate);
 				let row = RateRow {
 					mode: mode.to_string(),
 					source: name.clone(),
 					codec: codec.to_string(),
 					threads: threads.to_string(),
-					psnr_percent: rate(&anchor.psnr, &test.psnr, "PSNR"),
-					ssim_percent: rate(&anchor.ssim, &test.ssim, "SSIM"),
-					vmaf_percent: rate(&anchor.vmaf, &test.vmaf, "VMAF"),
+					psnr_percent: rate(&anchor.psnr, &test.psnr),
+					ssim_percent: rate(&anchor.ssim, &test.ssim),
+					vmaf_percent: rate(&anchor.vmaf, &test.vmaf),
 					stream_hash: test.stream_hash,
 				};
 				if matches!(output, Output::Default) {
@@ -316,11 +310,21 @@ fn print_rate_header(mode: Mode) {
 }
 
 fn print_rate_row(row: &RateRow) {
+	println!("{}", format_rate_row(row));
+}
+
+fn format_rate_row(row: &RateRow) -> String {
 	let label = format!("{}/{}/{}", row.codec, row.source, row.threads);
-	println!(
-		"{label:<40} {:>+7.1}% {:>+7.1}% {:>+7.1}%",
-		row.psnr_percent, row.ssim_percent, row.vmaf_percent
-	);
+	format!(
+		"{label:<40} {:>8} {:>8} {:>8}",
+		format_rate(row.psnr_percent),
+		format_rate(row.ssim_percent),
+		format_rate(row.vmaf_percent)
+	)
+}
+
+fn format_rate(rate: Option<f64>) -> String {
+	rate.map_or_else(|| "n/a".to_owned(), |rate| format!("{rate:+.1}%"))
 }
 
 fn print_speed_header() {
@@ -351,18 +355,22 @@ fn print_rates_markdown(rows: &[RateRow]) {
 		"## H.264 compression\n\nBD-rate against x264 `medium`. Stream hashes cover every encoded rung.\n\n| mode | encoder | source | threads | PSNR | SSIM | VMAF | stream |\n|---|---|---|---:|---:|---:|---:|---|"
 	);
 	for row in rows {
-		println!(
-			"| {} | {} | {} | {} | {:+.1}% | {:+.1}% | {:+.1}% | {:016x} |",
-			row.mode,
-			row.codec,
-			row.source,
-			row.threads,
-			row.psnr_percent,
-			row.ssim_percent,
-			row.vmaf_percent,
-			row.stream_hash
-		);
+		println!("{}", format_rate_markdown_row(row));
 	}
+}
+
+fn format_rate_markdown_row(row: &RateRow) -> String {
+	format!(
+		"| {} | {} | {} | {} | {} | {} | {} | {:016x} |",
+		row.mode,
+		row.codec,
+		row.source,
+		row.threads,
+		format_rate(row.psnr_percent),
+		format_rate(row.ssim_percent),
+		format_rate(row.vmaf_percent),
+		row.stream_hash
+	)
 }
 
 fn print_speed_markdown(rows: &[SpeedRow]) {
@@ -391,19 +399,59 @@ fn print_rates_json(rows: &[RateRow]) {
 		if i > 0 {
 			print!(",");
 		}
-		print!(
-			"{{\"mode\":\"{}\",\"source\":\"{}\",\"codec\":\"{}\",\"threads\":\"{}\",\"psnr_percent\":{:.6},\"ssim_percent\":{:.6},\"vmaf_percent\":{:.6},\"stream_hash\":\"{:016x}\"}}",
-			row.mode,
-			row.source,
-			row.codec,
-			row.threads,
-			row.psnr_percent,
-			row.ssim_percent,
-			row.vmaf_percent,
-			row.stream_hash
-		);
+		print!("{}", format_rate_json_row(row));
 	}
 	println!("]}}");
+}
+
+fn format_rate_json_row(row: &RateRow) -> String {
+	let json_rate = |rate: Option<f64>| rate.map_or_else(|| "null".to_owned(), |rate| format!("{rate:.6}"));
+	format!(
+		"{{\"mode\":\"{}\",\"source\":\"{}\",\"codec\":\"{}\",\"threads\":\"{}\",\"psnr_percent\":{},\"ssim_percent\":{},\"vmaf_percent\":{},\"stream_hash\":\"{:016x}\"}}",
+		row.mode,
+		row.source,
+		row.codec,
+		row.threads,
+		json_rate(row.psnr_percent),
+		json_rate(row.ssim_percent),
+		json_rate(row.vmaf_percent),
+		row.stream_hash
+	)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn row(psnr_percent: Option<f64>, ssim_percent: Option<f64>, vmaf_percent: Option<f64>) -> RateRow {
+		RateRow {
+			mode: "live".into(),
+			source: "test".into(),
+			codec: "codec".into(),
+			threads: "all".into(),
+			psnr_percent,
+			ssim_percent,
+			vmaf_percent,
+			stream_hash: 0,
+		}
+	}
+
+	#[test]
+	fn rate_formatting_handles_missing_values() {
+		let row = row(None, Some(-1.25), Some(2.5));
+		assert!(format_rate_row(&row).contains("n/a"));
+		assert!(format_rate_row(&row).contains("-1.2%"));
+		assert!(format_rate_row(&row).contains("+2.5%"));
+		assert!(format_rate_markdown_row(&row).contains("| n/a | -1.2% | +2.5% |"));
+	}
+
+	#[test]
+	fn rate_json_uses_null_for_missing_values() {
+		let json = format_rate_json_row(&row(None, Some(-1.25), None));
+		assert!(json.contains("\"psnr_percent\":null"));
+		assert!(json.contains("\"ssim_percent\":-1.250000"));
+		assert!(json.contains("\"vmaf_percent\":null"));
+	}
 }
 
 fn print_speed_json(rows: &[SpeedRow]) {
