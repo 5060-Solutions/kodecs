@@ -56,4 +56,3 @@ Changes to build and evaluate:
 
 - [moq-dev/moq#14160](https://github.com/moq-dev/moq/issues/14160) - downstream `moq-video` `KodecsH264` `max_level` and single-picture access-unit fix
 - [#653](https://github.com/moq-dev/kodecs/issues/653) - closed umbrella issue that motivated the NV12 evaluation note here
-- [Spike: evaluate zero-copy DMA-BUF to CUDA import in kodecs-nvenc](/quest/m2/nvenc-dmabuf-cuda-spike.md) - companion NVIDIA DMA-BUF→CUDA feasibility spike
