@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.8.0...kodecs-srt-v0.8.1) - 2026-12-27
+
+### Other
+
+- Fix SRT caller keepalive fuzz crash, repair budget deferral, and receiver fragment cleanup ([#704](https://github.com/moq-dev/kodecs/pull/704))
+
 ## [0.8.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.7.0...kodecs-srt-v0.8.0) - 2026-12-27
 
 ### Added

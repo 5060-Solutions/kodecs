@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.3.1...kodecs-opus-v0.3.2) - 2026-12-27
+
+### Other
+
+- implement in-band FEC and add loss recovery reference tests ([#685](https://github.com/moq-dev/kodecs/pull/685))
+
 ## [0.3.1](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.3.0...kodecs-opus-v0.3.1) - 2026-12-27
 
 ### Other

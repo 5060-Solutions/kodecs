@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.7.0...kodecs-nvenc-v0.7.1) - 2026-12-27
+
+### Other
+
+- Fix NVENC pinned-DMA UAF, multi-GPU context clobbering, and surface retirement (0.7.1) ([#703](https://github.com/moq-dev/kodecs/pull/703))
+
 ### Fixed
 
 - `Buffer::upload` finishes reading the caller's slice even if the destination wait fails.

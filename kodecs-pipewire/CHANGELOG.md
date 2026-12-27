@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/moq-dev/kodecs/compare/kodecs-pipewire-v0.3.0...kodecs-pipewire-v0.3.1) - 2026-12-27
+
+### Fixed
+
+- *(pipewire)* reject reentrant connections during stream disconnect ([#705](https://github.com/moq-dev/kodecs/pull/705))
+
 ## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-pipewire-v0.2.0...kodecs-pipewire-v0.3.0) - 2026-12-27
 
 ### Added

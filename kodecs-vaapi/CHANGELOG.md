@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.8.1...kodecs-vaapi-v0.8.2) - 2026-12-27
+
+### Other
+
+- Fix VA-API wedged-surface destroy, silent decoder poisoning, DPB edge cases, and #677 FFI guardrails ([#706](https://github.com/moq-dev/kodecs/pull/706))
+- Collapse kodecs-vaapi private buffer wrappers, GenericValue, and strided plane helpers ([#677](https://github.com/moq-dev/kodecs/pull/677))
+
 ## [0.8.1](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.8.0...kodecs-vaapi-v0.8.1) - 2026-12-27
 
 ### Other
