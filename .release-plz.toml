@@ -1,7 +1,11 @@
-# Every crate keeps its own version line. On each landing, release-plz publishes
-# every version crates.io lacks, then opens (or refreshes) a PR bumping the
-# crates with unreleased changes, which lands through the queue like any other.
+# Every crate keeps its own version line. A release PR bumps the crates with
+# unreleased changes and lands through the queue like any other.
 [workspace]
+# Quest always lands release-plz-* PRs alone, so the push tip is the release
+# commit (https://github.com/kixel-ai/quest/blob/main/docs/merge-queue.md).
+# A later push can finish verification first. Only the release PR may publish
+# its versions. If publication fails, rerun that commit's Release workflow.
+release_always = false
 dependencies_update = true
 git_release_enable = false
 # Non-default features (`internals` and `fuzz`) carry no semver promise, matching `just semver`.

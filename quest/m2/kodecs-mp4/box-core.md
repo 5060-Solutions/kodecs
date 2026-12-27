@@ -56,7 +56,7 @@ v0.18.0 safety, API, and DX audit):
 Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
 
 - ✅ Write `kodecs-mp4` in native Rattle via `snek` (gated on
-  [shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) and
+  shared Rattle workspace plumbing and
   [the snek pin bump](/quest/m2/rattle-snek-pin-bump.md) for shared CI, R2 MIR
   fetch/upload, and offline crates.io `.rs` materialization), reconciling and graduating the pure non-MoQ ISOBMFF/fMP4
   modules from `kixel-ai/rattle2` (`moq_mux_core`'s `fmp4.rt`, `edit.rt`,
@@ -201,7 +201,6 @@ Implementation:
 
 ## Required
 
-- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) - establishes shared snek, R2 MIR, CI, and offline crates.io `.rs` materialization
 - [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving
 
 ## Related

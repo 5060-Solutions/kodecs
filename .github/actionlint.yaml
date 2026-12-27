@@ -9,7 +9,8 @@ self-hosted-runner:
     - nixos
 
 paths:
-  .github/workflows/report.yml:
+  .github/workflows/report.yml: &concurrency-queue
     # Remove once actionlint supports GitHub Actions' concurrency.queue: max.
     ignore:
       - 'unexpected key "queue" for "concurrency" section'
+  .github/workflows/release.yml: *concurrency-queue

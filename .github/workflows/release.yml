@@ -1,7 +1,7 @@
 name: Release
 
-# On each landing, publish every crate version crates.io lacks, then open or
-# refresh the release PR bumping crates with unreleased changes.
+# Publish from each merged release PR. Only the current tip of main refreshes
+# the release PR, since verification can finish out of push order.
 on:
   push:
     branches: [main]
@@ -9,20 +9,60 @@ on:
 permissions:
   contents: read
 
-# release-plz compares against crates.io, so two runs at once could race to
-# publish the same version.
-concurrency:
-  group: release
-  cancel-in-progress: false
-
 jobs:
+  mir:
+    name: Publish proven MIR
+    if: github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main' && !github.event.repository.private && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: mir-write
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &install-nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = auto
+      # Ubuntu's AppArmor otherwise blocks bubblewrap's user namespace on this disposable runner.
+      - name: Enable the proof sandbox
+        if: hashFiles('rattle/**/snek.toml', 'kodecs-*/**/snek.toml') != ''
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Check proofs and tracked MIR hashes
+        run: nix develop .#release --command just mir
+      - name: Upload missing MIR (create only)
+        run: nix develop .#release --command just mir upload
+        env:
+          SNEK_R2_ENDPOINT: ${{ secrets.SNEK_R2_ENDPOINT }}
+          SNEK_R2_BUCKET: ${{ secrets.SNEK_R2_BUCKET }}
+          SNEK_R2_ACCESS_KEY_ID: ${{ secrets.SNEK_R2_ACCESS_KEY_ID }}
+          SNEK_R2_SECRET_ACCESS_KEY: ${{ secrets.SNEK_R2_SECRET_ACCESS_KEY }}
+      - name: Verify public MIR from a fresh cache
+        run: nix develop .#release --command just mir verify
+
+  verify-rattle-package:
+    needs: mir
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - *install-nix
+      - name: Build and test the crates.io archives offline without snek
+        run: nix develop .#release --command just rattle-package
+
   release:
+    needs: verify-rattle-package
     name: Plz
     runs-on: ubuntu-latest
-    # A private repository runs nothing on GitHub's runners, and there is
-    # nothing to publish before the first crate moves in and the repository
-    # goes public.
-    if: ${{ github.repository == 'moq-dev/kodecs' && !github.event.repository.private }}
+    # Keep every verified push, including release commits whose proofs
+    # finished after a newer push. Create-only MIR uploads run independently.
+    concurrency:
+      group: release
+      queue: max
     # Write credentials live in the `publish` Environment, which only main can
     # deploy to.
     environment: publish
@@ -52,14 +92,7 @@ jobs:
           # release-plz pushes the release branch and tags with this credential.
           token: ${{ steps.generate-token.outputs.token }} # zizmor: ignore[artipacked]
 
-      # Nix ignores the flake's nixConfig, which names the nix.moq.dev cache,
-      # unless told to accept it. The flake is this checkout, which this job
-      # already runs as code.
-      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-        with:
-          extra_nix_config: |
-            accept-flake-config = true
-            max-jobs = auto
+      - *install-nix
 
       - name: Release
         run: nix develop .#release --command just release

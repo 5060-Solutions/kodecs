@@ -62,6 +62,35 @@
         quest-cli = quest.packages.${system}.default;
         swole-cli = swole.packages.${system}.default;
 
+        # The standalone release has no Intel Mac binary.
+        upstream = (builtins.fromTOML (builtins.readFile ./snek.toml)).upstream.snek;
+        tags = builtins.attrNames upstream.pins;
+        tag = assert builtins.length tags == 1; builtins.head tags;
+        snek =
+          let
+            hashes = builtins.fromJSON (builtins.readFile ./nix/${tag}.json);
+          in
+          if builtins.hasAttr system hashes then
+            let
+              archive = pkgs.fetchurl {
+                url = "${upstream.url}/releases/download/${tag}/snek-${system}.tar.gz";
+                name = "${tag}-${system}.tar.gz";
+                sha256 = hashes.${system};
+              };
+            in
+            pkgs.runCommand tag { } ''
+              mkdir -p "$out/bin"
+              tar -xzf ${archive} -C "$out/bin" snek
+            ''
+          else
+            null;
+        # snek uses curl to download and verify the pinned MIR over HTTPS. Its proof sandbox
+        # uses bubblewrap on Linux, including in the release shell before MIR uploads.
+        snek-tools =
+          [ pkgs.curl pkgs.python3 ]
+          ++ pkgs.lib.optional (snek != null) snek
+          ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.bubblewrap;
+
         # OpenH264, which kodecs-h264-reference loads as a reference decoder, built so the bench
         # holds kodecs-h264 to its SIMD kernels (NASM and AVX2 on x86, NEON on aarch64), at the
         # release kodecs-h264-reference/src/openh264/sys.rs binds. nixpkgs-unstable has 2.6.0, which
@@ -103,12 +132,12 @@
               pkgs.just
               pkgs.cargo-shear
               pkgs.cargo-sort
-              pkgs.curl
               # `just test` reads cargo's JSON messages to find the kodecs-h264 rlib it checks.
               pkgs.jq
             ]
             # kodecs-pipewire's tests start a private `pipewire` daemon.
             ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.pipewire
+            ++ snek-tools
             ++ extraPackages;
 
             env = ffi-env // {
@@ -178,7 +207,7 @@
           packages = [
             pkgs.rust-bin.nightly."2026-11-22".minimal
             pkgs.cargo-fuzz
-          ];
+          ] ++ snek-tools;
         };
 
         # `just miri` and `just sanitize`, on the fuzz shell's nightly so the three share one
@@ -195,6 +224,7 @@
               ];
             })
           ]
+          ++ snek-tools
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.pipewire
             # The llvm-symbolizer sanitizer reports name their frames with.
@@ -307,7 +337,7 @@
             pkgs.jq
             pkgs.release-plz
             pkgs.cargo-semver-checks
-          ];
+          ] ++ snek-tools;
           shellHook = ''
             status=$(mbx setup --status 2>/dev/null || true)
             shim=$(printf '%s\n' "$status" | sed -n '1s/.*: //p')

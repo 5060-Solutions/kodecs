@@ -105,7 +105,7 @@ fetch-tests *crates:
 # flake's .#reference-build shell, which skips OpenH264; `just reference` runs it. Each part is a
 # quest.toml task, which `just ci` skips when its inputs match a recorded pass.
 [doc("Lint, format-check and compile the workspace.")]
-check: quest-check lint clippy clippy-reference
+check: quest-check rattle-check lint clippy clippy-reference
 
 [private]
 quest-check:
@@ -180,6 +180,15 @@ lint:
 		fi
 	done <<< "$links"
 
+# Cargo package names can differ from their directories under rattle/.
+[private]
+default-crates:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	cargo metadata --no-deps --format-version 1 --locked |
+		jq -r '.workspace_default_members as $ids | .packages[] | select(.id as $id | $ids | index($id)) | .name' |
+		tr -d '\r'
+
 # Every default member, or just the crates named, as quest.toml's task names those a change reaches.
 [private]
 [positional-arguments]
@@ -190,10 +199,8 @@ clippy *crates:
 	# None selects every default member, which leaves out kodecs-h264-reference.
 	crates=("$@")
 	if [ $# -eq 0 ]; then
-		for manifest in kodecs-*/Cargo.toml; do
-			crate=${manifest%/*}
-			if [ "$crate" != kodecs-h264-reference ]; then crates+=("$crate"); fi
-		done
+		defaults=$(just default-crates)
+		mapfile -t crates <<< "$defaults"
 	fi
 	packages=("${crates[@]/#/--package=}")
 	crate_names=" ${crates[*]} "
@@ -292,11 +299,8 @@ test-sandboxed *crates:
 	just fetch-tests "$@"
 	crates=("$@")
 	if [ $# -eq 0 ]; then
-		# Every member, as each lives in a directory of its own name.
-		for manifest in kodecs-*/Cargo.toml; do
-			crate=${manifest%/*}
-			if [ "$crate" != kodecs-h264-reference ]; then crates+=("$crate"); fi
-		done
+		defaults=$(just default-crates)
+		mapfile -t crates <<< "$defaults"
 	fi
 	packages=("${crates[@]/#/--package=}")
 	# swole test is Unix-only, and the Windows Nightly runs this recipe through Git Bash.
@@ -307,15 +311,14 @@ test-sandboxed *crates:
 			cargo nextest run "${packages[@]}" --lib --bins --tests --examples --all-features --locked \
 				--no-tests=pass --config 'profile.dev.debug="line-tables-only"'
 			# Cargo's --bench takes one target name, so run each declared bench target separately.
-			for crate in "${crates[@]}"; do
-				for path in "$crate"/benches/*.rs; do
-					[ -e "$path" ] || continue
-					bench=${path##*/}
-					bench=${bench%.rs}
-					cargo test --package="$crate" --bench="$bench" --all-features --locked \
-						--config 'profile.dev.debug="line-tables-only"'
-				done
-			done
+			benches=$(cargo metadata --no-deps --format-version 1 --locked |
+				jq -r --args '.packages[] | .name as $crate | select($ARGS.positional | index($crate)) |
+					.targets[] | select(.kind | index("bench")) | [$crate, .name] | @tsv' -- "${crates[@]}" | tr -d '\r')
+			while read -r crate bench; do
+				[[ -n $crate ]] || continue
+				cargo test --package="$crate" --bench="$bench" --all-features --locked \
+					--config 'profile.dev.debug="line-tables-only"'
+			done <<< "$benches"
 		else
 			cargo test "${packages[@]}" --all-targets --all-features --locked \
 				--config 'profile.dev.debug="line-tables-only"'
@@ -396,10 +399,8 @@ doctest *crates: (fetch-builds crates)
 	set -euo pipefail
 	crates=("$@")
 	if [ $# -eq 0 ]; then
-		for manifest in kodecs-*/Cargo.toml; do
-			crate=${manifest%/*}
-			if [ "$crate" != kodecs-h264-reference ]; then crates+=("$crate"); fi
-		done
+		defaults=$(just default-crates)
+		mapfile -t crates <<< "$defaults"
 	fi
 	packages=("${crates[@]/#/--package=}")
 	cargo test --doc "${packages[@]}" --all-features --locked \
@@ -510,8 +511,8 @@ verify *args:
 		kodecs-h264/verify/lib.rs "$@"
 
 # Run before pushing. The queue passes --base at the merge base with origin/main, selecting
-# changed crates and their dependents. Cargo.toml, Cargo.lock, flake.nix, flake.lock,
-# justfile, just/gate.just and quest.toml select the full gate.
+# changed crates and their dependents. See quest.toml's invalidate_all and shell
+# lists for files that select the full gate, alongside flake.nix and flake.lock.
 # Nightly runs just ci --all --no-cache --no-phases.
 # Windows ignores the arguments and runs all recipes in turn.
 [positional-arguments]

@@ -46,5 +46,4 @@ that can land after CABAC/MC and syntax/transforms, coordinating `refs.rs` with
 
 - [shared H.264 DPB](/quest/m2/h264-shared-rattle-dpb.md)
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md)
-- [rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md)
 - [rattle snek pin bump](/quest/m2/rattle-snek-pin-bump.md)

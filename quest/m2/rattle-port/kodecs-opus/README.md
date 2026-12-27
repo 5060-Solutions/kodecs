@@ -30,7 +30,6 @@ in `kodecs-opus/README.md`.
 
 ## Required
 
-- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md)
 - [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)
 
 ## Related

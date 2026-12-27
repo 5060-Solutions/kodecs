@@ -134,6 +134,8 @@ jobs:
             exit 1
           fi
 
+      # just ci fetches verified MIR over HTTPS. Unpublished candidates
+      # are checked locally without any write credentials.
       - name: Check and test the queue candidate
         # exec makes just the step's own process, so a cancel or timeout
         # signals it directly.

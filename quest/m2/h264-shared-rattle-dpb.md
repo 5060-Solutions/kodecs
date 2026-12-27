@@ -29,7 +29,7 @@ Settled (2026-12-26, maintainer, `/quest-import` for
 
 - ✅ Build one proven native Rattle `Dpb<H>` inside `kodecs-h264` (no new
   published crates), wire both `kodecs-h264` and `kodecs-vaapi` after
-  [rattle-workspace-plumbing.md](/quest/m2/rattle-workspace-plumbing.md) and
+  rattle-workspace-plumbing.md and
   vaapi-h264-dpb-rollback-and-conformance.md
   (PR #663), delete `kodecs-vaapi/src/codec/h264/`, and defer
   `kodecs-bitstream`, `kodecs-hevc-core`, and `kodecs-av1-core` until a second
@@ -170,7 +170,6 @@ Implementation steps:
 
 ## Required
 
-- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) - establishes shared snek, MIR, CI, and offline packaging
 - [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving
 
 ## Closes

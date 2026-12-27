@@ -141,7 +141,6 @@ Implementation (in native Rattle once `kodecs-h265` and `kodecs-h264` graduate):
 
 - [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes native Rattle `kodecs-h265` and `rbsp`
 - [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) - establishes native Rattle `kodecs-h264` syntax so POC and boundary helpers land once in Rattle
-- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md)
 - [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)
 
 ## Related

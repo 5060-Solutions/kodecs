@@ -2,9 +2,17 @@ kodecs is a Cargo workspace of media crates that are useful without MoQ; moq-dev
 
 # Commands
 
-Run recipes inside the Nix dev shell. Before pushing, run `nix develop --command just ci` for lint, format, compilation, tests, and Verus proofs (Linux only). Like the merge queue, it checks crates changed since the merge base with `origin/main` and their dependents. Changes to `Cargo.toml`, `Cargo.lock`, `flake.nix`, `flake.lock`, `justfile`, or `quest.toml` at the root select the full gate. Nightly's Linux x86_64 `gate` job runs `just ci --all --no-cache --no-phases` daily. Use `just test <crate>...` to test specific crates and `just --list` to see all recipes.
+Run recipes inside the Nix dev shell. Before pushing, run `nix develop --command just ci` for lint, format, compilation, tests, and Verus proofs (Linux only). Like the merge queue, it checks crates changed since the merge base with `origin/main` and their dependents. Changes to `flake.nix`, `flake.lock`, or files in `quest.toml`’s `invalidate_all` and `shell` lists select the full gate. Nightly's Linux x86_64 `gate` job runs `just ci --all --no-cache --no-phases` daily. Use `just test <crate>...` to test specific crates and `just --list` to see all recipes.
 
 On Windows, which has no Nix, run `just` from Git Bash with the tools the Nightly `windows` job pins on PATH. The merge queue gates on Linux only, so a Windows `just ci` pass does not replace the Linux one.
+
+## Rattle
+
+The root `snek.toml` pins the release, compiler, standard library and default test targets. Put a crate's `snek.toml` beside its `src/` under `rattle/` or inside a `kodecs-*` package. The recipes present `kodecs-foo` to snek as `rattle/kodecs_foo`. For Git builds, run `python just/rattle.py emit <program> <output-dir>` from the workspace root to translate verified MIR in either layout. Keep `#![total]` and `#![never_panics]` on the native `.rt` core. The proof covers Rattle MIR. Test the generated Rust and thin Rust shell separately.
+
+After editing Rattle, run `just rattle-prove` on x86-64 Linux and commit the updated `mir/` records with the sources. `just rattle-check` verifies cached or public HTTPS objects against those records. For an unpublished digest, the Linux x86-64 queue proves it locally. Only the protected main release uploads MIR.
+
+On a non-proving host, copy the matching `*.rpkg.zst` and any `*.lines` files from the prover's `${XDG_CACHE_HOME:-$HOME/.cache}/snek/mir/` to the same cache directory locally. Leave the `seen*` files behind so `just rattle-check` rechecks the bytes. Run it before building. `just rattle-package` temporarily materializes `src/generated/` and checks and tests the unpacked crates offline without snek.
 
 # Rules
 

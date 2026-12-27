@@ -26,7 +26,7 @@ Implementation:
    - Retire `kodecs-h264/src/decode/mc.rs`'s Verus raw-pointer memory-contract proofs once Rattle contracts cover those calls, keeping CAVLC, `refs.rs`, `picture.rs`, and `syntax/*` Verus proofs intact.
    - Update `kodecs-h264/README.md` and `kodecs-h264/src/decode/mod.rs` to state clearly what Rattle proves about MIR, what Verus proves, and what is tested only (including `mir2rs` codegen and its isolated generated runtime).
 4. **Toolchain, packaging & verification**:
-   - Reuse the shared snek, HTTPS MIR fetch, and crates.io `.rs` materialization integration from [rattle-workspace-plumbing](/quest/m2/rattle-workspace-plumbing.md) and [rattle-snek-pin-bump](/quest/m2/rattle-snek-pin-bump.md).
+   - Reuse the shared snek, HTTPS MIR fetch, and crates.io `.rs` materialization integration from rattle-workspace-plumbing and [rattle-snek-pin-bump](/quest/m2/rattle-snek-pin-bump.md).
    - Verify bit-exact 99/99 ITU-T H.264.1 conformance in debug, release, ASan, and `wasm32`, verify `cargo package` builds offline with plain `cargo` and no `snek`, run `nix develop --command just ci` (including `just verify`) and `just reference`, and report before/after x86-64, ARM64 NEON, and `wasm32` `simd128` decode benchmarks in PR `## Validation`.
 
 ## Hosts
@@ -35,7 +35,6 @@ Implementation:
 
 ## Required
 
-- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) - establishes the shared snek, MIR, CI, and offline packaging integration
 - [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks proving on self-hosted public runners
 
 ## Closes

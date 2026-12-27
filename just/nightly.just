@@ -166,7 +166,18 @@ bench *args:
 	fi
 	exec nix develop .#bench --command swole bench "$@"
 
-# Publish every version crates.io lacks, then open or refresh the release PR (release.yml).
+# Publish merged release PRs even if a later push has already passed verification.
 release:
-	release-plz release --git-token "$GITHUB_TOKEN"
+	#!/usr/bin/env bash
+	set -euo pipefail
+	# Fetch verified MIR and materialize every Rattle package for this command only.
+	python just/rattle.py release release-plz release --git-token "$GITHUB_TOKEN"
+	# An older commit must never overwrite a newer release PR.
+	if [[ -n ${GITHUB_SHA:-} ]]; then
+		main=$(git ls-remote --exit-code origin refs/heads/main)
+		if [[ ${main%%[[:space:]]*} != "$GITHUB_SHA" ]]; then
+			echo "A newer push to main will refresh the release PR."
+			exit 0
+		fi
+	fi
 	release-plz release-pr --git-token "$GITHUB_TOKEN"

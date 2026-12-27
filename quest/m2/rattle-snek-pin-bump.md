@@ -14,7 +14,8 @@ The pin bump is deliberately separate from shared workspace plumbing. Keep the
 plumbing ready today, then make this small update as soon as the upstream
 release is available.
 
-- Bump `snek` in `flake.nix` and `snek.toml` to `snek-v0.1.1` or newer.
+- Bump `snek` in `snek.toml` to `snek-v0.1.1` or newer and put the four
+  platform checksums from `SHA256SUMS` in `nix/<release-tag>.json`.
 - Enable the `aarch64-linux` `rattle-root` and multi-architecture `snek` pins
   when that release provides them.
 - Verify `.rt` proving and package materialization on the self-hosted `public`
@@ -27,10 +28,6 @@ release is available.
 
 - linux - run the pin and proving checks on Linux, including `azure-arm` once
   the upstream ARM64 pin is present.
-
-## Required
-
-- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md)
 
 ## Waiting
 

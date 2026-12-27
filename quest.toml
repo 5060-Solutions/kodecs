@@ -16,6 +16,7 @@ cache = [
     "devShells.nightly",
     "devShells.fuzz",
     "devShells.reference",
+    "devShells.release",
 ]
 # Hosts share passes, so a task whose result depends on anything its digest leaves out must not cache.
 task_cache = "public"
@@ -23,9 +24,9 @@ task_cache = "public"
 # Isolated queue slots can read public kixel.quest passes, but not the fleet cache.
 ci = false
 # Select the full gate for workspace and gate definition changes, including lockfile-only diffs.
-invalidate_all = ["Cargo.toml", "Cargo.lock", "justfile", "just/gate.just", "quest.toml"]
+invalidate_all = ["Cargo.toml", "Cargo.lock", "justfile", "just/gate.just", "just/rattle.just", "just/rattle.py", "snek.toml", "quest.toml"]
 # The flake also reads these. Quest tracks flake.nix and flake.lock automatically.
-shell = ["nix/", "rust-toolchain.toml"]
+shell = ["nix/", "rust-toolchain.toml", "snek.toml"]
 
 # The quest tree, and the root files `quest check` also reads, so any change runs it. The host
 # installs quest, not the dev shell, so no digest names the version that passed.
@@ -35,16 +36,35 @@ phase = "fast"
 cache = false
 run = "just quest-check"
 
+# A fresh checkout needs the MIR in its own cache, including for a queue
+# candidate whose proof has no public object yet. Order Cargo after it even
+# when Nightly disables the fast phase.
+[tests.rattle]
+tier = "gate"
+phase = "fast"
+cache = false
+paths = [
+    "rattle/**",
+    "kodecs-*/**/*.rt",
+    "**/snek.toml",
+    "kodecs-*/**/*.antt",
+    "kodecs-*/**/mir/**",
+    "just/rattle.just",
+    "just/rattle.py",
+]
+run = "just rattle-check"
+
 [tests.lint]
 tier = "gate"
 phase = "fast"
-paths = ["kodecs-*/", "README.md", "llms.txt", ".rustfmt.toml"]
+paths = ["kodecs-*/", "rattle/**", "README.md", "llms.txt", ".rustfmt.toml"]
 # It checks the fuzz matrix and which workflows report.yml watches, and tests report-run.sh.
 inputs = [".github/"]
 run = "just lint"
 
 [tests.clippy]
 tier = "gate"
+after = ["rattle"]
 workspace = "cargo"
 exclude_units = ["kodecs-h264-reference"]
 # Clippy looks for its configuration above each crate, where there is none yet.
@@ -59,6 +79,7 @@ kodecs-opus-harness = ["inputs/opus.txt"]
 # Only kodecs-h264-reference needs the reference libraries and bindgen.
 [tests.clippy-reference]
 tier = "gate"
+after = ["rattle"]
 os = ["linux"]
 dev_shell = "reference-build"
 workspace = "cargo"
@@ -85,6 +106,7 @@ kodecs-h264-harness = ["inputs/h264-conformance.txt", "inputs/h264-clips.txt", "
 
 [tests.test]
 tier = "gate"
+after = ["rattle"]
 workspace = "cargo"
 exclude_units = ["kodecs-h264-reference", "kodecs-alsa", "kodecs-pipewire"]
 # The codecs pick their SIMD kernels by the host's CPU.
@@ -100,6 +122,7 @@ kodecs-opus-harness = ["inputs/opus.txt"]
 
 [tests.test-host]
 tier = "gate"
+after = ["rattle"]
 workspace = "cargo"
 exclude_units = [
     "kodecs-h264-reference",
@@ -120,6 +143,7 @@ run = "just test-host $QUEST_UNITS"
 
 [tests.doctest]
 tier = "gate"
+after = ["rattle"]
 workspace = "cargo"
 exclude_units = ["kodecs-h264-reference"]
 cpu_features = true
@@ -155,6 +179,7 @@ run = "just miri kodecs-pipewire"
 
 [tests.miri-vaapi]
 tier = "gate"
+after = ["rattle"]
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-vaapi/"]
@@ -170,6 +195,7 @@ run = "just miri kodecs-v4l"
 
 [tests.miri-nvenc]
 tier = "gate"
+after = ["rattle"]
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-nvenc/"]

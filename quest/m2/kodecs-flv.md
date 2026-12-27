@@ -34,7 +34,7 @@ Decided 2026-12-25 (afk, `/quest-afk` backlog pruning):
 Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
 
 - ✅ Write `kodecs-flv` in native Rattle via `snek` (gated on
-  [shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) and
+  shared Rattle workspace plumbing and
   [the snek pin bump](/quest/m2/rattle-snek-pin-bump.md) for shared CI, R2 MIR
   fetch/upload, and offline crates.io `.rs` materialization) with proven `#![total]` / `#![never_panics]` `.rt` modules
   behind a thin Rust API shell and plain `.rs` materialized in crates.io
@@ -96,7 +96,6 @@ Verification and verdict:
 
 ## Required
 
-- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) - establishes shared snek, R2 MIR, CI, and offline crates.io `.rs` materialization
 - [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving
 
 ## Closes

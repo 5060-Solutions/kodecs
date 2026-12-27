@@ -22,7 +22,7 @@ Settled (2026-12-25, maintainer, `/quest-import` of
 [#574](https://github.com/moq-dev/kodecs/issues/574)):
 
 - ✅ Write `kodecs-rtsp` in native Rattle, split into two `[M]` quests behind
-  [shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) and
+  shared Rattle workspace plumbing and
   [the snek pin bump](/quest/m2/rattle-snek-pin-bump.md) (rejected: bumping
   `retina`'s dependencies upstream, as `moq-dev/moq#14105` also rejected;
   closing `#574` and keeping `retina` as is; a handwritten Rust exception to
@@ -63,7 +63,6 @@ Shared rules for both quests:
 
 ## Required
 
-- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) - establishes shared snek, R2 MIR, CI, and offline crates.io `.rs` materialization
 - [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving
 
 ## Related

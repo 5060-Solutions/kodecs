@@ -5,7 +5,7 @@
 Port all remaining pure-Rust codec and sans-IO protocol crates in `kodecs`
 (`kodecs-h264`, `kodecs-rtmp`, `kodecs-mpegts`, `kodecs-srt`, and `kodecs-opus`)
 to proven native Rattle on top of
-[shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) and [snek pin bump](/quest/m2/rattle-snek-pin-bump.md),
+shared Rattle workspace plumbing and [snek pin bump](/quest/m2/rattle-snek-pin-bump.md),
 so every pure-Rust crate in the workspace runs on proven Rattle MIR while
 published crates.io tarballs continue building offline with plain `cargo` and
 no `snek`.
@@ -97,7 +97,6 @@ Shared rules for every child quest in this epic:
 
 ## Related
 
-- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) - establishes generalized snek, R2 MIR, CI, release, and crates.io `.rs` materialization
 - [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - enables container-safe and native ARM64 proving
 - [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - graduates the first codec consumers on top of the shared pipeline
 - [Port kodecs-h264 CABAC and motion compensation to native Rattle](/quest/m2/kodecs-h264-cabac-mc-rattle.md) - first `kodecs-h264` Rattle graduation ([#568](https://github.com/moq-dev/kodecs/issues/568)) ahead of the rest of `kodecs-h264`

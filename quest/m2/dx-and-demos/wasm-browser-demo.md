@@ -49,7 +49,6 @@ Implementation:
 - [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - builds the demo against the graduated Rattle `kodecs-h264` codec
 - [Port the kodecs-h264 encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/encoder.md) - supplies the native Rattle H.264 encode-to-decode round trip
 - [Port kodecs-opus range coder, SILK, and CELT to native Rattle](/quest/m2/rattle-port/kodecs-opus/celt-and-api.md) - builds the demo against the graduated Rattle `kodecs-opus` codec
-- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md)
 - [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)
 
 ## Related

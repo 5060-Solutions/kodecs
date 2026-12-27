@@ -28,7 +28,7 @@ Decided 2026-12-25 (maintainer, `/quest-import`, building on `kixel-ai/rattle2#2
 
 Decided 2026-12-26 (maintainer, `/quest-plan`): split shared snek, CI, MIR,
 packaging, and release plumbing into
-[rattle-workspace-plumbing](/quest/m2/rattle-workspace-plumbing.md), then track
+rattle-workspace-plumbing, then track
 the container-safe and ARM64 release in
 [rattle-snek-pin-bump](/quest/m2/rattle-snek-pin-bump.md). This quest now
 graduates only `rattle/rbsp` and `rattle/kodecs_h265` on top of those shared
@@ -37,7 +37,7 @@ quests.
 Implementation steps:
 
 1. **Consume the shared workspace plumbing**:
-   - Reuse [rattle-workspace-plumbing](/quest/m2/rattle-workspace-plumbing.md)'s
+   - Reuse rattle-workspace-plumbing's
      pinned snek, dynamic Rattle discovery, path triggers, unprivileged package
      verification, MIR release isolation, and offline crates.io materialization.
    - Wait for [rattle-snek-pin-bump](/quest/m2/rattle-snek-pin-bump.md) before
@@ -90,7 +90,6 @@ Implementation steps:
 
 ## Required
 
-- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) - establishes the generalized snek, MIR, CI, and packaging path
 - [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe proving and native ARM64 proving
 
 ## Closes
