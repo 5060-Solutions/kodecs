@@ -84,12 +84,10 @@
             ''
           else
             null;
-        # snek uses curl to download and verify the pinned MIR over HTTPS. Its proof sandbox
-        # uses bubblewrap on Linux, including in the release shell before MIR uploads.
+        # snek uses curl to download and verify the pinned MIR over HTTPS.
         snek-tools =
           [ pkgs.curl pkgs.python3 ]
-          ++ pkgs.lib.optional (snek != null) snek
-          ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.bubblewrap;
+          ++ pkgs.lib.optional (snek != null) snek;
 
         # OpenH264, which kodecs-h264-reference loads as a reference decoder, built so the bench
         # holds kodecs-h264 to its SIMD kernels (NASM and AVX2 on x86, NEON on aarch64), at the

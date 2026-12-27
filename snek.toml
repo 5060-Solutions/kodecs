@@ -7,7 +7,7 @@ targets = ["host", "asan", "wasm32", "armv7", "simd"]
 # SHA256SUMS entries in nix/<release-tag>.json. Update them together.
 [upstream.snek]
 url = "https://github.com/kixel-ai/rattle2"
-pins = { "snek-v0.1.0" = "1709c117fae31a8f712789c4afc199338a66ea87" }
+pins = { "snek-v0.1.1" = "777bd4497c5d04047d319103efd4f8cf4bd06670" }
 
 # Compiler and proven standard library bundled with that release.
 [rattle]

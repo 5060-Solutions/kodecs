@@ -1,0 +1,6 @@
+{
+  "aarch64-darwin": "2287f427ba0e38643ed923d8e974f4b27c3594b28ed7024fbb7b9ba33f131cab",
+  "aarch64-linux": "e0b8c7ceb018b5c92e8ba7efebe6839c37394ef5bb39f266c36463a5cf076bca",
+  "x86_64-linux": "0774bdffc9302fe15e6646523511de8be9cce6f08f51f9e5631f39db90e2dbea",
+  "x86_64-windows": "8cec0404e2e833b2d2acc61e42210c9a062845aaa255e1157d6ceb324e938f8a"
+}
