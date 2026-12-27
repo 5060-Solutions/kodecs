@@ -264,9 +264,9 @@ impl Stream {
 		let sequence = self.sequence_parameters(config, picture.bitrate);
 		let pic = self.picture_parameters(picture.coded, current, reference.as_ref(), nal_type);
 		let slice = self.slice_parameters(slice_type, reference.as_ref());
-		picture_out.add_param(bindings::VABufferType::VAEncSequenceParameterBufferType, &sequence)?;
-		picture_out.add_param(bindings::VABufferType::VAEncPictureParameterBufferType, &pic)?;
-		picture_out.add_param(bindings::VABufferType::VAEncSliceParameterBufferType, &slice)?;
+		picture_out.add_param(&sequence)?;
+		picture_out.add_param(&pic)?;
+		picture_out.add_param(&slice)?;
 		if picture.idr && packed & VA_ENC_PACKED_HEADER_SEQUENCE != 0 {
 			super::packed_header(
 				picture_out,

@@ -9,7 +9,7 @@ use std::rc::Rc;
 use anyhow::Context as _;
 
 use crate::bindings;
-use crate::buffer::Buffer;
+use crate::buffer::{Buffer, VaParam};
 use crate::context::Context;
 use crate::ffi_int;
 use crate::surface::Surface;
@@ -107,11 +107,11 @@ impl<T> Picture<PictureNew, T> {
 	}
 
 	/// Creates and adds one stack-borrowed parameter buffer.
-	pub(crate) fn add_param<U>(&mut self, kind: bindings::VABufferType::Type, data: &U) -> anyhow::Result<()> {
+	pub(crate) fn add_param<U: VaParam>(&mut self, data: &U) -> anyhow::Result<()> {
 		let buffer = self
 			.inner
 			.context
-			.create_param(kind, data)
+			.create_param(data)
 			.context("create VA parameter buffer")?;
 		self.inner.buffers.push(buffer);
 		Ok(())

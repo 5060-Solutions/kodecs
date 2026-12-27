@@ -798,6 +798,11 @@ impl Encoder {
 					}
 					Err(sync) => Some(sync.error),
 				};
+				if let Err(error) = self.discard_pending() {
+					// The wedged context leaked with this picture still begun on its input.
+					Self::retain_source(source);
+					return Err(SubmitPictureError::Mid(error));
+				}
 				self.rebuild_context().map_err(SubmitPictureError::Mid)?;
 				if let Some(sync_error) = sync_error {
 					return Err(SubmitPictureError::Mid(
@@ -879,53 +884,43 @@ impl Encoder {
 		rc_flags.set_enable_parallel_brc(0);
 		rc_flags.set_enable_dynamic_scaling(0);
 		rc_flags.set_frame_tolerance_mode(0);
-		let rc = crate::MiscEncParamBuffer::new(
-			bindings::VAEncMiscParameterType::VAEncMiscParameterTypeRateControl,
-			bindings::VAEncMiscParameterRateControl {
-				bits_per_second,
-				target_percentage,
-				window_size: RATE_CONTROL_WINDOW_MS,
-				initial_qp: u32::from(min_qp.midpoint(max_qp).max(1)),
-				min_qp: u32::from(min_qp),
-				basic_unit_size: 0,
-				rc_flags: bindings::_VAEncMiscParameterRateControl__bindgen_ty_1 { bits: rc_flags },
-				ICQ_quality_factor: 0,
-				max_qp: u32::from(max_qp),
-				quality_factor: 0,
-				target_frame_size: 0,
-				va_reserved: Default::default(),
-			},
-		);
-		picture.add_param(bindings::VABufferType::VAEncMiscParameterBufferType, &rc)?;
+		let rc = crate::MiscEncParamBuffer::new(bindings::VAEncMiscParameterRateControl {
+			bits_per_second,
+			target_percentage,
+			window_size: RATE_CONTROL_WINDOW_MS,
+			initial_qp: u32::from(min_qp.midpoint(max_qp).max(1)),
+			min_qp: u32::from(min_qp),
+			basic_unit_size: 0,
+			rc_flags: bindings::_VAEncMiscParameterRateControl__bindgen_ty_1 { bits: rc_flags },
+			ICQ_quality_factor: 0,
+			max_qp: u32::from(max_qp),
+			quality_factor: 0,
+			target_frame_size: 0,
+			va_reserved: Default::default(),
+		});
+		picture.add_param(&rc)?;
 		// Send HRD after rate control, which radeonsi reads as resetting the buffer.
 		let hrd_size = hrd_size(bits_per_second, self.config.framerate);
-		let hrd = crate::MiscEncParamBuffer::new(
-			bindings::VAEncMiscParameterType::VAEncMiscParameterTypeHRD,
-			bindings::VAEncMiscParameterHRD {
-				initial_buffer_fullness: hrd_size,
-				buffer_size: hrd_size,
-				va_reserved: Default::default(),
-			},
-		);
-		picture.add_param(bindings::VABufferType::VAEncMiscParameterBufferType, &hrd)?;
-		let framerate = crate::MiscEncParamBuffer::new(
-			bindings::VAEncMiscParameterType::VAEncMiscParameterTypeFrameRate,
-			bindings::VAEncMiscParameterFrameRate {
-				// The high 16 bits hold the denominator, one for integer frame rates.
-				framerate: (1 << 16) | (self.config.framerate & 0xffff),
-				framerate_flags: bindings::_VAEncMiscParameterFrameRate__bindgen_ty_1 { value: 0 },
-				va_reserved: Default::default(),
-			},
-		);
-		picture.add_param(bindings::VABufferType::VAEncMiscParameterBufferType, &framerate)?;
+		let hrd = crate::MiscEncParamBuffer::new(bindings::VAEncMiscParameterHRD {
+			initial_buffer_fullness: hrd_size,
+			buffer_size: hrd_size,
+			va_reserved: Default::default(),
+		});
+		picture.add_param(&hrd)?;
+		let framerate = crate::MiscEncParamBuffer::new(bindings::VAEncMiscParameterFrameRate {
+			// The high 16 bits hold the denominator, one for integer frame rates.
+			framerate: (1 << 16) | (self.config.framerate & 0xffff),
+			framerate_flags: bindings::_VAEncMiscParameterFrameRate__bindgen_ty_1 { value: 0 },
+			va_reserved: Default::default(),
+		});
+		picture.add_param(&framerate)?;
 		Ok(())
 	}
 
-	/// Replaces a context left mid-picture by a render or end failure, once the caller has synced
-	/// that picture's input.
+	/// Waits for every pending picture and discards it, releasing its input share.
 	///
-	/// A failure closes the session, but everything is idle by then, so it leaks nothing.
-	fn rebuild_context(&mut self) -> anyhow::Result<()> {
+	/// An ambiguous sync poisons the session.
+	fn discard_pending(&mut self) -> anyhow::Result<()> {
 		for slot in self.slots.iter_mut().take(self.pending) {
 			if let Err(error) = slot.sync() {
 				if error.ambiguous {
@@ -939,7 +934,14 @@ impl Encoder {
 			}
 		}
 		self.pending = 0;
+		Ok(())
+	}
 
+	/// Replaces a context left mid-picture by a render or end failure, once the caller has synced
+	/// that picture's input and [discarded](Self::discard_pending) the ones before it.
+	///
+	/// A failure closes the session, but everything is idle by then, so it leaks nothing.
+	fn rebuild_context(&mut self) -> anyhow::Result<()> {
 		// Dead until the replacements exist, since the ring is empty in between.
 		self.dead = true;
 		// The wedged context goes after its buffers and before the surfaces its discarded
@@ -1621,9 +1623,9 @@ fn h264_buffers<T>(
 	let sequence = build_enc_seq_param(sps, picture.bitrate, LIMIT, 0);
 	let pic = build_enc_pic_param(pps, picture.coded, picture.recon, meta, picture.idr, reference);
 	let slice = build_enc_slice_param(pps, &header, reference, macroblocks);
-	picture_out.add_param(bindings::VABufferType::VAEncSequenceParameterBufferType, &sequence)?;
-	picture_out.add_param(bindings::VABufferType::VAEncPictureParameterBufferType, &pic)?;
-	picture_out.add_param(bindings::VABufferType::VAEncSliceParameterBufferType, &slice)?;
+	picture_out.add_param(&sequence)?;
+	picture_out.add_param(&pic)?;
+	picture_out.add_param(&slice)?;
 	if picture.idr && packed & VA_ENC_PACKED_HEADER_SEQUENCE != 0 {
 		packed_parameter_sets(picture_out, sps, pps)?;
 	}
@@ -1887,7 +1889,7 @@ fn packed_header<T>(
 		has_emulation_bytes: 1,
 		va_reserved: Default::default(),
 	};
-	picture.add_param(bindings::VABufferType::VAEncPackedHeaderParameterBufferType, &param)?;
+	picture.add_param(&param)?;
 	picture.add_bytes(bindings::VABufferType::VAEncPackedHeaderDataBufferType, data)?;
 	Ok(())
 }

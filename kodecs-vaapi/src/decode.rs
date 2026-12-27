@@ -550,7 +550,7 @@ struct H264 {
 	ready: Vec<Handle>,
 	/// Whether the driver is Mesa's for AMD, which [`declared_references`] works around.
 	radeonsi: bool,
-	poisoned: Rc<Cell<bool>>,
+	health: Rc<Health>,
 	/// Set when a mid-picture failure rebuilt the active context. The submit
 	/// transaction must keep that replacement instead of restoring the wedged one.
 	rebuilt_context: bool,
@@ -625,9 +625,7 @@ impl Decoder {
 	/// reordering. A full queue rejects the unit before parsing. On a stream error,
 	/// pictures already made due remain available to either receive method.
 	pub fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> Result<(), DecodeError> {
-		if self.is_poisoned() {
-			return Err(DecodeError::output(anyhow!("decoder session is poisoned")));
-		}
+		self.check_health()?;
 		if self.is_full() {
 			return Err(DecodeError::stream(anyhow!(DecodeErrorKind::QueueFull)));
 		}
@@ -637,33 +635,31 @@ impl Decoder {
 				access_unit.len()
 			)));
 		}
-		match &mut self.inner {
+		let submitted = match &mut self.inner {
 			Inner::H264(decoder) => decoder.submit(access_unit, timestamp),
 			Inner::H265(decoder) => decoder.submit(access_unit, timestamp),
+		};
+		match submitted.map_err(DecodeError::stream) {
+			Err(error) if matches!(error.kind, DecodeErrorKind::Driver(_)) => Err(error),
+			// A picture the unit discarded can fail its sync, which no other result may hide.
+			submitted => self.check_health().and(submitted),
 		}
-		.map_err(DecodeError::stream)
 	}
 
 	/// Waits for the next picture in display order and replaces `out` with tightly packed
 	/// NV12. Returns `None` if no picture is due. A failed read loses just this picture.
 	pub fn receive(&mut self, out: &mut Vec<u8>) -> Result<Option<Decoded>, DecodeError> {
-		if self.is_poisoned() {
-			return Err(DecodeError::output(anyhow!("decoder session is poisoned")));
-		}
+		self.check_health()?;
 		if self.ready().is_empty() {
 			return Ok(None);
 		}
 		let handle = self.ready().remove(0);
 		let visible = (handle.width, handle.height);
-		let sync = handle
+		handle
 			.sync()
 			.and_then(|()| read_back(handle.surface.get(), visible, &handle.sequence.staging, out))
 			.with_context(|| format!("download the picture at timestamp {}", handle.timestamp))
-			.map_err(DecodeError::output);
-		if sync.is_err() && self.is_poisoned() {
-			self.poison();
-		}
-		sync?;
+			.map_err(DecodeError::output)?;
 		Ok(Some(Decoded {
 			timestamp: handle.timestamp,
 			width: handle.width,
@@ -675,9 +671,7 @@ impl Decoder {
 	/// A failed status query leaves the picture queued. Use [`Self::receive`] or
 	/// [`Self::receive_exported`] to finish it without polling.
 	pub fn try_receive(&mut self, out: &mut Vec<u8>) -> Result<Option<Decoded>, DecodeError> {
-		if self.is_poisoned() {
-			return Err(DecodeError::output(anyhow!("decoder session is poisoned")));
-		}
+		self.check_health()?;
 		let Some(handle) = self.ready().first() else {
 			return Ok(None);
 		};
@@ -691,16 +685,11 @@ impl Decoder {
 	/// Waits for the next picture and exports its surface. An export failure keeps the
 	/// picture queued for [`Self::receive`]. A failed sync loses the picture.
 	pub fn receive_exported(&mut self) -> Result<Option<ExportedFrame>, DecodeError> {
-		if self.is_poisoned() {
-			return Err(DecodeError::output(anyhow!("decoder session is poisoned")));
-		}
+		self.check_health()?;
 		let Some(handle) = self.ready().first() else {
 			return Ok(None);
 		};
 		if let Err(error) = handle.sync() {
-			if self.is_poisoned() {
-				self.poison();
-			}
 			self.ready().remove(0);
 			return Err(DecodeError::output(error));
 		}
@@ -722,7 +711,12 @@ impl Decoder {
 
 	/// Releases the reorder tail for receipt and forgets references. Parameter sets
 	/// survive. Drain with either receive method, then resume at a random access point.
+	///
+	/// A poisoned session has nothing to release: the receive methods report why.
 	pub fn flush(&mut self) {
+		if self.is_poisoned() {
+			return;
+		}
 		match &mut self.inner {
 			Inner::H264(decoder) => decoder.reset(),
 			Inner::H265(decoder) => decoder.reset(),
@@ -736,59 +730,41 @@ impl Decoder {
 		}
 	}
 
+	fn health(&self) -> &Health {
+		match &self.inner {
+			Inner::H264(decoder) => &decoder.health,
+			Inner::H265(decoder) => &decoder.health,
+		}
+	}
+
 	fn is_poisoned(&self) -> bool {
-		match &self.inner {
-			Inner::H264(decoder) => decoder.poisoned.get(),
-			Inner::H265(decoder) => decoder.poisoned.get(),
-		}
+		self.health().check().is_err()
 	}
 
-	fn poison(&mut self) {
-		match &mut self.inner {
-			Inner::H264(decoder) => decoder.poison(),
-			Inner::H265(decoder) => decoder.poison(),
-		}
+	fn check_health(&self) -> Result<(), DecodeError> {
+		self.health().check().map_err(DecodeError::stream)
 	}
 
-	/// The VA state of the active sequence, for tests that look at its pool.
-	#[cfg(test)]
-	fn sequence(&self) -> Option<&Sequence> {
+	/// The VA state of the active sequence.
+	fn sequence(&self) -> Option<&Rc<Sequence>> {
 		match &self.inner {
-			Inner::H264(decoder) => decoder.sequence.as_deref(),
-			Inner::H265(decoder) => decoder.sequence.as_deref(),
+			Inner::H264(decoder) => decoder.sequence.as_ref(),
+			Inner::H265(decoder) => decoder.sequence.as_ref(),
+		}
+	}
+}
+
+impl Drop for Decoder {
+	fn drop(&mut self) {
+		// Each picture retains itself as it drops. The active context goes with them, since a
+		// failed picture may have left it wedged.
+		if self.health().is_ambiguous() {
+			std::mem::forget(self.sequence().cloned());
 		}
 	}
 }
 
 impl H264 {
-	fn poison(&mut self) {
-		self.poisoned.set(true);
-		let mut handles: Vec<Handle> = self.ready.clone();
-		for entry in self.dpb.entries() {
-			if let Some(handle) = &entry.reference {
-				handles.push(Rc::clone(handle));
-			}
-			if let Some(handle) = &entry.decoded_frame {
-				handles.push(Rc::clone(handle));
-			}
-		}
-		for handle in handles {
-			handle.surface.retire();
-			std::mem::forget(Arc::clone(&handle.surface));
-			std::mem::forget(Rc::clone(&handle.sequence));
-			if let Some(references) = handle.pending.take() {
-				for reference in references {
-					reference.retire();
-					std::mem::forget(reference);
-				}
-			}
-		}
-		if let Some(sequence) = &self.sequence {
-			std::mem::forget(Rc::clone(sequence));
-		}
-		std::mem::forget(self.display.clone());
-	}
-
 	fn new(display: Display) -> Self {
 		Self {
 			// The access unit is already in memory, so the budget only has to
@@ -810,7 +786,7 @@ impl H264 {
 			radeonsi: display
 				.query_vendor_string()
 				.is_ok_and(|vendor| vendor.contains("radeonsi")),
-			poisoned: Rc::new(Cell::new(false)),
+			health: Rc::default(),
 			rebuilt_context: false,
 			display,
 		}
@@ -829,12 +805,23 @@ impl H264 {
 			bail!("H.264 picture is missing its first slice");
 		}
 		let sps = &first.sps;
-		let format = h264_format(sps)?;
 		let new_sps = self.active.as_ref().is_none_or(|active| !Arc::ptr_eq(active, sps));
-		if new_sps {
-			check_scope(sps)?;
-			self.bounds.check(format.coded, sps.level.value())?;
-		}
+		let admitted = h264_format(sps).and_then(|format| {
+			if new_sps {
+				check_scope(sps)?;
+				self.bounds.check(format.coded, sps.level.value())?;
+			}
+			Ok(format)
+		});
+		let format = match admitted {
+			Ok(format) => format,
+			Err(error) => {
+				if first.nal.type_ == NaluType::SliceIdr {
+					self.abandon_idr(first.header.marking.as_ref());
+				}
+				return Err(error);
+			}
+		};
 		let start = self
 			.active
 			.as_ref()
@@ -886,6 +873,14 @@ impl H264 {
 				decoder.active = Some(Arc::clone(sps));
 				// An MMCO 4 before a non-IDR join may have allowed any index the SPS admits.
 				decoder.max_long_term_frame_idx_plus1 = u32::from(sps.max_num_ref_frames);
+				// Nothing before the join is known to be missing, and order counts may start anywhere.
+				// A non-reference picture leaves both for the next one, which may repeat its
+				// frame_num (7.4.3).
+				decoder.prev_ref_pic_info = PrevReferencePicInfo {
+					frame_num: (frame_num + max_frame_num(sps) - 1) % max_frame_num(sps),
+					pic_order_cnt_lsb: first.header.pic_order_cnt_lsb as i32,
+					..Default::default()
+				};
 			}
 			decoder.decode_picture(&first, stream, timestamp)?;
 			decoder.active = Some(Arc::clone(sps));
@@ -916,7 +911,7 @@ impl H264 {
 			// rebuild keeps its replacement context.
 			self.dpb = dpb;
 			self.ready.truncate(ready);
-			if (!keep_sequence || sequence_changed) && !self.poisoned.get() {
+			if (!keep_sequence || sequence_changed) && self.health.check().is_ok() {
 				self.sequence = sequence;
 			}
 			self.active = active;
@@ -1043,11 +1038,11 @@ impl H264 {
 		let format = h264_format(sps)?;
 		let frames = format.max_dpb_frames;
 		if self.sequence.as_ref().map(|sequence| &sequence.format) != Some(&format) {
-			self.sequence = Some(Sequence::new_with_poison(
+			self.sequence = Some(Sequence::new_with_health(
 				&self.display,
 				format,
 				self.bounds.depth,
-				Rc::clone(&self.poisoned),
+				Rc::clone(&self.health),
 			)?);
 		}
 
@@ -1062,6 +1057,8 @@ impl H264 {
 	fn begin_picture(&mut self, slice: &Slice, timestamp: u64) -> anyhow::Result<CurrentPicture> {
 		let (sps, pps) = (&*slice.sps, &*slice.pps);
 		let pic = self.init_current_pic(slice, sps)?;
+		// What that or a gap before it discarded may have failed to sync.
+		self.health.check()?;
 		let ref_pic_lists = self.dpb.build_ref_pic_lists(&pic, sps);
 
 		// `submit` applies the SPS before beginning the picture.
@@ -1079,9 +1076,9 @@ impl H264 {
 			pps,
 			references,
 		);
-		picture.add_param(bindings::VABufferType::VAPictureParameterBufferType, &pic_param)?;
+		picture.add_param(&pic_param)?;
 		let iq = build_iq_matrix(sps, pps);
-		picture.add_param(bindings::VABufferType::VAIQMatrixBufferType, &iq)?;
+		picture.add_param(&iq)?;
 
 		tracing::trace!("starting picture POC {}", pic.pic_order_cnt);
 		Ok(CurrentPicture {
@@ -1132,9 +1129,7 @@ impl H264 {
 		}
 
 		let slice_param = build_slice_param(&slice.header, slice.data.len(), &list0, &list1, &slice.pps);
-		current
-			.picture
-			.add_param(bindings::VABufferType::VASliceParameterBufferType, &slice_param)?;
+		current.picture.add_param(&slice_param)?;
 		current
 			.picture
 			.add_bytes(bindings::VABufferType::VASliceDataBufferType, slice.data)?;
@@ -1142,8 +1137,10 @@ impl H264 {
 		Ok(())
 	}
 
-	/// Submits the picture to the hardware, then runs the reference marking and
-	/// bumping the specification calls for once a picture is decoded.
+	/// Submits the picture to the hardware, then commits the reference marking and bumping the
+	/// specification calls for once a picture is decoded.
+	///
+	/// Both run on a copy of the DPB first, so the driver never sees a picture they refuse.
 	fn finish_picture(&mut self, current: CurrentPicture, sps: &Sps) -> anyhow::Result<()> {
 		let CurrentPicture {
 			mut pic,
@@ -1152,34 +1149,43 @@ impl H264 {
 			..
 		} = current;
 
+		let mut dpb = self.dpb.clone();
+		let mut max_long = self.max_long_term_frame_idx_plus1;
+		let mut prev_ref = self.prev_ref_pic_info;
+		let mut prev = self.prev_pic_info;
+		let mut output = Vec::new();
+		if pic.is_ref() {
+			reference_pic_marking(&mut dpb, &mut max_long, &mut pic, sps)?;
+			prev_ref.fill(&pic);
+		}
+		prev.fill(&pic);
+
+		// C.4.5.3 clause 3: a picture with memory_management_control_operation
+		// equal to 5 empties the DPB.
+		if pic.has_mmco_5 {
+			output.extend(dpb.drain().into_iter().flatten());
+		}
+
+		// C.4.4 and C.4.5: free what the marking released, then store or output.
+		dpb.finish_picture(pic, Rc::clone(&handle), &mut output)
+			.context("store picture in DPB")?;
+
 		if let Err(error) = run(
 			picture,
 			self.dpb.entries().iter().filter_map(|entry| entry.reference.as_ref()),
 		) {
 			if error.is_mid() {
-				self.rebuild_context()?;
+				self.rebuild_context(handle)?;
 				self.rebuilt_context = true;
 			}
 			return Err(error.into_anyhow());
 		}
-		tracing::trace!("decoded picture POC {}", pic.pic_order_cnt);
 
-		if pic.is_ref() {
-			self.reference_pic_marking(&mut pic, sps)?;
-			self.prev_ref_pic_info.fill(&pic);
-		}
-		self.prev_pic_info.fill(&pic);
-
-		// C.4.5.3 clause 3: a picture with memory_management_control_operation
-		// equal to 5 empties the DPB.
-		if pic.has_mmco_5 {
-			self.drain();
-		}
-
-		// C.4.4 and C.4.5: free what the marking released, then store or output.
-		self.dpb
-			.finish_picture(pic, handle, &mut self.ready)
-			.context("store picture in DPB")?;
+		self.dpb = dpb;
+		self.ready.extend(output);
+		self.max_long_term_frame_idx_plus1 = max_long;
+		self.prev_ref_pic_info = prev_ref;
+		self.prev_pic_info = prev;
 		retire(
 			&self.ready,
 			self.dpb
@@ -1188,15 +1194,15 @@ impl H264 {
 				.flat_map(|entry| [entry.reference.as_ref(), entry.decoded_frame.as_ref()]),
 			self.bounds.depth,
 		);
-
-		Ok(())
+		self.health.check()
 	}
 
-	/// Replaces a context left mid-picture by a render or end failure.
+	/// Replaces a context left mid-picture by a render or end failure, once `failed`, the picture's
+	/// target, and every picture before it are idle.
 	///
 	/// The snapshot [`Self::try_update`] restores needs no sync of its own: every picture the
 	/// transaction evicted was due for output, so it is in the ready queue or already received.
-	fn rebuild_context(&mut self) -> anyhow::Result<()> {
+	fn rebuild_context(&mut self, failed: Handle) -> anyhow::Result<()> {
 		let handles: Vec<_> = self
 			.ready
 			.iter()
@@ -1206,11 +1212,11 @@ impl H264 {
 					.into_iter()
 					.flatten()
 			}))
+			.chain([failed])
 			.collect();
 		for handle in handles {
 			if let Err(error) = handle.sync() {
-				if self.poisoned.get() {
-					self.poison();
+				if self.health.check().is_err() {
 					return Err(error);
 				}
 				// A corrupt picture can report Ready/Skipped with a decode
@@ -1275,50 +1281,6 @@ impl H264 {
 		// The invented pictures are references, the last numbered just below this one (7.4.3). A
 		// non-reference picture leaves it there, so the next must not find the same gap again.
 		self.prev_ref_pic_info.frame_num = (frame_num + max_frame_num - 1) % max_frame_num;
-
-		Ok(())
-	}
-
-	/// 8.2.5.1: marks the decoded picture as used or unused for reference.
-	fn reference_pic_marking(&mut self, pic: &mut PictureData, sps: &Sps) -> anyhow::Result<()> {
-		if pic.idr {
-			self.dpb.mark_all_as_unused_for_ref();
-
-			if matches!(pic.marking, Some(Marking::Idr(_, true))) {
-				pic.set_reference(Reference::LongTerm);
-				pic.long_term_frame_idx = 0;
-				self.max_long_term_frame_idx_plus1 = 1;
-			} else {
-				pic.set_reference(Reference::ShortTerm);
-				self.max_long_term_frame_idx_plus1 = 0;
-			}
-
-			return Ok(());
-		}
-
-		match pic.marking.take() {
-			Some(Marking::Adaptive(mmcos)) => self.handle_memory_management_ops(pic, &mmcos)?,
-			_ => self.dpb.sliding_window_marking(sps),
-		}
-
-		Ok(())
-	}
-
-	/// 8.2.5.4: runs the picture's adaptive memory management control operations.
-	fn handle_memory_management_ops(&mut self, pic: &mut PictureData, mmcos: &[Mmco]) -> Result<(), MmcoError> {
-		for &mmco in mmcos {
-			match mmco {
-				Mmco::ForgetShort(difference) => self.dpb.mmco_op_1(pic, difference)?,
-				Mmco::ForgetLong(long_term_pic_num) => self.dpb.mmco_op_2(long_term_pic_num)?,
-				Mmco::ShortToLong(difference, idx) => {
-					self.dpb
-						.mmco_op_3(pic, difference, idx, self.max_long_term_frame_idx_plus1)?;
-				}
-				Mmco::MaxLong(plus1) => self.max_long_term_frame_idx_plus1 = self.dpb.mmco_op_4(plus1),
-				Mmco::ForgetAll => self.max_long_term_frame_idx_plus1 = self.dpb.mmco_op_5(pic),
-				Mmco::CurrentToLong(idx) => self.dpb.mmco_op_6(pic, idx, self.max_long_term_frame_idx_plus1)?,
-			}
-		}
 
 		Ok(())
 	}
@@ -1507,6 +1469,59 @@ impl H264 {
 	}
 }
 
+/// 8.2.5.1: marks the decoded picture as used or unused for reference in `dpb`, whose
+/// `MaxLongTermFrameIdx + 1` is `max_long`.
+fn reference_pic_marking(
+	dpb: &mut Dpb<Handle>,
+	max_long: &mut u32,
+	pic: &mut PictureData,
+	sps: &Sps,
+) -> Result<(), MmcoError> {
+	if pic.idr {
+		dpb.mark_all_as_unused_for_ref();
+
+		if matches!(pic.marking, Some(Marking::Idr(_, true))) {
+			pic.set_reference(Reference::LongTerm);
+			pic.long_term_frame_idx = 0;
+			*max_long = 1;
+		} else {
+			pic.set_reference(Reference::ShortTerm);
+			*max_long = 0;
+		}
+
+		return Ok(());
+	}
+
+	match pic.marking.take() {
+		Some(Marking::Adaptive(mmcos)) => handle_memory_management_ops(dpb, max_long, pic, &mmcos),
+		_ => {
+			dpb.sliding_window_marking(sps);
+			Ok(())
+		}
+	}
+}
+
+/// 8.2.5.4: runs the picture's adaptive memory management control operations.
+fn handle_memory_management_ops(
+	dpb: &mut Dpb<Handle>,
+	max_long: &mut u32,
+	pic: &mut PictureData,
+	mmcos: &[Mmco],
+) -> Result<(), MmcoError> {
+	for &mmco in mmcos {
+		match mmco {
+			Mmco::ForgetShort(difference) => dpb.mmco_op_1(pic, difference)?,
+			Mmco::ForgetLong(long_term_pic_num) => dpb.mmco_op_2(long_term_pic_num)?,
+			Mmco::ShortToLong(difference, idx) => dpb.mmco_op_3(pic, difference, idx, *max_long)?,
+			Mmco::MaxLong(plus1) => *max_long = dpb.mmco_op_4(plus1),
+			Mmco::ForgetAll => *max_long = dpb.mmco_op_5(pic),
+			Mmco::CurrentToLong(idx) => dpb.mmco_op_6(pic, idx, *max_long)?,
+		}
+	}
+
+	Ok(())
+}
+
 /// A slice the parser read, with the parameter sets it parsed against and the NAL unit that
 /// holds it.
 struct Slice<'a> {
@@ -1519,11 +1534,11 @@ struct Slice<'a> {
 }
 
 impl Slice<'_> {
-	/// 7.4.1.2.4 for progressive pictures. The SPS cannot be replaced between
-	/// slices, while a PPS is identified by its id.
+	/// 7.4.1.2.4 for progressive pictures. The SPS cannot be replaced between slices. A PPS may
+	/// be sent again, but only unchanged, since the driver holds one for the whole picture.
 	fn same_picture(&self, other: &Self) -> bool {
 		Arc::ptr_eq(&self.sps, &other.sps)
-			&& self.header.pps_id == other.header.pps_id
+			&& self.pps == other.pps
 			&& self.header.frame_num == other.header.frame_num
 			&& self.header.idr_pic_id == other.header.idr_pic_id
 			&& self.header.pic_order_cnt_lsb == other.header.pic_order_cnt_lsb
@@ -1569,14 +1584,9 @@ impl Target {
 				Ok(()) => {}
 				Err(error) => {
 					if error.ambiguous {
-						self.sequence.poisoned.set(true);
-						std::mem::forget(Rc::clone(&self.sequence));
-						self.surface.retire();
-						std::mem::forget(Arc::clone(&self.surface));
-						for reference in references {
-							reference.retire();
-							std::mem::forget(reference);
-						}
+						self.sequence.health.0.set(Some(Fault::Ambiguous(error.error)));
+						self.pending.set(Some(references));
+						self.retain();
 					}
 					self.failed.set(Some(error.error));
 				}
@@ -1586,6 +1596,16 @@ impl Target {
 			return Err(anyhow!(status).context("sync decoded picture"));
 		}
 		Ok(())
+	}
+
+	/// Keeps what the driver may still touch for this picture from ever being destroyed: its
+	/// surface, the references it reads, and the context decoding it.
+	fn retain(&self) {
+		self.surface.retire();
+		for reference in self.pending.take().into_iter().flatten() {
+			reference.retire();
+		}
+		std::mem::forget(Rc::clone(&self.sequence));
 	}
 
 	fn check_reference(&self) -> anyhow::Result<()> {
@@ -1600,8 +1620,16 @@ impl Target {
 
 impl Drop for Target {
 	fn drop(&mut self) {
-		// A discarded (e.g. no_output_of_prior_pics) picture can still be writing.
-		let _ = self.sync();
+		// A discarded (e.g. no_output_of_prior_pics) picture can still be writing. A failed sync
+		// reaches the caller through the session's health.
+		if !self.sequence.health.is_ambiguous() {
+			let _ = self.sync();
+		}
+		// Once one picture may be wedged, so may any other, and the one a failed render or end
+		// call left begun is still its context's target.
+		if self.sequence.health.is_ambiguous() {
+			self.retain();
+		}
 	}
 }
 
@@ -1609,6 +1637,41 @@ impl std::borrow::Borrow<Surface<()>> for Handle {
 	fn borrow(&self) -> &Surface<()> {
 		self.surface.get()
 	}
+}
+
+/// Whether the session still works, shared by the decoder and every picture it hands the driver.
+#[derive(Default)]
+struct Health(Cell<Option<Fault>>);
+
+/// Why a session refuses further work, with the driver status that did it.
+#[derive(Clone, Copy)]
+enum Fault {
+	/// Its context could not be rebuilt. Every picture was idle by then, so nothing leaks.
+	Closed(VaError),
+	/// A failed sync left it unknown whether the driver is done with a picture, so every VA handle
+	/// the session holds is retained.
+	Ambiguous(VaError),
+}
+
+impl Health {
+	/// Fails a poisoned session with the driver error behind it.
+	fn check(&self) -> anyhow::Result<()> {
+		match self.0.get() {
+			None => Ok(()),
+			Some(Fault::Closed(status) | Fault::Ambiguous(status)) => {
+				Err(driver_error(anyhow!(status), status).context("decoder session is poisoned"))
+			}
+		}
+	}
+
+	fn is_ambiguous(&self) -> bool {
+		matches!(self.0.get(), Some(Fault::Ambiguous(_)))
+	}
+}
+
+/// Marks `error` as the driver's fault, whatever a stream error of the same `status` would mean.
+fn driver_error(error: anyhow::Error, status: VaError) -> anyhow::Error {
+	error.context(DecodeErrorKind::Driver(status))
 }
 
 /// What [`check_scope`] admits.
@@ -1659,7 +1722,7 @@ struct Format {
 struct Sequence {
 	staging: Arc<Mutex<Readback>>,
 	format: Format,
-	poisoned: Rc<Cell<bool>>,
+	health: Rc<Health>,
 	pool: SurfacePool,
 	// Drop order: the context must go before the config it was created from.
 	context: Rc<Context>,
@@ -1669,14 +1732,14 @@ struct Sequence {
 impl Sequence {
 	#[cfg(test)]
 	fn new(display: &Display, format: Format, depth: NonZeroUsize) -> anyhow::Result<Rc<Self>> {
-		Self::new_with_poison(display, format, depth, Rc::new(Cell::new(false)))
+		Self::new_with_health(display, format, depth, Rc::default())
 	}
 
-	fn new_with_poison(
+	fn new_with_health(
 		display: &Display,
 		format: Format,
 		depth: NonZeroUsize,
-		poisoned: Rc<Cell<bool>>,
+		health: Rc<Health>,
 	) -> anyhow::Result<Rc<Self>> {
 		let attrs = vec![VAConfigAttrib {
 			type_: VAConfigAttribType::VAConfigAttribRTFormat,
@@ -1748,7 +1811,7 @@ impl Sequence {
 				capacity,
 			),
 			format,
-			poisoned,
+			health,
 			context,
 			_config: config,
 		}))
@@ -1760,9 +1823,14 @@ impl Sequence {
 	/// session without leaking anything.
 	fn rebuild(&self, display: &Display, depth: NonZeroUsize) -> anyhow::Result<Rc<Self>> {
 		self.context.destroy();
-		Self::new_with_poison(display, self.format.clone(), depth, Rc::clone(&self.poisoned))
-			.inspect_err(|_| self.poisoned.set(true))
-			.context("rebuild VA decode context")
+		Self::new_with_health(display, self.format.clone(), depth, Rc::clone(&self.health)).map_err(|error| {
+			let status = error
+				.downcast_ref()
+				.copied()
+				.unwrap_or(VaError::status(bindings::VA_STATUS_ERROR_OPERATION_FAILED));
+			self.health.0.set(Some(Fault::Closed(status)));
+			driver_error(error, status).context("rebuild VA decode context")
+		})
 	}
 
 	/// Returns a surface to decode a picture coded at `timestamp` into.
@@ -1817,18 +1885,22 @@ fn run<'a>(
 	let pinned = references.map(|handle| Arc::clone(&handle.surface)).collect();
 	let picture = picture
 		.begin::<()>()
-		.map_err(|error| RunError::Before(anyhow!(error).context("picture begin")))?
+		.map_err(|error| RunError::Before(anyhow!(error).context("picture begin")))?;
+	// A failure from here on may leave the driver at work on it too.
+	picture.as_ref().pending.set(Some(pinned));
+	picture
 		.render()
 		.map_err(|error| RunError::Mid(anyhow!(error).context("picture render")))?
 		.end()
 		.map_err(|error| RunError::Mid(anyhow!(error).context("picture end")))?;
-	picture.as_ref().pending.set(Some(pinned));
 	Ok(())
 }
 
 /// Finishes the oldest pictures while more than `depth` distinct pinned surfaces are outside the
 /// DPB and ready queue. Each pending picture otherwise keeps its evicted references alive until
 /// receipt, making the number of live surfaces grow quadratically on a hostile stream.
+///
+/// Stops at an ambiguous sync, which the caller finds in the session's [`Health`].
 fn retire<'a>(ready: &'a [Handle], dpb: impl Iterator<Item = Option<&'a Handle>>, depth: NonZeroUsize) {
 	use std::collections::HashSet;
 
@@ -1845,7 +1917,9 @@ fn retire<'a>(ready: &'a [Handle], dpb: impl Iterator<Item = Option<&'a Handle>>
 			return;
 		}
 		// Target::sync preserves any failure for receipt through Target::failed.
-		let _ = oldest.sync();
+		if oldest.sync().is_err() && oldest.sequence.health.is_ambiguous() {
+			return;
+		}
 	}
 }
 

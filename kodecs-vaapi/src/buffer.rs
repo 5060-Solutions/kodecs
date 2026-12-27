@@ -13,6 +13,74 @@ use crate::va_check;
 use crate::Context;
 use crate::VaError;
 
+/// A libva parameter struct, tied to the one buffer type whose contents it is.
+///
+/// Crate-private, so the implementations below are all there are.
+///
+/// # Safety
+///
+/// `Self` is the C struct libva defines the contents of a [`KIND`](Self::KIND) buffer to be, so a
+/// driver reading the buffer stays within it.
+pub(crate) unsafe trait VaParam {
+	/// The buffer type libva reads this struct from.
+	const KIND: bindings::VABufferType::Type;
+}
+
+/// Implements [`VaParam`] for the structs `va.h` and its codec headers document for each type.
+macro_rules! va_params {
+	($($kind:ident: $($param:ident),+;)+) => {
+		$($(
+			// Safe because libva documents a `$kind` buffer as holding one `$param`.
+			unsafe impl VaParam for bindings::$param {
+				const KIND: bindings::VABufferType::Type = bindings::VABufferType::$kind;
+			}
+		)+)+
+	};
+}
+
+va_params! {
+	VAPictureParameterBufferType: VAPictureParameterBufferH264, VAPictureParameterBufferHEVC;
+	VAIQMatrixBufferType: VAIQMatrixBufferH264, VAIQMatrixBufferHEVC;
+	VASliceParameterBufferType: VASliceParameterBufferH264, VASliceParameterBufferHEVC;
+	VAEncSequenceParameterBufferType: VAEncSequenceParameterBufferH264, VAEncSequenceParameterBufferHEVC,
+		VAEncSequenceParameterBufferAV1;
+	VAEncPictureParameterBufferType: VAEncPictureParameterBufferH264, VAEncPictureParameterBufferHEVC,
+		VAEncPictureParameterBufferAV1;
+	VAEncSliceParameterBufferType: VAEncSliceParameterBufferH264, VAEncSliceParameterBufferHEVC,
+		VAEncTileGroupBufferAV1;
+	VAEncPackedHeaderParameterBufferType: VAEncPackedHeaderParameterBuffer;
+	VAProcPipelineParameterBufferType: VAProcPipelineParameterBuffer;
+}
+
+// Safe because libva documents the buffer as the type header with its payload right after, which
+// `MiscEncParamBuffer::new` checks, and `VaMiscParam` ties the payload to the type in the header.
+unsafe impl<T: VaMiscParam> VaParam for MiscEncParamBuffer<T> {
+	const KIND: bindings::VABufferType::Type = bindings::VABufferType::VAEncMiscParameterBufferType;
+}
+
+/// The payload of a `VAEncMiscParameterBuffer`, tied to the one type that names it.
+///
+/// # Safety
+///
+/// `Self` is the C struct libva defines the payload of [`TYPE`](Self::TYPE) to be.
+pub(crate) unsafe trait VaMiscParam {
+	/// The type the buffer's header carries for this payload.
+	const TYPE: bindings::VAEncMiscParameterType::Type;
+}
+
+// Safe because `va.h` documents each struct as the payload of the type named after it.
+unsafe impl VaMiscParam for bindings::VAEncMiscParameterRateControl {
+	const TYPE: bindings::VAEncMiscParameterType::Type =
+		bindings::VAEncMiscParameterType::VAEncMiscParameterTypeRateControl;
+}
+unsafe impl VaMiscParam for bindings::VAEncMiscParameterHRD {
+	const TYPE: bindings::VAEncMiscParameterType::Type = bindings::VAEncMiscParameterType::VAEncMiscParameterTypeHRD;
+}
+unsafe impl VaMiscParam for bindings::VAEncMiscParameterFrameRate {
+	const TYPE: bindings::VAEncMiscParameterType::Type =
+		bindings::VAEncMiscParameterType::VAEncMiscParameterTypeFrameRate;
+}
+
 /// A driver buffer owned by its context and allocated with `vaCreateBuffer`.
 pub(crate) struct Buffer {
 	context: Rc<Context>,
@@ -45,14 +113,10 @@ impl Buffer {
 		Ok(Self { context, id: buffer_id })
 	}
 
-	pub(crate) fn from_param<T>(
-		context: Rc<Context>,
-		kind: bindings::VABufferType::Type,
-		data: &T,
-	) -> Result<Self, VaError> {
+	pub(crate) fn from_param<T: VaParam>(context: Rc<Context>, data: &T) -> Result<Self, VaError> {
 		Self::create(
 			context,
-			kind,
+			T::KIND,
 			std::ptr::from_ref(data).cast_mut().cast(),
 			std::mem::size_of::<T>(),
 		)
@@ -98,11 +162,13 @@ pub(crate) struct MiscEncParamBuffer<T> {
 	pub(crate) value: T,
 }
 
-impl<T> MiscEncParamBuffer<T> {
-	pub(crate) fn new(type_: bindings::VAEncMiscParameterType::Type, value: T) -> Self {
+impl<T: VaMiscParam> MiscEncParamBuffer<T> {
+	pub(crate) fn new(value: T) -> Self {
+		// The driver finds the payload at the header's flexible array, so no padding may precede it.
+		const { assert!(std::mem::offset_of!(Self, value) == std::mem::size_of::<bindings::VAEncMiscParameterBuffer>()) }
 		Self {
 			hdr: bindings::VAEncMiscParameterBuffer {
-				type_,
+				type_: T::TYPE,
 				data: Default::default(),
 			},
 			value,

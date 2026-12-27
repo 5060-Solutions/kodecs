@@ -18,7 +18,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context as _};
 use kodecs_h265::{Level, Nalu, NaluType, Parser, Pps, ScalingLists, Slice, SliceHeader, Sps};
 
-use super::{run, Bounds, DecodeErrorKind, Format, Handle, Sequence};
+use super::{run, Bounds, DecodeErrorKind, Format, Handle, Health, Sequence};
 use crate::codec::h265::dpb::{Dpb, DpbEntry};
 use crate::codec::h265::picture::{PictureData, Reference};
 use crate::codec::Codec;
@@ -56,7 +56,7 @@ pub(super) struct Decoder {
 	pub(super) sequence: Option<Rc<Sequence>>,
 	/// Pictures bumped out of the DPB, in output order, awaiting download.
 	pub(super) ready: Vec<Handle>,
-	pub(super) poisoned: Rc<std::cell::Cell<bool>>,
+	pub(super) health: Rc<Health>,
 	/// Drop order: everything above borrows the display.
 	display: Display,
 }
@@ -77,7 +77,7 @@ enum Rollback {
 		keep_sequence: bool,
 	},
 	/// Once an IRAP is admitted, its POCs can alias the old references.
-	/// Keep its RASL decision and release any output still due.
+	/// Release any output still due, and skip the RASL pictures that would predict across it.
 	Drain,
 }
 
@@ -176,27 +176,6 @@ impl RefPicSet {
 }
 
 impl Decoder {
-	pub(super) fn poison(&mut self) {
-		self.poisoned.set(true);
-		let mut handles = self.ready.clone();
-		handles.extend(self.dpb.entries().iter().map(|entry| entry.1.clone()));
-		for handle in handles {
-			handle.surface.retire();
-			std::mem::forget(Arc::clone(&handle.surface));
-			std::mem::forget(Rc::clone(&handle.sequence));
-			if let Some(references) = handle.pending.take() {
-				for reference in references {
-					reference.retire();
-					std::mem::forget(reference);
-				}
-			}
-		}
-		if let Some(sequence) = &self.sequence {
-			std::mem::forget(Rc::clone(sequence));
-		}
-		std::mem::forget(self.display.clone());
-	}
-
 	pub(super) fn new(display: Display) -> Self {
 		Self {
 			bounds: Bounds::default(),
@@ -208,7 +187,7 @@ impl Decoder {
 			irap_no_rasl_output_flag: false,
 			sequence: None,
 			ready: Vec::new(),
-			poisoned: Rc::new(std::cell::Cell::new(false)),
+			health: Rc::default(),
 			display,
 		}
 	}
@@ -229,11 +208,14 @@ impl Decoder {
 				} => {
 					self.dpb = dpb;
 					self.ready.truncate(ready_len);
-					if (!keep_sequence || sequence_changed) && !self.poisoned.get() {
+					if (!keep_sequence || sequence_changed) && self.health.check().is_ok() {
 						self.sequence = sequence;
 					}
 				}
-				Rollback::Drain => self.drain(),
+				Rollback::Drain => {
+					self.reset();
+					self.irap_no_rasl_output_flag = true;
+				}
 			}
 		}
 		result
@@ -368,11 +350,11 @@ impl Decoder {
 		// the old sequence out first. Those handles keep their own surfaces (and
 		// through them the old pool) alive until they are downloaded.
 		self.drain();
-		self.sequence = Some(Sequence::new_with_poison(
+		self.sequence = Some(Sequence::new_with_health(
 			&self.display,
 			format,
 			self.bounds.depth,
-			Rc::clone(&self.poisoned),
+			Rc::clone(&self.health),
 		)?);
 		Ok(())
 	}
@@ -388,6 +370,12 @@ impl Decoder {
 		timestamp: u64,
 		rollback: &mut Rollback,
 	) -> anyhow::Result<Option<CurrentPicture<'a>>> {
+		// Before the sequence it names, which nothing else may ever use, can replace the active one.
+		if slice.nalu.header.type_.is_rasl() && self.irap_no_rasl_output_flag {
+			tracing::debug!("skipping RASL picture with POC LSB {}", slice.header.pic_order_cnt_lsb);
+			return Ok(None);
+		}
+
 		let pps = Arc::clone(
 			self.parser
 				.get_pps(slice.header.pic_parameter_set_id)
@@ -424,11 +412,6 @@ impl Decoder {
 		)
 		.context("picture order count overflows")?;
 
-		if pic.nalu_type.is_rasl() && self.irap_no_rasl_output_flag {
-			tracing::debug!("skipping RASL picture POC {}", pic.pic_order_cnt_val);
-			return Ok(None);
-		}
-
 		let rps = self.derive_rps(slice, &sps, &pic, max_pic_order_cnt_lsb)?;
 		self.update_dpb_before_decoding(&pic, &sps);
 
@@ -446,16 +429,18 @@ impl Decoder {
 
 		let mut picture = Picture::new(Rc::clone(&sequence.context), handle.clone());
 		let pic_param = build_pic_param(&pic, handle.surface.id(), &references, &rps, &sps, &pps);
-		picture.add_param(bindings::VABufferType::VAPictureParameterBufferType, &pic_param)?;
+		picture.add_param(&pic_param)?;
 		if let Some(lists) = scaling_lists(&sps, &pps) {
 			let iq = build_iq_matrix(lists);
-			picture.add_param(bindings::VABufferType::VAIQMatrixBufferType, &iq)?;
+			picture.add_param(&iq)?;
 		}
 
 		if pic.nalu_type.is_irap() {
 			self.irap_no_rasl_output_flag = pic.no_rasl_output_flag;
 			*rollback = Rollback::Drain;
 		}
+		// What the picture or its rollback discarded may have failed to sync.
+		self.health.check()?;
 		tracing::trace!("starting picture POC {}", pic.pic_order_cnt_val);
 		Ok(Some(CurrentPicture {
 			pic,
@@ -658,7 +643,7 @@ impl Decoder {
 		}
 		if let Err(error) = run(picture, current.references.iter().map(|entry| &entry.1)) {
 			if error.is_mid() {
-				self.rebuild_context(rollback)?;
+				self.rebuild_context(handle, rollback)?;
 				if let Rollback::Restore { keep_sequence, .. } = rollback {
 					*keep_sequence = true;
 				}
@@ -691,15 +676,14 @@ impl Decoder {
 			self.dpb.entries().iter().map(|entry| Some(&entry.1)),
 			self.bounds.depth,
 		);
-
-		Ok(())
+		self.health.check()
 	}
 
-	/// Replaces a context left mid-picture by a render or end failure, first syncing every
-	/// picture the new one may name. That includes those only `rollback` still holds: a reference
-	/// that is never output leaves the DPB, before the picture that drops it is submitted,
-	/// without passing through the ready queue.
-	fn rebuild_context(&mut self, rollback: &Rollback) -> anyhow::Result<()> {
+	/// Replaces a context left mid-picture by a render or end failure, first syncing `failed`, the
+	/// picture's target, and every picture the new one may name. That includes those only `rollback`
+	/// still holds: a reference that is never output leaves the DPB, before the picture that drops
+	/// it is submitted, without passing through the ready queue.
+	fn rebuild_context(&mut self, failed: Handle, rollback: &Rollback) -> anyhow::Result<()> {
 		let restored = match rollback {
 			Rollback::Restore { dpb, .. } => dpb.entries().as_slice(),
 			Rollback::None | Rollback::Drain => &[],
@@ -709,11 +693,11 @@ impl Decoder {
 			.iter()
 			.cloned()
 			.chain(self.dpb.entries().iter().chain(restored).map(|entry| entry.1.clone()))
+			.chain([failed])
 			.collect();
 		for handle in handles {
 			if let Err(error) = handle.sync() {
-				if self.poisoned.get() {
-					self.poison();
+				if self.health.check().is_err() {
 					return Err(error);
 				}
 				// A corrupt picture may report Ready/Skipped with a decode
@@ -853,7 +837,7 @@ fn add_slice(
 	param: &bindings::VASliceParameterBufferHEVC,
 	data: &[u8],
 ) -> anyhow::Result<()> {
-	picture.add_param(bindings::VABufferType::VASliceParameterBufferType, param)?;
+	picture.add_param(param)?;
 	picture.add_bytes(bindings::VABufferType::VASliceDataBufferType, data)?;
 	Ok(())
 }

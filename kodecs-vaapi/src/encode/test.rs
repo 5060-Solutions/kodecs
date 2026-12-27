@@ -508,6 +508,41 @@ fn a_failed_encoder_rebuild_closes_the_session_without_leaking() {
 	}
 }
 
+/// A picture before the failed one may wedge too. The context then leaks with the failed picture
+/// still begun on its imported input, which the mock refuses to see destroyed.
+#[test]
+fn leaks_ambiguous_rebuild_sync_retains_the_failed_input() {
+	use crate::mock::Call;
+	use std::sync::Arc;
+
+	let encode = VAEntrypoint::VAEntrypointEncSlice;
+	let refuse_render: fn(&mut State, VAEntrypoint::Type) = |state, encode| state.refuse_renders = vec![encode];
+	let refuse_end: fn(&mut State, VAEntrypoint::Type) = |state, encode| state.refuse_pictures = vec![encode];
+	for refuse in [refuse_render, refuse_end] {
+		let (mut encoder, mock) = ring(2);
+		let inputs = [(); 2].map(|()| Arc::new(dmabuf(64)));
+		encoder.submit_dmabuf(Arc::clone(&inputs[0]), false).unwrap();
+		let super::Source::Direct(earlier) = &encoder.slots[0].job.as_ref().unwrap().source else {
+			panic!("the matching NV12 input is imported directly");
+		};
+		let earlier = earlier.id();
+		mock.take_calls();
+		{
+			let mut state = mock.state();
+			state.surface_status.insert(earlier, SurfaceStatus::Busy);
+			refuse(&mut state, encode);
+		}
+		encoder.submit_dmabuf(Arc::clone(&inputs[1]), false).unwrap_err();
+		assert!(encoder.dead, "an ambiguous sync must poison the session");
+		drop(encoder);
+		let destroyed = |call: &Call| matches!(call, Call::DestroySurface(_) | Call::DestroyContext(_));
+		assert!(!mock.take_calls().iter().any(destroyed));
+		for input in inputs {
+			Arc::try_unwrap(input).expect_err("a poisoned encoder retains both DMA-BUF shares");
+		}
+	}
+}
+
 #[test]
 fn default_and_excessive_depth() {
 	let mut config = super::Config::new(

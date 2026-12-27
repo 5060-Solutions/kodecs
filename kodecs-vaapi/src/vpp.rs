@@ -391,9 +391,7 @@ fn run_blit<E: SurfaceMemoryDescriptor>(
 	parameters: bindings::VAProcPipelineParameterBuffer,
 ) -> Result<(), Error> {
 	let mut picture = Picture::new(Rc::clone(context), output);
-	picture
-		.add_param(bindings::VABufferType::VAProcPipelineParameterBufferType, &parameters)
-		.map_err(Error::Failed)?;
+	picture.add_param(&parameters).map_err(Error::Failed)?;
 	picture
 		.begin()
 		.map_err(|e| Error::Failed(anyhow::anyhow!("vaBeginPicture: {e:?}")))?

@@ -119,6 +119,25 @@ fn mocked(codec: crate::Codec) -> (crate::decode::Decoder, std::sync::Arc<crate:
 	(decoder, mock)
 }
 
+/// Checks that `decoder` is closed for good, blames the driver on every call, and once dropped has
+/// destroyed neither a surface nor a context.
+pub(crate) fn poisoned(mut decoder: crate::decode::Decoder, mock: &crate::mock::Mock) {
+	use crate::decode::{DecodeError, DecodeErrorKind};
+	use crate::mock::Call;
+
+	let blamed = |error: DecodeError| assert!(matches!(error.kind, DecodeErrorKind::Driver(_)), "{error:#}");
+	let mut out = Vec::new();
+	blamed(decoder.submit(&[0, 0, 1], 9).unwrap_err());
+	decoder.flush();
+	blamed(decoder.receive(&mut out).unwrap_err());
+	blamed(decoder.try_receive(&mut out).unwrap_err());
+	blamed(decoder.receive_exported().unwrap_err());
+	drop(decoder);
+	let destroyed = |call: &Call| matches!(call, Call::DestroySurface(_) | Call::DestroyContext(_));
+	assert!(!mock.take_calls().iter().any(destroyed));
+	assert!(!mock.state().terminated(), "poisoned handles suppress teardown");
+}
+
 /// Decodes `unit`, which must fail for `reason`, and checks its picture is never output.
 fn refused(decoder: &mut crate::decode::Decoder, unit: &[u8], timestamp: u64, reason: &str) {
 	let failed = decoder.submit(unit, timestamp).expect_err(reason);
@@ -451,20 +470,12 @@ fn configured_limits_precede_driver_allocations() {
 	}
 }
 
-fn h264_peak_live_surfaces(depth: usize) -> usize {
+/// Pictures that wait for output while the references they pin leave the DPB.
+fn h264_pinning_units() -> Vec<Vec<u8>> {
 	use kodecs_h264::{PicOrderCnt, SliceType::P};
 	let mut stream = Synthetic::new(64, false, PicOrderCnt::Lsb { log2_max_lsb: 16 });
 	stream.sps.max_num_ref_frames = 8;
-	let (mut decoder, mock) = mocked(crate::Codec::H264);
-	decoder.bounds_mut().depth = depth.try_into().unwrap();
-	let mut out = Vec::new();
-	let mut timestamp = 0;
-	let mut submit = |unit: Vec<u8>| {
-		decoder.submit(&unit, timestamp).unwrap();
-		timestamp += 1;
-		while decoder.receive(&mut out).unwrap().is_some() {}
-	};
-	submit(stream.idr());
+	let mut units = vec![stream.idr()];
 	let mut frame_num = 0u32;
 	let mut poc = 2u32;
 	for _ in 0..8 {
@@ -472,23 +483,62 @@ fn h264_peak_live_surfaces(depth: usize) -> usize {
 		let mut header = stream.header(P, frame_num % (1 << stream.sps.log2_max_frame_num));
 		header.pic_order_cnt_lsb = poc;
 		poc += 2;
-		submit(stream.unit(&header, 3));
+		units.push(stream.unit(&header, 3));
 	}
 	for held in 0..2 {
 		let mut header = stream.header(P, (frame_num + 1) % (1 << stream.sps.log2_max_frame_num));
 		header.pic_order_cnt_lsb = 20_000 + 2 * held;
 		header.marking = None;
-		submit(stream.unit(&header, 0));
+		units.push(stream.unit(&header, 0));
 		for _ in 0..8 {
 			frame_num += 1;
 			let mut header = stream.header(P, frame_num % (1 << stream.sps.log2_max_frame_num));
 			header.pic_order_cnt_lsb = poc;
 			poc += 2;
-			submit(stream.unit(&header, 3));
+			units.push(stream.unit(&header, 3));
 		}
+	}
+	units
+}
+
+fn h264_peak_live_surfaces(depth: usize) -> usize {
+	let (mut decoder, mock) = mocked(crate::Codec::H264);
+	decoder.bounds_mut().depth = depth.try_into().unwrap();
+	let mut out = Vec::new();
+	for (timestamp, unit) in h264_pinning_units().iter().enumerate() {
+		decoder.submit(unit, timestamp as u64).unwrap();
+		while decoder.receive(&mut out).unwrap().is_some() {}
 	}
 	let peak = mock.state().peak_live_surfaces;
 	peak
+}
+
+/// Bounding the live surfaces syncs a picture nobody has asked for yet, whose failure must not
+/// wait for the call after.
+#[test]
+fn leaks_ambiguous_retire_fails_the_submission() {
+	let (mut decoder, mock) = mocked(crate::Codec::H264);
+	decoder.bounds_mut().depth = 1.try_into().unwrap();
+	for (timestamp, unit) in h264_pinning_units().iter().enumerate() {
+		mock.state().busy = true;
+		mock.take_calls();
+		let syncs = mock.state().syncs;
+		let submitted = decoder.submit(unit, timestamp as u64);
+		mock.state().busy = false;
+		if mock.state().syncs == syncs {
+			submitted.unwrap();
+			while decoder.receive(&mut Vec::new()).unwrap().is_some() {}
+			continue;
+		}
+		assert_eq!(mock.state().syncs, syncs + 1, "nothing else syncs on a wedged driver");
+		let error = submitted.unwrap_err();
+		assert!(
+			matches!(error.kind, crate::decode::DecodeErrorKind::Driver(_)),
+			"{error:#}"
+		);
+		return poisoned(decoder, &mock);
+	}
+	panic!("the stream never pins more than the depth allows");
 }
 
 #[test]

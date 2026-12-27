@@ -1,6 +1,7 @@
 use super::*;
+use crate::decode::test::bounds::poisoned;
 use crate::decode::{Decoder as VaDecoder, Inner};
-use crate::mock::{Mock, State};
+use crate::mock::{Mock, State, SurfaceStatus};
 use crate::VAEntrypoint;
 
 const STREAM: &[u8] = include_bytes!("../../../../kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
@@ -68,7 +69,7 @@ fn rejected_trailing_pictures_preserve_the_references_and_output_order() {
 	assert_eq!(error.kind, DecodeErrorKind::Malformed);
 	refuse_picture(&mut decoder, &mock, &p(2));
 
-	assert_eq!(mock.state().syncs, 2);
+	assert_eq!(mock.state().syncs, 3, "both references, then the picture that failed");
 	assert!(decoder.receive(&mut Vec::new()).unwrap().is_none());
 	decoder.submit(&p(4), 4).unwrap();
 	let frames = decoder.flush_frames().unwrap();
@@ -131,7 +132,8 @@ fn a_failed_rebuild_closes_the_session_without_leaking() {
 		decoder.submit(&idr(), 0).unwrap();
 		mock.state().fail_contexts = true;
 		mock.state().refuse_pictures = vec![VAEntrypoint::VAEntrypointVLD];
-		decoder.submit(&picture, 1).unwrap_err();
+		let error = decoder.submit(&picture, 1).unwrap_err();
+		assert!(matches!(error.kind, DecodeErrorKind::Driver(_)), "{error:#}");
 		assert_eq!(mock.state().live_contexts(), 0);
 		mock.state().refuse_pictures.clear();
 		mock.state().fail_contexts = false;
@@ -139,6 +141,85 @@ fn a_failed_rebuild_closes_the_session_without_leaking() {
 		assert!(format!("{error:#}").contains("poisoned"), "{error:#}");
 		drop(decoder);
 		assert!(mock.state().terminated(), "the display outlived the decoder");
+	}
+}
+
+/// The context leaks with the failed picture still begun on its target, so the target may be
+/// neither destroyed nor handed out again.
+#[test]
+fn leaks_ambiguous_rebuild_sync_retains_the_failed_target() {
+	for picture in [p(2).to_vec(), idr()] {
+		let (mut decoder, mock) = decoder();
+		decoder.submit(&idr(), 0).unwrap();
+		let earlier = h265(&decoder).dpb.entries()[0].1.surface.id();
+		mock.take_calls();
+		{
+			let mut state = mock.state();
+			state.surface_status.insert(earlier, SurfaceStatus::Busy);
+			state.refuse_renders = vec![VAEntrypoint::VAEntrypointVLD];
+		}
+		let error = decoder.submit(&picture, 1).unwrap_err();
+		assert!(matches!(error.kind, DecodeErrorKind::Driver(_)), "{error:#}");
+		assert_eq!(mock.state().live_surfaces(), 2);
+		let pool = &decoder.sequence().unwrap().pool;
+		assert!(pool.free.surfaces.lock().unwrap().is_empty());
+		poisoned(decoder, &mock);
+	}
+}
+
+/// The failed picture itself may be what wedged, with everything before it idle.
+#[test]
+fn leaks_ambiguous_failed_target_keeps_the_context() {
+	for picture in [p(2).to_vec(), idr()] {
+		let (mut decoder, mock) = decoder();
+		decoder.submit(&idr(), 0).unwrap();
+		h265(&decoder).dpb.entries()[0].1.sync().unwrap();
+		{
+			let mut state = mock.state();
+			state.busy = true;
+			state.refuse_pictures = vec![VAEntrypoint::VAEntrypointVLD];
+		}
+		mock.take_calls();
+		decoder.submit(&picture, 1).unwrap_err();
+		poisoned(decoder, &mock);
+	}
+}
+
+/// no_output_of_prior_pics_flag drops pictures nobody ever syncs, so only the drop finds out.
+#[test]
+fn leaks_ambiguous_discard_fails_the_idr() {
+	let (mut decoder, mock) = decoder();
+	decoder.submit(&idr(), 0).unwrap();
+	mock.state().busy = true;
+	mock.take_calls();
+	let mut discard = idr();
+	assert_eq!(discard[5] & 0xc0, 0x80, "a first slice that keeps the prior pictures");
+	discard[5] |= 0x40;
+	let error = decoder.submit(&discard, 1).unwrap_err();
+	assert!(matches!(error.kind, DecodeErrorKind::Driver(_)), "{error:#}");
+	assert_eq!(mock.state().syncs, 1, "the new picture never reached the wedged driver");
+	poisoned(decoder, &mock);
+}
+
+/// A hidden reference leaves in the flush itself, which returns nothing to fail with.
+#[test]
+fn leaks_ambiguous_flush_poisons_what_follows() {
+	for call_again in [false, true] {
+		let (mut decoder, mock) = decoder();
+		decoder.submit(&idr(), 0).unwrap();
+		decoder.submit(&pps_with_output_flag(), 0).unwrap();
+		decoder.submit(&p_with_output_flag(2, false), 2).unwrap();
+		let hidden = h265(&decoder).dpb.entries().last().unwrap().1.surface.id();
+		mock.state().surface_status.insert(hidden, SurfaceStatus::Busy);
+		mock.take_calls();
+		decoder.flush();
+		if call_again {
+			poisoned(decoder, &mock);
+		} else {
+			drop(decoder);
+			assert_eq!(mock.state().live_surfaces(), 2);
+			assert_eq!(mock.state().live_contexts(), 1);
+		}
 	}
 }
 
@@ -203,6 +284,46 @@ fn failed_first_cra_still_skips_rasl_and_allows_a_replacement_cra() {
 	let frames = decoder.flush_frames().unwrap();
 	assert_eq!(frames.len(), 1);
 	assert_eq!(frames[0].timestamp, 2);
+}
+
+/// The RASL pictures of a CRA picture that failed mid-stream lead back across it, and what follows
+/// may not count from the order counts before it.
+#[test]
+fn failed_mid_stream_cra_skips_its_rasl_pictures() {
+	let (mut decoder, mock) = decoder();
+	decoder.submit(&idr(), 0).unwrap();
+	decoder.submit(&p(2), 2).unwrap();
+	assert!(h265(&decoder).prev_tid0_pic.is_some());
+	refuse_picture(&mut decoder, &mock, &unit(STREAM, &[NaluType::Cra]));
+	assert!(h265(&decoder).prev_tid0_pic.is_none());
+	let mut rasl = p(4);
+	rasl[3] = NaluType::RaslR.value() << 1;
+	decoder.submit(&rasl, 4).expect("skip RASL with missing references");
+	// Those of the next CRA picture lead back across the failure as well.
+	decoder.submit(&unit(STREAM, &[NaluType::Cra]), 5).unwrap();
+	decoder.submit(&rasl, 6).expect("the next CRA starts the stream over");
+	let frames = decoder.flush_frames().unwrap();
+	assert_eq!(frames.iter().map(|f| f.timestamp).collect::<Vec<_>>(), [0, 2, 5]);
+}
+
+/// A RASL picture nobody decodes must not rebuild the sequence for the parameter sets it names.
+#[test]
+fn a_skipped_rasl_picture_keeps_the_active_sequence() {
+	let (mut decoder, mock) = decoder();
+	decoder.submit(&unit(STREAM, &[NaluType::Cra]), 0).unwrap();
+	let sequence = h265(&decoder).sequence.clone().unwrap();
+	let other = include_bytes!("../../../../kodecs-h265/tests/data/main_200x130_wpp_slices_5f.h265");
+	let mut rasl = unit(other, &[NaluType::TrailR]);
+	rasl[3] = NaluType::RaslR.value() << 1;
+	let change = [unit(other, &[NaluType::Sps, NaluType::Pps]), rasl].concat();
+	mock.take_calls();
+	decoder.submit(&change, 1).expect("skip RASL with missing references");
+	assert!(Rc::ptr_eq(h265(&decoder).sequence.as_ref().unwrap(), &sequence));
+	assert_eq!(mock.take_calls(), []);
+	assert!(
+		decoder.receive(&mut Vec::new()).unwrap().is_none(),
+		"nothing came due early"
+	);
 }
 
 #[test]

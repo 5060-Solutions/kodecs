@@ -1,6 +1,6 @@
 use super::copy_plane;
 
-mod bounds;
+pub(super) mod bounds;
 
 #[test]
 fn a_plane_copies_without_its_padding() {

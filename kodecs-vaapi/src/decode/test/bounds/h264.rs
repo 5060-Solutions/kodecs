@@ -1,10 +1,11 @@
 //! Sequence and picture boundaries on the asynchronous mock driver.
 
-use super::{flushed, mocked, Synthetic, LSB};
+use super::{flushed, mocked, poisoned, Synthetic, LSB};
 use crate::codec::h264::picture::PictureData;
 use crate::decode::{
 	gap_pictures, gap_steps, pic_order_count, DecodeErrorKind, Decoder, Inner, PrevPicInfo, PrevReferencePicInfo, H264,
 };
+use crate::mock::SurfaceStatus;
 use crate::{Codec, VAEntrypoint};
 use kodecs_h264::{
 	Marking, Mmco, PicOrderCnt, Restriction,
@@ -49,7 +50,7 @@ fn failed_sequence_changes_keep_the_old_references_and_reorder_tail() {
 	mock.state().refuse_pictures.clear();
 
 	assert_eq!(mock.state().live_contexts(), 1);
-	assert_eq!(mock.state().syncs, 2);
+	assert_eq!(mock.state().syncs, 3, "both references, then the picture that failed");
 	assert!(decoder.receive(&mut Vec::new()).unwrap().is_none());
 	let inner = h264(&mut decoder);
 	assert_eq!(inner.sequence.as_ref().unwrap().format.coded, (64, 64));
@@ -90,14 +91,90 @@ fn a_failed_h264_rebuild_closes_the_session_without_leaking() {
 	decoder.submit(&stream.idr(), 0).unwrap();
 	mock.state().refuse_pictures = vec![VAEntrypoint::VAEntrypointVLD];
 	mock.state().fail_contexts = true;
-	decoder.submit(&stream.inter(P, 1), 1).unwrap_err();
+	let error = decoder.submit(&stream.inter(P, 1), 1).unwrap_err();
+	assert!(matches!(error.kind, DecodeErrorKind::Driver(_)), "{error:#}");
 	assert_eq!(mock.state().live_contexts(), 0);
 	mock.state().refuse_pictures.clear();
 	mock.state().fail_contexts = false;
 	let error = decoder.submit(&stream.idr(), 2).expect_err("the session is closed");
 	assert!(format!("{error:#}").contains("poisoned"), "{error:#}");
+	assert!(matches!(error.kind, DecodeErrorKind::Driver(_)), "{error:#}");
 	drop(decoder);
 	assert!(mock.state().terminated(), "the display outlived the decoder");
+}
+
+/// The context leaks with the failed picture still begun on its target, so the target may be
+/// neither destroyed nor handed out again.
+#[test]
+fn leaks_ambiguous_h264_rebuild_sync_retains_the_failed_target() {
+	let (mut decoder, mock) = mocked(Codec::H264);
+	let stream = Synthetic::new(64, false, LSB);
+	decoder.submit(&stream.idr(), 0).unwrap();
+	let earlier = h264(&mut decoder).dpb.entries()[0].reference.as_ref().unwrap();
+	let earlier = earlier.surface.id();
+	mock.take_calls();
+	{
+		let mut state = mock.state();
+		state.surface_status.insert(earlier, SurfaceStatus::Busy);
+		state.refuse_renders = vec![VAEntrypoint::VAEntrypointVLD];
+	}
+	let error = decoder.submit(&stream.inter(P, 1), 1).unwrap_err();
+	assert!(matches!(error.kind, DecodeErrorKind::Driver(_)), "{error:#}");
+	assert_eq!(mock.state().live_surfaces(), 2);
+	let pool = &decoder.sequence().unwrap().pool;
+	assert!(pool.free.surfaces.lock().unwrap().is_empty());
+	poisoned(decoder, &mock);
+}
+
+/// The failed picture itself may be what wedged, with everything before it idle.
+#[test]
+fn leaks_ambiguous_h264_failed_target_keeps_the_context() {
+	let (mut decoder, mock) = mocked(Codec::H264);
+	let stream = Synthetic::new(64, false, PicOrderCnt::Decode);
+	decoder.submit(&stream.idr(), 0).unwrap();
+	decoder.receive(&mut Vec::new()).unwrap().unwrap();
+	{
+		let mut state = mock.state();
+		state.busy = true;
+		state.refuse_pictures = vec![VAEntrypoint::VAEntrypointVLD];
+	}
+	mock.take_calls();
+	decoder.submit(&stream.inter(P, 1), 1).unwrap_err();
+	poisoned(decoder, &mock);
+}
+
+/// no_output_of_prior_pics_flag drops pictures nobody ever syncs, so only the drop finds out.
+#[test]
+fn leaks_ambiguous_h264_discard_fails_the_idr() {
+	let (mut decoder, mock) = mocked(Codec::H264);
+	let stream = Synthetic::new(64, false, LSB);
+	decoder.submit(&stream.idr(), 0).unwrap();
+	mock.state().busy = true;
+	mock.take_calls();
+	let mut header = stream.header(I, 0);
+	header.idr_pic_id = Some(1);
+	header.marking = Some(Marking::Idr(true, false));
+	let error = decoder.submit(&stream.unit(&header, 3), 1).unwrap_err();
+	assert!(matches!(error.kind, DecodeErrorKind::Driver(_)), "{error:#}");
+	assert_eq!(mock.state().calls, [], "nothing is submitted to a wedged driver");
+	poisoned(decoder, &mock);
+}
+
+/// The driver failure outranks the stream error of the unit that ran into it.
+#[test]
+fn leaks_ambiguous_h264_abandon_blames_the_driver() {
+	let (mut decoder, mock) = mocked(Codec::H264);
+	let stream = Synthetic::new(64, false, LSB);
+	decoder.submit(&stream.idr(), 0).unwrap();
+	mock.state().busy = true;
+	mock.take_calls();
+	let mut header = stream.header(I, 0);
+	header.idr_pic_id = Some(1);
+	header.marking = Some(Marking::Idr(true, false));
+	header.first_mb_in_slice = 1;
+	let error = decoder.submit(&stream.unit(&header, 3), 1).unwrap_err();
+	assert!(matches!(error.kind, DecodeErrorKind::Driver(_)), "{error:#}");
+	poisoned(decoder, &mock);
 }
 
 #[test]
@@ -154,6 +231,30 @@ fn an_undecodable_idr_slice_does_not_resurrect_the_previous_idr() {
 	assert_eq!(flushed(&mut decoder), [0, 2]);
 }
 
+/// VUI of a stream that declares no more than its reordering and frame buffering.
+fn vui(max_num_reorder_frames: u8, max_dec_frame_buffering: u8) -> Vui {
+	Vui {
+		aspect_ratio: None,
+		overscan_appropriate: None,
+		video_signal: None,
+		chroma_loc: None,
+		timing: None,
+		nal_hrd: None,
+		vcl_hrd: None,
+		low_delay_hrd: false,
+		pic_struct_present: false,
+		restriction: Some(Restriction {
+			motion_vectors_over_pic_boundaries: true,
+			max_bytes_per_pic_denom: 0,
+			max_bits_per_mb_denom: 0,
+			log2_max_mv_length_horizontal: 16,
+			log2_max_mv_length_vertical: 16,
+			max_num_reorder_frames,
+			max_dec_frame_buffering,
+		}),
+	}
+}
+
 /// The encoder that understated its reordering goes on doing so at its next resolution.
 #[test]
 fn learned_reorder_slack_survives_a_resize_but_not_a_flush() {
@@ -161,26 +262,7 @@ fn learned_reorder_slack_survives_a_resize_but_not_a_flush() {
 	let sequence = |width| {
 		let mut stream = Synthetic::new(width, false, order.clone());
 		stream.sps.max_num_ref_frames = 4;
-		stream.sps.vui = Some(Vui {
-			aspect_ratio: None,
-			overscan_appropriate: None,
-			video_signal: None,
-			chroma_loc: None,
-			timing: None,
-			nal_hrd: None,
-			vcl_hrd: None,
-			low_delay_hrd: false,
-			pic_struct_present: false,
-			restriction: Some(Restriction {
-				motion_vectors_over_pic_boundaries: true,
-				max_bytes_per_pic_denom: 0,
-				max_bits_per_mb_denom: 0,
-				log2_max_mv_length_horizontal: 16,
-				log2_max_mv_length_vertical: 16,
-				max_num_reorder_frames: 0,
-				max_dec_frame_buffering: 4,
-			}),
-		});
+		stream.sps.vui = Some(vui(0, 4));
 		stream
 	};
 	let picture = |stream: &Synthetic, slice_type, frame_num, lsb| {
@@ -247,6 +329,39 @@ fn a_same_size_unsupported_sps_is_still_refused() {
 	assert_eq!(error.kind, DecodeErrorKind::Unsupported);
 }
 
+/// An IDR whose sequence is refused still ends the one before it, whichever check refuses it.
+#[test]
+fn a_refused_idr_sequence_does_not_resurrect_the_previous_idr() {
+	let old = Synthetic::new(64, false, LSB);
+	let mut cropped = Synthetic::new(64, false, LSB);
+	cropped.sps.crop = Some(kodecs_h264::Crop {
+		left: 2,
+		right: 0,
+		top: 0,
+		bottom: 0,
+	});
+	let mut interlaced = Synthetic::new(64, false, LSB);
+	interlaced.sps.frame_mbs_only = false;
+	let too_wide = Synthetic::new(128, false, LSB);
+	for (refused, kind) in [
+		(cropped, DecodeErrorKind::Unsupported),
+		(interlaced, DecodeErrorKind::Unsupported),
+		(too_wide, DecodeErrorKind::Limit),
+	] {
+		let (mut decoder, _mock) = mocked(Codec::H264);
+		decoder.bounds_mut().size = Some((64, 64));
+		decoder.submit(&old.idr(), 0).unwrap();
+		assert_eq!(decoder.submit(&refused.idr(), 1).unwrap_err().kind, kind);
+		assert!(h264(&mut decoder).dpb.is_empty());
+		let orphan = [old.parameter_sets(), old.inter(P, 1)].concat();
+		assert_eq!(
+			decoder.submit(&orphan, 2).unwrap_err().kind,
+			DecodeErrorKind::MissingReference
+		);
+		assert_eq!(flushed(&mut decoder), [0], "the pictures before it are still output");
+	}
+}
+
 #[test]
 fn a_failed_idr_does_not_resurrect_the_previous_idr() {
 	let (mut decoder, mock) = mocked(Codec::H264);
@@ -266,7 +381,7 @@ fn a_failed_idr_does_not_resurrect_the_previous_idr() {
 
 #[test]
 fn a_failed_mmco_list_rolls_back_both_marking_and_the_limit() {
-	let (mut decoder, _mock) = mocked(Codec::H264);
+	let (mut decoder, mock) = mocked(Codec::H264);
 	let stream = Synthetic::new(64, false, LSB);
 	decoder.submit(&stream.idr(), 0).unwrap();
 	let invalid = marked(
@@ -278,11 +393,57 @@ fn a_failed_mmco_list_rolls_back_both_marking_and_the_limit() {
 		decoder.submit(&invalid, 1).unwrap_err().kind,
 		DecodeErrorKind::MissingReference
 	);
+	assert_eq!(mock.state().syncs, 0, "the driver never saw the picture");
 	assert_eq!(h264(&mut decoder).max_long_term_frame_idx_plus1, 0);
 	decoder
 		.submit(&stream.inter(P, 1), 2)
 		.expect("the IDR is still a short-term reference");
 	assert_eq!(flushed(&mut decoder), [0, 2]);
+}
+
+/// Adaptive marking that frees nothing leaves a full DPB no room for another reference.
+#[test]
+fn a_picture_the_dpb_cannot_store_never_reaches_the_driver() {
+	let mut stream = Synthetic::new(64, false, LSB);
+	stream.sps.vui = Some(vui(0, 2));
+	let (mut decoder, mock) = mocked(Codec::H264);
+	let mut decode = |unit: &[u8], timestamp| {
+		decoder.submit(unit, timestamp)?;
+		while decoder.receive(&mut Vec::new())?.is_some() {}
+		Ok::<_, crate::decode::DecodeError>(())
+	};
+	decode(&stream.idr(), 0).unwrap();
+	decode(&stream.inter(P, 1), 1).unwrap();
+	let syncs = mock.state().syncs;
+	let hoarding = marked(&stream, 2, vec![Mmco::MaxLong(1)]);
+	assert_eq!(decode(&hoarding, 2).unwrap_err().kind, DecodeErrorKind::Limit);
+	assert_eq!(mock.state().syncs, syncs, "the driver never saw the picture");
+	decode(&stream.inter(P, 2), 3).expect("the DPB still holds what it did");
+}
+
+/// A stream joined at a non-reference I picture has lost no picture it knows of, so the reference
+/// picture after it, which repeats its frame_num, follows no gap.
+#[test]
+fn joining_at_a_non_reference_picture_leaves_no_gap() {
+	for gaps in [false, true] {
+		let (mut decoder, _mock) = mocked(Codec::H264);
+		let stream = Synthetic::new(64, gaps, LSB);
+		// The second pass joins again after a flush, at a frame_num that wraps.
+		for frame_num in [5, 0] {
+			let mut header = stream.header(I, frame_num);
+			header.marking = None;
+			decoder.submit(&stream.unit(&header, 0), 0).unwrap();
+			let mut header = stream.header(I, frame_num);
+			header.pic_order_cnt_lsb += 2;
+			decoder.submit(&stream.unit(&header, 3), 1).unwrap();
+			let mut references = h264(&mut decoder).dpb.short_term_refs_iter();
+			assert!(references.next().is_some_and(|entry| !entry.pic.nonexisting));
+			assert!(references.next().is_none(), "no picture was invented");
+			drop(references);
+			decoder.submit(&stream.inter(P, frame_num + 1), 2).unwrap();
+			assert_eq!(flushed(&mut decoder), [0, 1, 2]);
+		}
+	}
 }
 
 #[test]
@@ -358,8 +519,21 @@ fn only_continuations_of_the_first_picture_reach_the_driver() {
 	other.pps_id = 1;
 	reject([pps, another.unit(&other, 3)].concat());
 	reject([stream.parameter_sets(), orphan].concat());
+	// The driver decodes the whole picture by its first PPS, so the same id must hold the same one.
+	let mut requantized = Synthetic::new(64, false, LSB);
+	requantized.pps = stream.pps.clone();
+	requantized.pps.pic_init_qp += 1;
+	let mut pps = Vec::new();
+	requantized.pps.write(3, &mut pps).unwrap();
+	reject([pps, requantized.unit(&second, 3)].concat());
 	// Different nonzero nal_ref_idc values still identify one picture.
-	decoder.submit(&[first, stream.unit(&second, 1)].concat(), 3).unwrap();
+	let mut pps = Vec::new();
+	stream.pps.write(3, &mut pps).unwrap();
+	decoder.submit(&pps, 3).unwrap();
+	// So does one split by an unchanged copy of its PPS.
+	decoder
+		.submit(&[first, pps, stream.unit(&second, 1)].concat(), 3)
+		.unwrap();
 	assert_eq!(flushed(&mut decoder), [0, 3]);
 }
 

@@ -46,12 +46,13 @@ any pictures that completed before the failure.
 If `vaSyncSurface` reports an error, kodecs-vaapi asks the driver for the
 surface status. `Ready` and `Skipped` confirm that DMA is idle, so the failed
 picture is discarded and the session remains usable. A busy, unknown, or
-unqueryable status poisons the encoder permanently. Its subsequent calls fail
-and the caller must drop it and create a new session. The poisoned session
-retains its VA surfaces, coded buffers, staging images, DMA-BUF shares, and
+unqueryable status poisons the session permanently: its subsequent calls fail,
+and the caller must drop it and create a new one. The poisoned session retains
+its VA surfaces, coded buffers, staging images, references, DMA-BUF shares, and
 display handle so a driver that still has work in flight cannot observe a
-destroyed resource. The same rule applies to decoder output, `Processor`, and
-`ImageMut::put`.
+destroyed resource. The same rule applies to the encoder, the decoder,
+`Processor`, and `ImageMut::put`. A poisoned decoder reports the driver status
+behind it as `DecodeErrorKind::Driver`.
 
 A failed `vaRenderPicture` or `vaEndPicture` is recovered by rebuilding the
 affected context before the next submission. Encoder recovery starts with an
@@ -65,14 +66,7 @@ already idle, so dropping it releases everything.
 
 The status query in `try_receive` is only a poll. A query error is returned
 with the picture still queued, so retry with `receive` or
-`receive_exported`. A failed `vaSyncSurface` is different. `Ready` and
-`Skipped` confirm that the driver is idle and allow normal recycling. Busy,
-unknown, or query-error status leaves DMA ownership uncertain and poisons the
-session. Drop the poisoned encoder, decoder, processor, or `ImageMut` owner
-and recreate it before submitting more work. The poisoned object deliberately
-retains its VA handles, staging and coded buffers, references, DMA-BUF shares,
-and display clone to prevent teardown from racing a driver that may still be
-using them.
+`receive_exported`.
 
 `decode::Config` is non-exhaustive. Set `codec` and `device` after construction.
 Optional `max_size` limits coded dimensions including padding. `max_level`

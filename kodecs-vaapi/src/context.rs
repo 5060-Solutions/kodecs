@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::error;
 
 use crate::bindings;
-use crate::buffer::Buffer;
+use crate::buffer::{Buffer, VaParam};
 use crate::display::Display;
 use crate::ffi_int;
 use crate::va_check;
@@ -96,12 +96,8 @@ impl Context {
 	}
 
 	/// Creates a parameter buffer from a stack-borrowed libva structure.
-	pub(crate) fn create_param<T>(
-		self: &Rc<Self>,
-		kind: bindings::VABufferType::Type,
-		data: &T,
-	) -> Result<Buffer, VaError> {
-		Buffer::from_param(Rc::clone(self), kind, data)
+	pub(crate) fn create_param<T: VaParam>(self: &Rc<Self>, data: &T) -> Result<Buffer, VaError> {
+		Buffer::from_param(Rc::clone(self), data)
 	}
 
 	/// Creates a byte buffer from a borrowed slice.

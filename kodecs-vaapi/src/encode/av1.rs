@@ -222,7 +222,7 @@ impl Stream {
 				seq.seq_fields.bits.set_subsampling_x(1);
 				seq.seq_fields.bits.set_subsampling_y(1);
 			}
-			picture_out.add_param(va::VABufferType::VAEncSequenceParameterBufferType, &seq)?;
+			picture_out.add_param(&seq)?;
 		}
 		let mut pic = va::VAEncPictureParameterBufferAV1 {
 			frame_width_minus_1: (config.width - 1) as u16,
@@ -322,13 +322,13 @@ impl Stream {
 		}
 		pic.byte_offset_frame_hdr_obu_size = prefix as u32 + 1;
 		let frame = frame_header(&mut pic, info.idr, &self.tools);
-		picture_out.add_param(va::VABufferType::VAEncPictureParameterBufferType, &pic)?;
+		picture_out.add_param(&pic)?;
 		let tile = va::VAEncTileGroupBufferAV1 {
 			tg_start: 0,
 			tg_end: 0,
 			va_reserved: Default::default(),
 		};
-		picture_out.add_param(va::VABufferType::VAEncSliceParameterBufferType, &tile)?;
+		picture_out.add_param(&tile)?;
 		packed_header(
 			picture_out,
 			VAEncPackedHeaderType::VAEncPackedHeaderRawData,
