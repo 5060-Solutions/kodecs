@@ -243,7 +243,7 @@ impl ReceiveBuffer {
 			}
 			Less => self.recover_data(data)?,
 		};
-		if self.discarding_fragments {
+		if self.discarding_fragments || !self.too_late_packet_drop {
 			self.discard_abandoned_prefix();
 		}
 		Ok(action)

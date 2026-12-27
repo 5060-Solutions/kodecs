@@ -83,8 +83,12 @@ impl Sender {
 		self.send_buffer.peer_received();
 	}
 
-	pub(crate) fn transmit(&mut self, now: Instant, closing: Option<Instant>, budget: u64, room: usize) -> Action<'_> {
-		self.send_buffer.transmit(now, closing, budget, room)
+	pub(crate) fn set_repair_budget(&mut self, budget: u64) {
+		self.send_buffer.repair_budget = budget;
+	}
+
+	pub(crate) fn transmit(&mut self, now: Instant, closing: Option<Instant>, room: usize) -> Action<'_> {
+		self.send_buffer.transmit(now, closing, room)
 	}
 
 	pub(crate) fn tx_buffered_time(&self) -> Duration {
@@ -182,7 +186,6 @@ impl<'a> SenderContext<'a> {
 		{
 			return;
 		}
-		self.timers.trim_snd(self.sender.ready());
 		if ack.rtt().is_some() {
 			self.stats.tx_average_rtt = Some(self.sender.send_buffer.rtt().mean_as_duration());
 		}
@@ -191,6 +194,7 @@ impl<'a> SenderContext<'a> {
 				.send_buffer
 				.apply_credit(ack.ack_number(), stats.buffer_available);
 		}
+		self.timers.trim_snd(self.sender.ready());
 		if let Some(full_ack) = full_ack {
 			self.output.send_control(now, ControlTypes::Ack2(full_ack))
 		}

@@ -310,7 +310,8 @@ impl Connection {
 	///
 	/// Up to `max_datagrams` that a UDP send with segmentation offload can carry share `buf`, or
 	/// one if that is zero. `budget` caps the payload bytes sent again, `u64::MAX` for no cap. A
-	/// repair past it waits one retransmission timeout. New media can still go out.
+	/// repair past it stays pending while new media can still go out. Poll again when the budget
+	/// refills. [`poll_timeout`](Self::poll_timeout) does not schedule a pacing wake for blocked repairs.
 	#[must_use]
 	pub fn poll_transmit(
 		&mut self,

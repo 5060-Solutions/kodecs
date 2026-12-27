@@ -562,6 +562,31 @@ fn malformed_fragments_do_not_block_playout_without_late_drop() {
 }
 
 #[test]
+fn orphan_fragments_cannot_fill_the_window_without_late_drop() {
+	let now = Instant::ZERO;
+	let capacity = PacketCount(4);
+	let mut buf = ReceiveBuffer::new(TimeBase::new(now), Duration::ZERO, false, SeqNumber(0), capacity);
+	for n in 0..capacity.0 {
+		buf.push_packet(
+			now,
+			DataPacket {
+				seq_number: SeqNumber(n as u32),
+				message_loc: PacketLocation::MIDDLE,
+				..basic_pack()
+			},
+		)
+		.unwrap();
+	}
+	let next = DataPacket {
+		seq_number: SeqNumber(capacity.0 as u32),
+		..basic_pack()
+	};
+	buf.push_packet(now, next).unwrap();
+	assert_eq!(buf.permanent_drops(), capacity.0);
+	assert_eq!(buf.pop_next_message(now), Ok(Some((now, basic_pack().payload))));
+}
+
+#[test]
 fn a_gap_before_a_new_message_can_still_be_repaired() {
 	use PacketLocation as Loc;
 	let now = Instant::ZERO;

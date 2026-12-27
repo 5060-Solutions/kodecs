@@ -111,6 +111,36 @@ fn media(seq: SeqNumber, payload: &'static [u8]) -> Packet {
 	})
 }
 
+#[test]
+fn an_orphan_before_first_read_does_not_hide_playout() {
+	use crate::{Connection, Event, Received};
+	let now = Instant::ZERO;
+	let mut config = new_connection(now);
+	config.settings.too_late_packet_drop = false;
+	// Playout precedes the first full ACK.
+	let latency = Timers::SYN / 2;
+	config.settings.recv_tsbpd_latency = latency;
+	let mut connection = Connection::opened(now, None, config);
+	assert_matches!(connection.poll_event(), Some(Event::Connected(_)));
+	let Data(mut orphan) = media(SeqNumber(0), b"orphan") else {
+		unreachable!()
+	};
+	orphan.message_loc = PacketLocation::LAST;
+	for packet in [Data(orphan), media(SeqNumber(1), b"valid")] {
+		connection.handle(
+			now,
+			Received {
+				remote: remote_addr(),
+				local: None,
+				packet: Ok(packet),
+			},
+		);
+	}
+	let due = now.saturating_add(latency);
+	assert_eq!(connection.poll_timeout(), Some(due));
+	assert_eq!(connection.poll_recv(due), Some((now, Bytes::from_static(b"valid"))));
+}
+
 // libsrt v1.5.6, CUDT::handleSocketPacketReception: bufidx >= capacity
 // rejects an arrival and breaks an empty TSBPD/TLPKTDROP connection. That receiver resumes at the
 // arrival instead, counting the gap as dropped, since a sender drops too-late packets unannounced.
@@ -956,34 +986,25 @@ fn both_handshake_paths_share_one_throttled_reply() {
 }
 
 #[test]
-fn deferral_keeps_the_original_keepalive_deadline() {
+fn blocked_timeout_does_not_spin_or_postpone_keepalive() {
 	let mut c = Engine::new(new_connection(Instant::ZERO));
 	let sent = send_one(&mut c, Instant::ZERO);
 	let deadline = sent.saturating_add(Duration::from_secs(1));
 	let mut buf = Vec::new();
-	let mut now = sent;
-	while now < deadline {
-		now = c.next_timer(now, true);
-		assert!(now <= deadline);
-		c.run_timers(now);
-		let tx = c.transmit(now, 0, usize::MAX, &mut buf);
-		if now < deadline {
-			assert!(tx.is_none());
-			assert_eq!(
-				c.next_timer(now, true),
-				deadline.min(now.saturating_add(2 * Timers::SYN))
-			);
-		} else {
-			assert_eq!(tx, Some(0));
-			assert_matches!(
-				Packet::parse(&mut &buf[..], false),
-				Ok(Control(ControlPacket {
-					control_type: KeepAlive,
-					..
-				}))
-			);
-		}
-	}
+	let rto = sent.saturating_add(2 * Timers::SYN);
+	assert_eq!(c.next_timer(sent, true), rto);
+	c.run_timers(rto);
+	assert_eq!(c.transmit(rto, 0, usize::MAX, &mut buf), None);
+	assert_eq!(c.next_timer(rto, true), deadline);
+	c.run_timers(deadline);
+	assert_eq!(c.transmit(deadline, 0, usize::MAX, &mut buf), Some(0));
+	assert_matches!(
+		Packet::parse(&mut &buf[..], false),
+		Ok(Control(ControlPacket {
+			control_type: KeepAlive,
+			..
+		}))
+	);
 	assert_eq!(c.stats.tx_retransmit_data, 0);
 }
 
@@ -1045,14 +1066,14 @@ fn repairs_alone_wake_for_a_batch() {
 }
 
 #[test]
-fn deferred_repairs_leave_no_backlog_credit_for_fresh_media() {
+fn blocked_repairs_leave_no_backlog_credit_for_fresh_media() {
 	let mut c = Engine::new(new_connection(Instant::ZERO));
 	let queue = |c: &mut Engine, now| {
 		for _ in 0..30 {
 			c.send(now, now, Bytes::from_static(b"payload"));
 		}
 	};
-	let drain = |c: &mut Engine, now| std::iter::from_fn(|| c.next_packet(now)).count();
+	let drain = |c: &mut Engine, now| std::iter::from_fn(|| c.transmit(now, 0, usize::MAX, &mut Vec::new())).count();
 	queue(&mut c, Instant::ZERO);
 	assert_eq!(drain(&mut c, Instant::ZERO), 6);
 	assert_eq!(drain(&mut c, Instant::from_elapsed(MILLIS)), 24);
@@ -1066,9 +1087,87 @@ fn deferred_repairs_leave_no_backlog_credit_for_fresh_media() {
 		}),
 	);
 	assert_eq!(c.transmit(now, 0, usize::MAX, &mut Vec::new()), None);
-	assert_eq!(c.next_timer(now, true), now.saturating_add(2 * Timers::SYN));
+	assert_eq!(c.next_timer(now, true), Instant::from_elapsed(2 * Timers::SYN));
 	let now = now.saturating_add(4 * MILLIS);
 	queue(&mut c, now);
 	assert_eq!(drain(&mut c, now), Timers::BURST as usize);
 	assert_eq!(c.stats.tx_retransmit_data, 0);
+}
+
+#[test]
+fn a_refill_sends_pending_and_new_naks_before_timeout() {
+	let mut c = Engine::new(new_connection(Instant::ZERO));
+	for _ in 0..4 {
+		c.send(Instant::ZERO, Instant::ZERO, Bytes::from_static(b"data"));
+		assert_matches!(c.next_packet(Instant::ZERO), Some(Data(_)));
+	}
+	let now = Instant::from_elapsed(MILLIS);
+	let nak = |seq| {
+		Control(ControlPacket {
+			timestamp: TimeStamp::MIN,
+			dest_sockid: local_sockid(),
+			control_type: Nak([SeqNumber(seq)].iter().collect()),
+		})
+	};
+	c.hear(now, nak(2));
+	let mut buf = Vec::new();
+	assert_eq!(c.transmit(now, 0, usize::MAX, &mut buf), None);
+	c.hear(now, nak(1));
+	assert_eq!(c.next_timer(now, true), Instant::from_elapsed(2 * Timers::SYN));
+	for seq in [1, 2] {
+		buf.clear();
+		assert_eq!(c.transmit(now, 4, usize::MAX, &mut buf), Some(4));
+		let Data(packet) = Packet::parse(&mut &buf[..], false).unwrap() else {
+			panic!("expected repair")
+		};
+		assert_eq!(packet.seq_number, SeqNumber(seq));
+		assert!(packet.retransmitted);
+	}
+	assert_eq!(c.next_packet(now), None);
+}
+
+#[test]
+fn a_smaller_ack_window_retires_catch_up_credit_before_a_nak() {
+	let mut c = Engine::new(new_connection(Instant::ZERO));
+	for _ in 0..60 {
+		c.send(Instant::ZERO, Instant::ZERO, Bytes::from_static(b"data"));
+	}
+	let now = Instant::from_elapsed(MILLIS);
+	for at in [Instant::ZERO, now] {
+		for _ in 0..Timers::BURST {
+			assert_matches!(c.next_packet(at), Some(Data(_)));
+		}
+	}
+	// Cut off the backlog of fresh data, then request repairs before
+	// another transmit poll. The old window cannot pay for the repairs.
+	let mut ack = full_ack(0, MILLIS, FullAckSeqNumber::INITIAL);
+	let Control(ControlPacket {
+		control_type: Ack(Acknowledgement::Full(_, stats, _)),
+		..
+	}) = &mut ack
+	else {
+		unreachable!()
+	};
+	stats.buffer_available = 1;
+	c.hear(now, ack);
+	c.hear(
+		now,
+		Control(ControlPacket {
+			timestamp: TimeStamp::MIN,
+			dest_sockid: local_sockid(),
+			control_type: Nak((SeqNumber(0)..SeqNumber(2 * Timers::BURST)).into()),
+		}),
+	);
+	assert_matches!(
+		c.next_packet(now),
+		Some(Control(ControlPacket {
+			control_type: Ack2(_),
+			..
+		}))
+	);
+	assert_eq!(
+		std::iter::from_fn(|| c.next_packet(now)).count(),
+		Timers::BURST as usize
+	);
+	assert_eq!(c.stats.tx_retransmit_data, u64::from(Timers::BURST));
 }

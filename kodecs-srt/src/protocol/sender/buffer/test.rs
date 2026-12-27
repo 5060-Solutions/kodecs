@@ -62,7 +62,7 @@ fn wire(count: u64) -> ByteCount {
 
 impl SendBuffer {
 	fn take(&mut self, now: Instant) -> Option<DataPacket> {
-		match self.transmit(now, None, u64::MAX, usize::MAX) {
+		match self.transmit(now, None, usize::MAX) {
 			Action::Data(packet) => Some(packet.clone()),
 			Action::Idle => None,
 			action => panic!("expected media or idle, got {action:?}"),
@@ -114,7 +114,7 @@ fn queued_plaintext_rotates_at_send_and_retains_retransmittable_keys() {
 				.update_largest_acked_seq_number(SeqNumber(10), None, None)
 				.unwrap();
 		}
-		let (mut packet, km) = match buffer.transmit(ts, None, u64::MAX, usize::MAX) {
+		let (mut packet, km) = match buffer.transmit(ts, None, usize::MAX) {
 			Action::Announce(km) => (buffer.take(ts).unwrap(), Some(km)),
 			Action::Data(packet) => (packet.clone(), None),
 			other => panic!("{other:?}"),
@@ -397,7 +397,7 @@ fn closing_retries_the_tail_once() {
 	let tight = Some(at(Duration::from_millis(10)));
 	assert!(buffer.has_packets_to_send(Instant::ZERO, tight));
 	assert_eq!(
-		buffer.transmit(Instant::ZERO, tight, u64::MAX, usize::MAX),
+		buffer.transmit(Instant::ZERO, tight, usize::MAX),
 		Action::Data(&test_data_packet(1, true))
 	);
 	assert_eq!(buffer.len(), 2);
@@ -577,10 +577,9 @@ fn non_nak_and_later_repairs_keep_normal_backoff() {
 	assert_eq!(buffer.next_rto().unwrap().0, at(990 * MILLIS));
 }
 
-/// A repair can be interior to the flow window when credit runs out.
-/// Neither a new NAK nor a smaller RTT should make that repair spin.
+/// A NAK can name an interior packet with no timeout of its own.
 #[test]
-fn budget_defers_repairs_without_consuming_a_send() {
+fn a_small_budget_preserves_repairs_and_allows_new_media() {
 	let mut buffer = SendBuffer::new(&new_settings(), None);
 	for n in 0..4 {
 		buffer
@@ -594,47 +593,47 @@ fn budget_defers_repairs_without_consuming_a_send() {
 	for n in 0..3 {
 		assert_eq!(buffer.take(now).unwrap().seq_number, SeqNumber(n));
 	}
-	let nak = || [SeqNumber(1)].iter().collect();
-	buffer.add_to_loss_list(nak()).count();
-	let before = buffer.clone();
-	// Even the budget decision belongs to the batch that can carry the packet.
-	assert_eq!(buffer.transmit(now, None, 0, 21), Action::Leave);
-	assert_eq!(buffer.transmit(now, None, 6, 21), Action::Leave);
-	assert_eq!(buffer, before, "larger segment untouched");
-	let Action::Data(data) = buffer.transmit(now, None, 5, 22) else {
-		panic!("new data blocked")
-	};
-	assert_eq!(data.seq_number, SeqNumber(3));
-	assert!(!data.retransmitted);
-	let rto = at(20 * MILLIS);
-	for ms in 0..20 {
-		buffer.add_to_loss_list(nak()).count();
-		let now = at(ms * MILLIS);
-		assert!(!buffer.has_packets_to_send(now, None));
-		assert_eq!(buffer.next_deadline(now), Some(rto));
-		assert_eq!(buffer.transmit(now, None, u64::MAX, 22), Action::Idle);
-		assert_eq!(buffer.buffer[1].sent, before.buffer[1].sent);
-		assert_eq!(buffer.buffer[1].transmit_count, 1);
+	buffer.add_to_loss_list([SeqNumber(1)].iter().collect()).count();
+	for budget in [0, 5, 6] {
+		buffer.repair_budget = budget;
+		let before = buffer.clone();
+		assert_eq!(buffer.transmit(now, None, 21), Action::Leave);
+		assert_eq!(buffer, before, "larger segment untouched");
 	}
-	buffer.peer_received();
-	assert_eq!(buffer.transmit(rto, None, 0, 22), Action::Idle);
-	assert_eq!(buffer.next_deadline(rto), Some(at(40 * MILLIS)));
-	// The first, the NAKed interior packet and the tail. Packet 2
-	// is outstanding but the peer never reported it missing.
-	assert_eq!(buffer.deferred.len(), 3);
-	let later = at(40 * MILLIS);
-	let sent = buffer.drain(later);
-	assert_eq!(sent.iter().map(|p| p.seq_number.0).collect::<Vec<_>>(), [0, 1, 3]);
+	buffer.repair_budget = 5;
+	let fresh = buffer.take(now).unwrap();
+	assert_eq!(fresh.seq_number, SeqNumber(3));
+	assert!(!fresh.retransmitted);
+	assert_eq!(buffer.take(now), None);
+	assert!(!buffer.has_packets_to_send(now, None));
+	assert_eq!(buffer.next_deadline(now), Some(at(20 * MILLIS)));
+
+	// Both the pending NAK and a new one can be honored before the RTO.
+	buffer.add_to_loss_list([SeqNumber(2)].iter().collect()).count();
+	buffer.repair_budget = 12;
+	let sent = buffer.drain(now);
+	assert_eq!(sent.iter().map(|p| p.seq_number.0).collect::<Vec<_>>(), [1, 2]);
 	assert!(sent.iter().all(|packet| packet.retransmitted));
-	assert_eq!(
-		buffer
-			.buffer
-			.iter()
-			.map(|entry| entry.transmit_count)
-			.collect::<Vec<_>>(),
-		[2, 2, 1, 2]
-	);
-	assert!(buffer.deferred.is_empty());
+	buffer.assert_bounded();
+}
+
+#[test]
+fn a_saturated_timeout_can_only_fire_once() {
+	let end = at(Duration::MAX);
+	let mut buffer = SendBuffer::new(&new_settings(), None);
+	buffer
+		.push_data(DataPacket {
+			payload: Bytes::from_static(b"repair"),
+			..test_data_packet(0, false)
+		})
+		.unwrap();
+	assert!(!buffer.take(end.saturating_sub(MILLIS)).unwrap().retransmitted);
+	buffer.repair_budget = 0;
+	assert_eq!(buffer.take(end), None);
+	buffer.repair_budget = 6;
+	assert!(buffer.take(end).unwrap().retransmitted);
+	buffer.repair_budget = 6;
+	assert_eq!(buffer.take(end), None);
 }
 
 #[test]

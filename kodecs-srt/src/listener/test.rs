@@ -386,6 +386,25 @@ fn a_clock_that_steps_back_stands_still() {
 	listener.accept(at(8_000), incoming, None).unwrap();
 }
 
+#[test]
+fn saturated_deadlines_expire_every_address() {
+	let end = Instant::from_elapsed(Duration::MAX);
+	let now = end.saturating_sub(Duration::from_millis(1));
+	let mut hands = Hands::new();
+	hands.listener = Listener::new(now, &Config::default(), seed_from_u64(1));
+	for remote in [CALLER.into(), LISTENER.into()] {
+		let id = hands.dial(now, HAND, remote).0.unwrap();
+		if remote == SocketAddr::from(CALLER) {
+			let incoming = hands.waiting.remove(&id).unwrap();
+			hands.listener.accept(now, incoming, None).unwrap();
+		}
+	}
+	assert_eq!(hands.listener.poll_timeout(), Some(end));
+	hands.listener.handle_timeout(end);
+	assert_eq!(hands.listener.poll_timeout(), None);
+	hands.listener.assert_bounded();
+}
+
 /// The caller a test plays by hand, packet by packet, from [`CALLER`].
 const HAND: Caller = (SocketId(15), SeqNumber(12));
 

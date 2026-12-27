@@ -36,7 +36,7 @@ impl Output {
 			packets: VecDeque::new(),
 			drop_capacity: (usize::from(settings.max_recv_payload_size) + ControlPacket::HEADER_SIZE)
 				/ ControlPacket::DROP_REQUEST_SIZE,
-			keepalive: Timer::new(settings.socket_start_time, KEEPALIVE),
+			keepalive: Timer::new(settings.peer_last_seen, KEEPALIVE),
 		}
 	}
 

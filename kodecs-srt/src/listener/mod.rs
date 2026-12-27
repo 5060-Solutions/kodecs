@@ -393,6 +393,14 @@ impl Listener {
 	/// as often besides as is convenient.
 	pub fn handle_timeout(&mut self, now: Instant) {
 		let now = self.advance(now);
+		// All idle and cookie deadlines expire by the end of the clock.
+		// Drain every address without trying to arm a later deadline.
+		if now.as_elapsed() == Duration::MAX {
+			self.callers.clear();
+			self.deadlines.clear();
+			self.refused.clear();
+			return;
+		}
 		while self.next_deadline().is_some_and(|wake| wake <= now)
 			&& let Some((_, from)) = self.deadlines.pop_first()
 		{

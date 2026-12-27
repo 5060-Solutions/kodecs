@@ -81,6 +81,32 @@ fn caller_sessions_connect() {
 	}
 }
 
+#[test]
+fn slow_conclusion_starts_a_new_keepalive_interval() {
+	let data = caller_session(ADAPT, None);
+	let mut replies = records(&data[1..]);
+	let (mut caller, _) = CallerRun::new(ADAPT);
+	caller.step(&replies.next().unwrap());
+	assert!(caller.concluded);
+	let mut reply = replies.next().unwrap();
+	reply.gap = Duration::from_millis(1_100);
+	// The retry timer fires before the answer arrives. Opening the
+	// connection must not add a keepalive to that retransmission.
+	let sent = caller.step(&reply);
+	assert_eq!(sent.len(), 1);
+	assert_eq!(handshake(&sent[0]).unwrap().shake_type, ShakeType::Conclusion);
+	assert_eq!(caller.phase, Phase::Connected);
+	let due = caller.run.now.saturating_add(Duration::from_secs(1));
+	assert_eq!(caller.run.connection.poll_timeout(), Some(due));
+	assert!(matches!(
+		transmit(&mut caller.run.connection, due),
+		Some(Packet::Control(ControlPacket {
+			control_type: ControlTypes::KeepAlive,
+			..
+		}))
+	));
+}
+
 /// A caller connects to libsrt's listener in the plain capture, so the fuzzer starts from a
 /// response this crate did not write.
 #[test]

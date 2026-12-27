@@ -232,7 +232,21 @@ fn joined_repairs_share_one_budget() {
 		.unwrap();
 	assert_eq!(sent.retransmitted, 3 * 1_316);
 	assert_eq!(open.connection.poll_transmit(at(15), 1, usize::MAX, &mut buf), None);
-	// What did not fit is offered again after one RTO.
+	// Refill without advancing time. As with the first batch, lose these
+	// repairs to exercise recovery from subsequent peer feedback as well.
+	let rest = open
+		.connection
+		.poll_transmit(at(15), u64::MAX, usize::MAX, &mut buf)
+		.unwrap();
+	assert_eq!(rest.retransmitted, 3 * 1_316);
+	// The seventh repair needs another pacing token.
+	let next = open.connection.poll_timeout().unwrap();
+	assert!(next > at(15) && next < at(16));
+	let last = open
+		.connection
+		.poll_transmit(next, u64::MAX, usize::MAX, &mut buf)
+		.unwrap();
+	assert_eq!(last.retransmitted, 1_316);
 	for now in (20..60).map(at) {
 		open.settle(now);
 	}
@@ -385,7 +399,7 @@ proptest! {
 	/// A full burst goes missing. Vary both driver limits on each poll,
 	/// including when a larger repair must start a new GSO send.
 	#[test]
-	fn every_repair_leaves_once_or_waits_one_rto(
+	fn a_refill_drains_each_missing_packet_once_without_waiting(
 		sizes in uniform6(1usize..=1316),
 		limits in uniform6((prop_oneof![Just(0u64), 1u64..=2632], 0usize..=7)),
 	) {
@@ -408,34 +422,35 @@ proptest! {
 		.serialize(&mut buf);
 		let now = START.saturating_add(Duration::from_millis(1));
 		c.handle(now, Received::new(LISTENER.into(), None, &buf[..]));
-		let retry = now.saturating_add(Duration::from_millis(20));
-		let mut seen = [false; 6];
-		for at in [now, retry] {
-			for (budget, max) in limits {
-				let budget = if at == now { budget } else { u64::MAX };
-				let Some(tx) = c.poll_transmit(at, budget, max, &mut buf) else { break };
-				let mut charged = 0;
-				let chunks = buf.chunks(tx.segment_size.unwrap_or(buf.len()));
-				assert!(chunks.len() <= max.max(1));
-				for mut chunk in chunks {
-					let Packet::Data(d) = Packet::parse(&mut chunk, false).unwrap() else {
-						panic!("expected a repair")
-					};
-					let i = (d.seq_number - first) as usize;
-					assert!(d.retransmitted && !seen[i]);
-					assert_eq!(d.payload, vec![i as u8; sizes[i]]);
-					seen[i] = true;
-					charged += d.payload.len() as u64;
-				}
-				assert_eq!(tx.retransmitted, charged);
-				assert!(charged <= budget);
-				c.assert_bounded();
+		// The entire burst is paced by now. Each poll must start with the
+		// next loss if its payload fits, even after a smaller budget failed.
+		let mut next = 0;
+		for (budget, max) in limits.into_iter().chain([(u64::MAX, 1); 6]) {
+			let tx = c.poll_transmit(now, budget, max, &mut buf);
+			assert_eq!(tx.is_some(), next < sizes.len() && sizes[next] as u64 <= budget);
+			let Some(tx) = tx else {
+				assert!(c.poll_timeout().unwrap() >= START.saturating_add(Duration::from_millis(20)));
+				continue;
+			};
+			let mut charged = 0;
+			let chunks = buf.chunks(tx.segment_size.unwrap_or(buf.len()));
+			assert!(chunks.len() <= max.max(1));
+			for mut chunk in chunks {
+				let Packet::Data(d) = Packet::parse(&mut chunk, false).unwrap() else {
+					panic!("expected a repair")
+				};
+				assert_eq!((d.retransmitted, d.seq_number), (true, first + next as u32));
+				assert_eq!(d.payload, vec![next as u8; sizes[next]]);
+				next += 1;
+				charged += d.payload.len() as u64;
 			}
-			assert_eq!(c.poll_transmit(at, u64::MAX, 1, &mut buf), None);
-			assert!(c.poll_timeout().unwrap() >= retry);
+			assert_eq!(tx.retransmitted, charged);
+			assert!(charged <= budget);
+			c.assert_bounded();
 		}
-		assert_eq!(seen, [true; 6]);
-		assert_eq!(c.stats(retry).tx_retransmit_data, 6);
+		assert_eq!(next, sizes.len());
+		assert_eq!(c.poll_transmit(now, u64::MAX, 1, &mut buf), None);
+		assert_eq!(c.stats(now).tx_retransmit_data, 6);
 	}
 }
 

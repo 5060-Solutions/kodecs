@@ -206,16 +206,17 @@ impl Engine {
 		}
 		if self.status.sending() {
 			self.sender().expire(now);
+			self.sender.set_repair_budget(budget);
 			self.timers.advance_snd(now, self.sender.ready());
 		}
-		let sent = self.write_packet(now, budget, room, buf);
+		let sent = self.write_packet(now, room, buf);
 		self.timers.trim_snd(self.sender.ready());
 		sent
 	}
 
-	fn write_packet(&mut self, now: Instant, budget: u64, room: usize, buf: &mut Vec<u8>) -> Option<u64> {
+	fn write_packet(&mut self, now: Instant, room: usize, buf: &mut Vec<u8>) -> Option<u64> {
 		if self.output.is_empty() && self.status.sending() && self.timers.can_send() {
-			match self.sender.transmit(now, self.status.sender_deadline(), budget, room) {
+			match self.sender.transmit(now, self.status.sender_deadline(), room) {
 				MediaAction::Leave => return None,
 				MediaAction::Idle => {}
 				MediaAction::Close => self.abort(now, Reason::Protocol),

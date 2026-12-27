@@ -48,9 +48,10 @@ pub(super) struct SendBuffer {
 	// Kept as ordinals, which order transitively where sequence numbers only order within
 	// half their space.
 	lost_list: BTreeSet<u64>,
-	/// Budget-limited repairs wait off the ready list, including interior
-	/// packets that have no front/tail timeout of their own.
-	deferred: BTreeSet<(Instant, u64)>,
+	/// Remaining repair allowance from the driver. Only work that fits
+	/// can wake it for pacing or earn catch-up credit between polls.
+	pub(super) repair_budget: u64,
+	max_payload: u64,
 	/// Silence before the first unanswered transmission is ordinary idle time.
 	unanswered_since: Option<Instant>,
 	probe_after: Option<Instant>,
@@ -68,8 +69,6 @@ struct SendBufferEntry {
 	transmit_count: u32,
 	/// When it was last sent, once it has been.
 	sent: Option<Sent>,
-	/// Deadline in the deferred index, if any.
-	deferred: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -94,7 +93,8 @@ impl SendBuffer {
 			acked: settings.init_seq_num,
 			next_full_ack: FullAckSeqNumber::INITIAL,
 			lost_list: BTreeSet::new(),
-			deferred: BTreeSet::new(),
+			repair_budget: u64::MAX,
+			max_payload: settings.max_payload_size.0,
 			unanswered_since: None,
 			probe_after: None,
 			flow_window_size: settings.max_flow_size.0 as usize,
@@ -128,7 +128,6 @@ impl SendBuffer {
 			packet,
 			transmit_count: 0,
 			sent: None,
-			deferred: None,
 		});
 
 		result
@@ -138,9 +137,30 @@ impl SendBuffer {
 		self.lost_list.is_empty() && self.buffer.is_empty()
 	}
 
-	/// The ready backlog that can use pacing credit, including NAK repairs.
+	fn first_loss(&self) -> Option<usize> {
+		self.lost_list
+			.first()
+			.map(|&ordinal| self.index_of(ordinal).expect("lost packet buffered"))
+	}
+
+	fn fits_budget(&self, index: usize) -> bool {
+		self.buffer[index].packet.payload.len() as u64 <= self.repair_budget
+	}
+
+	/// Count only losses guaranteed to fit. After the head, allow for
+	/// full payloads to avoid rescanning the loss list on each datagram.
+	/// Selection still charges the actual size of every packet.
 	pub(super) fn ready(&self) -> u32 {
-		self.burst() + self.lost_list.len() as u32
+		let fresh = self.burst();
+		let Some(i) = self.first_loss() else { return fresh };
+		let Some(left) = self
+			.repair_budget
+			.checked_sub(self.buffer[i].packet.payload.len() as u64)
+		else {
+			return fresh;
+		};
+		let rest = (self.lost_list.len() - 1) as u64;
+		fresh + 1 + rest.min(left / self.max_payload) as u32
 	}
 
 	/// Number of new packets allowed by the current window.
@@ -164,15 +184,13 @@ impl SendBuffer {
 	/// an ACK or one of those deadlines changes anything; [`next_deadline`](Self::next_deadline)
 	/// wakes for the latter.
 	pub(super) fn has_packets_to_send(&self, now: Instant, deadline: Option<Instant>) -> bool {
-		!self.lost_list.is_empty()
-			|| self.burst() != 0
-			|| self.next_deadline(now).is_some_and(|due| due <= now)
-			|| deadline.is_some_and(|deadline| self.tail_retry(deadline).is_some())
+		self.burst() != 0 || self.next_drop(now).is_some_and(|due| due <= now) || self.repair(now, deadline).is_some()
 	}
 
-	/// The earliest retransmission timeout or late packet drop, whatever the flow window.
+	/// A due repair is handled by pacing if it fits, or waits for a
+	/// budget refill. Neither should mask a later drop deadline.
 	pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
-		let rto = self.next_repair().map(|(rto, _)| rto);
+		let rto = self.next_repair().map(|(due, _)| due).filter(|&due| due > now);
 		[rto, self.next_drop(now)].into_iter().flatten().min()
 	}
 
@@ -198,14 +216,13 @@ impl SendBuffer {
 	/// When `entry` is resent, once it has been sent: on the RTT it was last sent with or the
 	/// current one, whichever is earlier, so a higher RTT reported since never postpones it.
 	fn rto_deadline(&self, entry: &SendBufferEntry) -> Option<Instant> {
-		if let Some(due) = entry.deferred {
-			return Some(due);
-		}
 		let sent = entry.sent?;
 		let current = sent
 			.at
 			.saturating_add(self.retransmission_timeout(entry.transmit_count));
-		Some(sent.armed.min(current))
+		// At the last representable instant a new timer cannot advance.
+		let due = sent.armed.min(current);
+		(due > sent.at).then_some(due)
 	}
 
 	/// The earliest retransmission deadline, and the buffer index of the packet it is for.
@@ -222,11 +239,7 @@ impl SendBuffer {
 	}
 
 	fn next_repair(&self) -> Option<(Instant, usize)> {
-		let deferred = self
-			.deferred
-			.first()
-			.map(|&(due, ordinal)| (due, self.index_of(ordinal).expect("deferred packet buffered")));
-		let (due, index) = self.next_rto().into_iter().chain(deferred).min()?;
+		let (due, index) = self.next_rto()?;
 		Some((self.probe_after.map_or(due, |probe| due.max(probe)), index))
 	}
 
@@ -382,11 +395,7 @@ impl SendBuffer {
 					// Offsets in the buffered segment index the buffer from its front.
 					let front = self.buffer.front().map_or(0, |entry| entry.ordinal);
 					let skip = HALF - window;
-					self.lost_list.extend(
-						(lo - skip..hi - skip)
-							.filter(|&index| self.buffer[index as usize].deferred.is_none())
-							.map(|index| front + index),
-					);
+					self.lost_list.extend(front + (lo - skip)..front + (hi - skip));
 				}
 				match losses.last_mut() {
 					Some((last, last_range)) if *last == loss && last_range.end == range.start => {
@@ -399,78 +408,67 @@ impl SendBuffer {
 		losses.into_iter()
 	}
 
-	/// Select and commit at most one datagram. GSO room is a hard stop,
-	/// whereas a repair over budget waits off the ready list so fresh
-	/// media can use the same pacing credit.
-	pub(super) fn transmit(&mut self, now: Instant, closing: Option<Instant>, budget: u64, room: usize) -> Action<'_> {
-		loop {
-			let (index, nak) = if let Some(&ordinal) = self.lost_list.first() {
-				let i = self.index_of(ordinal).expect("lost packet buffered");
-				if self.repair_in_flight(now, &self.buffer[i]) {
-					self.lost_list.pop_first();
-					continue;
-				}
-				(i, true)
-			} else if let Some((_, i)) = self.next_repair().filter(|(due, _)| *due <= now) {
-				(i, false)
-			} else if let Some(i) = closing.and_then(|deadline| self.tail_retry(deadline)) {
-				(i, false)
-			} else {
-				if self.burst() == 0 {
-					return Action::Idle;
-				}
-				(self.number_of_unacked_packets(), false)
-			};
+	/// A NAK takes priority over a timeout or the last retry on close.
+	/// Stop at the first repair that exceeds this poll's allowance.
+	fn repair(&self, now: Instant, closing: Option<Instant>) -> Option<(usize, bool)> {
+		let (index, nak) = if let Some(i) = self.first_loss() {
+			(i, true)
+		} else if let Some((_, i)) = self.next_repair().filter(|(due, _)| *due <= now) {
+			(i, false)
+		} else {
+			(self.tail_retry(closing?)?, false)
+		};
+		self.fits_budget(index).then_some((index, nak))
+	}
 
-			let Some(entry) = self.buffer.get(index) else {
-				return Action::Idle;
-			};
-			let payload = entry.packet.payload.len();
-			let ordinal = entry.ordinal;
-			let repair = entry.sent.is_some();
-			if payload + Packet::SRT_HEADER_SIZE as usize > room {
-				return Action::Leave;
-			}
-			if repair && payload as u64 > budget {
-				let due = now.saturating_add(self.retransmission_timeout(entry.transmit_count));
-				self.lost_list.remove(&ordinal);
-				if let Some(old) = self.buffer[index].deferred.replace(due) {
-					self.deferred.remove(&(old, ordinal));
-				}
-				self.deferred.insert((due, ordinal));
-				continue;
-			}
-			if repair {
-				self.lost_list.remove(&ordinal);
-				if let Some(due) = self.buffer[index].deferred.take() {
-					self.deferred.remove(&(due, ordinal));
-				}
-				// Two unanswered RTOs allow an initial repair and its feedback.
-				// Then probe at keepalive cadence, even as expiry exposes a
-				// different overdue front every packet. Any peer traffic resets it.
-				if !nak
-					&& self
-						.unanswered_since
-						.is_some_and(|start| now.saturating_duration_since(start) >= 2 * self.retransmission_timeout(1))
-				{
-					self.probe_after = Some(now.saturating_add(KEEPALIVE));
-				}
-			} else {
-				let oldest = self.buffer[0].packet.encryption;
-				let packet = &mut self.buffer[index].packet;
-				// An announcement can occupy the driver's last segment. The
-				// prepared ciphertext stays unsent in its original buffer slot.
-				if packet.encryption == DataEncryption::None {
-					match self.encryption.encrypt(packet, ordinal, oldest) {
-						Ok(Some(km)) => return Action::Announce(km),
-						Ok(None) => {}
-						Err(_) => return Action::Close,
-					}
-				}
-				self.next_send += 1;
-			}
-			return Action::Data(self.send_packet(now, index, nak));
+	/// Select and commit at most one datagram. A repair over budget stays at
+	/// the head of the loss list while fresh media can still go out.
+	pub(super) fn transmit(&mut self, now: Instant, closing: Option<Instant>, room: usize) -> Action<'_> {
+		while let Some(i) = self.first_loss()
+			&& self.repair_in_flight(now, &self.buffer[i])
+		{
+			self.lost_list.pop_first();
 		}
+		let (index, nak) = match self.repair(now, closing) {
+			Some(repair) => repair,
+			None if self.burst() != 0 => (self.number_of_unacked_packets(), false),
+			None => return Action::Idle,
+		};
+
+		let entry = &self.buffer[index];
+		let payload = entry.packet.payload.len();
+		let ordinal = entry.ordinal;
+		if payload + Packet::SRT_HEADER_SIZE as usize > room {
+			return Action::Leave;
+		}
+		if entry.sent.is_some() {
+			self.repair_budget -= payload as u64;
+			self.lost_list.remove(&ordinal);
+			// Two unanswered RTOs allow an initial repair and its feedback.
+			// Then probe at keepalive cadence, even as expiry exposes a
+			// different overdue front every packet. Any peer traffic resets it.
+			if !nak
+				&& self
+					.unanswered_since
+					.is_some_and(|start| now.saturating_duration_since(start) >= 2 * self.retransmission_timeout(1))
+			{
+				self.probe_after = Some(now.saturating_add(KEEPALIVE));
+			}
+		} else {
+			let oldest = self.buffer[0].packet.encryption;
+			let packet = &mut self.buffer[index].packet;
+			// An announcement can occupy the driver's last segment. The
+			// prepared ciphertext stays unsent in its original buffer slot.
+			if packet.encryption == DataEncryption::None {
+				match self.encryption.encrypt(packet, ordinal, oldest) {
+					Ok(Some(km)) => return Action::Announce(km),
+					Ok(None) => {}
+					Err(_) => return Action::Close,
+				}
+			}
+			self.next_send += 1;
+		}
+		Action::Data(self.send_packet(now, index, nak))
 	}
 
 	/// Whether the peer's report of `entry` left before its last retransmission could have
@@ -556,10 +554,7 @@ impl SendBuffer {
 	/// the peer can't NAK it, so it is resent once, early. It stays buffered until acknowledged
 	/// or dropped.
 	fn tail_retry(&self, deadline: Instant) -> Option<usize> {
-		let tail = self
-			.buffer
-			.back()
-			.filter(|entry| entry.transmit_count == 1 && entry.deferred.is_none())?;
+		let tail = self.buffer.back().filter(|entry| entry.transmit_count == 1)?;
 		(self.rto_deadline(tail)? > deadline).then_some(self.buffer.len() - 1)
 	}
 
@@ -571,9 +566,6 @@ impl SendBuffer {
 		let entry = self.buffer.pop_front()?;
 		let seq = entry.packet.seq_number;
 		self.lost_list.remove(&entry.ordinal);
-		if let Some(due) = entry.deferred {
-			self.deferred.remove(&(due, entry.ordinal));
-		}
 		self.buffer_len_bytes -= entry.packet.wire_size();
 		if self.next_send == seq {
 			self.next_send += 1;
@@ -624,17 +616,9 @@ impl SendBuffer {
 				entry.ordinal
 			);
 		}
-		assert_eq!(
-			self.deferred.len(),
-			self.buffer.iter().filter(|entry| entry.deferred.is_some()).count()
-		);
 		for entry in &self.buffer {
 			assert_eq!(entry.transmit_count != 0, entry.sent.is_some());
 			assert_eq!(entry.packet.retransmitted, entry.transmit_count > 1);
-			if let Some(due) = entry.deferred {
-				assert!(entry.sent.is_some() && self.deferred.contains(&(due, entry.ordinal)));
-				assert!(!self.lost_list.contains(&entry.ordinal));
-			}
 		}
 		for ordinal in &self.lost_list {
 			assert!(
