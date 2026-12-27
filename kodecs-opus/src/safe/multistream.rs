@@ -143,6 +143,9 @@ impl Decoder {
 	/// as `pcm` holds, a multiple of 2.5 ms, but at most 120 ms per call, so a longer
 	/// gap takes several calls, each advancing by the count returned. Otherwise
 	/// `pcm` must hold the whole packet, up to 120 ms.
+	///
+	/// `pcm` is room, not an exact size: samples past 120 ms, or short of one for every
+	/// channel, stay untouched. [`Self::decode_fec`] instead rejects such a buffer.
 	pub fn decode_float(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
 		self.decode_packet(packet, pcm, false)
 	}
@@ -160,6 +163,12 @@ impl Decoder {
 	/// losses and unavailable redundancy use concealment. Decode the carrier normally next.
 	/// Like libopus, a multistream decoder requires room for the whole carrier.
 	/// Returns the number of samples written per channel.
+	///
+	/// Unlike [`Self::decode`], which takes any larger buffer and returns how much it
+	/// filled, this returns [`Error::BadArg`] when `pcm` is longer than 120 ms or ends
+	/// partway through a sample, even if `next_packet` is empty. Recovered audio goes at
+	/// the end of `pcm`, right before the carrier, so filling only part of a missized
+	/// buffer would put it at the wrong time.
 	///
 	/// ```
 	/// use kodecs_opus::{Application, Decoder, Encoder, InbandFec, Mapping};
@@ -199,6 +208,9 @@ impl Decoder {
 			return Err(Error::BadArg);
 		}
 
+		// `decode` has always clamped a loss to 120 ms and ignored a partial sample, which callers
+		// rely on to pass a whole buffer. `decode_fec` aligns recovery to the end of `pcm`, so
+		// its length must be exactly the gap.
 		if fec
 			&& (!pcm.len().is_multiple_of(channels)
 				|| pcm.len() / channels > rate * 3 / 25

@@ -336,8 +336,8 @@ impl Stream {
 				&mut out[offset..],
 			) {
 				Ok(n) => done += n,
-				Err(_) if range.is_none() => {
-					// A concealment failure is silent, and never fatal.
+				Err(_) if range.is_none() || fec => {
+					// A failure to conceal or recover a loss is silent, and never fatal.
 					out[offset..samples * self.channels].fill(0.0);
 					break;
 				}
@@ -385,3 +385,6 @@ fn redundancy_header(mode: Mode, range: &mut range::Decoder<'_>, len: usize) -> 
 	};
 	Some((celt_to_silk, bytes))
 }
+
+#[cfg(test)]
+mod test;

@@ -44,15 +44,22 @@ pub enum Build {
 	Simd,
 }
 
+/// The entry points a single-stream and a multistream decoder share the prototypes of.
+struct DecoderApi {
+	decode_float: unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut f32, c_int, c_int) -> c_int,
+	decode_i16: unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut i16, c_int, c_int) -> c_int,
+	ctl: Ctl,
+	destroy: Destroy,
+}
+
 /// One C libopus build's entry points.
 pub struct Library {
 	/// Kept loaded, in a static, for as long as the functions below are called.
 	_library: libloading::Library,
-	decoder_create: unsafe extern "C" fn(i32, c_int, c_int, c_int, *const u8, *mut c_int) -> *mut c_void,
-	decode_float: unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut f32, c_int, c_int) -> c_int,
-	decode_i16: unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut i16, c_int, c_int) -> c_int,
-	decoder_ctl: Ctl,
-	decoder_destroy: Destroy,
+	single_create: unsafe extern "C" fn(i32, c_int, *mut c_int) -> *mut c_void,
+	single: DecoderApi,
+	multistream_create: unsafe extern "C" fn(i32, c_int, c_int, c_int, *const u8, *mut c_int) -> *mut c_void,
+	multistream: DecoderApi,
 	encoder_create: Create,
 	encode_float: EncodeFloat,
 	encode_i16: unsafe extern "C" fn(*mut c_void, *const i16, c_int, *mut u8, i32) -> i32,
@@ -110,11 +117,20 @@ impl Library {
 		// moves into the result, which lives in a static and is never dropped.
 		unsafe {
 			Self {
-				decoder_create: symbol(&library, "opus_multistream_decoder_create"),
-				decode_float: symbol(&library, "opus_multistream_decode_float"),
-				decode_i16: symbol(&library, "opus_multistream_decode"),
-				decoder_ctl: symbol(&library, "opus_multistream_decoder_ctl"),
-				decoder_destroy: symbol(&library, "opus_multistream_decoder_destroy"),
+				single_create: symbol(&library, "opus_decoder_create"),
+				single: DecoderApi {
+					decode_float: symbol(&library, "opus_decode_float"),
+					decode_i16: symbol(&library, "opus_decode"),
+					ctl: symbol(&library, "opus_decoder_ctl"),
+					destroy: symbol(&library, "opus_decoder_destroy"),
+				},
+				multistream_create: symbol(&library, "opus_multistream_decoder_create"),
+				multistream: DecoderApi {
+					decode_float: symbol(&library, "opus_multistream_decode_float"),
+					decode_i16: symbol(&library, "opus_multistream_decode"),
+					ctl: symbol(&library, "opus_multistream_decoder_ctl"),
+					destroy: symbol(&library, "opus_multistream_decoder_destroy"),
+				},
 				encoder_create: symbol(&library, "opus_encoder_create"),
 				encode_float: symbol(&library, "opus_encode_float"),
 				encode_i16: symbol(&library, "opus_encode"),
@@ -136,7 +152,7 @@ impl Library {
 		let mut err = 0;
 		// SAFETY: libopus reads `channels` entries of the table, all of it.
 		let inner = unsafe {
-			(self.decoder_create)(
+			(self.multistream_create)(
 				rate,
 				channels,
 				config.mapping.streams.into(),
@@ -146,15 +162,18 @@ impl Library {
 			)
 		};
 		check(err)?;
-		assert!(!inner.is_null(), "libopus returned no decoder and no error");
-		// Owned from here, so an error below frees it.
-		let mut decoder = Decoder {
-			library: self,
-			inner,
-			channels: config.mapping.table.len(),
-		};
-		decoder.set_gain(config.gain)?;
-		Ok(decoder)
+		Decoder::new(&self.multistream, inner, config.mapping.table.len(), config.gain)
+	}
+
+	/// A single-stream decoder of one or two channels, with `gain` in Q7.8 dB. Unlike
+	/// [`Self::decoder`], its in-band FEC recovers gaps shorter than the carrier.
+	pub fn single_decoder(&'static self, sample_rate: u32, channels: u8, gain: i16) -> Result<Decoder, Error> {
+		let rate = i32::try_from(sample_rate).map_err(|_| Error::BadArg)?;
+		let mut err = 0;
+		// SAFETY: `err` is a valid out-pointer; libopus checks every other argument.
+		let inner = unsafe { (self.single_create)(rate, channels.into(), &mut err) };
+		check(err)?;
+		Decoder::new(&self.single, inner, channels.into(), gain)
 	}
 
 	/// An encoder: a single stream for one or two channels, or a family 1 surround
@@ -236,21 +255,31 @@ fn check(code: c_int) -> Result<c_int, Error> {
 	}
 }
 
-/// A C libopus multistream decoder.
+/// A C libopus decoder, single stream or multistream.
 pub struct Decoder {
-	library: &'static Library,
+	/// The entry points for the kind of decoder `inner` is.
+	api: &'static DecoderApi,
 	inner: *mut c_void,
 	channels: usize,
 }
 
 impl Decoder {
+	/// Own `inner`, which `api`'s matching create function returned for `channels`.
+	fn new(api: &'static DecoderApi, inner: *mut c_void, channels: usize, gain: i16) -> Result<Self, Error> {
+		assert!(!inner.is_null(), "libopus returned no decoder and no error");
+		// Owned from here, so an error below frees it.
+		let mut decoder = Self { api, inner, channels };
+		decoder.set_gain(gain)?;
+		Ok(decoder)
+	}
+
 	fn int(&mut self, packet: &[u8], pcm: &mut [i16], fec: bool) -> Result<usize, Error> {
 		let len = i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
 		let frame = c_int::try_from(pcm.len() / self.channels).map_err(|_| Error::BadArg)?;
 		// SAFETY: the decoder is live, and the lengths bound reads to packet and
 		// writes to at most frame * channels interleaved samples.
 		let samples =
-			unsafe { (self.library.decode_i16)(self.inner, packet.as_ptr(), len, pcm.as_mut_ptr(), frame, fec.into()) };
+			unsafe { (self.api.decode_i16)(self.inner, packet.as_ptr(), len, pcm.as_mut_ptr(), frame, fec.into()) };
 		Ok(check(samples)? as usize)
 	}
 
@@ -262,7 +291,7 @@ impl Decoder {
 		// SAFETY: `inner` is live, libopus reads `len` bytes of `packet` and writes at most
 		// `frame_size * channels` samples, within `pcm`.
 		let samples = unsafe {
-			(self.library.decode_float)(
+			(self.api.decode_float)(
 				self.inner,
 				packet.as_ptr(),
 				len,
@@ -294,13 +323,13 @@ impl Decode for Decoder {
 
 	fn reset(&mut self) -> Result<(), Error> {
 		// SAFETY: `inner` is live and OPUS_RESET_STATE takes no arguments.
-		check(unsafe { (self.library.decoder_ctl)(self.inner, OPUS_RESET_STATE) })?;
+		check(unsafe { (self.api.ctl)(self.inner, OPUS_RESET_STATE) })?;
 		Ok(())
 	}
 
 	fn set_gain(&mut self, gain: i16) -> Result<(), Error> {
 		// SAFETY: `inner` is live and OPUS_SET_GAIN takes one int.
-		check(unsafe { (self.library.decoder_ctl)(self.inner, OPUS_SET_GAIN_REQUEST, c_int::from(gain)) })?;
+		check(unsafe { (self.api.ctl)(self.inner, OPUS_SET_GAIN_REQUEST, c_int::from(gain)) })?;
 		Ok(())
 	}
 
@@ -308,7 +337,7 @@ impl Decode for Decoder {
 		let mut range = 0u32;
 		// SAFETY: `inner` is live and OPUS_GET_FINAL_RANGE writes one `opus_uint32` through the
 		// pointer, to `range`.
-		check(unsafe { (self.library.decoder_ctl)(self.inner, OPUS_GET_FINAL_RANGE_REQUEST, &raw mut range) })?;
+		check(unsafe { (self.api.ctl)(self.inner, OPUS_GET_FINAL_RANGE_REQUEST, &raw mut range) })?;
 		Ok(range)
 	}
 }
@@ -316,7 +345,7 @@ impl Decode for Decoder {
 impl Drop for Decoder {
 	fn drop(&mut self) {
 		// SAFETY: `inner` is live and owned by this handle alone.
-		unsafe { (self.library.decoder_destroy)(self.inner) };
+		unsafe { (self.api.destroy)(self.inner) };
 	}
 }
 

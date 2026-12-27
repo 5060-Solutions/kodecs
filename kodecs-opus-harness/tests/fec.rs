@@ -1,6 +1,8 @@
 //! RFC 6716 LBRR against scalar libopus 1.6.1, including the carrier after each loss.
 #![forbid(unsafe_code)]
 
+use std::fmt;
+
 use kodecs_opus::packet;
 use kodecs_opus_harness::stream::{Mode, Source, Spec, self_delimited};
 use kodecs_opus_harness::{
@@ -57,6 +59,38 @@ fn encode(encoder: &mut dyn Encode, frame: &[f32]) -> Vec<u8> {
 	packet
 }
 
+/// Encode `frame` with both, which must agree on its bytes and range.
+#[track_caller]
+fn encode_both(
+	ours: &mut dyn Encode,
+	reference: &mut dyn Encode,
+	frame: &[f32],
+	context: fmt::Arguments<'_>,
+) -> Vec<u8> {
+	let packet = encode(reference, frame);
+	assert_eq!(encode(ours, frame), packet, "{context}");
+	assert_eq!(ours.final_range(), reference.final_range(), "{context}");
+	packet
+}
+
+/// The first `count` packets of `spec`, which both implementations encode alike with in-band FEC.
+fn protected(spec: &Spec, policy: InbandFec, count: usize) -> Vec<Vec<u8>> {
+	let mut ours = RUST.encoder(&spec.encoder).unwrap();
+	let mut reference = C.encoder(&spec.encoder).unwrap();
+	for encoder in [ours.as_mut(), reference.as_mut()] {
+		protect(encoder, policy, 15);
+	}
+	spec.pcm()
+		.chunks_exact(spec.frame * usize::from(spec.encoder.channels))
+		.take(count)
+		.enumerate()
+		.map(|(i, frame)| {
+			let context = format_args!("{spec:?} {policy:?} packet {i}");
+			encode_both(ours.as_mut(), reference.as_mut(), frame, context)
+		})
+		.collect()
+}
+
 /// Compare every sample and the range, even on a concealment path. libopus can
 /// report a nonzero range after reading the flags of a carrier without LBRR.
 struct Pair {
@@ -76,6 +110,19 @@ impl Pair {
 			ours: RUST.decoder(&config).unwrap(),
 			reference: C.decoder(&config).unwrap(),
 			channels: config.mapping.table.len(),
+		}
+	}
+
+	/// Compare with C's single-stream decoder, whose FEC takes gaps shorter than the carrier.
+	fn single(channels: u8, sample_rate: u32, gain: i16) -> Self {
+		let reference = C
+			.libopus()
+			.unwrap()
+			.single_decoder(sample_rate, channels, gain)
+			.unwrap();
+		Self {
+			reference: Box::new(reference),
+			..Self::new(Mapping::family0(channels).unwrap(), sample_rate, gain)
 		}
 	}
 
@@ -147,17 +194,11 @@ fn policies_match_packets_ranges_and_pcm() {
 					mode
 				};
 				for (i, input) in pcm.chunks_exact(spec.frame * channels as usize).take(12).enumerate() {
-					let packet = encode(reference.as_mut(), input);
-					let actual = encode(ours.as_mut(), input);
+					let context = format_args!("{spec:?} {policy:?} packet {i}");
+					let packet = encode_both(ours.as_mut(), reference.as_mut(), input, context);
 					assert_eq!(Mode::of(&packet), Some(expected_mode), "{spec:?} {policy:?} packet {i}");
 					assert_eq!(
-						ours.final_range(),
-						reference.final_range(),
-						"{spec:?} {policy:?} packet {i}"
-					);
-					assert_eq!(actual, packet, "{spec:?} {policy:?} packet {i}");
-					assert_eq!(
-						decoder.decode(&actual, spec.frame, false, false),
+						decoder.decode(&packet, spec.frame, false, false),
 						reference.final_range().unwrap()
 					);
 					lbrr |= packet::has_lbrr(&packet).unwrap();
@@ -195,12 +236,8 @@ fn loss_thresholds_and_reset_match_libopus() {
 			encoder.reset().unwrap();
 		}
 		for frame in pcm.chunks_exact(spec.frame).take(5) {
-			assert_eq!(
-				encode(ours.as_mut(), frame),
-				encode(reference.as_mut(), frame),
-				"{rate} {loss}"
-			);
-			assert_eq!(ours.final_range(), reference.final_range());
+			let context = format_args!("{rate} {loss}");
+			encode_both(ours.as_mut(), reference.as_mut(), frame, context);
 		}
 	}
 }
@@ -320,4 +357,135 @@ fn plc_after_transition_does_not_discard_the_next_lbrr() {
 	assert!(packet::has_lbrr(&carrier).unwrap());
 	assert_ne!(pair.decode(&carrier, 960, true, false), 0);
 	pair.decode(&carrier, 960, false, false);
+}
+
+#[test]
+fn audio_application_matches_libopus() {
+	// The bitrates code speech as SILK or Hybrid and music as CELT, so protecting music
+	// takes a switch to Hybrid, which only `InbandFec::On` makes. `Signal::Auto` leaves
+	// telling them apart to the encoder's analysis.
+	for channels in [1, 2] {
+		for mode in [Mode::Silk, Mode::Hybrid, Mode::Celt] {
+			let mut spec = spec(mode, channels, 20);
+			spec.encoder.application = Application::Audio;
+			for signal in [spec.encoder.signal, Signal::Auto] {
+				spec.encoder.signal = signal;
+				for policy in [InbandFec::On, InbandFec::ExceptMusic] {
+					let packets = protected(&spec, policy, 50);
+					let expected = if mode == Mode::Celt && policy == InbandFec::On {
+						Mode::Hybrid
+					} else {
+						mode
+					};
+					// The analysis takes up to 0.6 s to settle on music.
+					let settled = &packets[35..];
+					for packet in settled {
+						assert_eq!(Mode::of(packet), Some(expected), "{spec:?} {policy:?}");
+					}
+					let lbrr = settled.iter().any(|p| packet::has_lbrr(p).unwrap());
+					assert_eq!(lbrr, expected != Mode::Celt, "{spec:?} {policy:?}");
+					losses(Mapping::family0(channels).unwrap(), 20, &packets);
+				}
+			}
+		}
+	}
+}
+
+#[test]
+fn dtx_losses_match_libopus() {
+	for application in [Application::Voip, Application::Audio] {
+		for mode in [Mode::Silk, Mode::Hybrid] {
+			for (channels, ms) in [(1, 20), (2, 20), (1, 60)] {
+				let mut spec = spec(mode, channels, ms);
+				spec.encoder.application = application;
+				spec.encoder.dtx = true;
+				// The speech pauses from 2 to 3 s.
+				spec.seconds = 4;
+				let packets = protected(&spec, InbandFec::On, usize::MAX);
+				// Losing either half of the packets puts the start and end of the pause on
+				// both sides of a loss: a DTX carrier after lost speech, and the reverse.
+				for packets in [&packets[..], &packets[1..]] {
+					let carriers = || packets.iter().skip(1).step_by(2);
+					let dtx = |p: &&Vec<u8>| packet::frame_sizes(p).unwrap().iter().all(|&size| size <= 1);
+					let first = carriers().position(|p| dtx(&p));
+					let first = first.unwrap_or_else(|| panic!("{spec:?} never went to DTX"));
+					for mut side in [
+						carriers().take(first).collect::<Vec<_>>(),
+						carriers().skip(first).collect(),
+					] {
+						side.retain(|p| packet::has_lbrr(p).unwrap());
+						assert!(!side.is_empty(), "{spec:?} lacks LBRR around DTX");
+					}
+					losses(Mapping::family0(channels).unwrap(), ms, packets);
+				}
+			}
+		}
+	}
+}
+
+#[test]
+fn gaps_shorter_than_the_carrier_match_libopus() {
+	// Each carrier's Opus frames: SILK codes up to 60 ms at once, Hybrid up to 20 ms.
+	for (mode, ms, frame_ms) in [
+		(Mode::Silk, 40, 40),
+		(Mode::Silk, 60, 60),
+		(Mode::Silk, 80, 40),
+		(Mode::Silk, 100, 20),
+		(Mode::Silk, 120, 60),
+		(Mode::Hybrid, 40, 20),
+		(Mode::Hybrid, 60, 20),
+	] {
+		for channels in [1, 2] {
+			let spec = spec(mode, channels, ms);
+			let packets = protected(&spec, InbandFec::On, 8);
+			for packet in &packets {
+				assert_eq!(Mode::of(packet), Some(mode), "{spec:?}");
+				assert_eq!(
+					packet::samples_per_frame(packet, 48_000),
+					Some(frame_ms * 48),
+					"{spec:?}"
+				);
+			}
+			assert!(packets.iter().any(|p| packet::has_lbrr(p).unwrap()), "{spec:?}");
+			for gap_ms in [20, 40, 60].into_iter().filter(|&gap| gap < ms) {
+				for integer in [false, true] {
+					let mut pair = Pair::single(channels, 48_000, 18 * 256);
+					for packet in &packets {
+						// Only a whole frame recovers, so a shorter gap is concealed. So is any
+						// gap when the encoder ran out of bits and left the frame empty.
+						let recovers = gap_ms >= frame_ms && packet::frame_sizes(packet).unwrap()[0] > 1;
+						let range = pair.decode(packet, gap_ms * 48, true, integer);
+						assert_eq!(range != 0, recovers, "{spec:?} gap {gap_ms}");
+						pair.decode(packet, ms * 48, false, integer);
+					}
+				}
+			}
+			multistream_needs_room_for_the_carrier(ms, &packets);
+		}
+	}
+}
+
+/// Put an empty stream before each of `packets`. Neither implementation then recovers
+/// less than the whole carrier, and refusing to leaves the decoder as it was.
+fn multistream_needs_room_for_the_carrier(ms: usize, packets: &[Vec<u8>]) {
+	let mapping = Mapping {
+		streams: 2,
+		coupled: 0,
+		table: vec![0, 1],
+	};
+	let mut pair = Pair::new(mapping, 48_000, 0);
+	for packet in packets {
+		// As many frames (code 3, constant bitrate), self-delimited as 0 bytes each.
+		let frames = packet::frame_sizes(packet).unwrap().len();
+		let mut multi = vec![packet[0] | 3, frames as u8, 0];
+		multi.extend_from_slice(packet);
+		for decoder in [&mut pair.ours, &mut pair.reference] {
+			let short = decoder.decode_fec(&multi, &mut [0.0; 960 * 2]);
+			assert_eq!(short, Err(Error::BufferTooSmall));
+			let short = decoder.decode_fec_i16(&multi, &mut [0; 960 * 2]);
+			assert_eq!(short, Err(Error::BufferTooSmall));
+		}
+		pair.decode(&multi, ms * 48, true, false);
+		pair.decode(&multi, ms * 48, false, false);
+	}
 }
