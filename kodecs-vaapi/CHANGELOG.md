@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.8.0...kodecs-vaapi-v0.8.1) - 2026-12-27
+
+### Other
+
+- Recover wedged VA-API contexts, poison sessions on ambiguous sync failure, and reject odd 4:2:0 dimensions ([#673](https://github.com/moq-dev/kodecs/pull/673))
+- Fix H.264 VA-API state rollback, multi-slice boundaries, gap POC wraparound, and MMCO bounds ([#663](https://github.com/moq-dev/kodecs/pull/663))
+- Adopt klaw 0.7 cover, ReplayCx::require, parallel, and quotient features across models ([#666](https://github.com/moq-dev/kodecs/pull/666))
+- Roll back H.265 VA-API DPB on failed non-IRAP slices and fix post-EOS RASL flag precedence ([#662](https://github.com/moq-dev/kodecs/pull/662))
+
 ## [0.8.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.7.1...kodecs-vaapi-v0.8.0) - 2026-12-26
 
 ### Added

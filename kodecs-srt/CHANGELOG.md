@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.7.0...kodecs-srt-v0.8.0) - 2026-12-27
+
+### Added
+
+- [**breaking**] harden public enum coverage and SRT seed API ([#664](https://github.com/moq-dev/kodecs/pull/664))
+
+### Fixed
+
+- *(kodecs-srt)* keep delivering messages after malformed fragments with late drop disabled ([#647](https://github.com/moq-dev/kodecs/pull/647))
+- *(kodecs-srt)* pace bounded batches and defer repairs at transmit time ([#592](https://github.com/moq-dev/kodecs/pull/592))
+- address spec, V4L2, doc, and lint audit findings across workspace ([#560](https://github.com/moq-dev/kodecs/pull/560))
+
+### Other
+
+- Ship license files in kodecs-mpegts and exclude proptest-regressions in kodecs-srt ([#671](https://github.com/moq-dev/kodecs/pull/671))
+- Adopt klaw 0.7 cover, ReplayCx::require, parallel, and quotient features across models ([#666](https://github.com/moq-dev/kodecs/pull/666))
+- Fix Nightly benchmark baseline poisoning, stale pins, and fuzz/benchmark budget ([#587](https://github.com/moq-dev/kodecs/pull/587))
+- Remove replaceable dependencies and trim rand, sha1, and proptest in kodecs-srt and kodecs-rtmp ([#622](https://github.com/moq-dev/kodecs/pull/622))
+- Migrate kodecs-pipewire, kodecs-rtmp, kodecs-srt, and kodecs-vaapi to klaw 0.7 ([#624](https://github.com/moq-dev/kodecs/pull/624))
+- Drop tracing-attributes and remove thiserror from single-error crates ([#623](https://github.com/moq-dev/kodecs/pull/623))
+- Configure docs.rs metadata, hide internal modules, and trim published crate metadata and tarballs ([#617](https://github.com/moq-dev/kodecs/pull/617))
+
 ## [0.7.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.6.4...kodecs-srt-v0.7.0) - 2026-12-24
 
 ### Fixed

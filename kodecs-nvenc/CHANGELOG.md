@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.6.1...kodecs-nvenc-v0.7.0) - 2026-12-27
+
+### Added
+
+- *(nvenc)* [**breaking**] pipeline encode and decode with pinned CUDA staging ([#639](https://github.com/moq-dev/kodecs/pull/639))
+
+### Other
+
+- Split justfile and inputs.txt, gate fetch-tests by crate, and discover fuzz targets dynamically ([#637](https://github.com/moq-dev/kodecs/pull/637))
+- Clear stale NVDEC timestamp slots across sequence changes, flushes, and unpaired second fields ([#620](https://github.com/moq-dev/kodecs/pull/620))
+- Fix NVENC use-after-free when the first session closes early ([#588](https://github.com/moq-dev/kodecs/pull/588))
+- Bound hardware decoder allocations and fail loud on missing references ([#621](https://github.com/moq-dev/kodecs/pull/621))
+- Fix kodecs-nvenc sync-failure DMA lifetime and kodecs-vaapi concurrent surface download ([#610](https://github.com/moq-dev/kodecs/pull/610))
+- Configure docs.rs metadata, hide internal modules, and trim published crate metadata and tarballs ([#617](https://github.com/moq-dev/kodecs/pull/617))
+- Overhaul READMEs, add llms.txt, fix H.264/Opus doc traps, and add runnable crate examples ([#600](https://github.com/moq-dev/kodecs/pull/600))
+
 ### Added
 
 - `encode::Config::queue_depth` overlaps up to eight pictures, with `Encoder::try_receive` to poll for
