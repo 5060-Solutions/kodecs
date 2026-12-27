@@ -18,9 +18,7 @@ breaking existing `encode::Config` constructors.
 
 Decided 2026-12-27 (maintainer, `/quest-plan` first-principles audit):
 
-- ✅ Add opt-in Main profile (CABAC) encoding as a standalone `[M]` quest
-  alongside Constrained Baseline screen-content improvements
-  ([kodecs-h264-screen-content.md](/quest/m2/kodecs-h264-screen-content.md)),
+- ✅ Add opt-in Main profile (CABAC) encoding as a standalone `[M]` quest,
   unblocked to land in Rust now (or directly in Rattle if
   [encoder.md](/quest/m2/rattle-port/kodecs-h264/encoder.md) lands first) and
   migrated cleanly into Rattle when the encoder ports.
@@ -72,7 +70,6 @@ OpenH264/edge264 only — never x264 or FFmpeg source):
 
 ## Related
 
-- [Improve H.264 Constrained Baseline screen-content compression](/quest/m2/kodecs-h264-screen-content.md) - complementary Constrained Baseline ME/partition work
 - [Cache half-pel reference planes, reuse complexity ME, and use a 64-bit BitWriter in kodecs-h264](/quest/m2/kodecs-h264-encoder-speed.md) - complementary encoder throughput work
 - [Port the kodecs-h264 encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/encoder.md) - migrates Main/CABAC encoding into native Rattle if it lands in Rust first
 - [Port kodecs-h264 CABAC and motion compensation to native Rattle](/quest/m2/kodecs-h264-cabac-mc-rattle.md) - sibling CABAC decoder engine in native Rattle

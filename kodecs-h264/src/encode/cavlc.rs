@@ -104,7 +104,8 @@ pub fn residual_block(w: &mut BitWriter, nc: i32, kind: Block, coeff: &[i32; 16]
 }
 
 /// Writes `macroblock_layer()` for `mb`, as [`parse`](crate::decode::macroblock::parse) reads
-/// it back: intra macroblocks in any slice type, and `P_L0_16x16` in P slices.
+/// it back: intra macroblocks in any slice type, and in P slices with one reference `P_L0_16x16`,
+/// `P_L0_L0_16x8`, `P_L0_L0_8x16`, and `P_8x8` of whole 8x8 blocks.
 pub fn write(w: &mut BitWriter, ctx: &Context, mb: &Mb) -> Result<(), Error> {
 	let offset = if ctx.b {
 		23
@@ -138,10 +139,29 @@ pub fn write(w: &mut BitWriter, ctx: &Context, mb: &Mb) -> Result<(), Error> {
 			w.ue(offset + 1 + u32::from(mode) + 4 * u32::from(mb.cbp >> 4) + ac)?;
 			w.ue(mb.chroma_mode.into())?;
 		}
-		Kind::Inter16x16 if ctx.p && !ctx.b && ctx.refs[0] == 1 => {
-			w.ue(0)?;
-			for v in mb.mvd[0][0][0] {
-				w.se(v)?;
+		Kind::Inter16x16 | Kind::Inter16x8 | Kind::Inter8x16 | Kind::Inter8x8 { ref0: false }
+			if ctx.p && !ctx.b && ctx.refs[0] == 1 =>
+		{
+			let (mb_type, parts) = match mb.kind {
+				Kind::Inter16x16 => (0, 1),
+				Kind::Inter16x8 => (1, 2),
+				Kind::Inter8x16 => (2, 2),
+				_ => (3, 4),
+			};
+			w.ue(mb_type)?;
+			if parts == 4 {
+				// `P_L0_8x8`, the one `sub_mb_type` written.
+				if mb.sub != [0; 4] {
+					return Err(Error::Unsupported);
+				}
+				for _ in 0..4 {
+					w.ue(0)?;
+				}
+			}
+			for mvd in &mb.mvd[0][..parts] {
+				for v in mvd[0] {
+					w.se(v)?;
+				}
 			}
 			let code = CBP_INTER.iter().position(|&cbp| cbp == mb.cbp).ok_or(Error::Range)?;
 			w.ue(code as u32)?;

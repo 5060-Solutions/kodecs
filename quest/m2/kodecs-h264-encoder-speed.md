@@ -68,5 +68,4 @@ Verify with `just ci` (including Verus `just verify`, or `snek` proofs if alread
 ## Related
 
 - [Port the kodecs-h264 encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/encoder.md) - migrates these speed optimizations into native Rattle if they land in Rust first
-- [Improve H.264 Constrained Baseline screen-content compression](/quest/m2/kodecs-h264-screen-content.md) - orthogonal encoder quality work in `kodecs-h264`
 - [#537](https://github.com/moq-dev/kodecs/issues/537) - unrelated breaking API change to report IDR flag from `Encoder::encode`

@@ -63,7 +63,7 @@ fn residual_blocks_round_trip() {
 	assert!(refused > 0, "no level past CAVLC's range was tried");
 }
 
-/// A random macroblock, `P_L0_16x16` among them in P slices, its counts consistent with its
+/// A random macroblock, inter ones of every partition among them in P slices, its counts consistent with its
 /// coefficients.
 fn random_mb(rng: &mut Rng, ctx: &Context) -> Mb {
 	let mut mb = Mb::new();
@@ -82,8 +82,16 @@ fn random_mb(rng: &mut Rng, ctx: &Context) -> Mb {
 			mb.cbp = CBP_INTRA[rng.below(48) as usize];
 		}
 		5 => {
-			mb.kind = Kind::Inter16x16;
-			mb.mvd[0][0][0] = [0; 2].map(|_| coefficient(rng, true));
+			let parts;
+			(mb.kind, parts) = [
+				(Kind::Inter16x16, 1),
+				(Kind::Inter16x8, 2),
+				(Kind::Inter8x16, 2),
+				(Kind::Inter8x8 { ref0: false }, 4),
+			][rng.below(4) as usize];
+			for mvd in &mut mb.mvd[0][..parts] {
+				mvd[0] = [0; 2].map(|_| coefficient(rng, true));
+			}
 			mb.cbp = CBP_INTER[rng.below(48) as usize];
 		}
 		_ => {
@@ -159,4 +167,30 @@ fn macroblocks_round_trip() {
 		assert_eq!(format!("{back:?}"), format!("{mb:?}"));
 		assert!(!r.more_data(), "{:?}", mb.kind);
 	}
+}
+
+/// The writer refuses the partitions it can't code rather than writing others.
+#[test]
+fn refuses_smaller_partitions() {
+	let ctx = Context {
+		p: true,
+		b: false,
+		transform_8x8: false,
+		direct_8x8: false,
+		extended_levels: false,
+		refs: [1, 1],
+		left: [-1; 8],
+		top: [-1; 8],
+	};
+	let mut mb = Mb::new();
+	mb.kind = Kind::Inter8x8 { ref0: false };
+	assert_eq!(write(&mut BitWriter::default(), &ctx, &mb), Ok(()));
+	mb.sub[2] = 1;
+	assert_eq!(write(&mut BitWriter::default(), &ctx, &mb), Err(Error::Unsupported));
+	mb.sub[2] = 0;
+	let refs = [2, 1];
+	assert_eq!(
+		write(&mut BitWriter::default(), &Context { refs, ..ctx }, &mb),
+		Err(Error::Unsupported)
+	);
 }

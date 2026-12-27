@@ -22,6 +22,7 @@ use super::cavlc;
 use super::intra::Predictions;
 use super::kernels::{Block, Kernels, Levels, Quant};
 use super::rows::{self, Around};
+use super::scroll::Scroll;
 use super::slice::RowBits;
 use super::transform::{quant_chroma_dc, quant_luma_dc};
 
@@ -34,7 +35,25 @@ pub struct Source {
 	pub strides: [usize; 3],
 }
 
+/// One macroblock in how many [`Source::rendered`] counts, which divides no common picture's width in
+/// macroblocks, so that every column counts.
+const SAMPLED: usize = 17;
+
 impl Source {
+	/// Whether the frame looks drawn by a computer, as a screen capture does, rather than by a camera:
+	/// in most macroblocks, half the samples repeat the one to their left. A sensor's noise leaves few
+	/// repeats. On the raw sources, at least 84% of each captured frame's macroblocks have that many,
+	/// even scaled down, and at most 0.1% of each camera frame's.
+	///
+	/// Counts one macroblock in [`SAMPLED`].
+	pub fn rendered(&self) -> bool {
+		let (width, count) = (self.strides[0] / 16, self.planes[0].len() / 256);
+		let sampled = (0..count).step_by(SAMPLED);
+		let total = sampled.len();
+		let repeating = sampled.filter(|n| self.block(0, 16 * (n % width), 16 * (n / width)).repeats() >= 120);
+		2 * repeating.count() > total
+	}
+
 	/// The block at (`x`, `y`) of plane `index`.
 	fn block(&self, index: usize, x: usize, y: usize) -> Block<'_> {
 		Block {
@@ -61,7 +80,7 @@ fn block(plane: &Plane, x: usize, y: usize) -> Block<'_> {
 /// takes the least of its diagonal 4x4 blocks' SATD against their means, a cheap stand-in for
 /// intra prediction, and, with `reference`, its SATD against the reference at the best of a
 /// whole-sample search: zero motion and the left and upper macroblocks' vectors, refined a sample
-/// at a time while that helps. The diagonal is a quarter of its blocks: rate control learns how
+/// at a time while that helps, or with a [`Scroll`], one where it doesn't. The diagonal is a quarter of its blocks: rate control learns how
 /// this estimate scales to bits, so it needn't count every one.
 ///
 /// Returns the sum so far after each row of macroblocks, the last the frame's, working on `threads`
@@ -69,7 +88,7 @@ fn block(plane: &Plane, x: usize, y: usize) -> Block<'_> {
 pub fn complexity(
 	kernels: Kernels,
 	src: &Source,
-	reference: Option<&Picture>,
+	reference: Option<(&Picture, Option<&Scroll>)>,
 	(width_mbs, height_mbs): (usize, usize),
 	threads: usize,
 ) -> Vec<u64> {
@@ -104,7 +123,7 @@ pub fn complexity(
 fn estimate(
 	kernels: Kernels,
 	src: &Source,
-	reference: Option<&Picture>,
+	reference: Option<(&Picture, Option<&Scroll>)>,
 	(x0, y0): (usize, usize),
 	[left, upper]: [[i32; 2]; 2],
 ) -> (u32, [i32; 2]) {
@@ -119,7 +138,7 @@ fn estimate(
 		*flat = [((sum + 8) / 16) as u8; 4];
 	}
 	let intra: u32 = kernels.satd(&samples, &[flat; 4]).iter().sum();
-	let Some(reference) = reference else {
+	let Some((reference, scroll)) = reference else {
 		return (intra, [0, 0]);
 	};
 	let plane = &reference.planes[0];
@@ -155,8 +174,20 @@ fn estimate(
 		let Some(step) = step else { break };
 		best = step;
 	}
+	// Where local search fails, try the one scroll the block's sums match best.
+	if let Some(scroll) = scroll
+		&& 2 * best.0 > intra
+		&& best.0.min(intra) > MATCH
+		&& let Some((_, mv)) = scroll.nearest(plane, src.block(0, x0, y0), (x0, y0))
+	{
+		best = best.min((cost(mv), mv));
+	}
 	(intra.min(best.0), best.1)
 }
+
+/// The SATD of a block's 64 samples two levels off, at which [`complexity`]'s search has a match. A still
+/// frame's error is less, and is what's left to code of it rather than motion.
+const MATCH: u32 = 256;
 
 /// The most single-sample steps [`complexity`]'s search takes from its best candidate.
 const SEARCH_STEPS: usize = 4;
@@ -171,6 +202,13 @@ fn add(plane: &mut Plane, x: usize, y: usize, levels: &[i32; 16], qp: i32, dc: O
 	Ok(())
 }
 
+/// Empties `mb` for a macroblock of `kind`, which then sets the levels and syntax it codes.
+fn start(mb: &mut Mb, kind: Kind) {
+	mb.reset();
+	mb.kind = kind;
+	mb.cbp = 0;
+}
+
 /// `ue(v)`'s length for `value`.
 fn ue_bits(value: u32) -> u32 {
 	2 * (32 - (value + 1).leading_zeros()) - 1
@@ -179,8 +217,8 @@ fn ue_bits(value: u32) -> u32 {
 /// How a macroblock is predicted, which its [`Mb`] codes relative to its neighbours.
 #[derive(Debug, Clone, Copy)]
 enum Prediction {
-	/// From the reference at a vector in quarter samples.
-	Inter([i32; 2]),
+	/// From the reference at each quadrant's vector in quarter samples.
+	Inter([[i32; 2]; 4]),
 	/// From the picture, by each 4x4 block's mode in raster order.
 	Intra([u8; 16]),
 }
@@ -193,8 +231,8 @@ impl Prediction {
 /// What a coded macroblock leaves for the macroblocks after it and the deblocking filter.
 #[derive(Debug)]
 pub struct Coded {
-	/// Its vector, unless it is intra predicted.
-	mv: Option<[i16; 2]>,
+	/// Each quadrant's vector, unless it is intra predicted.
+	mv: Option<[[i16; 2]; 4]>,
 	/// The Intra 4x4 mode of each block in raster order, DC where it has none.
 	modes: [u8; 16],
 	/// `TotalCoeff` of its right blocks and its bottom ones, as [`Context`]'s `left` and `top`
@@ -215,13 +253,15 @@ impl Coded {
 	pub fn store(&self, addr: usize, tag: u64, motion: &mut Motion, mbs: &mut Mbs) {
 		motion.intra[addr] = self.mv.is_none();
 		if let Some(mv) = self.mv {
-			motion.mv[addr][0].fill(mv);
+			for (at, out) in motion.mv[addr][0].iter_mut().enumerate() {
+				*out = mv[at % 4 / 2 + at / 8 * 2];
+			}
 			motion.ref_idx[addr][0].fill(0);
 			// All inter blocks share the previous picture, whose id only has to differ from none's 0,
 			// as a P picture's tag does.
 			motion.refs[addr][0].fill(tag);
 		}
-		mbs.uniform[addr] = self.mv.is_some();
+		mbs.uniform[addr] = self.mv.is_some_and(|mv| mv == [mv[0]; 4]);
 		mbs.qp[addr] = self.qp;
 		mbs.coded[addr] = self.coded;
 	}
@@ -233,6 +273,8 @@ pub struct Coder<'a> {
 	pub src: &'a Source,
 	/// The picture a P picture predicts from.
 	pub reference: Option<&'a Picture>,
+	/// What finds macroblocks scrolled from `reference`, in a [rendered](Source::rendered) frame.
+	pub scroll: Option<&'a Scroll>,
 	/// The row's index.
 	pub y: usize,
 	/// The row's reconstruction, before the deblocking filter, with the last samples of the row
@@ -247,6 +289,9 @@ pub struct Coder<'a> {
 	pub luma_ac: Quant,
 	/// `QPC`'s quantization of chroma blocks, whose DC is coded apart.
 	pub chroma_ac: Quant,
+	/// The same for inter macroblocks.
+	pub inter: Quant,
+	pub inter_chroma: Quant,
 	pub kernels: Kernels,
 	/// The decoder's interpolation kernels.
 	pub mc: &'a mc::Kernels,
@@ -262,13 +307,14 @@ impl Coder<'_> {
 	}
 
 	/// Codes macroblock `mx` onto the end of the row's `bits`, returning what it leaves. `ctx` is any
-	/// of the slice's, and `scratch` holds the macroblock until it is known to fit.
+	/// of the slice's, `mb` holds the macroblock's syntax, and `scratch` its bits until they are known
+	/// to fit.
 	pub fn write(
 		&mut self,
 		mx: usize,
 		around: &Around<'_, Coded>,
 		ctx: &Context,
-		scratch: &mut BitWriter,
+		(mb, scratch): (&mut Mb, &mut BitWriter),
 		bits: &mut RowBits,
 	) -> Result<Coded, Error> {
 		self.above(mx, around);
@@ -278,26 +324,31 @@ impl Coder<'_> {
 			..*ctx
 		};
 		scratch.clear();
-		let coded = self.code(mx, around).and_then(|(mb, prediction)| {
+		let coded = self.code(mx, around, mb).and_then(|prediction| {
 			if mb.kind != Kind::Skip {
-				cavlc::write(scratch, &ctx, &mb)?;
+				cavlc::write(scratch, &ctx, mb)?;
 				if scratch.len() > MAX_MB_BITS {
 					return Err(Error::Range);
 				}
 			}
-			Ok((mb, prediction))
+			Ok(prediction)
 		});
-		let (mb, prediction) = match coded {
-			Err(Error::Range) => (self.pcm(mx), Prediction::DC),
+		let prediction = match coded {
+			Err(Error::Range) => {
+				self.pcm(mx, mb);
+				Prediction::DC
+			}
 			coded => coded?,
 		};
-		bits.push(&ctx, &mb, scratch)?;
-		Ok(self.leave(mx, &mb, prediction))
+		bits.push(&ctx, mb, scratch)?;
+		Ok(self.leave(mx, mb, prediction))
 	}
 
-	/// The SATD of the luma prediction in the row of its macroblock at `x`.
-	fn satd16(&self, x: usize) -> u32 {
-		self.kernels.satd16(self.source(0, x, 0), block(&self.planes[0], x, 0))
+	/// The SATD of the luma prediction in the row of its macroblock at `x`, or `limit` or more once it is
+	/// known to reach that.
+	fn satd16(&self, x: usize, limit: u32) -> u32 {
+		self.kernels
+			.satd16(self.source(0, x, 0), block(&self.planes[0], x, 0), limit)
 	}
 
 	/// Row `row` of 4x4 blocks of the macroblock at `x`, quantized from the luma prediction in the
@@ -329,12 +380,13 @@ impl Coder<'_> {
 	/// Chooses macroblock `mx`'s prediction, codes its residual, and reconstructs it, failing
 	/// with `Range` where a coefficient leaves the range the decoder scales, which `I_PCM` codes
 	/// instead.
-	fn code(&mut self, mx: usize, around: &Around<'_, Coded>) -> Result<(Mb, Prediction), Error> {
+	fn code(&mut self, mx: usize, around: &Around<'_, Coded>, mb: &mut Mb) -> Result<Prediction, Error> {
 		let x0 = 16 * mx;
-		let inter = if let Some(reference) = self.reference {
+		let mut inter = if let Some(reference) = self.reference {
 			let motion = inter::Predictors::new(around);
 			if self.probe_skip(x0, reference, motion.skip) {
-				return Ok((Mb::new(), Prediction::Inter(motion.skip)));
+				start(mb, Kind::Skip);
+				return Ok(Prediction::Inter([motion.skip; 4]));
 			}
 			Some(self.search(x0, reference, motion))
 		} else {
@@ -349,9 +401,16 @@ impl Coder<'_> {
 		let mut best16 = (u32::MAX, 0);
 		for mode in 0..4 {
 			if intra::pred16x16(&mut self.planes[0], x0, 0, mode, edges).is_ok() {
-				let cost = self.satd16(x0);
+				let cost = self.satd16(x0, best16.0);
 				best16 = best16.min((cost, mode));
 			}
+		}
+		// A block that intra predicts nearly as well is new, and the smaller its partitions, the more of
+		// them something unrelated matches, whose vectors and lost intra modes cost its neighbours.
+		if let Some(candidate) = &mut inter
+			&& candidate.cost + candidate.cost / 4 <= best16.0
+		{
+			self.split(x0, candidate);
 		}
 		let limit = inter
 			.as_ref()
@@ -363,28 +422,35 @@ impl Coder<'_> {
 		let intra4x4 = if settled {
 			None
 		} else {
-			self.intra4x4(x0, around, limit)?
+			self.intra4x4(x0, around, limit, mb)?
 		};
-		let (mut mb, prediction) = match intra4x4 {
-			Some((mb, modes)) => (mb, Prediction::Intra(modes)),
+		let prediction = match intra4x4 {
+			Some(modes) => Prediction::Intra(modes),
 			None => {
 				if let Some(candidate) = inter
 					&& candidate.cost <= best16.0
 				{
-					return Ok((self.inter(x0, &candidate)?, Prediction::Inter(candidate.mv)));
+					self.inter(x0, &candidate, mb)?;
+					return Ok(Prediction::Inter(candidate.mvs));
 				}
-				(self.intra16x16(x0, best16.1, edges)?, Prediction::DC)
+				self.intra16x16(x0, best16.1, edges, mb)?;
+				Prediction::DC
 			}
 		};
-		self.chroma(x0 / 2, edges, &mut mb)?;
-		Ok((mb, prediction))
+		self.chroma(x0 / 2, edges, mb)?;
+		Ok(prediction)
 	}
 
 	/// Codes the luma of the macroblock at `x0` as `I_NxN`, each 4x4 block predicted with its
 	/// cheapest mode and reconstructed before the next, stopping once another mode wins.
-	fn intra4x4(&mut self, x0: usize, around: &Around<'_, Coded>, limit: u32) -> Result<Option<(Mb, [u8; 16])>, Error> {
-		let mut mb = Mb::new();
-		mb.kind = Kind::INxN;
+	fn intra4x4(
+		&mut self,
+		x0: usize,
+		around: &Around<'_, Coded>,
+		limit: u32,
+		mb: &mut Mb,
+	) -> Result<Option<[u8; 16]>, Error> {
+		start(mb, Kind::INxN);
 		// x264's estimate of what coding sixteen modes and their residuals costs over one.
 		let mut cost = 24 * self.lambda;
 		let mut modes = [2u8; 16];
@@ -436,9 +502,9 @@ impl Coder<'_> {
 			}
 			let strip = &predictions.strips()[usize::from(mode) / 4];
 			let levels = self.kernels.quantize(&samples, strip, &self.luma);
-			self.luma4x4(&mut mb, at, &levels, usize::from(mode) % 4, x, y)?;
+			self.luma4x4(mb, at, &levels, usize::from(mode) % 4, x, y)?;
 		}
-		Ok(Some((mb, modes)))
+		Ok(Some(modes))
 	}
 
 	/// Codes the 4x4 luma block at (`x`, `y`), `at` in the macroblock's raster order, whose levels
@@ -455,9 +521,8 @@ impl Coder<'_> {
 	}
 
 	/// Codes the luma of the macroblock at `x0` as Intra 16x16 with `mode`.
-	fn intra16x16(&mut self, x0: usize, mode: u8, edges: Edges) -> Result<Mb, Error> {
-		let mut mb = Mb::new();
-		mb.kind = Kind::I16x16(mode);
+	fn intra16x16(&mut self, x0: usize, mode: u8, edges: Edges, mb: &mut Mb) -> Result<(), Error> {
+		start(mb, Kind::I16x16(mode));
 		intra::pred16x16(&mut self.planes[0], x0, 0, mode, edges)?;
 		let mut dc = [0; 16];
 		for row in 0..4 {
@@ -480,7 +545,7 @@ impl Coder<'_> {
 			let (x, y) = (x0 + 4 * (at % 4), 4 * (at / 4));
 			add(&mut self.planes[0], x, y, &mb.luma[raster(at)], self.qp, Some(dc))?;
 		}
-		Ok(mb)
+		Ok(())
 	}
 
 	/// Chooses the prediction of both chroma blocks at `x0` by their summed SATD, then codes and reconstructs
@@ -506,16 +571,26 @@ impl Coder<'_> {
 		self.chroma_residual(x0, mb)
 	}
 
-	/// Separate quantization so a skip probe can test both DC and AC without reconstruction.
+	/// The chroma blocks at `x0` of Cb or Cr, quantized from the prediction in the row.
+	fn quantize_chroma(&self, x0: usize, c: usize, quant: &Quant) -> Levels {
+		self.kernels.quantize(
+			&self.source(1 + c, x0, 0).quarters(),
+			&block(&self.planes[1 + c], x0, 0).quarters(),
+			quant,
+		)
+	}
+
+	/// Quantizes both chroma blocks at `x0` into `mb`, from their prediction in the row.
 	fn quant_chroma(&self, x0: usize, mb: &mut Mb) {
 		let qpc = chroma_qp(self.qp);
 		let mut chroma = 0;
+		let quant = if mb.kind.intra() {
+			&self.chroma_ac
+		} else {
+			&self.inter_chroma
+		};
 		for c in 0..2 {
-			let levels = self.kernels.quantize(
-				&self.source(1 + c, x0, 0).quarters(),
-				&block(&self.planes[1 + c], x0, 0).quarters(),
-				&self.chroma_ac,
-			);
+			let levels = self.quantize_chroma(x0, c, quant);
 			for b in 0..4 {
 				mb.total[16 + 4 * c + b] = levels.scan(b, 1, &mut mb.chroma_ac[c][b]);
 			}
@@ -550,9 +625,8 @@ impl Coder<'_> {
 	}
 
 	/// Codes macroblock `mx` as `I_PCM`, its source samples copied into the row.
-	fn pcm(&mut self, mx: usize) -> Mb {
-		let mut mb = Mb::new();
-		mb.kind = Kind::Pcm;
+	fn pcm(&mut self, mx: usize, mb: &mut Mb) {
+		start(mb, Kind::Pcm);
 		mb.total = [16; 24];
 		let mut n = 0;
 		for (index, size) in [(0, 16), (1, 8), (2, 8)] {
@@ -565,13 +639,12 @@ impl Coder<'_> {
 				n += size;
 			}
 		}
-		mb
 	}
 
 	/// What macroblock `mx`, coded as `mb` with `prediction`, leaves.
 	fn leave(&self, mx: usize, mb: &Mb, prediction: Prediction) -> Coded {
 		let (mv, modes) = match prediction {
-			Prediction::Inter(mv) => (Some(mv.map(|v| v as i16)), [2; 16]),
+			Prediction::Inter(mvs) => (Some(mvs.map(|mv| mv.map(|v| v as i16))), [2; 16]),
 			Prediction::Intra(modes) => (None, modes),
 		};
 		debug_assert_eq!(mv.is_none(), mb.kind.intra());

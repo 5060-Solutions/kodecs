@@ -813,3 +813,143 @@ fn retunes_buffer() {
 	control.set(NonZeroU32::new(100_000).unwrap(), false);
 	assert_eq!(control.room(false), 100_000.0);
 }
+
+/// A frame of `width` by `height` of dark lines of glyph-like strokes on white, repeating every
+/// `period` rows, whose samples come from (`x`, `y`) moved by `mv` in the block [`moved`] says.
+fn text(width: usize, height: usize, moved: impl Fn(usize, usize) -> [usize; 2]) -> Frame {
+	let glyph = |x: usize, y: usize| {
+		// Strokes two samples wide and three high in lines 14 high of 20, blank between words.
+		let hash = Rng::new((x / 2 * 65_536 + y / 3) as u64 + 1).next() >> 32;
+		if y % 20 < 14 && x % 40 < 32 && hash.is_multiple_of(3) {
+			30
+		} else {
+			235
+		}
+	};
+	let luma = (0..width * height).map(|i| {
+		let (x, y) = (i % width, i / width);
+		let [dx, dy] = moved(x, y);
+		glyph(x + dx, y + dy)
+	});
+	Frame {
+		width,
+		height,
+		planes: [
+			luma.collect(),
+			vec![128; width * height / 4],
+			vec![128; width * height / 4],
+		],
+	}
+}
+
+/// The vector of each quadrant of a macroblock, or `None` where it is intra.
+type Vectors = Option<[[i16; 2]; 4]>;
+
+/// Encodes `frames` at `qp` on every count of threads, checks that each decodes to the reconstruction, and
+/// returns each access unit's size and each macroblock's vectors in the last picture, by quadrant.
+fn motion(frames: &[Frame], qp: u8) -> (Vec<usize>, Vec<Vectors>) {
+	let mut config = Config::new(frames[0].width as u32, frames[0].height as u32, (30, 1));
+	config.rate = Rate::Quantizer(qp);
+	let mut encoder = Encoders::new(config).unwrap();
+	let mut decoder = Decoder::new();
+	let mut sizes = Vec::new();
+	for (n, frame) in frames.iter().enumerate() {
+		let mut au = Vec::new();
+		encoder.encode(frame.planes(), false, &mut au).unwrap();
+		sizes.push(au.len());
+		let mut rest = au.as_slice();
+		while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
+			decoder.unit(n as u64).finish_with(nal).unwrap();
+		}
+		let got = decoder.next_picture().unwrap();
+		let want = encoder.reconstruction();
+		assert!(
+			samples(std::array::from_fn(|i| got.plane(i))) == samples(std::array::from_fn(|i| want.plane(i))),
+			"frame {n} differs from the reconstruction"
+		);
+	}
+	let motion = &encoder.reconstruction().motion;
+	let vectors = motion.mv.iter().zip(&motion.intra);
+	let vectors = vectors.map(|(mv, &intra)| (!intra).then(|| [0, 2, 8, 10].map(|at| mv[0][at])));
+	(sizes, vectors.collect())
+}
+
+/// Text scrolled further than the local search reaches, up, down, and sideways, costs little more than
+/// its vectors.
+#[test]
+fn finds_scrolls() {
+	let (width, height) = (320, 256);
+	for (from, to, mv) in [
+		([128, 128], [128, 150], [0, 88]),
+		([128, 128], [128, 101], [0, -108]),
+		([128, 128], [165, 128], [148, 0]),
+		([128, 128], [90, 128], [-152, 0]),
+		([128, 128], [128, 247], [0, 476]),
+	] {
+		let frames = [from, to].map(|at| text(width, height, |_, _| at));
+		let (sizes, vectors) = motion(&frames, 28);
+		// The macroblocks scrolled in from outside the picture have nothing to match.
+		let found = vectors.iter().filter(|v| **v == Some([mv; 4])).count();
+		let edge = [width.div_ceil(16), height.div_ceil(16)];
+		let shown = (edge[0] - (mv[0].unsigned_abs() as usize).div_ceil(64))
+			* (edge[1] - (mv[1].unsigned_abs() as usize).div_ceil(64));
+		assert!(10 * found >= 9 * shown, "{mv:?}: {found} of {shown} macroblocks");
+		assert!(
+			sizes[1] * edge[0] * edge[1] < sizes[0] * (edge[0] * edge[1] - shown + shown / 8),
+			"{mv:?}: {sizes:?}"
+		);
+	}
+}
+
+/// Still windows over moving text, whose edges cross macroblocks at their middle, take each of the
+/// partitions.
+#[test]
+fn splits_partitions() {
+	let (width, height) = (192, 192);
+	// Each window's size, repeating every 32 samples, and the quadrants it covers.
+	for ([w, h], covered) in [([32, 8], &[0, 1][..]), ([8, 32], &[0, 2]), ([8, 8], &[0])] {
+		let still = text(width, height, |_, _| [64, 64]);
+		let moved = text(width, height, |x, y| {
+			if x % 32 < w && y % 32 < h { [64, 64] } else { [64, 63] }
+		});
+		let (_, vectors) = motion(&[still, moved], 24);
+		let want = std::array::from_fn(|q| if covered.contains(&q) { [0, 0] } else { [0, -4] });
+		// A window's corner is in one macroblock of four, its edge in one of two. Some are blank there.
+		let found = vectors.iter().filter(|v| **v == Some(want)).count();
+		let crossed = 12 * 12 / if covered.len() == 1 { 4 } else { 2 };
+		assert!(3 * found > crossed, "{w}x{h} windows: {found} of {crossed} macroblocks");
+	}
+}
+
+/// Rendered text is told from a camera's noise, whatever the noise's level.
+#[test]
+fn tells_rendered_frames() {
+	let (width, height) = (320usize, 240usize);
+	let mut encoder = Encoder::new(Config::new(width as u32, height as u32, (30, 1))).unwrap();
+	let mut rendered = |frame: &Frame| {
+		encoder
+			.load(&frame.planes(), width.div_ceil(16), height.div_ceil(16))
+			.unwrap();
+		encoder.src.rendered()
+	};
+	assert!(rendered(&text(width, height, |_, _| [0, 0])));
+	let mut rng = Rng::new(1);
+	for noise in [4, 16, 256] {
+		let mut frame = text(width, height, |_, _| [0, 0]);
+		for sample in &mut frame.planes[0] {
+			*sample = (*sample).saturating_add(rng.below(noise) as u8 / 2);
+			*sample = sample.saturating_sub(rng.below(noise) as u8);
+		}
+		assert!(!rendered(&frame), "{noise} levels of noise");
+	}
+}
+
+/// Above [`MIN_RENDERED_QP`], a still rendered frame soon matches its prediction, so every macroblock skips.
+#[test]
+fn still_frames_settle() {
+	for qp in [MIN_RENDERED_QP + 1, 16, 20, 28] {
+		let still: [Frame; 12] = std::array::from_fn(|_| text(192, 192, |x, _| [x / 3, 0]));
+		let (sizes, _) = motion(&still, qp);
+		assert!(sizes[11] <= 16, "QP {qp}: {sizes:?}");
+	}
+}

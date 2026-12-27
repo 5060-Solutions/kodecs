@@ -83,8 +83,7 @@ Decided 2026-12-27 (maintainer, `/quest-plan` first-principles strategic audit):
   [unify-video-poc-and-au-framing-in-codec-crates.md](/quest/m2/unify-video-poc-and-au-framing-in-codec-crates.md),
   and [wasm-browser-demo.md](/quest/m2/dx-and-demos/wasm-browser-demo.md)) plus
   new H.264 encoder work
-  ([kodecs-h264-screen-content.md](/quest/m2/kodecs-h264-screen-content.md),
-  [kodecs-h264-main-cabac-encode.md](/quest/m2/kodecs-h264-main-cabac-encode.md))
+  ([kodecs-h264-main-cabac-encode.md](/quest/m2/kodecs-h264-main-cabac-encode.md))
   to land in Rust now (or directly in Rattle if the port lands first), and
   migrate whatever lands in Rust into Rattle when each crate's port catches up.
   Keep only the two small `kodecs-h265` bug fixes

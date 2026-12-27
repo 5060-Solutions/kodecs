@@ -97,8 +97,11 @@ is progressive 8-bit 4:2:0 within its level.
   `MaxBR`. The first frame and each frame with `key`
   set start with the SPS, PPS and an IDR picture. Every other picture is a P
   picture predicted from the previous reconstruction. The encoder tries skip,
-  16x16 motion compensation to quarter-pixel precision, and 16x16 and 4x4 intra
-  prediction. It writes CAVLC, using `I_PCM` for macroblocks that overflow.
+  motion compensation of 16x16 to 8x8 blocks to quarter-pixel precision, and
+  16x16 and 4x4 intra prediction. In frames that look drawn, such as screen
+  captures, it also looks for text that scrolled by up to 128 pixels, and leaves
+  small residuals uncoded. It writes CAVLC, using `I_PCM` for macroblocks that
+  overflow.
   `reconstruction()` returns the deblocked picture. Tests compare it bit for
   bit with this decoder, FFmpeg, and OpenH264. `Config::threads`, 1 by default,
   codes rows of macroblocks at once on that many threads, started by each call

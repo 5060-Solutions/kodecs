@@ -8,9 +8,8 @@ crates (`kodecs-h265`, `kodecs-h264`, `kodecs-rtmp`, `kodecs-mpegts`,
 `kodecs-flv`, `kodecs-aac`, `kodecs-aec`, `kodecs-rtsp`, and the `kodecs-yuv`
 SIMD pixel/color spike), pure-Rust feature, performance, API, and demo work
 running in parallel with each crate's Rattle port (H.264 encoder speed,
-screen-content compression, opt-in Main/CABAC encoding, streaming slice
-headers, and API spike; H.264/H.265 POC and AU-boundary unification; RTMP
-throughput; SRT zero-copy ring; browser WASM demo — migrated into Rattle as
-each port lands), `kodecs-v4l` `m2m` hardware verification, developer
-experience, and recurring upstream syncs, which run on their own schedule
-without waiting for `m1`.
+opt-in Main/CABAC encoding, streaming slice headers, and API spike; H.264/H.265
+POC and AU-boundary unification; RTMP throughput; SRT zero-copy ring; browser
+WASM demo — migrated into Rattle as each port lands), `kodecs-v4l` `m2m`
+hardware verification, developer experience, and recurring upstream syncs,
+which run on their own schedule without waiting for `m1`.

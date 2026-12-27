@@ -11,7 +11,6 @@ packaging intact.
 
 Non-goals are implementing half-pel encoder caching, complexity ME reuse, and a
 64-bit `BitWriter` ([encoder speed](/quest/m2/kodecs-h264-encoder-speed.md)),
-screen-content compression ([screen content](/quest/m2/kodecs-h264-screen-content.md)),
 opt-in Main/CABAC encoding ([Main/CABAC encode](/quest/m2/kodecs-h264-main-cabac-encode.md)),
 or breaking public API redesign ([API spike](/quest/m2/kodecs-h264-api-spike.md))
 from scratch if they have not yet landed — however, if any of those unblocked

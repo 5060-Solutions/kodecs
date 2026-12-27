@@ -11,6 +11,9 @@ use crate::decode::tables::{NORM_CLASS, ZIGZAG};
 /// Four rows of 16 samples: four 4x4 blocks side by side.
 pub type Strip = [[u8; 16]; 4];
 
+/// The sums of the samples of a 16x16 block's 16 rows, or of its columns.
+pub type Sums = [u16; 16];
+
 /// A block's samples in a plane, `stride` apart by row, from its top-left one.
 #[derive(Debug, Clone, Copy)]
 pub struct Block<'a> {
@@ -52,6 +55,47 @@ impl<'a> Block<'a> {
 		strip
 	}
 
+	/// The sums of a 16x16 block's rows, then of its columns.
+	pub fn sums(&self) -> (Sums, Sums) {
+		let mut columns = [0; 16];
+		let rows = std::array::from_fn(|y| {
+			let row = self.row::<16>(y);
+			for (sum, &sample) in columns.iter_mut().zip(row) {
+				*sum += u16::from(sample);
+			}
+			row.iter().map(|&sample| u16::from(sample)).sum()
+		});
+		(rows, columns)
+	}
+
+	/// How many of a 16x16 block's samples equal the one to their left, of 240.
+	pub fn repeats(&self) -> u32 {
+		let mut columns = [0u8; 16];
+		for y in 0..16 {
+			let row = self.row::<16>(y);
+			let mut left = [row[0]; 16];
+			left[1..].copy_from_slice(&row[..15]);
+			for ((sum, a), b) in columns.iter_mut().zip(row).zip(&left) {
+				*sum += u8::from(a == b);
+			}
+		}
+		// The first of each row was compared with itself.
+		columns.into_iter().map(u32::from).sum::<u32>() - 16
+	}
+
+	/// The sum of a 16x16 block's absolute differences from its mean.
+	pub fn deviation(&self) -> u32 {
+		let mean = (self.sums().0.iter().map(|&s| u32::from(s)).sum::<u32>() / 256) as u8;
+		(0..16)
+			.map(|y| {
+				self.row::<16>(y)
+					.iter()
+					.map(|&s| u32::from(s.abs_diff(mean)))
+					.sum::<u32>()
+			})
+			.sum()
+	}
+
 	/// A 4x4 block, four times.
 	pub fn repeated(&self) -> Strip {
 		std::array::from_fn(|j| {
@@ -62,6 +106,9 @@ impl<'a> Block<'a> {
 	}
 }
 
+/// The [`Quant`] rounding of intra blocks.
+pub const INTRA: u32 = 3;
+
 /// How a QP quantizes a strip's coefficients.
 #[derive(Debug, Clone)]
 pub struct Quant {
@@ -69,12 +116,17 @@ pub struct Quant {
 	scale: [[u16; 16]; 4],
 	/// The right shift after multiplying.
 	bits: u32,
+	/// What the product is rounded by before the shift.
+	round: u32,
+	/// The greatest coefficient each multiplier takes to level 0.
+	zero: [[u16; 16]; 4],
 }
 
 impl Quant {
 	/// Quantization at `qp`, of every coefficient or, where the DC is coded apart, of the AC ones,
-	/// leaving the DC level 0.
-	pub fn new(qp: i32, dc: bool) -> Self {
+	/// leaving the DC level 0. A level rounds up over its last `1 / rounding`: a third, [`INTRA`], suits
+	/// intra residuals, and less suits ones likelier to be 0.
+	pub fn new(qp: i32, dc: bool, rounding: u32) -> Self {
 		let quant = &QUANT[(qp % 6) as usize];
 		let mut scale: [[u16; 16]; 4] =
 			std::array::from_fn(|y| std::array::from_fn(|x| quant[NORM_CLASS[4 * y + x % 4] as usize] as u16));
@@ -83,15 +135,19 @@ impl Quant {
 				scale[0][x] = 0;
 			}
 		}
+		let bits = 15 + (qp / 6) as u32;
+		let round = (1 << bits) / rounding;
+		let zero = |scale: u16| {
+			let most: u32 = (1 << bits) - 1 - round;
+			// A coefficient is a signed word.
+			most.checked_div(scale.into()).unwrap_or(u32::MAX).min(i16::MAX as u32) as u16
+		};
 		Self {
+			zero: scale.map(|row| row.map(zero)),
 			scale,
-			bits: 15 + (qp / 6) as u32,
+			bits,
+			round,
 		}
-	}
-
-	/// A third of a step, which rounds a level up from two thirds, as intra blocks favour.
-	fn round(&self) -> u32 {
-		(1 << self.bits) / 3
 	}
 }
 
@@ -172,28 +228,52 @@ impl Kernels {
 		}
 	}
 
-	/// The SATD of a 16x16 block.
-	pub fn satd16(self, a: Block<'_>, b: Block<'_>) -> u32 {
+	/// The SATD of an 8x8 block.
+	pub fn satd8(self, a: Block<'_>, b: Block<'_>) -> u32 {
 		match self.0 {
-			Set::Portable => portable::satd16(a, b),
-			// SAFETY: `all` offers the set only where the CPU has AVX2.
-			#[cfg(target_arch = "x86_64")]
-			Set::Avx2 => unsafe { avx2::satd16(a, b) },
 			// SAFETY: the target has NEON, by the `cfg`.
 			#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-			Set::Neon => unsafe { neon::satd16(a, b) },
+			Set::Neon => unsafe { neon::satd8(a, b) },
+			// SAFETY: `all` offers the set only where the CPU has AVX2.
+			#[cfg(target_arch = "x86_64")]
+			Set::Avx2 => unsafe { avx2::satd8(a, b) },
+			Set::Portable => portable::satd(&a.quarters(), &b.quarters()).iter().sum(),
 		}
 	}
 
-	/// The sum of absolute differences of a 16x16 block, a cruder and cheaper cost than
-	/// [`satd16`](Self::satd16). The compiler finds each target's own instruction for it.
-	pub fn sad16(self, a: Block<'_>, b: Block<'_>) -> u32 {
-		(0..16)
-			.map(|y| {
-				let (a, b): (&[u8; 16], &[u8; 16]) = (a.row(y), b.row(y));
-				a.iter().zip(b).map(|(&a, &b)| u32::from(a.abs_diff(b))).sum::<u32>()
-			})
-			.sum()
+	/// The SATD of a 16x16 block, or its upper half's where that is `limit` or more.
+	pub fn satd16(self, a: Block<'_>, b: Block<'_>, limit: u32) -> u32 {
+		match self.0 {
+			Set::Portable => portable::satd16(a, b, limit),
+			// SAFETY: `all` offers the set only where the CPU has AVX2.
+			#[cfg(target_arch = "x86_64")]
+			Set::Avx2 => unsafe { avx2::satd16(a, b, limit) },
+			// SAFETY: the target has NEON, by the `cfg`.
+			#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+			Set::Neon => unsafe { neon::satd16(a, b, limit) },
+		}
+	}
+
+	/// The sum of absolute differences of each 8x8 quadrant of a 16x16 block, a cruder and cheaper
+	/// cost than [`satd16`](Self::satd16). The compiler finds NEON's own instruction for it.
+	pub fn sads(self, a: Block<'_>, b: Block<'_>) -> [u32; 4] {
+		#[cfg(target_arch = "x86_64")]
+		if self.0 == Set::Avx2 {
+			// SAFETY: `all` offers the set only where the CPU has AVX2.
+			return unsafe { avx2::sads(a, b) };
+		}
+		let (mut upper, mut sums) = ([0; 2], [0u32; 2]);
+		// One loop from the first row, whose places the compiler then finds by adding.
+		for y in 0..16 {
+			if y == 8 {
+				upper = sums;
+			}
+			let (a, b) = (a.row::<16>(y).as_chunks::<8>().0, b.row::<16>(y).as_chunks::<8>().0);
+			for (sum, (a, b)) in sums.iter_mut().zip(a.iter().zip(b)) {
+				*sum += a.iter().zip(b).map(|(&a, &b)| u32::from(a.abs_diff(b))).sum::<u32>();
+			}
+		}
+		[upper[0], upper[1], sums[0] - upper[0], sums[1] - upper[1]]
 	}
 
 	/// The core transform of `src` less `pred`, quantized.
@@ -252,8 +332,15 @@ mod portable {
 		std::array::from_fn(|b| (0..4).map(|i| sums[4 * b + i] as u32).sum())
 	}
 
-	pub fn satd16(a: Block<'_>, b: Block<'_>) -> u32 {
-		(0..16).step_by(4).flat_map(|y| satd(&a.strip(y), &b.strip(y))).sum()
+	pub fn satd16(a: Block<'_>, b: Block<'_>, limit: u32) -> u32 {
+		let half = |from: usize| -> u32 {
+			[from, from + 4]
+				.into_iter()
+				.flat_map(|y| satd(&a.strip(y), &b.strip(y)))
+				.sum()
+		};
+		let upper = half(0);
+		if upper >= limit { upper } else { upper + half(8) }
 	}
 
 	/// One dimension of the core transform, down the columns.
@@ -271,7 +358,7 @@ mod portable {
 
 	pub fn quantize(src: &Strip, pred: &Strip, quant: &Quant) -> Levels {
 		let w = core(&transpose(&core(&transpose(&difference(src, pred)))));
-		let round = quant.round();
+		let round = quant.round;
 		let rows: Rows = std::array::from_fn(|y| {
 			std::array::from_fn(|x| {
 				let magnitude = u32::from(w[y][x].unsigned_abs()) * u32::from(quant.scale[y][x]) + round;
@@ -281,7 +368,10 @@ mod portable {
 		});
 		let mut coded = 0;
 		for b in 0..4 {
-			let any = rows.iter().any(|row| row[4 * b..4 * b + 4] != [0; 4]);
+			let any = (0..16).any(|i| {
+				let (x, y) = (4 * b + i % 4, i / 4);
+				w[y][x].unsigned_abs() > quant.zero[y][x]
+			});
 			coded |= u8::from(any) << b;
 		}
 		Levels {
@@ -346,11 +436,10 @@ mod avx2 {
 		]
 	}
 
-	/// Each block's SATD as four words that sum to it.
+	/// Each block's SATD, of its `difference`, as four words that sum to it.
 	#[inline]
 	#[target_feature(enable = "avx2")]
-	fn satd_words(a: &Strip, b: &Strip) -> __m256i {
-		let [a, b, c, d] = difference(a, b);
+	fn satd_words([a, b, c, d]: [__m256i; 4]) -> __m256i {
 		let (s, t) = (_mm256_add_epi16(a, b), _mm256_sub_epi16(a, b));
 		let (u, v) = (_mm256_add_epi16(c, d), _mm256_sub_epi16(c, d));
 		let [even01, even23, odd01, odd23] = columns([
@@ -371,7 +460,7 @@ mod avx2 {
 
 	#[target_feature(enable = "avx2")]
 	pub fn satd(a: &Strip, b: &Strip) -> [u32; 4] {
-		let pairs = _mm256_madd_epi16(satd_words(a, b), _mm256_set1_epi16(1));
+		let pairs = _mm256_madd_epi16(satd_words(difference(a, b)), _mm256_set1_epi16(1));
 		let blocks = _mm256_add_epi32(pairs, _mm256_srli_epi64::<32>(pairs));
 		[
 			_mm256_extract_epi32::<0>(blocks) as u32,
@@ -391,10 +480,39 @@ mod avx2 {
 	}
 
 	#[target_feature(enable = "avx2")]
-	pub fn satd16(a: Block<'_>, b: Block<'_>) -> u32 {
+	pub fn satd8(a: Block<'_>, b: Block<'_>) -> u32 {
+		// The lower four rows go right of the upper ones, as a strip.
+		let row = |block: Block<'_>, y| {
+			let [upper, lower] = [y, y + 4].map(|y| i64::from_le_bytes(*block.row::<8>(y)));
+			_mm256_cvtepu8_epi16(_mm_set_epi64x(lower, upper))
+		};
+		let less = |y| _mm256_sub_epi16(row(a, y), row(b, y));
+		let words = satd_words([less(0), less(1), less(2), less(3)]);
+		total(_mm256_madd_epi16(words, _mm256_set1_epi16(1)))
+	}
+
+	#[target_feature(enable = "avx2")]
+	pub fn sads(a: Block<'_>, b: Block<'_>) -> [u32; 4] {
+		let (mut upper, mut sums) = (_mm_setzero_si128(), _mm_setzero_si128());
+		for y in 0..16 {
+			if y == 8 {
+				upper = sums;
+			}
+			sums = _mm_add_epi64(sums, _mm_sad_epu8(load(a.row(y)), load(b.row(y))));
+		}
+		let halves = |sums| [_mm_cvtsi128_si32(sums) as u32, _mm_extract_epi32::<2>(sums) as u32];
+		let ([a, b], [c, d]) = (halves(upper), halves(_mm_sub_epi64(sums, upper)));
+		[a, b, c, d]
+	}
+
+	#[target_feature(enable = "avx2")]
+	pub fn satd16(a: Block<'_>, b: Block<'_>, limit: u32) -> u32 {
 		let mut sum = _mm256_setzero_si256();
 		for y in (0..16).step_by(4) {
-			let words = satd_words(&a.strip(y), &b.strip(y));
+			if y == 8 && total(sum) >= limit {
+				break;
+			}
+			let words = satd_words(difference(&a.strip(y), &b.strip(y)));
 			sum = _mm256_add_epi32(sum, _mm256_madd_epi16(words, _mm256_set1_epi16(1)));
 		}
 		total(sum)
@@ -417,7 +535,7 @@ mod avx2 {
 	#[target_feature(enable = "avx2")]
 	pub fn quantize(src: &Strip, pred: &Strip, quant: &Quant) -> Levels {
 		let w = core(transpose(core(transpose(difference(src, pred)))));
-		let round = _mm256_set1_epi32(quant.round() as i32);
+		let round = _mm256_set1_epi32(quant.round as i32);
 		let bits = _mm_cvtsi32_si128(quant.bits as i32);
 		let mut levels = Levels {
 			rows: [[0; 16]; 4],
@@ -431,6 +549,14 @@ mod avx2 {
 			coded: 0,
 		};
 		let mut any = _mm256_setzero_si256();
+		for (&w, zero) in w.iter().zip(&quant.zero) {
+			any = _mm256_or_si256(any, _mm256_cmpgt_epi16(_mm256_abs_epi16(w), words(zero)));
+		}
+		let zero = _mm256_cmpeq_epi64(any, _mm256_setzero_si256());
+		levels.coded = !_mm256_movemask_pd(_mm256_castsi256_pd(zero)) as u8 & 15;
+		if levels.coded == 0 {
+			return levels;
+		}
 		for ((w, scale), out) in w.into_iter().zip(&quant.scale).zip(&mut levels.rows) {
 			let scale = words(scale);
 			let magnitude = _mm256_abs_epi16(w);
@@ -443,7 +569,6 @@ mod avx2 {
 				shift(_mm256_unpacklo_epi16(lo, hi)),
 				shift(_mm256_unpackhi_epi16(lo, hi)),
 			);
-			any = _mm256_or_si256(any, level);
 			let level = _mm256_sign_epi16(level, w);
 			let quads = [
 				_mm256_extract_epi64::<0>(level),
@@ -455,8 +580,6 @@ mod avx2 {
 				*out = std::array::from_fn(|i| (quad >> (16 * i)) as i16);
 			}
 		}
-		let zero = _mm256_cmpeq_epi64(any, _mm256_setzero_si256());
-		levels.coded = !_mm256_movemask_pd(_mm256_castsi256_pd(zero)) as u8 & 15;
 		levels
 	}
 
@@ -475,16 +598,21 @@ mod neon {
 
 	use super::{Block, Levels, Quant, Strip};
 
+	#[inline]
+	#[target_feature(enable = "neon")]
+	fn subtract(a: [u8; 8], b: [u8; 8]) -> int16x8_t {
+		let load = |row| vcreate_u8(u64::from_le_bytes(row));
+		vreinterpretq_s16_u16(vsubl_u8(load(a), load(b)))
+	}
+
 	/// The left or right half of a strip, two blocks, widened to words, `a` less `b`.
 	#[inline]
 	#[target_feature(enable = "neon")]
 	fn difference(a: &Strip, b: &Strip, half: usize) -> [int16x8_t; 4] {
-		let load = |strip: &Strip, y: usize| {
-			vcreate_u8(u64::from_le_bytes(
-				*strip[y][8 * half..].first_chunk().expect("8 samples"),
-			))
+		let row = |y: usize| {
+			let [a, b] = [a, b].map(|strip| *strip[y][8 * half..].first_chunk().expect("8 samples"));
+			subtract(a, b)
 		};
-		let row = |y| vreinterpretq_s16_u16(vsubl_u8(load(a, y), load(b, y)));
 		[row(0), row(1), row(2), row(3)]
 	}
 
@@ -503,7 +631,20 @@ mod neon {
 	#[inline]
 	#[target_feature(enable = "neon")]
 	fn satd_half(a: &Strip, b: &Strip, half: usize) -> uint32x2_t {
-		let [a, b, c, d] = difference(a, b, half);
+		satd_pair(difference(a, b, half))
+	}
+
+	#[target_feature(enable = "neon")]
+	pub fn satd8(a: Block<'_>, b: Block<'_>) -> u32 {
+		let row = |y| subtract(*a.row(y), *b.row(y));
+		let top = satd_pair([row(0), row(1), row(2), row(3)]);
+		vaddv_u32(vadd_u32(top, satd_pair([row(4), row(5), row(6), row(7)])))
+	}
+
+	/// The SATD of two blocks of differences side by side.
+	#[inline]
+	#[target_feature(enable = "neon")]
+	fn satd_pair([a, b, c, d]: [int16x8_t; 4]) -> uint32x2_t {
 		let (s, t) = (vaddq_s16(a, b), vsubq_s16(a, b));
 		let (u, v) = (vaddq_s16(c, d), vsubq_s16(c, d));
 		let [a, b, c, d] = transpose([vaddq_s16(s, u), vsubq_s16(s, u), vaddq_s16(t, v), vsubq_s16(t, v)]);
@@ -529,9 +670,12 @@ mod neon {
 	}
 
 	#[target_feature(enable = "neon")]
-	pub fn satd16(a: Block<'_>, b: Block<'_>) -> u32 {
+	pub fn satd16(a: Block<'_>, b: Block<'_>, limit: u32) -> u32 {
 		let mut sum = vdup_n_u32(0);
 		for y in (0..16).step_by(4) {
+			if y == 8 && vaddv_u32(sum) >= limit {
+				break;
+			}
 			let (a, b) = (a.strip(y), b.strip(y));
 			sum = vadd_u32(sum, vadd_u32(satd_half(&a, &b, 0), satd_half(&a, &b, 1)));
 		}
@@ -554,7 +698,7 @@ mod neon {
 
 	#[target_feature(enable = "neon")]
 	pub fn quantize(src: &Strip, pred: &Strip, quant: &Quant) -> Levels {
-		let round = vdupq_n_u32(quant.round());
+		let round = vdupq_n_u32(quant.round);
 		// A negative left shift is a right one.
 		let bits = vdupq_n_s32(-(quant.bits as i32));
 		let mut levels = Levels {
@@ -566,18 +710,33 @@ mod neon {
 			let w = core(transpose(core(transpose(difference(src, pred, half)))));
 			levels.dc[2 * half] = vgetq_lane_s16::<0>(w[0]).into();
 			levels.dc[2 * half + 1] = vgetq_lane_s16::<4>(w[0]).into();
-			let mut any = vdupq_n_s16(0);
+			// Both halves' multipliers are the same.
+			let quad = |row: &[u16; 16]| {
+				let word = |i: usize| u64::from(row[i]) | u64::from(row[i + 1]) << 16;
+				vcreate_u16(word(0) | word(2) << 32)
+			};
+			let mut any = vdupq_n_u16(0);
+			for (w, zero) in w.into_iter().zip(&quant.zero) {
+				let zero = quad(zero);
+				any = vorrq_u16(
+					any,
+					vcgtq_u16(vreinterpretq_u16_s16(vabsq_s16(w)), vcombine_u16(zero, zero)),
+				);
+			}
+			let any = vreinterpretq_u64_u16(any);
+			let coded = u8::from(vgetq_lane_u64::<0>(any) != 0) | u8::from(vgetq_lane_u64::<1>(any) != 0) << 1;
+			levels.coded |= coded << (2 * half);
+			if coded == 0 {
+				continue;
+			}
 			for ((w, scale), out) in w.into_iter().zip(&quant.scale).zip(&mut levels.rows) {
-				// Both halves' multipliers are the same.
-				let word = |i: usize| u64::from(scale[i]) | u64::from(scale[i + 1]) << 16;
-				let scale = vcreate_u16(word(0) | word(2) << 32);
+				let scale = quad(scale);
 				let magnitude = vreinterpretq_u16_s16(vabsq_s16(w));
 				let shift = |product| vmovn_u32(vshlq_u32(vaddq_u32(product, round), bits));
 				let level = vreinterpretq_s16_u16(vcombine_u16(
 					shift(vmull_u16(vget_low_u16(magnitude), scale)),
 					shift(vmull_u16(vget_high_u16(magnitude), scale)),
 				));
-				any = vorrq_s16(any, level);
 				let level = vreinterpretq_u64_s16(vbslq_s16(vcltzq_s16(w), vnegq_s16(level), level));
 				let quads = [vgetq_lane_u64::<0>(level), vgetq_lane_u64::<1>(level)];
 				for (b, quad) in quads.into_iter().enumerate() {
@@ -586,9 +745,6 @@ mod neon {
 					out[at..at + 4].copy_from_slice(&row);
 				}
 			}
-			let any = vreinterpretq_u64_s16(any);
-			let coded = u8::from(vgetq_lane_u64::<0>(any) != 0) | u8::from(vgetq_lane_u64::<1>(any) != 0) << 1;
-			levels.coded |= coded << (2 * half);
 		}
 		levels
 	}

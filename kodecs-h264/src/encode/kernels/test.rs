@@ -46,7 +46,7 @@ mod scalar {
 		std::array::from_fn(|at| (0..16).map(|i| CF[at / 4][i / 4] * r[i] * CF[at % 4][i % 4]).sum())
 	}
 
-	pub fn quantize(src: &Strip, pred: &Strip, qp: i32, dc: bool) -> Levels {
+	pub fn quantize(src: &Strip, pred: &Strip, qp: i32, dc: bool, rounding: i64) -> Levels {
 		let mut levels = Levels {
 			rows: [[0; 16]; 4],
 			dc: [0; 4],
@@ -58,7 +58,7 @@ mod scalar {
 			levels.dc[block] = w[0];
 			for at in usize::from(!dc)..16 {
 				let quant = QUANT[(qp % 6) as usize][NORM_CLASS[at] as usize];
-				let magnitude = (i64::from(w[at].abs()) * i64::from(quant) + (1i64 << bits) / 3) >> bits;
+				let magnitude = (i64::from(w[at].abs()) * i64::from(quant) + (1i64 << bits) / rounding) >> bits;
 				let level = magnitude as i16 * w[at].signum() as i16;
 				levels.rows[at / 4][4 * block + at % 4] = level;
 				levels.coded |= u8::from(level != 0) << block;
@@ -77,11 +77,13 @@ fn sets_match_the_scalar_twins() {
 			let [a, b] = strips(&mut rng);
 			assert_eq!(kernels.satd(&a, &b), scalar::satd(&a, &b), "{kernels:?}");
 			let (qp, dc) = (n % 52, rng.below(2) == 0);
-			assert_eq!(
-				kernels.quantize(&a, &b, &Quant::new(qp, dc)),
-				scalar::quantize(&a, &b, qp, dc),
-				"{kernels:?} at QP {qp}"
-			);
+			for rounding in [INTRA, 12] {
+				assert_eq!(
+					kernels.quantize(&a, &b, &Quant::new(qp, dc, rounding)),
+					scalar::quantize(&a, &b, qp, dc, rounding.into()),
+					"{kernels:?} at QP {qp} rounding by 1/{rounding}"
+				);
+			}
 		}
 	}
 }
@@ -111,9 +113,62 @@ fn sixteens_match_the_scalar_twins() {
 			})
 			.sum();
 		for kernels in Kernels::all() {
-			assert_eq!(kernels.satd16(a, b), satd, "{kernels:?}");
-			assert_eq!(kernels.sad16(a, b), sad, "{kernels:?}");
+			assert_eq!(kernels.satd16(a, b, u32::MAX), satd, "{kernels:?}");
+			assert_eq!(kernels.satd16(a, b, satd + 1), satd, "{kernels:?}");
+			assert!(
+				(satd / 3..=satd).contains(&kernels.satd16(a, b, satd / 3)),
+				"{kernels:?}"
+			);
+			assert_eq!(kernels.sads(a, b).iter().sum::<u32>(), sad, "{kernels:?}");
 		}
+	}
+}
+
+/// The quadrants' costs, and what blocks tell of themselves, match their definitions.
+#[test]
+fn quadrants_match_the_scalar_twins() {
+	let mut rng = Rng::new(3);
+	for n in 0..500 {
+		// Few levels, so that samples repeat, or all of them.
+		let levels = [2, 256][n % 2];
+		let blocks: [Vec<u8>; 2] = [0; 2].map(|_| {
+			(0..256)
+				.map(|_| (rng.below(levels) * 255 / (levels - 1)) as u8)
+				.collect()
+		});
+		let [a, b] = [0, 1].map(|i| Block {
+			data: &blocks[i],
+			stride: 16,
+		});
+		let pixel = |block: Block<'_>, x: usize, y: usize| i32::from(block.data[16 * y + x]);
+		let places = || (0..256).map(|i| (i % 16, i / 16));
+		let mut sads = [0; 4];
+		for (x, y) in places() {
+			sads[x / 8 + y / 8 * 2] += pixel(a, x, y).abs_diff(pixel(b, x, y));
+		}
+		for kernels in Kernels::all() {
+			assert_eq!(kernels.sads(a, b), sads, "{kernels:?}");
+			for (x, y) in [(0, 0), (8, 0), (0, 8), (8, 8)] {
+				let [a, b] = [a, b].map(|block| Block {
+					data: &block.data[16 * y + x..],
+					stride: 16,
+				});
+				let satd: u32 = scalar::satd(&a.quarters(), &b.quarters()).iter().sum();
+				assert_eq!(kernels.satd8(a, b), satd, "{kernels:?}");
+			}
+		}
+		let (rows, columns) = a.sums();
+		for i in 0..16 {
+			assert_eq!(i32::from(rows[i]), (0..16).map(|x| pixel(a, x, i)).sum());
+			assert_eq!(i32::from(columns[i]), (0..16).map(|y| pixel(a, i, y)).sum());
+		}
+		let mean = places().map(|(x, y)| pixel(a, x, y)).sum::<i32>() / 256;
+		assert_eq!(
+			a.deviation(),
+			places().map(|(x, y)| pixel(a, x, y).abs_diff(mean)).sum()
+		);
+		let repeats = places().filter(|&(x, y)| x > 0 && pixel(a, x, y) == pixel(a, x - 1, y));
+		assert_eq!(a.repeats() as usize, repeats.count());
 	}
 }
 
@@ -148,7 +203,7 @@ fn round_trips_through_the_decoder() {
 		for _ in 0..200 {
 			let pred = [[rng.below(256) as u8; 16]; 4];
 			let src = pred.map(|row| row.map(|p| (i32::from(p) + rng.below(64) as i32 - 32).clamp(0, 255) as u8));
-			let levels = Kernels::detect().quantize(&src, &pred, &Quant::new(qp, true));
+			let levels = Kernels::detect().quantize(&src, &pred, &Quant::new(qp, true, INTRA));
 			for b in 0..4 {
 				let mut scan = [0; 16];
 				let count = levels.scan(b, 0, &mut scan);

@@ -1,41 +1,155 @@
-//! One list 0 reference and one 16x16 partition per inter macroblock.
+//! One list 0 reference and one 16x16, two 16x8 or 8x16, or four 8x8 partitions per inter
+//! macroblock. Two consecutive macroblocks have at most 8 vectors, under the least `MaxMvsPer2Mb`
+//! (Table A-1), which smaller partitions would have to count towards.
 
-use super::{Around, Coded, Coder, at, ue_bits};
+use super::{Around, Coded, Coder, at, block, start, ue_bits};
 use crate::decode::macroblock::{Kind, MVD_MAX, MVD_MIN, Mb};
 use crate::decode::mc::{self, PAD};
 use crate::decode::picture::Picture;
 use crate::decode::slice::inter::chroma_padded;
+use crate::decode::tables::chroma_qp;
 use crate::encode::kernels::Block;
+use crate::encode::transform::quant_chroma_dc;
 use crate::syntax::Error;
+
+/// The furthest vector component in quarter samples (7.4.5.1), before the level's vertical limit.
+const MAX_MV: i32 = 8192;
+
+/// The residual worth looking for a better prediction of, in bits of the same cost: 6 for each 4x4 block
+/// before scanning for a scroll, 8 before splitting. On the raw sources, less found nothing smaller.
+const SCROLL_FLOOR: u32 = 6 * 16;
+const SPLIT_FLOOR: u32 = 8 * 16;
+
+/// How many bits cheaper the quadrants' own whole-sample vectors must predict before they are refined:
+/// about two more vectors.
+const SPLIT_BITS: u32 = 32;
 
 type Mv = [i32; 2];
 
+/// Each 8x8 quadrant's vector, in raster order.
+type Quads = [Mv; 4];
+
+/// How a macroblock is split into partitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+	Whole,
+	/// Two 16x8 partitions.
+	Wide,
+	/// Two 8x16 partitions.
+	Tall,
+	Quarters,
+}
+
+impl Shape {
+	/// The first quadrant of each partition.
+	fn parts(self) -> &'static [usize] {
+		match self {
+			Self::Whole => &[0],
+			Self::Wide => &[0, 2],
+			Self::Tall => &[0, 1],
+			Self::Quarters => &[0, 1, 2, 3],
+		}
+	}
+
+	/// A partition's width and height.
+	fn size(self) -> (usize, usize) {
+		match self {
+			Self::Whole => (16, 16),
+			Self::Wide => (16, 8),
+			Self::Tall => (8, 16),
+			Self::Quarters => (8, 8),
+		}
+	}
+
+	/// The bits of `mb_type`, and of each `sub_mb_type`.
+	fn bits(self) -> u32 {
+		match self {
+			Self::Whole => ue_bits(0),
+			Self::Wide => ue_bits(1),
+			Self::Tall => ue_bits(2),
+			Self::Quarters => ue_bits(3) + 4 * ue_bits(0),
+		}
+	}
+
+	fn kind(self) -> Kind {
+		match self {
+			Self::Whole => Kind::Inter16x16,
+			Self::Wide => Kind::Inter16x8,
+			Self::Tall => Kind::Inter8x16,
+			Self::Quarters => Kind::Inter8x8 { ref0: false },
+		}
+	}
+}
+
+/// The place of quadrant `q` in its macroblock.
+fn corner(q: usize) -> (usize, usize) {
+	(8 * (q % 2), 8 * (q / 2))
+}
+
+/// The vectors a macroblock's partitions are predicted from (8.4.1.3), `None` where the neighbour is
+/// intra predicted or unavailable, which predict alike with a single reference.
 pub(super) struct Predictors {
 	pub skip: Mv,
 	mvp: Mv,
-	spatial: [Mv; 3],
+	/// The blocks left of the macroblock's upper and lower halves.
+	left: [Option<Mv>; 2],
+	/// The blocks above its left and right halves.
+	above: [Option<Mv>; 2],
+	/// The block above and right of it, or where that is unavailable, above and left of it, then of
+	/// its right half.
+	corner: [Option<Mv>; 2],
+}
+
+/// The median of three neighbours' vectors, unless just one has any (8.4.1.3.1).
+fn median(near: [Option<Mv>; 3]) -> Mv {
+	match near {
+		[Some(v), None, None] | [None, Some(v), None] | [None, None, Some(v)] => v,
+		_ => {
+			let [a, b, c] = near.map(Option::unwrap_or_default);
+			std::array::from_fn(|i| c[i].clamp(a[i].min(b[i]), a[i].max(b[i])))
+		}
+	}
 }
 
 impl Predictors {
-	/// 8.4.1.3 for a single reference. Each neighbour has just one vector.
 	pub fn new(around: &Around<'_, Coded>) -> Self {
-		let neighbours = [around.a, around.b, around.c.or(around.d)];
-		let vectors = neighbours.map(|n| n.and_then(|n| n.mv).map(|mv| mv.map(i32::from)));
-		let spatial = vectors.map(Option::unwrap_or_default);
-		let mvp = match vectors {
-			[Some(v), None, None] | [None, Some(v), None] | [None, None, Some(v)] => v,
-			_ => std::array::from_fn(|i| {
-				let [a, b, c] = spatial.map(|v| v[i]);
-				c.clamp(a.min(b), a.max(b))
-			}),
+		let of = |n: Option<&Coded>, q: usize| n.and_then(|n| n.mv).map(|mv| mv[q].map(i32::from));
+		let left = [1, 3].map(|q| of(around.a, q));
+		let above = [2, 3].map(|q| of(around.b, q));
+		let corner = match around.c {
+			Some(_) => [of(around.c, 2); 2],
+			None => [of(around.d, 3), above[0]],
 		};
+		let mvp = median([left[0], above[0], corner[0]]);
 		// P_Skip (8.4.1.1) uses zero at the top or left edge, or beside a
 		// stationary inter neighbour. An intra neighbour does not count as still.
-		let still = around.a.is_none() || around.b.is_none() || vectors[..2].contains(&Some([0, 0]));
+		let still = around.a.is_none() || around.b.is_none() || [left[0], above[0]].contains(&Some([0, 0]));
 		Self {
 			skip: if still { [0, 0] } else { mvp },
 			mvp,
-			spatial,
+			left,
+			above,
+			corner,
+		}
+	}
+
+	/// The prediction of the partition of `shape` whose first quadrant is `q`, after those before it in
+	/// `mvs`.
+	fn part(&self, shape: Shape, q: usize, mvs: &Quads) -> Mv {
+		let Self {
+			left, above, corner, ..
+		} = *self;
+		let done = |q: usize| Some(mvs[q]);
+		match (shape, q) {
+			(Shape::Whole, _) => self.mvp,
+			(Shape::Wide, 0) => above[0].unwrap_or(self.mvp),
+			(Shape::Wide, _) => left[1].unwrap_or_else(|| median([None, done(0), left[0]])),
+			(Shape::Tall, 0) => left[0].unwrap_or_else(|| median([None, above[0], above[1]])),
+			(Shape::Tall, _) => corner[1].unwrap_or_else(|| median([done(0), above[1], None])),
+			(Shape::Quarters, 0) => median([left[0], above[0], above[1]]),
+			(Shape::Quarters, 1) => median([done(0), above[1], corner[1]]),
+			(Shape::Quarters, 2) => median([left[1], done(0), done(1)]),
+			(Shape::Quarters, _) => median([done(2), done(1), done(0)]),
 		}
 	}
 }
@@ -43,8 +157,13 @@ impl Predictors {
 pub(super) struct Candidate<'a> {
 	reference: &'a Picture,
 	pub cost: u32,
-	pub mv: Mv,
-	mvp: Mv,
+	pub mvs: Quads,
+	shape: Shape,
+	predictors: Predictors,
+	/// Each quadrant's whole-sample vector and SAD.
+	quads: [(u32, Mv); 4],
+	/// The whole's cost by SAD at its best whole-sample vector.
+	sad: u32,
 }
 
 /// Keeps `mv` in `best` if its `cost`, where it has one, is lower.
@@ -57,15 +176,16 @@ fn keep(best: &mut (u32, Mv), mv: Mv, cost: Option<u32>) {
 }
 
 /// Moves `best` to the cheapest of the vectors `step` left, right, above, and below it, up to
-/// `steps` times, while that lowers its cost.
-fn descend(best: &mut (u32, Mv), step: i32, steps: usize, mut cost: impl FnMut(Mv) -> Option<u32>) {
+/// `steps` times, while that lowers its cost. `cost` also takes the cost to beat, past which its own
+/// may be any that isn't lower.
+fn descend(best: &mut (u32, Mv), step: i32, steps: usize, mut cost: impl FnMut(Mv, u32) -> Option<u32>) {
 	let mut last = None;
 	for _ in 0..steps {
 		let from @ [x, y] = best.1;
 		for mv in [[x - step, y], [x + step, y], [x, y - step], [x, y + step]] {
 			// The vector it just left already lost to this one.
 			if Some(mv) != last {
-				keep(best, mv, cost(mv));
+				keep(best, mv, cost(mv, best.0));
 			}
 		}
 		if best.1 == from {
@@ -75,75 +195,101 @@ fn descend(best: &mut (u32, Mv), step: i32, steps: usize, mut cost: impl FnMut(M
 	}
 }
 
+/// The vectors a stream can code.
+#[derive(Clone, Copy)]
+struct Range {
+	/// The level's limit on each component.
+	max: Mv,
+	/// The weight of a bit.
+	lambda: u32,
+}
+
+impl Range {
+	/// The cost of `mv`'s bits predicted from `mvp`, or `None` where the level or `mvd` can't code it.
+	fn cost(self, mv: Mv, mvp: Mv) -> Option<u32> {
+		let coded = (0..2)
+			.all(|i| (-self.max[i]..self.max[i]).contains(&mv[i]) && (MVD_MIN..=MVD_MAX).contains(&(mv[i] - mvp[i])));
+		// se(v) has the same length for either sign.
+		coded.then(|| self.lambda * (ue_bits(2 * mv[0].abs_diff(mvp[0])) + ue_bits(2 * mv[1].abs_diff(mvp[1]))))
+	}
+}
+
 impl Coder<'_> {
-	fn predict_luma(&mut self, x: usize, reference: &Picture, mv: Mv) {
+	fn range(&self) -> Range {
+		Range {
+			max: [MAX_MV, self.max_vmv],
+			lambda: self.lambda,
+		}
+	}
+
+	/// Predicts the `w` by `h` luma block at (`x`, `y`) of the row.
+	fn predict_luma(&mut self, (x, y): (usize, usize), (w, h): (usize, usize), reference: &Picture, mv: Mv) {
 		let dst = &mut self.planes[0];
-		let start = at(dst, x, 0);
+		let start = at(dst, x, y);
 		mc::predict(
 			self.mc,
 			&mut dst.data[start..],
 			dst.stride,
 			&reference.planes[0],
 			x,
-			16 * self.y,
-			16,
-			16,
+			16 * self.y + y,
+			w,
+			h,
 			mv[0],
 			mv[1],
 		);
 	}
 
-	fn predict_chroma(&mut self, x: usize, reference: &Picture, mv: Mv) {
+	/// Predicts the chroma of the `w` by `h` luma block at (`x`, `y`) of the row.
+	fn predict_chroma(&mut self, (x, y): (usize, usize), (w, h): (usize, usize), reference: &Picture, mv: Mv) {
 		for c in 1..3 {
 			let dst = &mut self.planes[c];
-			let start = at(dst, x / 2, 0);
+			let start = at(dst, x / 2, y / 2);
 			chroma_padded(
 				&mut dst.data[start..],
 				dst.stride,
 				&reference.planes[c],
 				x / 2,
-				8 * self.y,
-				8,
-				8,
+				8 * self.y + y / 2,
+				w / 2,
+				h / 2,
 				mv,
 			);
 		}
 	}
 
-	/// Whether the macroblock at `x` with the vector `mv` has no residual. Stop at the first row of luma blocks with a nonzero level. When all three planes quantize
-	/// to zero the prediction already in the row is the reconstruction.
+	/// Whether the macroblock at `x` with the vector `mv` has no residual, whose prediction, already in
+	/// the row, is then the reconstruction. Stops at the first row of luma blocks with a nonzero
+	/// level, leaving the luma's prediction.
 	pub(super) fn probe_skip(&mut self, x: usize, reference: &Picture, mv: Mv) -> bool {
-		self.predict_luma(x, reference, mv);
-		if (0..4).any(|row| self.quantize_luma(x, row, &self.luma).coded != 0) {
+		self.predict_luma((x, 0), (16, 16), reference, mv);
+		if (0..4).any(|row| self.quantize_luma(x, row, &self.inter).coded != 0) {
 			return false;
 		}
-		self.predict_chroma(x, reference, mv);
-		let mut mb = Mb::new();
-		self.quant_chroma(x / 2, &mut mb);
-		mb.cbp == 0
+		self.predict_chroma((x, 0), (16, 16), reference, mv);
+		(0..2).all(|c| {
+			let levels = self.quantize_chroma(x / 2, c, &self.inter_chroma);
+			levels.coded == 0 && quant_chroma_dc(&levels.dc, chroma_qp(self.qp), &mut [0; 4]) == 0
+		})
 	}
 
-	/// Search in quarter-sample units. The predictors, rounded to whole samples, lead a small
-	/// diamond by SAD straight from the reference. Then its best competes by SATD with the
-	/// unrounded predictor, before half and quarter-sample refinement.
+	/// The SATD of the luma prediction in the row of the 8x8 block at (`x`, `y`).
+	fn satd8(&self, x: usize, y: usize) -> u32 {
+		self.kernels.satd8(self.source(0, x, y), block(&self.planes[0], x, y))
+	}
+
+	/// Search in quarter-sample units, after [`probe_skip`](Self::probe_skip) of the predictors' skip
+	/// vector. The predictors, rounded to whole samples, lead a small diamond by SAD straight from the
+	/// reference, and where that finds no match in a rendered frame, a scan for a scroll. Then its best competes by SATD
+	/// with the unrounded predictor, before half and quarter-sample refinement.
 	pub(super) fn search<'a>(&mut self, x: usize, reference: &'a Picture, predictors: Predictors) -> Candidate<'a> {
+		// The skip vector's prediction is still in the row.
+		let skip = self.satd16(x, u32::MAX);
 		let y = 16 * self.y;
-		let Predictors {
-			mvp,
-			spatial: [a, b, c],
-			..
-		} = predictors;
+		let Predictors { mvp, .. } = predictors;
 		let plane = &reference.planes[0];
 		let temporal = reference.motion.mv[y / 16 * (plane.width / 16) + x / 16][0][0].map(i32::from);
-		let range = [8192, self.max_vmv];
-		let lambda = self.lambda;
-		// The cost of `mv`'s bits, or `None` where the level or `mvd` can't code it.
-		let bits = |mv: Mv| {
-			let coded = (0..2)
-				.all(|i| (-range[i]..range[i]).contains(&mv[i]) && (MVD_MIN..=MVD_MAX).contains(&(mv[i] - mvp[i])));
-			// se(v) has the same length for either sign.
-			coded.then(|| lambda * (ue_bits(2 * mv[0].abs_diff(mvp[0])) + ue_bits(2 * mv[1].abs_diff(mvp[1]))))
-		};
+		let range = self.range();
 
 		let src = self.src.block(0, x, y);
 		let kernels = self.kernels;
@@ -153,66 +299,175 @@ impl Coder<'_> {
 			let (at, size, pad) = (at as i32, size as i32, PAD as i32);
 			(4 * (-pad - at), 4 * (size + pad - 16 - at))
 		});
-		let sad = |mv: Mv| {
+		// The least SAD of each quadrant at any vector tried for the whole.
+		let mut quads = [(u32::MAX, [0, 0]); 4];
+		let mut sad = |mv: Mv| {
 			if (0..2).any(|i| mv[i] < padded[i].0 || mv[i] > padded[i].1) {
 				return None;
 			}
-			let bits = bits(mv)?;
+			let bits = range.cost(mv, mvp)?;
 			let start =
 				at(plane, x, y) as isize + (mv[1] >> 2) as isize * plane.stride as isize + (mv[0] >> 2) as isize;
 			let pred = Block {
 				data: &plane.data[start as usize..],
 				stride: plane.stride,
 			};
-			Some(kernels.sad16(src, pred) + bits)
+			let sads = kernels.sads(src, pred);
+			for (best, sad) in quads.iter_mut().zip(sads) {
+				keep(best, mv, Some(sad));
+			}
+			Some(sads.iter().sum::<u32>() + bits)
 		};
 		let mut best = (u32::MAX, [0, 0]);
-		let seeds = [mvp, a, b, c, temporal, [0, 0]]
-			.map(|v| std::array::from_fn(|i| ((v[i] + 2) & !3).min(range[i] - 4).clamp(padded[i].0, padded[i].1)));
+		let near = [predictors.left[0], predictors.above[0], predictors.corner[0]].map(Option::unwrap_or_default);
+		let seeds = [mvp, near[0], near[1], near[2], temporal, [0, 0]]
+			.map(|v| std::array::from_fn(|i| ((v[i] + 2) & !3).min(range.max[i] - 4).clamp(padded[i].0, padded[i].1)));
 		for (i, &mv) in seeds.iter().enumerate() {
 			if !seeds[..i].contains(&mv) {
 				keep(&mut best, mv, sad(mv));
 			}
 		}
-		descend(&mut best, 4, 16, sad);
+		descend(&mut best, 4, 16, |mv, _| sad(mv));
+		let deviation = src.deviation();
+		// Where the search leaves half of what predicting the block's mean would, look for a scroll. A
+		// flat block has nothing to look for. A scroll matches far better than any local vector. A
+		// slightly better match far off instead costs the vectors predicted from it more than it saves.
+		let far = best.0 / 8 * 5;
+		if let Some(scroll) = self.scroll
+			&& best.0.min(deviation) > SCROLL_FLOOR * self.lambda
+			&& best.0 > deviation / 2
+			&& let Some((bound, mv)) = scroll.nearest(plane, src, (x, y))
+			&& bound < far
+			&& let mv = mv.map(|v| 4 * v)
+			&& let Some(cost) = sad(mv)
+			&& cost < far
+		{
+			best = (cost, mv);
+			descend(&mut best, 4, 16, |mv, _| sad(mv));
+		}
 
-		let whole = best.1;
-		let mut satd = |mv: Mv| {
-			let bits = bits(mv)?;
-			self.predict_luma(x, reference, mv);
-			Some(self.satd16(x) + bits)
+		let whole = best;
+		let mut satd = |mv: Mv, limit: u32| {
+			let bits = range.cost(mv, mvp)?;
+			self.predict_luma((x, 0), (16, 16), reference, mv);
+			Some(self.satd16(x, limit.saturating_sub(bits)) + bits)
 		};
 		best = (u32::MAX, [0, 0]);
-		keep(&mut best, whole, satd(whole));
-		if mvp != whole {
-			keep(&mut best, mvp, satd(mvp));
+		keep(&mut best, whole.1, satd(whole.1, u32::MAX));
+		if mvp != whole.1 {
+			let cost = if mvp == predictors.skip {
+				range.cost(mvp, mvp).map(|bits| skip + bits)
+			} else {
+				satd(mvp, best.0)
+			};
+			keep(&mut best, mvp, cost);
 		}
-		descend(&mut best, 2, 2, &mut satd);
-		descend(&mut best, 1, 2, &mut satd);
+		// A vector that predicts worse than the block's mean isn't its motion, but the reference's noise
+		// can add two levels a sample to one that is.
+		if whole.0 / 2 <= deviation + 256 {
+			descend(&mut best, 2, 2, &mut satd);
+			descend(&mut best, 1, 1, &mut satd);
+		}
 		let (cost, mv) = best;
 		Candidate {
 			reference,
 			cost,
-			mv,
-			mvp,
+			mvs: [mv; 4],
+			shape: Shape::Whole,
+			predictors,
+			quads,
+			sad: whole.0,
+		}
+	}
+
+	/// Splits `candidate` into partitions where that costs less. Each quadrant looks around the whole's
+	/// vector and the best the whole's search tried for it, then pairs of them share one's vector.
+	pub(super) fn split(&mut self, x: usize, candidate: &mut Candidate<'_>) {
+		let split: u32 = candidate.quads.iter().map(|q| q.0).sum();
+		if split + SPLIT_BITS * self.lambda >= candidate.sad || candidate.cost <= SPLIT_FLOOR * self.lambda {
+			return;
+		}
+		let starts = candidate.quads.map(|q| q.1);
+		let range = self.range();
+		let reference = candidate.reference;
+		let whole = candidate.mvs[0];
+		// Each quadrant's vector, and its SATD there.
+		let mut mvs = [[0; 2]; 4];
+		let mut costs = [0; 4];
+		let mut satd = |q: usize, mv: Mv| {
+			let (dx, dy) = corner(q);
+			self.predict_luma((x + dx, dy), (8, 8), reference, mv);
+			self.satd8(x + dx, dy)
+		};
+		let mut total = range.lambda * (Shape::Quarters.bits() - Shape::Whole.bits());
+		for q in 0..4 {
+			let mvp = candidate.predictors.part(Shape::Quarters, q, &mvs);
+			let mut cost = |mv: Mv| Some(range.cost(mv, mvp)? + satd(q, mv));
+			let mut best = (u32::MAX, whole);
+			let seeds = [whole, starts[q], mvp];
+			for (i, &mv) in seeds.iter().enumerate() {
+				if !seeds[..i].contains(&mv) {
+					keep(&mut best, mv, cost(mv));
+				}
+			}
+			// The whole's vector is already refined.
+			if best.1 != whole {
+				descend(&mut best, 2, 1, |mv, _| cost(mv));
+			}
+			descend(&mut best, 1, 1, |mv, _| cost(mv));
+			mvs[q] = best.1;
+			costs[q] = best.0 - range.cost(best.1, mvp).expect("the predictor costs, so the best does");
+			total += best.0;
+		}
+		if total < candidate.cost {
+			(candidate.cost, candidate.mvs, candidate.shape) = (total, mvs, Shape::Quarters);
+		}
+		for (shape, pairs) in [(Shape::Wide, [[0, 1], [2, 3]]), (Shape::Tall, [[0, 2], [1, 3]])] {
+			let mut merged = mvs;
+			let mut total = range.lambda * (shape.bits() - Shape::Whole.bits());
+			for pair @ [a, b] in pairs {
+				let mvp = candidate.predictors.part(shape, a, &merged);
+				let mut best = (u32::MAX, [0, 0]);
+				for (from, to) in [(a, b), (b, a)] {
+					let mv = mvs[from];
+					if let Some(bits) = range.cost(mv, mvp) {
+						let other = if mvs[to] == mv { costs[to] } else { satd(to, mv) };
+						keep(&mut best, mv, Some(costs[from] + other + bits));
+					}
+				}
+				total = best.0.saturating_add(total);
+				for q in pair {
+					merged[q] = best.1;
+				}
+			}
+			if total < candidate.cost {
+				(candidate.cost, candidate.mvs, candidate.shape) = (total, merged, shape);
+			}
 		}
 	}
 
 	/// Rebuild the winning prediction after trying intra modes, then code its residual.
-	pub(super) fn inter(&mut self, x0: usize, candidate: &Candidate<'_>) -> Result<Mb, Error> {
-		let Candidate { reference, mv, mvp, .. } = *candidate;
-		self.predict_luma(x0, reference, mv);
-		self.predict_chroma(x0, reference, mv);
-		let mut mb = Mb::new();
-		mb.kind = Kind::Inter16x16;
-		mb.mvd[0][0][0] = [mv[0] - mvp[0], mv[1] - mvp[1]];
+	pub(super) fn inter(&mut self, x0: usize, candidate: &Candidate<'_>, mb: &mut Mb) -> Result<(), Error> {
+		let Candidate {
+			reference,
+			mvs,
+			shape,
+			ref predictors,
+			..
+		} = *candidate;
+		start(mb, shape.kind());
+		for (i, &q) in shape.parts().iter().enumerate() {
+			let ((dx, dy), mv, mvp) = (corner(q), mvs[q], predictors.part(shape, q, &mvs));
+			self.predict_luma((x0 + dx, dy), shape.size(), reference, mv);
+			self.predict_chroma((x0 + dx, dy), shape.size(), reference, mv);
+			mb.mvd[0][i][0] = [mv[0] - mvp[0], mv[1] - mvp[1]];
+		}
 		for row in 0..4 {
-			let levels = self.quantize_luma(x0, row, &self.luma);
+			let levels = self.quantize_luma(x0, row, &self.inter);
 			for b in 0..4 {
-				self.luma4x4(&mut mb, 4 * row + b, &levels, b, x0 + 4 * b, 4 * row)?;
+				self.luma4x4(mb, 4 * row + b, &levels, b, x0 + 4 * b, 4 * row)?;
 			}
 		}
-		self.chroma_residual(x0 / 2, &mut mb)?;
-		Ok(mb)
+		self.chroma_residual(x0 / 2, mb)
 	}
 }

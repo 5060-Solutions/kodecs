@@ -7,6 +7,7 @@ mod kernels;
 mod macroblock;
 mod rate;
 mod rows;
+mod scroll;
 mod slice;
 mod transform;
 
@@ -18,7 +19,7 @@ use std::ops::ControlFlow;
 
 use crate::PlaneRef;
 use crate::decode::deblock;
-use crate::decode::macroblock::Context;
+use crate::decode::macroblock::{Context, Mb};
 use crate::decode::mc::{self, PAD, Plane};
 use crate::decode::picture::{Format, Picture};
 use crate::decode::state::{Mbs, SliceParams};
@@ -29,9 +30,10 @@ use crate::syntax::{
 	SliceType, Sps, SpsBuilder, Timing, Vui,
 };
 
-use kernels::{Kernels, Quant};
+use kernels::{INTRA, Kernels, Quant};
 use macroblock::{Coder, Source};
 use rate::Control;
+use scroll::Scroll;
 use slice::RowBits;
 
 /// The most bits a macroblock's `macroblock_layer()` may take in 8-bit 4:2:0, `128 + RawMbBits`
@@ -40,6 +42,19 @@ const MAX_MB_BITS: usize = 128 + 3072;
 
 /// `frame_num`'s bits, `log2_max_frame_num_minus4 + 4`.
 const LOG2_MAX_FRAME_NUM: u8 = 4;
+
+/// What a [rendered](Source::rendered) frame scales its bits' weight by, and rounds inter residuals by.
+///
+/// A camera's residual goes on improving the frames predicted from it, so it rounds like an intra
+/// one. A rendered block either stays, matching exactly already, or moves by a new fraction of a
+/// sample that its last residual doesn't fit. Measured on kodecs-h264-reference's sources: this saves
+/// the screens 10% and 18% and the slides 4% and 5% of BD-rate, and would cost the camera's 7%.
+const RENDERED: (f64, u32) = (0.7, 12);
+
+/// The QP up to which a rendered frame codes as any other. Bits weigh the least they can up to here, so
+/// only the rounding would differ, and live bitrates reach these QPs once a slide has settled. There
+/// the wider rounding lost slides-1080p over 1 dB at both of its live bitrates.
+const MIN_RENDERED_QP: u8 = 12;
 
 /// How an [`Encoder`] codes its frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +148,8 @@ pub struct Encoder {
 	pic: Picture,
 	/// The last successfully coded picture, deblocked and extended for motion compensation.
 	reference: Picture,
+	/// What finds macroblocks scrolled from `reference`, of a rendered P picture.
+	scroll: Scroll,
 	kernels: Kernels,
 	/// The decoder's interpolation kernels.
 	mc: mc::Kernels,
@@ -150,8 +167,9 @@ struct Worker {
 	/// The row's Y, Cb, and Cr, before the deblocking filter.
 	planes: [Plane; 3],
 	bits: RowBits,
-	/// The macroblock being written, until it is known to fit.
-	mb: BitWriter,
+	/// The macroblock being written, and its bits until they are known to fit.
+	mb: Mb,
+	scratch: BitWriter,
 }
 
 impl Encoder {
@@ -215,7 +233,8 @@ impl Encoder {
 		let workers = std::iter::repeat_with(|| Worker {
 			planes: [(width, 16), (width / 2, 8), (width / 2, 8)].map(|(width, height)| Plane::new(width, height)),
 			bits: RowBits::default(),
-			mb: BitWriter::default(),
+			mb: Mb::new(),
+			scratch: BitWriter::default(),
 		})
 		.take(threads)
 		.collect();
@@ -224,6 +243,7 @@ impl Encoder {
 			spend,
 			pic: Picture::new(&format, 0),
 			reference: Picture::new(&format, 0),
+			scroll: Scroll::default(),
 			kernels: Kernels::detect(),
 			mc: mc::Kernels::detect(),
 			// MaxVmvR in quarter samples (Table A-1).
@@ -292,10 +312,14 @@ impl Encoder {
 		self.load(&frame, width_mbs, height_mbs)?;
 		let idr = self.frames == 0 || key;
 		let frame_num = if idr { 0 } else { self.frame_num };
+		let rendered = self.src.rendered();
+		if rendered && !idr {
+			self.scroll.reset();
+		}
 		let (mut qp, complexity) = match &self.spend {
 			Spend::Fixed(qp) => (*qp, Vec::new()),
 			Spend::Rate(control) => {
-				let reference = (!idr).then_some(&self.reference);
+				let reference = (!idr).then_some((&self.reference, rendered.then_some(&self.scroll)));
 				let complexity = macroblock::complexity(
 					self.kernels,
 					&self.src,
@@ -320,7 +344,7 @@ impl Encoder {
 			let over = |rows: usize, bits: usize| {
 				bits as f64 > limit && 2 * complexity[rows - 1] >= complexity[complexity.len() - 1]
 			};
-			let rows = self.picture(idr, frame_num, qp, over, out)?;
+			let rows = self.picture(idr, frame_num, qp, rendered, over, out)?;
 			let Spend::Rate(control) = &mut self.spend else {
 				break;
 			};
@@ -346,7 +370,7 @@ impl Encoder {
 		Ok(())
 	}
 
-	/// Codes the loaded frame at `qp` into the picture, appending its access unit to `out`. Stops
+	/// Codes the loaded frame, `rendered` or not, at `qp` into the picture, appending its access unit to `out`. Stops
 	/// after the first row of macroblocks where `over`, given the rows coded and their bits, is true,
 	/// writing nothing and returning both.
 	fn picture(
@@ -354,6 +378,7 @@ impl Encoder {
 		idr: bool,
 		frame_num: u32,
 		qp: u8,
+		rendered: bool,
 		over: impl Fn(usize, usize) -> bool + Sync,
 		out: &mut Vec<u8>,
 	) -> Result<Option<(usize, usize)>, Error> {
@@ -391,6 +416,13 @@ impl Encoder {
 			left: [-1; 8],
 			top: [-1; 8],
 		};
+		let (lambda, rounding) = if rendered && qp > MIN_RENDERED_QP {
+			RENDERED
+		} else {
+			(1.0, INTRA)
+		};
+		// Bits against SATD, rather than the squared error `2^((QP - 12) / 3)` weighs.
+		let lambda = (lambda * ((f64::from(qp) - 12.0) / 6.0).exp2()).round().max(1.0) as u32;
 		let mut skipped = 0;
 		let stopped = rows::run(
 			&mut self.workers,
@@ -400,13 +432,16 @@ impl Encoder {
 				let mut coder = Coder {
 					src: &self.src,
 					reference: (!idr).then_some(&self.reference),
+					scroll: rendered.then_some(&self.scroll),
 					y: row.y,
 					planes: &mut worker.planes,
 					qp: qp.into(),
-					lambda: ((f64::from(qp) - 12.0) / 6.0).exp2().round().max(1.0) as u32,
-					luma: Quant::new(qp.into(), true),
-					luma_ac: Quant::new(qp.into(), false),
-					chroma_ac: Quant::new(chroma_qp(qp.into()), false),
+					lambda,
+					luma: Quant::new(qp.into(), true, INTRA),
+					luma_ac: Quant::new(qp.into(), false, INTRA),
+					chroma_ac: Quant::new(chroma_qp(qp.into()), false, INTRA),
+					inter: Quant::new(qp.into(), true, rounding),
+					inter_chroma: Quant::new(chroma_qp(qp.into()), false, rounding),
 					kernels: self.kernels,
 					mc: &self.mc,
 					max_vmv: self.max_vmv,
@@ -414,7 +449,13 @@ impl Encoder {
 				worker.bits.clear();
 				for mx in 0..width_mbs {
 					let around = row.around()?;
-					let coded = coder.write(mx, &around, &ctx, &mut worker.mb, &mut worker.bits);
+					let coded = coder.write(
+						mx,
+						&around,
+						&ctx,
+						(&mut worker.mb, &mut worker.scratch),
+						&mut worker.bits,
+					);
 					match coded {
 						Ok(coded) => row.push(coded),
 						Err(err) => return Some(Err(err)),
