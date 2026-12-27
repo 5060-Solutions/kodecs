@@ -96,6 +96,12 @@ fn a_cropped_prime_import_keeps_the_coded_plane_layout() {
 	let source = crate::testing::surface_with(&display, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, (64, 48), |_, _| {});
 	let descriptor = || source.export_prime().expect("export NV12");
 	for (width, height) in [(0, 48), (64, 0), (65, 48), (64, 49)] {
+		let mut exported = descriptor();
+		exported.width = width;
+		exported.height = height;
+		assert!(DmaBuf::from_prime(exported).is_err());
+	}
+	for (width, height) in [(0, 48), (64, 0), (65, 48), (64, 49)] {
 		assert!(DmaBuf::from_prime_cropped(descriptor(), width, height).is_err());
 	}
 

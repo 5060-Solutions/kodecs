@@ -23,6 +23,12 @@ decoded surfaces as DMA-BUFs. Both queues default to depth one. Increase
 covers draining, input ownership, error recovery and upgrading from
 [`moq-vaapi`](https://github.com/moq-dev/vaapi).
 
+Render or end failures discard the failed picture and every picture already
+pending, release their input shares, rebuild the context, and make the next
+encoder picture an IDR. A failed surface sync is recovered only when a status
+query reports `Ready` or `Skipped`. An ambiguous status poisons the session and
+requires the caller to recreate it before more submissions.
+
 ## What it does
 
 - **AV1 Main profile encode** produces 8-bit 4:2:0 OBUs, with a sequence

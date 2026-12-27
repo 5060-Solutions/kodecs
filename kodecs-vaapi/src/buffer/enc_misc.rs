@@ -10,7 +10,7 @@ use crate::bindings;
 #[derive(Default)]
 pub struct MiscEncParamBuffer<T> {
 	hdr: bindings::VAEncMiscParameterBuffer,
-	value: T,
+	pub(crate) value: T,
 }
 
 impl<T> MiscEncParamBuffer<T> {

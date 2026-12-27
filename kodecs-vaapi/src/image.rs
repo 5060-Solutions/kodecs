@@ -3,9 +3,11 @@
 // found in the LICENSE file.
 
 use std::marker::PhantomData;
+use std::sync::atomic::AtomicBool;
 
 use crate::bindings;
 use crate::ffi_int;
+use crate::surface::sync_checked;
 use crate::va_check;
 use crate::Display;
 use crate::Surface;
@@ -291,7 +293,8 @@ pub struct ImageMut<'a> {
 	surface_id: bindings::VASurfaceID,
 	/// The surface's size, which the driver may have enlarged the image past.
 	size: (u32, u32),
-	surface: PhantomData<&'a mut ()>,
+	/// Retires the surface, which this borrows mutably, when `put` cannot tell whether it is idle.
+	retired: &'a AtomicBool,
 }
 
 impl<'a> ImageMut<'a> {
@@ -313,6 +316,9 @@ impl<'a> ImageMut<'a> {
 		format: bindings::VAImageFormat,
 		staging: Option<Created>,
 	) -> Result<Self, VaError> {
+		if surface.is_retired() {
+			return Err(VaError::status(bindings::VA_STATUS_ERROR_OPERATION_FAILED));
+		}
 		let size = surface.size();
 		let created = match staging {
 			Some(image) => image,
@@ -322,7 +328,7 @@ impl<'a> ImageMut<'a> {
 			mapping: Mapping::new(created, size)?,
 			surface_id: surface.id(),
 			size,
-			surface: PhantomData,
+			retired: surface.retired(),
 		})
 	}
 
@@ -334,11 +340,16 @@ impl<'a> ImageMut<'a> {
 	/// Copies the image into its surface with `vaPutImage`, returning once the
 	/// surface holds it.
 	pub fn put(self) -> Result<(), VaError> {
-		let surface_id = self.surface_id;
+		let (surface_id, retired) = (self.surface_id, self.retired);
 		let image = self.submit()?;
 		// The public borrow ends here, so complete the copy before releasing either resource.
-		// Safe because the borrowed surface and the staging image are both live.
-		va_check(unsafe { image.display.api().vaSyncSurface(image.display.handle(), surface_id) })
+		sync_checked(&image.display, surface_id, retired).map_err(|error| {
+			if error.ambiguous {
+				// The driver may still read the image. Leaking it keeps its display open too.
+				std::mem::forget(image);
+			}
+			error.error
+		})
 	}
 
 	/// Queues the copy. The slot must keep the image and surface until the encode syncs.

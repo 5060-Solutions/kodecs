@@ -454,12 +454,19 @@ miri-crates *crates:
 			kodecs-pipewire) MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-pipewire ;;
 			kodecs-vaapi)
 				# The mocked display opens /dev/null, which isolation refuses. Miri runs a binary's
-				# tests one at a time, so split them; the last run takes whatever the others leave.
-				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- fuzz::
-				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- encode::
-				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- decode::test::bounds::
+				# tests one at a time, so split them. Intentional leaks run separately with
+				# isolation and leak checks disabled, as in the NVENC shard below.
+				leaky=::leaks_
+				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- fuzz:: --skip "$leaky"
+				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- encode:: --skip "$leaky"
+				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- decode::test::bounds:: --skip "$leaky"
 				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- --skip fuzz:: --skip encode:: \
-					--skip decode::test::bounds::
+					--skip decode::test::bounds:: --skip "$leaky"
+				(MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks" cargo miri test --locked -p kodecs-vaapi --lib -- "$leaky" 2>&1 |
+					awk '{ print "[kodecs-vaapi] " $0 } /test result: ok/ && /[1-9][0-9]* passed/ { passed=1 }
+						END { if (!passed) { print "just miri: no VA-API leaks_* test passed"; exit 1 } }') &
+				crates+=("$crate")
+				pids+=("$!")
 				;;
 			# The crate's other tests issue real system calls, which Miri refuses.
 			kodecs-v4l) miri kodecs-v4l --lib -- enumerate:: arena:: m2m:: ;;

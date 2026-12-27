@@ -15,14 +15,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::api::VaApi;
 use crate::bindings::{
 	VABufferID, VABufferType, VACodedBufferSegment, VAConfigAttrib, VAConfigAttribType, VAConfigID, VAContextID,
-	VADRMPRIMESurfaceDescriptor, VADisplay, VAEntrypoint, VAImage, VAImageFormat, VAImageID,
-	VAPictureParameterBufferH264, VAPictureParameterBufferHEVC, VAProcPipelineParameterBuffer, VAProfile,
-	VASliceParameterBufferH264, VASliceParameterBufferHEVC, VAStatus, VASurfaceAttrib, VASurfaceAttribType,
-	VASurfaceID, VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_PICTURE, VA_ENC_PACKED_HEADER_SEQUENCE,
-	VA_ENC_PACKED_HEADER_SLICE, VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID, VA_PICTURE_HEVC_INVALID,
-	VA_RC_CBR, VA_RT_FORMAT_YUV420, VA_STATUS_ERROR_DECODING_ERROR, VA_STATUS_ERROR_OPERATION_FAILED,
-	VA_STATUS_ERROR_UNSUPPORTED_PROFILE, VA_STATUS_SUCCESS, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+	VADRMPRIMESurfaceDescriptor, VADisplay, VAEncMiscParameterRateControl, VAEncMiscParameterType, VAEntrypoint,
+	VAImage, VAImageFormat, VAImageID, VAPictureParameterBufferH264, VAPictureParameterBufferHEVC,
+	VAProcPipelineParameterBuffer, VAProfile, VASliceParameterBufferH264, VASliceParameterBufferHEVC, VAStatus,
+	VASurfaceAttrib, VASurfaceAttribType, VASurfaceID, VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_PICTURE,
+	VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE, VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID,
+	VA_PICTURE_HEVC_INVALID, VA_RC_CBR, VA_RT_FORMAT_YUV420, VA_STATUS_ERROR_DECODING_ERROR,
+	VA_STATUS_ERROR_OPERATION_FAILED, VA_STATUS_ERROR_UNSUPPORTED_PROFILE, VA_STATUS_SUCCESS,
+	VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
 };
+use crate::buffer::MiscEncParamBuffer;
 use crate::codec::Codec;
 use crate::Display;
 #[cfg(test)]
@@ -116,8 +118,12 @@ pub(crate) struct State {
 	pub(crate) refuse_imports: bool,
 	/// Entrypoints whose contexts fail `vaEndPicture`.
 	pub(crate) refuse_pictures: Vec<VAEntrypoint::Type>,
+	/// Entrypoints whose contexts fail `vaRenderPicture`, leaving the picture begun.
+	pub(crate) refuse_renders: Vec<VAEntrypoint::Type>,
 	/// Entrypoints whose contexts fail `vaSyncSurface` on the picture they ended last.
 	pub(crate) fail_sync: Vec<VAEntrypoint::Type>,
+	/// Per-surface status used by sync recovery tests.
+	pub(crate) surface_status: HashMap<VASurfaceID, SurfaceStatus>,
 	/// Profiles the driver does not offer.
 	pub(crate) missing: Vec<VAProfile::Type>,
 	/// The segments `vaMapBuffer` hands back, in order.
@@ -126,10 +132,22 @@ pub(crate) struct State {
 	pub(crate) calls: Vec<Call>,
 	/// Every processing pipeline buffer created, as copied when it was.
 	pub(crate) pipelines: Vec<VAProcPipelineParameterBuffer>,
+	/// Every rate control parameter buffer created, as copied when it was.
+	pub(crate) rate_controls: Vec<VAEncMiscParameterRateControl>,
 	/// Every DRM PRIME descriptor a surface imported, as read when it was.
 	pub(crate) imports: Vec<VADRMPRIMESurfaceDescriptor>,
 	/// What the fake keeps for itself.
 	pub(crate) own: Own,
+}
+
+/// Status a fake surface reports while testing sync-failure recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "mock statuses are selected by unit tests"))]
+pub(crate) enum SurfaceStatus {
+	Ready,
+	Skipped,
+	Busy,
+	QueryError,
 }
 
 /// What the fake keeps for itself, out of a test's reach.
@@ -179,6 +197,8 @@ struct SurfaceState {
 	written: bool,
 	/// Whether a picture ended into it since the last `vaSyncSurface`.
 	pending: bool,
+	/// The context whose picture ended on it last.
+	context: Option<VAContextID>,
 	/// Surface IDs the GPU may still read, until the target syncs.
 	references: Vec<VASurfaceID>,
 	/// The entrypoint of the last picture ended on it.
@@ -251,13 +271,18 @@ impl State {
 		Some(surface.size)
 	}
 
-	/// Checks that `id`, named as a reference of a picture decoded into `target`, holds a
-	/// submitted picture of the same size.
-	fn reference(&mut self, id: VASurfaceID, target: VASurfaceID, what: &str) {
+	/// Checks that `id`, named as a reference of a picture `context` decodes into `target`, holds
+	/// a submitted picture of the same size.
+	fn reference(&mut self, id: VASurfaceID, target: VASurfaceID, context: VAContextID, what: &str) {
 		ensure!(id != target, "{what} names the surface {id} being decoded into");
 		let target_size = self.own.live.surfaces.get(&target).map(|surface| surface.size);
-		// VA orders dependent pictures in a context. Only CPU access requires a sync.
+		// VA orders dependent pictures in a context. Only CPU access and another context
+		// require a sync.
 		if let Some(reference) = self.surface(id, what) {
+			ensure!(
+				!reference.pending || reference.context == Some(context),
+				"{what} names surface {id}, which another context decoded and nothing synced"
+			);
 			ensure!(reference.written, "{what} names an unwritten surface {id}");
 			let size = reference.size;
 			ensure!(
@@ -315,12 +340,14 @@ impl State {
 		};
 		let (codec, size, entrypoint) = (state.codec, state.size, state.entrypoint);
 		if self.refuse_pictures.contains(&entrypoint) {
+			state.picture = Some(InFlight { target, rendered });
 			return false;
 		}
 
 		if let Some(surface) = self.own.live.surfaces.get_mut(&target) {
 			surface.written = true;
 			surface.pending = true;
+			surface.context = Some(context);
 			surface.ended = Some(entrypoint);
 		}
 		if codec.is_none() {
@@ -374,7 +401,7 @@ impl State {
 				for reference in &params.ReferenceFrames {
 					if reference.flags & VA_PICTURE_H264_INVALID == 0 {
 						references.push(reference.picture_id);
-						self.reference(reference.picture_id, target, "a reference frame");
+						self.reference(reference.picture_id, target, context, "a reference frame");
 					}
 				}
 			}
@@ -395,7 +422,7 @@ impl State {
 				for reference in &params.ReferenceFrames {
 					if reference.flags & VA_PICTURE_HEVC_INVALID == 0 {
 						references.push(reference.picture_id);
-						self.reference(reference.picture_id, target, "a reference frame");
+						self.reference(reference.picture_id, target, context, "a reference frame");
 					} else {
 						references.push(VA_INVALID_ID);
 					}
@@ -707,6 +734,7 @@ impl VaApi for Mock {
 				// An import holds its producer's picture.
 				written: memory_type.is_some(),
 				pending: false,
+				context: None,
 				references: Vec::new(),
 				ended: None,
 			},
@@ -781,10 +809,11 @@ impl VaApi for Mock {
 		let mut state = self.call(dpy, Call::DestroyContext(context));
 		let live = &mut state.own.live;
 		match live.contexts.remove(&context) {
-			Some(removed) => ensure!(
-				removed.picture.is_none(),
-				"context {context} destroyed with a picture begun"
-			),
+			Some(_removed) => {
+				// A failed render/end leaves a picture begun. Destroying the
+				// context discards that picture and is the recovery path the
+				// wrapper uses before rebuilding the context.
+			}
 			None => ensure!(false, "vaDestroyContext on context {context}, which is not live"),
 		}
 		ensure!(
@@ -829,6 +858,17 @@ impl VaApi for Mock {
 				unsafe { read_one(data, size, num_elements) }.map_or(Contents::Other, Contents::SliceHevc)
 			}
 			(VABufferType::VASliceDataBufferType, _) => Contents::SliceData(size as usize * num_elements as usize),
+			(VABufferType::VAEncMiscParameterBufferType, _) => {
+				// Every misc parameter buffer starts with its type.
+				let type_ = unsafe { data.cast::<VAEncMiscParameterType::Type>().read() };
+				if type_ == VAEncMiscParameterType::VAEncMiscParameterTypeRateControl {
+					let params = unsafe {
+						read_one::<MiscEncParamBuffer<VAEncMiscParameterRateControl>>(data, size, num_elements)
+					};
+					state.rate_controls.extend(params.map(|params| params.value));
+				}
+				Contents::Other
+			}
 			(VABufferType::VAProcPipelineParameterBufferType, _) => {
 				if let Some(params) = unsafe { read_one::<VAProcPipelineParameterBuffer>(data, size, num_elements) } {
 					state.pipelines.push(*params);
@@ -1035,12 +1075,23 @@ impl VaApi for Mock {
 			_ => unsafe { std::slice::from_raw_parts(buffers, num_buffers as usize) },
 		};
 		let mut state = self.check(dpy);
+		let entrypoint = state
+			.own
+			.live
+			.contexts
+			.get(&context)
+			.expect("context checked above")
+			.entrypoint;
+		let refuse_render = state.refuse_renders.contains(&entrypoint);
 		let live = &mut state.own.live;
 		for id in ids {
 			ensure!(
 				live.buffers.get(id).is_some_and(|buffer| buffer.context == context),
 				"vaRenderPicture renders buffer {id}, which is not live on context {context}"
 			);
+		}
+		if refuse_render {
+			return status(true);
 		}
 		let picture = live.contexts.get_mut(&context).and_then(|state| state.picture.as_mut());
 		let Some(picture) = picture else {
@@ -1065,12 +1116,20 @@ impl VaApi for Mock {
 		use crate::bindings::VASurfaceStatus;
 		let mut state = self.check(dpy);
 		let _ = state.surface(render_target, "vaQuerySurfaceStatus");
+		if matches!(
+			state.surface_status.get(&render_target),
+			Some(SurfaceStatus::QueryError)
+		) {
+			return status(true);
+		}
+		let configured = state.surface_status.get(&render_target).copied();
 		// Safe because libva requires a writable status pointer.
 		unsafe {
-			out.write(if state.busy {
-				VASurfaceStatus::VASurfaceRendering
-			} else {
-				VASurfaceStatus::VASurfaceReady
+			out.write(match configured {
+				Some(SurfaceStatus::Skipped) => VASurfaceStatus::VASurfaceSkipped,
+				Some(SurfaceStatus::Busy) | None if state.busy => VASurfaceStatus::VASurfaceRendering,
+				Some(SurfaceStatus::Busy) => VASurfaceStatus::VASurfaceRendering,
+				_ => VASurfaceStatus::VASurfaceReady,
 			})
 		};
 		status(false)
@@ -1080,6 +1139,11 @@ impl VaApi for Mock {
 		let mut state = self.check(dpy);
 		state.syncs += 1;
 		let undecodable = state.undecodable.contains(&render_target);
+		let configured = state.surface_status.get(&render_target).copied();
+		let busy = state.busy;
+		if matches!(configured, Some(SurfaceStatus::Busy)) || busy {
+			return status(true);
+		}
 		let Some(surface) = state.surface(render_target, "vaSyncSurface") else {
 			return status(true);
 		};

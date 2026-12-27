@@ -23,3 +23,23 @@ fn mapping_checks_the_reported_slice_length() {
 	drop(display);
 	assert!(mock.state().terminated());
 }
+
+#[test]
+fn leaks_ambiguous_put_retires_the_surface_and_image() {
+	use crate::mock::{Mock, State, SurfaceStatus};
+	use crate::testing::blank_surface;
+	use crate::{VA_FOURCC_NV12, VA_RT_FORMAT_YUV420};
+
+	let (display, mock) = Mock::open(State::default());
+	let mut surface = blank_surface(&display, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, (64, 64));
+	let id = surface.id();
+	mock.state().surface_status.insert(id, SurfaceStatus::Busy);
+	let format = display.query_image_formats().unwrap()[0];
+	let image = ImageMut::create_uninitialized(&mut surface, format).expect("create staging image");
+	assert!(image.put().is_err());
+	assert!(surface.is_retired());
+	assert!(ImageMut::create_uninitialized(&mut surface, format).is_err());
+	drop(surface);
+	drop(display);
+	assert!(!mock.state().terminated(), "retired handles suppress teardown");
+}

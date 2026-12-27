@@ -27,6 +27,7 @@
 //! # }
 //! ```
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
@@ -35,6 +36,7 @@ use std::sync::Arc;
 use crate::decode::ExportedFrame;
 use crate::dmabuf::DmaBuf;
 use crate::pool::SurfacePool;
+use crate::surface::SyncError;
 use crate::{
 	bindings, BufferType, Color, Config as VaConfig, Context, Display, Error, Picture, ProcColorProperties,
 	ProcPipelineParameterBuffer, Surface, SurfaceMemoryDescriptor, UsageHint, VAConfigAttrib, VAConfigAttribType,
@@ -87,12 +89,13 @@ fn check(display: &Display) -> Result<(), Error> {
 /// source that keeps changing size holds no more than that.
 pub struct Processor {
 	display: Display,
+	dead: Cell<bool>,
 	/// How the driver reads a named color space; see [`Colors`].
 	colors: Colors,
 	/// The sizes in use, at most [`MAX_SIZES`], the last used at the end.
 	// Drop order: the contexts before the config they were created from.
 	destinations: RefCell<Vec<Destination>>,
-	config: VaConfig,
+	config: Option<VaConfig>,
 }
 
 impl Processor {
@@ -156,15 +159,20 @@ impl Processor {
 		};
 		Ok(Self {
 			display,
+			dead: Cell::new(false),
 			colors,
 			destinations: RefCell::new(Vec::new()),
-			config,
+			config: Some(config),
 		})
 	}
 
 	/// Returns the display this processor runs on, to create the surfaces [`blit`](Self::blit) takes.
 	pub fn display(&self) -> &Display {
 		&self.display
+	}
+
+	pub(crate) fn is_dead(&self) -> bool {
+		self.dead.get()
 	}
 
 	/// Imports an exported DMA-BUF as a surface on this processor's display, without copying it.
@@ -176,6 +184,7 @@ impl Processor {
 	///
 	/// See [`DmaBuf::import`].
 	pub fn import(&self, buffer: DmaBuf) -> anyhow::Result<Surface<DmaBuf>> {
+		anyhow::ensure!(!self.dead.get(), "video processor session is poisoned");
 		buffer.import(&self.display, Some(UsageHint::USAGE_HINT_VPP_READ))
 	}
 
@@ -218,6 +227,12 @@ impl Processor {
 		D: SurfaceMemoryDescriptor,
 		E: SurfaceMemoryDescriptor,
 	{
+		if self.dead.get() {
+			return Err(Error::Failed(anyhow::anyhow!("video processor session is poisoned")));
+		}
+		if input.is_retired() || output.is_retired() {
+			return Err(Error::Failed(anyhow::anyhow!("cannot reuse a retired VA surface")));
+		}
 		// A surface id means something only on the display that made it, and
 		// the driver would read another display's id as one of its own.
 		if !input.display().ptr_eq(&self.display) || !output.display().ptr_eq(&self.display) {
@@ -234,15 +249,33 @@ impl Processor {
 			)));
 		}
 		let size = output.size();
-		let context = self
-			.destination(size, |destination| Rc::clone(&destination.context))
-			.map_err(Error::Failed)?;
 		let parameters = pipeline(input, output.rt_format, self.colors, input_color, output_color);
-		let result = run_blit(&context, output, parameters);
+		let result = {
+			let context = self
+				.destination(size, |destination| Rc::clone(&destination.context))
+				.map_err(Error::Failed)?;
+			run_blit(&context, output, parameters)
+		};
 		if result.is_err() {
-			// A picture that failed half way can leave the context mid-picture,
-			// so the next blit of this size starts on a fresh one.
-			self.destinations.borrow_mut().retain(|kept| kept.size != size);
+			let ambiguous = matches!(
+				result.as_ref(),
+				Err(Error::Failed(error))
+					if error.downcast_ref::<SyncError>().is_some_and(|error| error.ambiguous)
+			);
+			let mid_picture = matches!(
+				result.as_ref(),
+				Err(Error::Refused(error)) if error.downcast_ref::<MidPicture>().is_some()
+			);
+			if ambiguous {
+				input.retire();
+				output.retire();
+				self.dead.set(true);
+			}
+			if mid_picture {
+				// A render/end failure discards this destination and its context.
+				// The failed picture owns no confirmed in-flight DMA.
+				self.destinations.borrow_mut().retain(|kept| kept.size != size);
+			}
 		}
 		result
 	}
@@ -272,11 +305,26 @@ impl Processor {
 		input_color: Option<Color>,
 		output_color: Option<Color>,
 	) -> Result<ExportedFrame, Error> {
+		if self.dead.get() {
+			return Err(Error::Failed(anyhow::anyhow!("video processor session is poisoned")));
+		}
+		if size.0 == 0 || size.1 == 0 || !size.0.is_multiple_of(2) || !size.1.is_multiple_of(2) {
+			return Err(Error::Refused(anyhow::anyhow!(
+				"a {0}x{1} NV12 destination needs nonzero even 4:2:0 dimensions",
+				size.0,
+				size.1
+			)));
+		}
 		let output = self
 			.destination(size, |destination| destination.outputs.alloc())
 			.flatten()
 			.map_err(Error::Failed)?;
-		self.convert(input, output.get(), input_color, output_color)?;
+		if let Err(error) = self.convert(input, output.get(), input_color, output_color) {
+			if self.dead.get() || output.get().is_retired() {
+				std::mem::forget(output);
+			}
+			return Err(error);
+		}
 		ExportedFrame::export(Arc::new(output), 0, size).map_err(|e| Error::Failed(e.into()))
 	}
 
@@ -287,7 +335,11 @@ impl Processor {
 		let destination = match destinations.iter().position(|kept| kept.size == size) {
 			Some(index) => destinations.remove(index),
 			None => {
-				let destination = Destination::new(&self.display, &self.config, size)?;
+				let destination = Destination::new(
+					&self.display,
+					self.config.as_ref().expect("the processor owns its VA config"),
+					size,
+				)?;
 				if destinations.len() == MAX_SIZES {
 					destinations.remove(0);
 				}
@@ -349,12 +401,26 @@ fn run_blit<E: SurfaceMemoryDescriptor>(
 		.begin()
 		.map_err(|e| Error::Failed(anyhow::anyhow!("vaBeginPicture: {e:?}")))?
 		.render()
-		.map_err(|e| Error::Refused(anyhow::anyhow!("vaRenderPicture: {e:?}")))?
+		.map_err(|e| Error::Refused(anyhow::Error::new(MidPicture).context(format!("vaRenderPicture: {e:?}"))))?
 		.end()
-		.map_err(|e| Error::Refused(anyhow::anyhow!("vaEndPicture: {e:?}")))?
-		.sync()
-		.map_err(|(e, _)| Error::Failed(anyhow::anyhow!("vaSyncSurface: {e:?}")))?;
-	Ok(())
+		.map_err(|e| Error::Refused(anyhow::Error::new(MidPicture).context(format!("vaEndPicture: {e:?}"))))?;
+	output
+		.sync_checked()
+		.map_err(|error| Error::Failed(anyhow::Error::new(error).context("vaSyncSurface")))
+}
+
+impl Drop for Processor {
+	fn drop(&mut self) {
+		if self.dead.get() {
+			// Do not destroy contexts, surfaces, or the config while a failed
+			// sync leaves DMA ownership uncertain.
+			std::mem::forget(std::mem::take(self.destinations.get_mut()));
+			if let Some(config) = self.config.take() {
+				std::mem::forget(config);
+			}
+			std::mem::forget(self.display.clone());
+		}
+	}
 }
 
 /// How a driver's video processor reads a named color space.
@@ -371,6 +437,17 @@ enum Colors {
 	Standard,
 	Explicit,
 }
+
+#[derive(Debug)]
+struct MidPicture;
+
+impl std::fmt::Display for MidPicture {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("VA picture left the context mid-submission")
+	}
+}
+
+impl std::error::Error for MidPicture {}
 
 /// Stretch the visible picture across the destination. Only a named conversion
 /// or an RGB input needs explicit color properties on Mesa.

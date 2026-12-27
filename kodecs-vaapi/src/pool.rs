@@ -126,11 +126,24 @@ impl PooledSurface {
 	pub(crate) fn id(&self) -> bindings::VASurfaceID {
 		self.get().id()
 	}
+
+	pub(crate) fn retire(&self) {
+		self.get().retire();
+	}
 }
 
 impl Drop for PooledSurface {
 	fn drop(&mut self) {
-		let (Some(surface), Some(free)) = (self.surface.take(), self.free.upgrade()) else {
+		let Some(surface) = self.surface.take() else {
+			return;
+		};
+		if surface.is_retired() {
+			// Surface::Drop cannot move its descriptor out. Forget the whole
+			// wrapper so the backing descriptor and Display remain live with DMA.
+			std::mem::forget(surface);
+			return;
+		}
+		let Some(free) = self.free.upgrade() else {
 			return;
 		};
 		let mut surfaces = free.surfaces.lock().expect("poisoned");

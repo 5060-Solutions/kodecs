@@ -32,7 +32,6 @@ mod private {
 /// * PictureNew -> PictureBegin
 /// * PictureBegin -> PictureRender
 /// * PictureRender ->PictureEnd
-/// * PictureEnd -> PictureSync
 ///
 /// More information about the Typestate pattern can be found at
 /// <http://cliffle.com/blog/rust-typestate/>
@@ -57,11 +56,6 @@ impl private::Sealed for PictureRender {}
 pub enum PictureEnd {}
 impl PictureState for PictureEnd {}
 impl private::Sealed for PictureEnd {}
-
-/// Represents a `Picture` after `vaSyncSurface` has been called on the underlying surface.
-pub enum PictureSync {}
-impl PictureState for PictureSync {}
-impl private::Sealed for PictureSync {}
 
 /// Inner type for [`Picture`], that is, the part that exists in all states.
 struct PictureInner<T> {
@@ -173,24 +167,6 @@ impl<T> Picture<PictureRender, T> {
 			inner: self.inner,
 			phantom: PhantomData,
 		})
-	}
-}
-
-impl<T> Picture<PictureEnd, T> {
-	/// Syncs the picture, ensuring that all pending operations are complete when this call returns.
-	pub fn sync<D: SurfaceMemoryDescriptor>(self) -> Result<Picture<PictureSync, T>, (VaError, Self)>
-	where
-		T: Borrow<Surface<D>>,
-	{
-		let res = self.surface().sync();
-
-		match res {
-			Ok(()) => Ok(Picture {
-				inner: self.inner,
-				phantom: PhantomData,
-			}),
-			Err(e) => Err((e, self)),
-		}
 	}
 }
 

@@ -43,6 +43,37 @@ receive or flush failure discards the failed picture and all later submissions,
 releases their input shares and forces a new IDR. After a failed flush, receive
 any pictures that completed before the failure.
 
+If `vaSyncSurface` reports an error, kodecs-vaapi asks the driver for the
+surface status. `Ready` and `Skipped` confirm that DMA is idle, so the failed
+picture is discarded and the session remains usable. A busy, unknown, or
+unqueryable status poisons the encoder permanently. Its subsequent calls fail
+and the caller must drop it and create a new session. The poisoned session
+retains its VA surfaces, coded buffers, staging images, DMA-BUF shares, and
+display handle so a driver that still has work in flight cannot observe a
+destroyed resource. The same rule applies to decoder output, `Processor`, and
+`ImageMut::put`.
+
+A failed `vaRenderPicture` or `vaEndPicture` is recovered by rebuilding the
+affected context before the next submission. Encoder recovery starts with an
+IDR and rate-control reset. Decoder recovery keeps completed output and only
+reuses references after they synchronize successfully. An encoder render or
+end failure discards the failed picture and every picture that was already
+pending, releases their input shares, and makes the next submission an IDR. A
+caller can retry after these errors unless the session was poisoned. If the
+rebuild itself fails, the session is closed the same way, but its pictures are
+already idle, so dropping it releases everything.
+
+The status query in `try_receive` is only a poll. A query error is returned
+with the picture still queued, so retry with `receive` or
+`receive_exported`. A failed `vaSyncSurface` is different. `Ready` and
+`Skipped` confirm that the driver is idle and allow normal recycling. Busy,
+unknown, or query-error status leaves DMA ownership uncertain and poisons the
+session. Drop the poisoned encoder, decoder, processor, or `ImageMut` owner
+and recreate it before submitting more work. The poisoned object deliberately
+retains its VA handles, staging and coded buffers, references, DMA-BUF shares,
+and display clone to prevent teardown from racing a driver that may still be
+using them.
+
 `decode::Config` is non-exhaustive. Set `codec` and `device` after construction.
 Optional `max_size` limits coded dimensions including padding. `max_level`
 uses the stream's level identifier (51 for H.264 level 5.1, 153 for H.265).

@@ -1,6 +1,6 @@
 use super::{coded_size, quantizers, Codec, Encoder};
 use crate::dmabuf::{DmaBuf, Plane};
-use crate::mock::{Mock, Segment, State};
+use crate::mock::{Mock, Segment, State, SurfaceStatus};
 use crate::testing::encode_config;
 use crate::testing::Unit as Encoded;
 use crate::{Color, Error, VAEntrypoint, VA_FOURCC_NV12};
@@ -165,19 +165,33 @@ fn a_refused_dmabuf_is_told_from_a_failed_encode() {
 	let fail_configs: Break = |state, _| state.fail_configs = true;
 	let picture = vec![0; 64 * 64 * 3 / 2];
 
-	for (name, width, entrypoint, broken, refused) in [
-		("import in place", 64, encode, refuse_import, true),
-		("import to scale", 128, process, refuse_import, true),
-		("find a video processor", 128, process, lack_vpp, true),
-		("configure the video processor", 128, process, fail_configs, false),
-		("look for a video processor", 128, process, fail_entrypoints, false),
-		("submit the blit", 128, process, refuse_picture, true),
-		("finish the blit", 128, process, fail_sync, false),
-		("allocate", 128, process, fail_buffers, false),
-		("submit the encode in place", 64, encode, refuse_picture, false),
-		("submit the encode", 128, encode, refuse_picture, false),
-		("finish the encode", 64, encode, fail_sync, false),
-		("read the encode", 64, encode, fail_map, false),
+	for (name, width, entrypoint, broken, refused, idr_after_failure) in [
+		("import in place", 64, encode, refuse_import, true, false),
+		("import to scale", 128, process, refuse_import, true, false),
+		("find a video processor", 128, process, lack_vpp, true, false),
+		(
+			"configure the video processor",
+			128,
+			process,
+			fail_configs,
+			false,
+			false,
+		),
+		(
+			"look for a video processor",
+			128,
+			process,
+			fail_entrypoints,
+			false,
+			false,
+		),
+		("submit the blit", 128, process, refuse_picture, true, false),
+		("finish the blit", 128, process, fail_sync, false, false),
+		("allocate", 128, process, fail_buffers, false, false),
+		("submit the encode in place", 64, encode, refuse_picture, false, true),
+		("submit the encode", 128, encode, refuse_picture, false, true),
+		("finish the encode", 64, encode, fail_sync, false, false),
+		("read the encode", 64, encode, fail_map, false, false),
 	] {
 		for keyframe in [false, true] {
 			let (mut encoder, mock) = fake_encoder(100);
@@ -196,7 +210,7 @@ fn a_refused_dmabuf_is_told_from_a_failed_encode() {
 			}
 			assert_eq!(
 				encoder.encode_nv12(&picture, false).expect(name),
-				coded(keyframe),
+				coded(if idr_after_failure { true } else { keyframe }),
 				"{name}"
 			);
 		}
@@ -318,6 +332,158 @@ fn flush_keeps_the_completed_prefix_before_a_sync_failure() {
 	assert!(encoder.receive(&mut out).unwrap().unwrap().keyframe);
 	assert!(encoder.receive(&mut out).unwrap().is_none());
 	assert_eq!(mock.state().syncs, 4);
+}
+
+#[test]
+fn leaks_ambiguous_sync_poisoned_encoder() {
+	let (mut encoder, mock) = fake_encoder(100);
+	let frame = vec![128; 64 * 64 * 3 / 2];
+	encoder.submit_nv12(&frame, false).unwrap();
+	let encode = VAEntrypoint::VAEntrypointEncSlice;
+	{
+		let mut state = mock.state();
+		state.fail_sync = vec![encode];
+		state.busy = true;
+	}
+	assert!(encoder.receive(&mut Vec::new()).is_err());
+	assert!(encoder.submit_nv12(&frame, false).is_err());
+	// The session intentionally retains its VA handles and never terminates this display.
+}
+
+#[test]
+fn a_ready_or_skipped_sync_failure_recovers_the_encoder() {
+	for status in [SurfaceStatus::Ready, SurfaceStatus::Skipped] {
+		let (mut encoder, mock) = fake_encoder(100);
+		let frame = vec![128; 64 * 64 * 3 / 2];
+		encoder.submit_nv12(&frame, false).unwrap();
+		let surface = encoder.slots[0].input.id();
+		{
+			let mut state = mock.state();
+			state.fail_sync = vec![VAEntrypoint::VAEntrypointEncSlice];
+			state.surface_status.insert(surface, status);
+		}
+		encoder.receive(&mut Vec::new()).unwrap_err();
+		assert!(!encoder.dead, "confirmed idle must not poison the session");
+		mock.state().fail_sync.clear();
+		encoder
+			.submit_nv12(&frame, false)
+			.expect("retry after an idle sync error");
+	}
+}
+
+#[test]
+fn leaks_busy_or_unqueryable_sync_poisoned_encoder() {
+	for status in [SurfaceStatus::Busy, SurfaceStatus::QueryError] {
+		let (mut encoder, mock) = fake_encoder(100);
+		let frame = vec![128; 64 * 64 * 3 / 2];
+		encoder.submit_nv12(&frame, false).unwrap();
+		let surface = encoder.slots[0].input.id();
+		{
+			let mut state = mock.state();
+			state.fail_sync = vec![VAEntrypoint::VAEntrypointEncSlice];
+			state.surface_status.insert(surface, status);
+		}
+		assert!(encoder.receive(&mut Vec::new()).is_err());
+		assert!(encoder.dead, "{status:?} must poison the session");
+		assert!(encoder.submit_nv12(&frame, false).is_err());
+		drop(encoder);
+		assert!(!mock.state().terminated(), "poisoned handles suppress teardown");
+	}
+}
+
+#[test]
+fn leaks_ambiguous_dmabuf_sync_keeps_the_input_share() {
+	use std::sync::Arc;
+
+	let (mut encoder, mock) = fake_encoder(100);
+	let input = Arc::new(dmabuf(64));
+	encoder.submit_dmabuf(Arc::clone(&input), false).unwrap();
+	let surface = match &encoder.slots[0].job.as_ref().unwrap().source {
+		super::Source::Direct(surface) => surface.id(),
+		_ => panic!("the matching NV12 input is imported directly"),
+	};
+	{
+		let mut state = mock.state();
+		state.fail_sync = vec![VAEntrypoint::VAEntrypointEncSlice];
+		state.surface_status.insert(surface, SurfaceStatus::Busy);
+	}
+	assert!(encoder.receive(&mut Vec::new()).is_err());
+	drop(encoder);
+	assert!(
+		Arc::try_unwrap(input).is_err(),
+		"poisoned encoder retains the DMA-BUF share"
+	);
+	assert!(!mock.state().terminated(), "poisoned handles suppress teardown");
+}
+
+#[test]
+fn a_mid_picture_failure_rebuilds_the_encoder_and_forces_an_idr() {
+	let (mut encoder, mock) = fake_encoder(100);
+	let frame = vec![128; 64 * 64 * 3 / 2];
+	mock.state().refuse_renders = vec![VAEntrypoint::VAEntrypointEncSlice];
+	encoder.submit_nv12(&frame, false).unwrap_err();
+	assert_eq!(mock.state().live_contexts(), 1, "the failed context is discarded");
+	mock.state().refuse_renders.clear();
+	mock.state().rate_controls.clear();
+	encoder
+		.submit_nv12(&frame, false)
+		.expect("the rebuilt context accepts an IDR");
+	let mut out = Vec::new();
+	assert!(encoder.receive(&mut out).unwrap().unwrap().keyframe);
+	encoder.submit_nv12(&frame, false).unwrap();
+	assert!(!encoder.receive(&mut out).unwrap().unwrap().keyframe);
+	// Safe because the bitfield view covers the whole union.
+	let resets: Vec<_> = (mock.state().rate_controls.iter())
+		.map(|rc| unsafe { rc.rc_flags.bits.reset() })
+		.collect();
+	assert_eq!(
+		resets,
+		[1, 0],
+		"only the rebuilt context's first picture resets rate control"
+	);
+}
+
+/// Everything is idle once the old context can go, so a rebuild that fails closes the session
+/// without the leak an ambiguous sync needs.
+#[test]
+fn a_failed_encoder_rebuild_closes_the_session_without_leaking() {
+	use std::sync::Arc;
+
+	let refuse_context: fn(&mut State) = |state| state.fail_contexts = true;
+	let refuse_input: fn(&mut State) = |state| state.surfaces_left = Some(1);
+	let refuse_recon: fn(&mut State) = |state| state.surfaces_left = Some(4);
+	for (name, broken) in [
+		("context", refuse_context),
+		("input surfaces", refuse_input),
+		("reconstructed surfaces", refuse_recon),
+	] {
+		let (mut encoder, mock) = ring(2);
+		let frame = vec![128; 64 * 64 * 3 / 2];
+		encoder.submit_nv12(&frame, false).unwrap();
+		encoder.receive(&mut Vec::new()).unwrap();
+		let inputs = [(); 2].map(|()| Arc::new(dmabuf(64)));
+		encoder.submit_dmabuf(Arc::clone(&inputs[0]), false).unwrap();
+		{
+			let mut state = mock.state();
+			state.refuse_pictures = vec![VAEntrypoint::VAEntrypointEncSlice];
+			broken(&mut state);
+			// The import of the picture that fails takes one of them.
+			state.surfaces_left = state.surfaces_left.map(|left| left + 1);
+		}
+		encoder.submit_dmabuf(Arc::clone(&inputs[1]), false).expect_err(name);
+		assert_eq!(mock.state().live_contexts(), 0, "{name}");
+		assert_eq!(mock.state().live_surfaces(), 0, "{name}");
+		for input in inputs {
+			Arc::try_unwrap(input).expect("a failed rebuild returns every input share");
+		}
+
+		assert!(!encoder.is_full(), "{name}: an empty encoder is not full");
+		let error = encoder.submit_nv12(&frame, false).expect_err("the session is closed");
+		assert!(error.to_string().contains("poisoned"), "{name}: {error}");
+		encoder.receive(&mut Vec::new()).expect_err("the session is closed");
+		drop(encoder);
+		assert!(mock.state().terminated(), "{name}: the display outlived the encoder");
+	}
 }
 
 #[test]

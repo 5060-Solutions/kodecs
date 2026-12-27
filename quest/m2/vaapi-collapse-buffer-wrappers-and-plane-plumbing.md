@@ -12,7 +12,7 @@ single-surface creation helper.
 
 Non-goals: changing `kodecs-vaapi`'s public API, modifying `Picture`
 sync/retirement or wedged-context recovery
-([vaapi-context-sync-lifecycle-and-odd-420.md](/quest/m1/vaapi-context-sync-lifecycle-and-odd-420.md)),
+(vaapi-context-sync-lifecycle-and-odd-420.md),
 or replacing `kodecs-vaapi/src/bindings/libva.rs` bindgen output.
 
 ## Plan
@@ -90,7 +90,7 @@ or replacing `kodecs-vaapi/src/bindings/libva.rs` bindgen output.
      (`(rows - 1).checked_mul(pitch).and_then(...)`).
    - Factor only the checked strided-plane bounds validator into `image.rs`
      (preserving all overflow, pitch, and even-dimension invariants landed by
-     [vaapi-context-sync-lifecycle-and-odd-420.md](/quest/m1/vaapi-context-sync-lifecycle-and-odd-420.md)),
+     vaapi-context-sync-lifecycle-and-odd-420.md),
      and keep the two short directional copy loops (`fill_plane` and
      `copy_plane`) so readback never zero-fills its destination buffer.
 4. **Add internal single-surface creation helper (`kodecs-vaapi/src/display.rs`, `dmabuf.rs`, `pool.rs`, `encode.rs`, `testing.rs`)**:
@@ -107,10 +107,6 @@ or replacing `kodecs-vaapi/src/bindings/libva.rs` bindgen output.
 ## Hosts
 
 - linux - `kodecs-vaapi` builds and runs mock, Miri, and VA-API tests on Linux
-
-## Required
-
-- [Recover wedged VA-API contexts, poison sessions on ambiguous sync failure, and reject odd 4:2:0 dimensions](/quest/m1/vaapi-context-sync-lifecycle-and-odd-420.md) - lands the odd-4:2:0 and context/session-poisoning fixes across `encode.rs`, `decode.rs`, `image.rs`, `pool.rs`, `dmabuf.rs`, and `vpp.rs` before this cleanup rewrites those files
 
 ## Related
 

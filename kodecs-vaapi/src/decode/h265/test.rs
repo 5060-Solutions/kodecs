@@ -68,11 +68,78 @@ fn rejected_trailing_pictures_preserve_the_references_and_output_order() {
 	assert_eq!(error.kind, DecodeErrorKind::Malformed);
 	refuse_picture(&mut decoder, &mock, &p(2));
 
-	assert_eq!(mock.state().syncs, 0);
+	assert_eq!(mock.state().syncs, 2);
 	assert!(decoder.receive(&mut Vec::new()).unwrap().is_none());
 	decoder.submit(&p(4), 4).unwrap();
 	let frames = decoder.flush_frames().unwrap();
 	assert_eq!(frames.iter().map(|f| f.timestamp).collect::<Vec<_>>(), [0, 2, 4]);
+}
+
+/// The stream's PPS with `output_flag_present_flag` set, the bit after its two zero ids and
+/// `dependent_slice_segments_enabled_flag`.
+fn pps_with_output_flag() -> Vec<u8> {
+	let mut pps = unit(STREAM, &[NaluType::Pps]);
+	assert_eq!(pps[5] & 0xd0, 0xc0, "ids of 0 and a clear output_flag_present_flag");
+	pps[5] |= 0x10;
+	pps
+}
+
+/// [`p`] with `pic_output_flag`, which follows slice_type, sent as `output`.
+fn p_with_output_flag(poc: u8, output: bool) -> Vec<u8> {
+	let p = p(poc);
+	let mut picture = p[..5].to_vec();
+	let mut carry = (p[5] & 0xf8) | u8::from(output) << 2;
+	let mut rest = p[5] & 0x07;
+	for &byte in &p[6..] {
+		picture.push(carry | rest >> 1);
+		carry = rest << 7;
+		rest = byte;
+	}
+	picture.extend([carry | rest >> 1, rest << 7]);
+	picture
+}
+
+/// A reference that is never output leaves the DPB without passing through the ready queue, so
+/// only the rollback still holds it. The mock refuses a reference pending on another context.
+#[test]
+fn a_rebuild_syncs_the_evicted_reference_it_rolls_back() {
+	let (mut decoder, mock) = decoder();
+	decoder.submit(&idr(), 0).unwrap();
+	decoder.submit(&pps_with_output_flag(), 0).unwrap();
+	decoder.submit(&p_with_output_flag(2, false), 2).unwrap();
+	// Another POC 2 names only the IDR, which evicts the hidden one before the submission fails.
+	refuse_picture(&mut decoder, &mock, &p_with_output_flag(2, false));
+	assert_eq!(
+		h265(&decoder).dpb.entries().len(),
+		2,
+		"the rollback restores the hidden reference"
+	);
+
+	decoder
+		.submit(&p_with_output_flag(4, true), 4)
+		.expect("the rebuilt context predicts from it");
+	let frames = decoder.flush_frames().unwrap();
+	assert_eq!(frames.iter().map(|f| f.timestamp).collect::<Vec<_>>(), [0, 4]);
+}
+
+/// Everything is idle once the old context can go, so a rebuild that fails closes the session
+/// without the leak an ambiguous sync needs.
+#[test]
+fn a_failed_rebuild_closes_the_session_without_leaking() {
+	for picture in [p(2).to_vec(), idr()] {
+		let (mut decoder, mock) = decoder();
+		decoder.submit(&idr(), 0).unwrap();
+		mock.state().fail_contexts = true;
+		mock.state().refuse_pictures = vec![VAEntrypoint::VAEntrypointVLD];
+		decoder.submit(&picture, 1).unwrap_err();
+		assert_eq!(mock.state().live_contexts(), 0);
+		mock.state().refuse_pictures.clear();
+		mock.state().fail_contexts = false;
+		let error = decoder.submit(&idr(), 2).expect_err("the session is closed");
+		assert!(format!("{error:#}").contains("poisoned"), "{error:#}");
+		drop(decoder);
+		assert!(mock.state().terminated(), "the display outlived the decoder");
+	}
 }
 
 #[test]

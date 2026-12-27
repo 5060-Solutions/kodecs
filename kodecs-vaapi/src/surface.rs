@@ -5,6 +5,7 @@
 use std::os::fd::FromRawFd;
 use std::os::fd::OwnedFd;
 use std::os::raw::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::bindings;
 use crate::display::Display;
@@ -51,7 +52,10 @@ impl SurfaceMemoryDescriptor for () {
 pub struct Surface<D: SurfaceMemoryDescriptor> {
 	display: Display,
 	id: bindings::VASurfaceID,
-	descriptor: D,
+	descriptor: Option<D>,
+	/// Set when the driver may still access this surface after a failed sync.
+	/// A retired surface is never returned to a pool or destroyed by this wrapper.
+	retired: AtomicBool,
 	pub(crate) rt_format: u32,
 	width: u32,
 	height: u32,
@@ -167,7 +171,8 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 			surfaces.push(Self {
 				display: display.clone(),
 				id: surface_id,
-				descriptor,
+				descriptor: Some(descriptor),
+				retired: AtomicBool::new(false),
 				rt_format: va_fourcc.and_then(crate::dmabuf::rt_format).unwrap_or(rt_format),
 				width,
 				height,
@@ -192,20 +197,28 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 		va_check(unsafe { self.display.api().vaSyncSurface(self.display.handle(), self.id) })
 	}
 
+	/// Marks this surface as unsafe to reuse after an ambiguous driver failure.
+	pub(crate) fn retire(&self) {
+		self.retired.store(true, Ordering::Release);
+	}
+
+	pub(crate) fn is_retired(&self) -> bool {
+		self.retired.load(Ordering::Acquire)
+	}
+
+	/// Waits for a surface and classifies a failed wait using the driver's status query.
+	pub(crate) fn sync_checked(&self) -> Result<(), SyncError> {
+		sync_checked(&self.display, self.id, &self.retired)
+	}
+
 	pub(crate) fn ready(&self) -> Result<bool, VaError> {
-		let mut status = 0;
-		// Safe because this surface is live and status is writable.
-		va_check(unsafe {
-			self.display
-				.api()
-				.vaQuerySurfaceStatus(self.display.handle(), self.id, &mut status)
-		})?;
-		use bindings::VASurfaceStatus as Status;
-		match status {
-			Status::VASurfaceReady | Status::VASurfaceSkipped => Ok(true),
-			Status::VASurfaceRendering | Status::VASurfaceDisplaying => Ok(false),
-			_ => Err(VaError::status(bindings::VA_STATUS_ERROR_OPERATION_FAILED)),
-		}
+		ready(&self.display, self.id)
+	}
+
+	/// The flag [`retire`](Self::retire) sets, for [`sync_checked`] by a borrower that cannot
+	/// name `D`.
+	pub(crate) fn retired(&self) -> &AtomicBool {
+		&self.retired
 	}
 
 	/// Convenience function to return a VASurfaceID vector. Useful to interface with the C API
@@ -306,12 +319,21 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 // long as it lives, so nothing may replace or close it before the surface drops.
 impl<D: SurfaceMemoryDescriptor> AsRef<D> for Surface<D> {
 	fn as_ref(&self) -> &D {
-		&self.descriptor
+		self.descriptor.as_ref().expect("surface descriptor is retained")
 	}
 }
 
 impl<D: SurfaceMemoryDescriptor> Drop for Surface<D> {
 	fn drop(&mut self) {
+		if self.retired.load(Ordering::Acquire) {
+			// A retired surface may still be accessed by the driver. Keep both the
+			// imported descriptor and the display alive until the process exits.
+			if let Some(descriptor) = self.descriptor.take() {
+				std::mem::forget(descriptor);
+			}
+			std::mem::forget(self.display.clone());
+			return;
+		}
 		// Safe because `self` represents a valid VASurface.
 		unsafe {
 			self.display
@@ -320,6 +342,51 @@ impl<D: SurfaceMemoryDescriptor> Drop for Surface<D> {
 		};
 	}
 }
+
+/// Waits for the live surface `id` of `display`. After a failed wait whose status query does not
+/// report the surface idle, sets its `retired` flag.
+pub(crate) fn sync_checked(
+	display: &Display,
+	id: bindings::VASurfaceID,
+	retired: &AtomicBool,
+) -> Result<(), SyncError> {
+	// Safe because the caller passes a live surface of `display`.
+	va_check(unsafe { display.api().vaSyncSurface(display.handle(), id) }).map_err(|error| {
+		let ambiguous = !matches!(ready(display, id), Ok(true));
+		if ambiguous {
+			retired.store(true, Ordering::Release);
+		}
+		SyncError { error, ambiguous }
+	})
+}
+
+/// Whether the live surface `id` of `display` is idle.
+fn ready(display: &Display, id: bindings::VASurfaceID) -> Result<bool, VaError> {
+	let mut status = 0;
+	// Safe because the caller passes a live surface of `display`, and status is writable.
+	va_check(unsafe { display.api().vaQuerySurfaceStatus(display.handle(), id, &mut status) })?;
+	use bindings::VASurfaceStatus as Status;
+	match status {
+		Status::VASurfaceReady | Status::VASurfaceSkipped => Ok(true),
+		Status::VASurfaceRendering | Status::VASurfaceDisplaying => Ok(false),
+		_ => Err(VaError::status(bindings::VA_STATUS_ERROR_OPERATION_FAILED)),
+	}
+}
+
+/// A failed `vaSyncSurface`, with whether the surface status left DMA ownership ambiguous.
+#[derive(Debug)]
+pub(crate) struct SyncError {
+	pub(crate) error: VaError,
+	pub(crate) ambiguous: bool,
+}
+
+impl std::fmt::Display for SyncError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		self.error.fmt(f)
+	}
+}
+
+impl std::error::Error for SyncError {}
 
 /// One DMA-BUF backing an exported surface.
 pub struct DrmPrimeSurfaceDescriptorObject {

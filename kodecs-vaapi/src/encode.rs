@@ -59,7 +59,7 @@ use crate::{
 	EncPackedHeaderType, EncPictureParameter, EncPictureParameterBufferH264, EncSequenceParameter,
 	EncSequenceParameterBufferH264, EncSliceParameter, EncSliceParameterBufferH264, Error, GenericValue,
 	H264EncFrameCropOffsets, H264EncPicFields, H264EncSeqFields, H264VuiFields, ImageMut, MappedCodedBuffer, Picture,
-	PictureH264, RcFlags, Surface, SurfaceMemoryDescriptor, UsageHint, VAConfigAttrib, VAConfigAttribType,
+	PictureH264, RcFlags, Surface, SurfaceMemoryDescriptor, SyncError, UsageHint, VAConfigAttrib, VAConfigAttribType,
 	VAEntrypoint, VAImageFormat, VAProfile, VASurfaceAttribType, VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_PICTURE,
 	VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE, VA_FOURCC_NV12, VA_FOURCC_P010, VA_INVALID_ID,
 	VA_PICTURE_H264_INVALID, VA_PICTURE_H264_SHORT_TERM_REFERENCE, VA_RC_CBR, VA_RC_VBR, VA_RT_FORMAT_RGB32,
@@ -322,15 +322,42 @@ struct Job {
 	synced: bool,
 }
 
+enum SubmitPictureError {
+	Before(anyhow::Error),
+	Mid(anyhow::Error),
+}
+
+impl SubmitPictureError {
+	fn into_error(self) -> anyhow::Error {
+		match self {
+			Self::Before(error) | Self::Mid(error) => error,
+		}
+	}
+
+	fn is_mid(&self) -> bool {
+		matches!(self, Self::Mid(_))
+	}
+}
+
 impl Slot {
-	fn sync(&mut self) -> Result<(), crate::VaError> {
+	fn retire(&mut self) {
+		self.input.retire();
+		std::mem::forget(self.staging.take());
+		if let Some(job) = &self.job {
+			if let Source::Direct(surface) = &job.source {
+				surface.retire();
+			}
+		}
+	}
+
+	fn sync(&mut self) -> Result<(), SyncError> {
 		let job = self.job.as_mut().expect("submitted slot");
 		if !job.synced {
-			job.synced = true;
 			match &job.source {
-				Source::Direct(surface) => surface.sync()?,
-				_ => self.input.sync()?,
+				Source::Direct(surface) => surface.sync_checked()?,
+				_ => self.input.sync_checked()?,
 			}
+			job.synced = true;
 		}
 		Ok(())
 	}
@@ -372,10 +399,14 @@ pub struct Encoder {
 	/// driver to restart its rate controller at the new target.
 	reset_rate_control: bool,
 	rate_control: RateControl,
+	/// Whether this session is permanently closed: by a failed sync that left DMA ownership
+	/// ambiguous, which [`Self::poison`] leaks, or by a failed context rebuild, which leaks nothing.
+	dead: bool,
+	context_size: (u32, u32),
 
 	// Drop order: encode resources before the display they belong to.
 	context: Rc<Context>,
-	_va_config: VaConfig,
+	_va_config: Option<VaConfig>,
 	display: Display,
 }
 
@@ -507,27 +538,12 @@ impl Encoder {
 			.create_context::<()>(&va_config, size.0, size.1, None, true)
 			.map_err(|e| anyhow::anyhow!("create VA context: {e:?}"))?;
 
-		let depth = config.queue_depth.get();
-		let mut slots = VecDeque::with_capacity(depth);
-		for _ in 0..depth {
-			slots.push_back(Slot {
-				input: make_surface(&display, (config.width, config.height))?,
-				staging: None,
-				coded: context
-					.create_enc_coded(coded_size(size)?)
-					.context("create VA coded buffer")?,
-				job: None,
-			});
-		}
+		let (slots, recon) = ring(&display, &context, &config, size)?;
 		let nv12 = display
 			.query_image_formats()
 			.map_err(|e| anyhow::anyhow!("query image formats: {e:?}"))?
 			.into_iter()
 			.find(|format| format.fourcc == VA_FOURCC_NV12);
-		// The oldest job may still read the reconstruction immediately before it.
-		let recon = (0..=depth)
-			.map(|_| make_surface(&display, size))
-			.collect::<anyhow::Result<_>>()?;
 
 		tracing::info!(
 			"opened VA-API {codec:?} encoder on {:?}: {}x{} @ {}fps, {} bps, {:?} rate control, low power: {}",
@@ -553,8 +569,10 @@ impl Encoder {
 			processor: None,
 			reset_rate_control: false,
 			rate_control,
+			dead: false,
+			context_size: size,
 			context,
-			_va_config: va_config,
+			_va_config: Some(va_config),
 			display,
 		})
 	}
@@ -567,6 +585,9 @@ impl Encoder {
 	/// [`Error::QueueFull`] means nothing was submitted. Receive a picture, then retry. It does not
 	/// remember `keyframe: true`.
 	/// Fails when the input is too short or the driver refuses the upload or submission.
+	/// A render or end failure discards this picture and every pending picture,
+	/// releases their input shares, rebuilds the context, and makes the next
+	/// submission an IDR. A poisoned session must be dropped and recreated.
 	/// Drain a full ring with [`Self::receive`] before submitting again.
 	pub fn submit_nv12(&mut self, nv12: &[u8], keyframe: bool) -> Result<(), Error> {
 		self.request(keyframe)?;
@@ -579,11 +600,20 @@ impl Encoder {
 		// The driver orders the encode after the upload. Without an encode to wait on,
 		// finish the upload here before reusing its image.
 		if let Err(error) = self.submit_source(Source::Cpu) {
-			self.slots[self.pending]
-				.input
-				.sync()
-				.map_err(|error| Error::Failed(error.into()))?;
-			return Err(Error::Failed(error));
+			match error {
+				SubmitPictureError::Before(error) => {
+					// A failed vaBeginPicture leaves the upload as the only
+					// asynchronous operation. Finish it before reusing this slot.
+					if let Err(sync) = self.slots[self.pending].input.sync_checked() {
+						if sync.ambiguous {
+							self.poison();
+						}
+						return Err(Error::Failed(anyhow::anyhow!(sync.error)));
+					}
+					return Err(Error::Failed(error));
+				}
+				SubmitPictureError::Mid(error) => return Err(Error::Failed(error)),
+			}
 		}
 		Ok(())
 	}
@@ -623,8 +653,10 @@ impl Encoder {
 	/// [`submit_nv12`](Self::submit_nv12) for the same frame.
 	///
 	/// [`Error::Failed`] when the device's video processor does not open, the
-	/// conversion does not finish, or the encode itself fails, which drops the
-	/// frame as [`submit_nv12`](Self::submit_nv12) does.
+	/// conversion does not finish, or the encode itself fails. A render or end
+	/// failure discards this picture and every pending picture, releases their
+	/// input shares, rebuilds the context, and makes the next submission an IDR.
+	/// A poisoned session must be dropped and recreated.
 	pub fn submit_dmabuf(&mut self, buffer: Arc<DmaBuf>, keyframe: bool) -> Result<(), Error> {
 		self.request(keyframe)?;
 		// The import refuses a format with no VA-API name.
@@ -648,7 +680,9 @@ impl Encoder {
 		if in_place {
 			let source = DmaBuf::import_owned(buffer, &self.display, Some(UsageHint::USAGE_HINT_ENCODER))
 				.map_err(Error::Refused)?;
-			return self.submit_source(Source::Direct(source)).map_err(Error::Failed);
+			return self
+				.submit_source(Source::Direct(source))
+				.map_err(|error| Error::Failed(error.into_error()));
 		}
 
 		let input_color = match fourcc.and_then(crate::dmabuf::rt_format) == Some(VA_RT_FORMAT_RGB32) {
@@ -661,8 +695,19 @@ impl Encoder {
 			self.processor = Some(Processor::with_display(self.display.clone())?);
 		}
 		let processor = self.processor.as_ref().expect("opened above");
-		processor.convert(&source, &self.slots[self.pending].input, input_color, Some(color))?;
-		self.submit_source(Source::Converted(buffer)).map_err(Error::Failed)
+		if let Err(error) = processor.convert(&source, &self.slots[self.pending].input, input_color, Some(color)) {
+			if processor.is_dead() {
+				// The processor could not establish that either surface is idle.
+				// Retain the imported DMA-BUF and close this encoder too.
+				self.poison();
+				std::mem::forget(source);
+				std::mem::forget(buffer);
+				return Err(error);
+			}
+			return Err(error);
+		}
+		self.submit_source(Source::Converted(buffer))
+			.map_err(|error| Error::Failed(error.into_error()))
 	}
 
 	/// Changes [`Config::bitrate`], in bits per second, from the next frame on.
@@ -694,10 +739,13 @@ impl Encoder {
 
 	/// Whether all input slots are occupied.
 	pub fn is_full(&self) -> bool {
-		self.pending == self.slots.len()
+		self.pending == self.config.queue_depth.get()
 	}
 
 	fn request(&mut self, keyframe: bool) -> Result<(), Error> {
+		if self.dead {
+			return Err(Error::Failed(anyhow::anyhow!("encoder session is poisoned")));
+		}
 		if self.is_full() {
 			return Err(Error::QueueFull);
 		}
@@ -707,7 +755,7 @@ impl Encoder {
 		Ok(())
 	}
 
-	fn submit_source(&mut self, source: Source) -> anyhow::Result<()> {
+	fn submit_source(&mut self, source: Source) -> Result<(), SubmitPictureError> {
 		let is_idr = self.counter.is_multiple_of(self.config.gop.get());
 		if is_idr {
 			self.counter = 0;
@@ -731,14 +779,41 @@ impl Encoder {
 			bitrate: self.config.bitrate.get(),
 		};
 		let buffers = match &self.syntax {
-			Syntax::H264 { sps, pps, packed } => h264_buffers(sps, pps, &info, *packed)?,
+			Syntax::H264 { sps, pps, packed } => {
+				h264_buffers(sps, pps, &info, *packed).map_err(SubmitPictureError::Before)?
+			}
 			Syntax::H265 { stream, packed } => stream.buffers(&self.config, &info, *packed),
 			Syntax::Av1(stream) => stream.buffers(&self.config, &info, self.qp),
 		};
 
-		match &source {
-			Source::Direct(surface) => self.encode_surface(surface, buffers)?,
-			_ => self.encode_surface(&slot.input, buffers)?,
+		let submit = match &source {
+			Source::Direct(surface) => self.encode_surface(surface, buffers),
+			_ => self.encode_surface(&slot.input, buffers),
+		};
+		if let Err(error) = submit {
+			if error.is_mid() {
+				let sync_error = match match &source {
+					Source::Direct(surface) => surface.sync_checked(),
+					Source::Cpu | Source::Converted(_) => self.slots[self.pending].input.sync_checked(),
+				} {
+					Ok(()) => None,
+					Err(sync) if sync.ambiguous => {
+						self.poison();
+						Self::retain_source(source);
+						return Err(SubmitPictureError::Mid(
+							anyhow::anyhow!(sync.error).context("sync failed encode picture before context rebuild"),
+						));
+					}
+					Err(sync) => Some(sync.error),
+				};
+				self.rebuild_context().map_err(SubmitPictureError::Mid)?;
+				if let Some(sync_error) = sync_error {
+					return Err(SubmitPictureError::Mid(
+						anyhow::anyhow!(sync_error).context("sync failed encode picture before context rebuild"),
+					));
+				}
+			}
+			return Err(error);
 		}
 		self.slots[self.pending].job = Some(Job {
 			source,
@@ -759,13 +834,13 @@ impl Encoder {
 		&self,
 		source: &Surface<D>,
 		buffers: Vec<BufferType>,
-	) -> anyhow::Result<()> {
+	) -> Result<(), SubmitPictureError> {
 		let mut picture = Picture::new(Rc::clone(&self.context), source);
 
 		// VA-API spec buffer order: sequence, picture, slice, then packed headers,
 		// then rate-control misc params.
 		for buffer in buffers {
-			picture.add_buffer(self.create(buffer)?);
+			picture.add_buffer(self.create(buffer).map_err(SubmitPictureError::Before)?);
 		}
 
 		let bits_per_second = self.config.bitrate.get();
@@ -794,23 +869,77 @@ impl Encoder {
 			0, // quality_factor
 			0, // target_frame_size
 		);
-		picture.add_buffer(self.create(BufferType::EncMiscParameter(EncMiscParameter::RateControl(rc)))?);
+		picture.add_buffer(
+			self.create(BufferType::EncMiscParameter(EncMiscParameter::RateControl(rc)))
+				.map_err(SubmitPictureError::Before)?,
+		);
 		// After the rate control parameters, which radeonsi reads as resetting the buffer.
 		let hrd = hrd_size(bits_per_second, self.config.framerate);
-		picture.add_buffer(self.create(BufferType::EncMiscParameter(EncMiscParameter::Hrd(
-			EncMiscParameterHRD::new(hrd, hrd),
-		)))?);
+		picture.add_buffer(
+			self.create(BufferType::EncMiscParameter(EncMiscParameter::Hrd(
+				EncMiscParameterHRD::new(hrd, hrd),
+			)))
+			.map_err(SubmitPictureError::Before)?,
+		);
 
 		let framerate = EncMiscParameterFrameRate::new(self.config.framerate, 0);
-		picture.add_buffer(self.create(BufferType::EncMiscParameter(EncMiscParameter::FrameRate(framerate)))?);
+		picture.add_buffer(
+			self.create(BufferType::EncMiscParameter(EncMiscParameter::FrameRate(framerate)))
+				.map_err(SubmitPictureError::Before)?,
+		);
 
-		picture
+		let picture = picture
 			.begin()
-			.context("begin encode")?
+			.map_err(|e| SubmitPictureError::Before(anyhow::anyhow!(e).context("begin encode")))?;
+		let picture = picture
 			.render()
-			.context("render encode")?
+			.map_err(|e| SubmitPictureError::Mid(anyhow::anyhow!(e).context("render encode")))?;
+		picture
 			.end()
-			.context("end encode")?;
+			.map_err(|e| SubmitPictureError::Mid(anyhow::anyhow!(e).context("end encode")))?;
+		Ok(())
+	}
+
+	/// Replaces a context left mid-picture by a render or end failure, once the caller has synced
+	/// that picture's input.
+	///
+	/// A failure closes the session, but everything is idle by then, so it leaks nothing.
+	fn rebuild_context(&mut self) -> anyhow::Result<()> {
+		for slot in self.slots.iter_mut().take(self.pending) {
+			if let Err(error) = slot.sync() {
+				if error.ambiguous {
+					self.poison();
+					return Err(anyhow::anyhow!(error.error).context("sync encoder before context rebuild"));
+				}
+			}
+			if let Some(job) = slot.job.take() {
+				self.idrs = self.idrs.wrapping_sub(u32::from(job.keyframe));
+				self.reset_rate_control |= job.reset;
+			}
+		}
+		self.pending = 0;
+
+		// Dead until the replacements exist, since the ring is empty in between.
+		self.dead = true;
+		// The wedged context goes after its buffers and before the surfaces its discarded
+		// picture names.
+		let inputs: Vec<_> = self.slots.drain(..).map(|slot| slot.input).collect();
+		self.context.destroy();
+		drop(inputs);
+		self.recon.clear();
+
+		let config = self._va_config.as_ref().expect("the encoder owns its VA config");
+		let context = self
+			.display
+			.create_context::<()>(config, self.context_size.0, self.context_size.1, None, true)
+			.map_err(|e| anyhow::anyhow!("rebuild VA encode context: {e:?}"))?;
+		(self.slots, self.recon) =
+			ring(&self.display, &context, &self.config, self.context_size).context("rebuild VA encode context")?;
+		self.context = context;
+		self.reference = None;
+		self.counter = 0;
+		self.reset_rate_control = true;
+		self.dead = false;
 		Ok(())
 	}
 
@@ -829,14 +958,23 @@ impl Encoder {
 	/// At higher depths all outstanding pictures are synchronized and discarded,
 	/// dropping their input shares. The next submission starts a new GOP.
 	pub fn receive(&mut self, out: &mut Vec<u8>) -> anyhow::Result<Option<Encoded>> {
+		anyhow::ensure!(!self.dead, "encoder session is poisoned");
 		if self.pending == 0 {
 			return Ok(None);
 		}
+		if let Err(error) = self.slots[0].sync() {
+			if error.ambiguous {
+				self.poison();
+			} else {
+				self.recover(0);
+			}
+			return Err(anyhow::anyhow!(error.error).context("sync encoder input"));
+		}
 		let slot = &mut self.slots[0];
-		let result = slot.sync().context("sync encoder input").and_then(|()| {
+		let result = (|| {
 			let mapped = MappedCodedBuffer::new(&mut slot.coded).context("map coded buffer")?;
 			concat_coded(mapped.iter().map(|segment| (segment.status, segment.buf)), out)
-		});
+		})();
 		if let Err(error) = result {
 			self.recover(0);
 			return Err(error);
@@ -855,6 +993,7 @@ impl Encoder {
 
 	/// Like [`Self::receive`], returning `None` also when the oldest surface is still busy.
 	pub fn try_receive(&mut self, out: &mut Vec<u8>) -> anyhow::Result<Option<Encoded>> {
+		anyhow::ensure!(!self.dead, "encoder session is poisoned");
 		if self.pending == 0 {
 			return Ok(None);
 		}
@@ -862,7 +1001,8 @@ impl Encoder {
 			Ok(false) => Ok(None),
 			Ok(true) => self.receive(out),
 			Err(error) => {
-				self.recover(0);
+				// A failed status query is only a failed poll. Keep the picture
+				// queued so the caller can use receive to wait for it.
 				Err(error.into())
 			}
 		}
@@ -872,10 +1012,15 @@ impl Encoder {
 	/// On a sync failure, pictures completed before the failure remain available.
 	/// Recovery discards the failed job and its successors as in [`Self::receive`].
 	pub fn flush(&mut self) -> anyhow::Result<()> {
+		anyhow::ensure!(!self.dead, "encoder session is poisoned");
 		for (i, slot) in self.slots.iter_mut().take(self.pending).enumerate() {
 			if let Err(error) = slot.sync() {
-				self.recover(i);
-				return Err(error.into());
+				if error.ambiguous {
+					self.poison();
+				} else {
+					self.recover(i);
+				}
+				return Err(anyhow::anyhow!(error.error));
 			}
 		}
 		Ok(())
@@ -897,20 +1042,74 @@ impl Encoder {
 			self.reference = None;
 			self.counter = 0;
 		}
-		for slot in self.slots.range_mut(failed..self.pending) {
-			let _ = slot.sync();
+		let failed_job = self.slots[failed].job.take().expect("failed slot");
+		self.idrs = self.idrs.wrapping_sub(u32::from(failed_job.keyframe));
+		self.reset_rate_control |= failed_job.reset;
+		for slot in self.slots.range_mut(failed + 1..self.pending) {
+			if slot.job.as_ref().is_some_and(|job| !job.synced) {
+				if let Err(error) = slot.sync() {
+					if error.ambiguous {
+						self.poison();
+						return;
+					}
+				}
+			}
 			let job = slot.job.take().expect("submitted slot");
 			self.idrs = self.idrs.wrapping_sub(u32::from(job.keyframe));
 			self.reset_rate_control |= job.reset;
 		}
 		self.pending = failed;
 	}
+
+	/// Permanently closes the session while retaining every VA handle that could
+	/// still be touched by a driver after an ambiguous sync failure.
+	fn poison(&mut self) {
+		if self.dead {
+			return;
+		}
+		self.dead = true;
+		for slot in &mut self.slots {
+			slot.retire();
+		}
+		for surface in &self.recon {
+			surface.retire();
+		}
+		let slots = std::mem::take(&mut self.slots);
+		let recon = std::mem::take(&mut self.recon);
+		std::mem::forget(slots);
+		std::mem::forget(recon);
+		if let Some(processor) = self.processor.take() {
+			std::mem::forget(processor);
+		}
+		if let Some(config) = self._va_config.take() {
+			std::mem::forget(config);
+		}
+		std::mem::forget(Rc::clone(&self.context));
+		std::mem::forget(self.display.clone());
+	}
+
+	fn retain_source(source: Source) {
+		match source {
+			Source::Direct(surface) => {
+				surface.retire();
+				std::mem::forget(surface);
+			}
+			Source::Converted(buffer) => std::mem::forget(buffer),
+			Source::Cpu => {}
+		}
+	}
 }
 
 impl Drop for Encoder {
 	fn drop(&mut self) {
+		if self.dead {
+			return;
+		}
 		for slot in self.slots.iter_mut().take(self.pending) {
-			let _ = slot.sync();
+			if slot.sync().is_err_and(|error| error.ambiguous) {
+				self.poison();
+				return;
+			}
 		}
 	}
 }
@@ -1193,6 +1392,34 @@ fn coded_size(size: (u32, u32)) -> anyhow::Result<usize> {
 		.zip(macroblocks(size.1))
 		.and_then(|(width, height)| width.checked_mul(height)?.checked_mul(3)?.checked_add(1 << 16))
 		.ok_or_else(|| anyhow::anyhow!("no coded buffer holds a {}x{} picture", size.0, size.1))
+}
+
+/// Allocates the input slots for pictures of `config`'s size, their coded buffers on `context`,
+/// and the reconstructed surfaces of the coded `size`.
+fn ring(
+	display: &Display,
+	context: &Rc<Context>,
+	config: &Config,
+	size: (u32, u32),
+) -> anyhow::Result<(VecDeque<Slot>, Vec<Surface<()>>)> {
+	let depth = config.queue_depth.get();
+	let slots = (0..depth)
+		.map(|_| {
+			Ok(Slot {
+				input: make_surface(display, (config.width, config.height))?,
+				staging: None,
+				coded: context
+					.create_enc_coded(coded_size(size)?)
+					.context("create VA coded buffer")?,
+				job: None,
+			})
+		})
+		.collect::<anyhow::Result<_>>()?;
+	// The oldest job may still read the reconstruction immediately before it.
+	let recon = (0..=depth)
+		.map(|_| make_surface(display, size))
+		.collect::<anyhow::Result<_>>()?;
+	Ok((slots, recon))
 }
 
 /// Allocate one NV12 encode surface.

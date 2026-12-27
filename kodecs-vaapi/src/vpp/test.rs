@@ -43,6 +43,20 @@ fn untagged_p010_can_be_retiled_but_not_reduced_to_nv12() {
 }
 
 #[test]
+fn resize_rejects_empty_or_odd_nv12_sizes_before_allocating() {
+	let (display, mock) = Mock::open(State::default());
+	let processor = Processor::with_display(display).expect("the fake processes video");
+	let input = blank_surface(processor.display(), VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, (64, 64));
+	for size in [(0, 2), (2, 0), (1, 2), (2, 1)] {
+		assert!(matches!(
+			processor.resize(&input, size, None, None),
+			Err(Error::Refused(_))
+		));
+	}
+	assert_eq!(mock.state().live_surfaces(), 1);
+}
+
+#[test]
 #[ignore = "requires a VA-API GPU driver"]
 fn rgb_black_and_white_map_to_limited_luma() {
 	let processor = Processor::with_display(crate::testing::display()).expect("open VPP");
@@ -298,6 +312,22 @@ fn a_refused_resize_is_told_from_a_failed_one() {
 		processor.resize(&source, (48, 48), None, None),
 		Err(Error::Failed(_))
 	));
+}
+
+#[test]
+fn leaks_ambiguous_vpp_sync_poison_keeps_driver_handles() {
+	let (display, mock) = Mock::open(State::default());
+	let processor = Processor::with_display(display).expect("the fake processes video");
+	let source = nv12_surface(&processor, (64, 64));
+	mock.state().busy = true;
+	assert!(processor.resize(&source, (32, 32), None, None).is_err());
+	assert!(processor.dead.get(), "a busy sync must poison VPP");
+	assert!(processor.resize(&source, (32, 32), None, None).is_err());
+	mock.state().calls.clear();
+	drop(processor);
+	assert_eq!(mock.state().calls, [], "a poisoned processor destroys nothing");
+	drop(source);
+	assert!(!mock.state().terminated(), "poisoned handles suppress teardown");
 }
 
 /// An NV12 surface on the fake driver, holding a picture.

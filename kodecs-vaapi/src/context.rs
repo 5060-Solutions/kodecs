@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tracing::error;
 
@@ -22,6 +23,8 @@ use crate::VaError;
 pub struct Context {
 	display: Display,
 	id: bindings::VAContextID,
+	/// Atomic so that an `Rc<Context>` stays `UnwindSafe`, which a `Cell` would take from its owners.
+	destroyed: AtomicBool,
 }
 
 impl Context {
@@ -66,6 +69,7 @@ impl Context {
 		Ok(Rc::new(Self {
 			display,
 			id: context_id,
+			destroyed: AtomicBool::new(false),
 		}))
 	}
 
@@ -77,6 +81,19 @@ impl Context {
 	/// Returns the ID of this context.
 	pub(crate) fn id(&self) -> bindings::VAContextID {
 		self.id
+	}
+
+	/// Destroys the context before surfaces that belonged to a discarded picture
+	/// are released. This is used to recover from a failed render or end call.
+	pub(crate) fn destroy(&self) {
+		if self.destroyed.swap(true, Ordering::AcqRel) {
+			return;
+		}
+		// Safe because `self` represents a valid VAContext until this call.
+		let status = va_check(unsafe { self.display.api().vaDestroyContext(self.display.handle(), self.id) });
+		if let Err(e) = status {
+			error!("vaDestroyContext failed: {e}");
+		}
 	}
 
 	/// Create a new buffer of type `type_`.
@@ -92,11 +109,6 @@ impl Context {
 
 impl Drop for Context {
 	fn drop(&mut self) {
-		// Safe because `self` represents a valid VAContext.
-		let status = va_check(unsafe { self.display.api().vaDestroyContext(self.display.handle(), self.id) });
-
-		if let Err(e) = status {
-			error!("vaDestroyContext failed: {e}");
-		}
+		self.destroy();
 	}
 }

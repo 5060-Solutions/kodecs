@@ -49,7 +49,7 @@ fn failed_sequence_changes_keep_the_old_references_and_reorder_tail() {
 	mock.state().refuse_pictures.clear();
 
 	assert_eq!(mock.state().live_contexts(), 1);
-	assert_eq!(mock.state().syncs, 0);
+	assert_eq!(mock.state().syncs, 2);
 	assert!(decoder.receive(&mut Vec::new()).unwrap().is_none());
 	let inner = h264(&mut decoder);
 	assert_eq!(inner.sequence.as_ref().unwrap().format.coded, (64, 64));
@@ -60,6 +60,44 @@ fn failed_sequence_changes_keep_the_old_references_and_reorder_tail() {
 	decoder.submit(&old.inter(P, 2), 6).unwrap();
 	assert_eq!(h264(&mut decoder).dpb.entries().last().unwrap().pic.pic_order_cnt, 16);
 	assert_eq!(flushed(&mut decoder), [0, 1, 6]);
+}
+
+#[test]
+fn a_mid_picture_failure_rebuilds_h264_before_reusing_references() {
+	let (mut decoder, mock) = mocked(Codec::H264);
+	let stream = Synthetic::new(64, false, LSB);
+	decoder.submit(&stream.idr(), 0).unwrap();
+	mock.state().refuse_renders = vec![VAEntrypoint::VAEntrypointVLD];
+	decoder.submit(&stream.inter(P, 1), 1).unwrap_err();
+	assert_eq!(mock.state().live_contexts(), 1, "the failed context is discarded");
+	mock.state().refuse_renders.clear();
+	decoder
+		.submit(&stream.inter(P, 1), 1)
+		.expect("the rebuilt context accepts the reference");
+	drop(decoder);
+	assert!(
+		mock.state().terminated(),
+		"recoverable context rebuild must release the old sequence"
+	);
+}
+
+/// Everything is idle once the old context can go, so a rebuild that fails closes the session
+/// without the leak an ambiguous sync needs.
+#[test]
+fn a_failed_h264_rebuild_closes_the_session_without_leaking() {
+	let (mut decoder, mock) = mocked(Codec::H264);
+	let stream = Synthetic::new(64, false, LSB);
+	decoder.submit(&stream.idr(), 0).unwrap();
+	mock.state().refuse_pictures = vec![VAEntrypoint::VAEntrypointVLD];
+	mock.state().fail_contexts = true;
+	decoder.submit(&stream.inter(P, 1), 1).unwrap_err();
+	assert_eq!(mock.state().live_contexts(), 0);
+	mock.state().refuse_pictures.clear();
+	mock.state().fail_contexts = false;
+	let error = decoder.submit(&stream.idr(), 2).expect_err("the session is closed");
+	assert!(format!("{error:#}").contains("poisoned"), "{error:#}");
+	drop(decoder);
+	assert!(mock.state().terminated(), "the display outlived the decoder");
 }
 
 #[test]

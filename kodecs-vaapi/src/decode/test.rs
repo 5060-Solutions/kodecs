@@ -28,6 +28,26 @@ fn a_plane_larger_than_its_destination_is_refused() {
 	copy_plane(&mut dst, &src, 0, 4, 2, 4).expect_err("eight bytes do not fit seven");
 }
 
+/// A chroma row or half a UV pair would be lost, so nothing reaches the output buffer.
+#[test]
+fn packing_refuses_an_empty_or_odd_size() {
+	use crate::mock::{Mock, State};
+	use crate::testing::surface_with;
+	use crate::{image::Image, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420};
+
+	let (display, _mock) = Mock::open(State::default());
+	let surface = surface_with(&display, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, (64, 64), |_, _| {});
+	// Safe because nothing else writes the surface while the image lives.
+	let image = unsafe { Image::derive_from(&surface, (64, 64)) }.unwrap();
+	let mut out = vec![9; 3];
+	for size in [(0, 64), (64, 0), (0, 0), (63, 64), (64, 63), (1, 1)] {
+		super::pack_nv12(&image, size, &mut out).expect_err("4:2:0 needs nonzero even dimensions");
+		assert_eq!(out, [9; 3], "{size:?} touched the output");
+	}
+	super::pack_nv12(&image, (62, 2), &mut out).unwrap();
+	assert_eq!(out.len(), 62 * 2 * 3 / 2);
+}
+
 /// An error must preserve pictures that came due before the bad parameter set.
 #[test]
 fn a_failed_access_unit_returns_the_pictures_due() {
@@ -446,6 +466,45 @@ fn a_decode_failure_disqualifies_the_reference() {
 	assert_eq!(decoder.receive(&mut pixels).unwrap().unwrap().timestamp, 2);
 	decoder.submit(&inter, 3).unwrap();
 	assert_eq!(decoder.receive(&mut pixels).unwrap().unwrap().timestamp, 3);
+}
+
+#[test]
+fn leaks_busy_or_unqueryable_sync_poisoned_decoder() {
+	use crate::mock::SurfaceStatus;
+	use crate::mock::{Mock, State};
+	for status in [SurfaceStatus::Busy, SurfaceStatus::QueryError] {
+		let (display, mock) = Mock::open(State::default());
+		let mut decoder = super::Decoder::from_display(display, crate::Codec::H264).unwrap();
+		let stream = Synthetic::new(64, false, kodecs_h264::PicOrderCnt::Decode);
+		decoder.submit(&stream.idr(), 0).unwrap();
+		let surface = decoder.ready()[0].surface.id();
+		{
+			let mut state = mock.state();
+			state.fail_sync = vec![crate::VAEntrypoint::VAEntrypointVLD];
+			state.surface_status.insert(surface, status);
+		}
+		assert!(decoder.receive(&mut Vec::new()).is_err());
+		assert!(decoder.is_poisoned(), "{status:?} must poison the session");
+		assert!(decoder.submit(&stream.idr(), 1).is_err());
+		drop(decoder);
+		assert!(!mock.state().terminated(), "poisoned handles suppress teardown");
+	}
+}
+
+#[test]
+fn a_try_receive_query_error_leaves_the_picture_queued() {
+	use crate::mock::SurfaceStatus;
+	use crate::mock::{Mock, State};
+	let (display, mock) = Mock::open(State::default());
+	let mut decoder = super::Decoder::from_display(display, crate::Codec::H264).unwrap();
+	let stream = Synthetic::new(64, false, kodecs_h264::PicOrderCnt::Decode);
+	decoder.submit(&stream.idr(), 0).unwrap();
+	let surface = decoder.ready()[0].surface.id();
+	mock.state().surface_status.insert(surface, SurfaceStatus::QueryError);
+	assert!(decoder.try_receive(&mut Vec::new()).is_err());
+	assert_eq!(decoder.ready().len(), 1);
+	mock.state().surface_status.remove(&surface);
+	assert_eq!(decoder.receive(&mut Vec::new()).unwrap().unwrap().timestamp, 0);
 }
 
 /// A failed export keeps the synced picture for download and keeps backpressure.

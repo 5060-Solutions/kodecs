@@ -160,6 +160,7 @@ impl DmaBuf {
 		}
 		let object = exported.objects.remove(0);
 		let layer = &exported.layers[0];
+		validate_dimensions(layer.drm_format, exported.width, exported.height)?;
 		Ok(Self {
 			drm_format: layer.drm_format,
 			modifier: object.drm_format_modifier,
@@ -193,6 +194,7 @@ impl DmaBuf {
 			);
 		}
 		let mut buffer = Self::from_prime(exported)?;
+		validate_dimensions(buffer.drm_format, width, height)?;
 		buffer.width = width;
 		buffer.height = height;
 		Ok(buffer)
@@ -234,6 +236,7 @@ impl DmaBuf {
 			anyhow::bail!("a DMA-BUF import takes one to four planes, got {}", buffer.planes.len());
 		}
 		let (width, height) = (buffer.width, buffer.height);
+		validate_dimensions(buffer.drm_format, width, height)?;
 
 		display
 			.create_surfaces(rt_format, Some(fourcc), width, height, usage_hint, vec![owner])
@@ -241,6 +244,16 @@ impl DmaBuf {
 			.pop()
 			.ok_or_else(|| anyhow::anyhow!("vaCreateSurfaces returned no surface"))
 	}
+}
+
+/// Validates dimensions whose chroma is sampled once for every two luma pixels and rows.
+fn validate_dimensions(drm_format: u32, width: u32, height: u32) -> anyhow::Result<()> {
+	if matches!(drm_format, drm::NV12 | drm::P010 | drm::YUV420 | drm::YVU420)
+		&& (width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2))
+	{
+		anyhow::bail!("a {width}x{height} {drm_format:#010x} DMA-BUF needs nonzero even 4:2:0 dimensions");
+	}
+	Ok(())
 }
 
 impl DmaBuf {
@@ -361,5 +374,20 @@ mod tests {
 		assert_eq!(va_fourcc(drm::ABGR8888), Some(VA_FOURCC_RGBA));
 		assert_eq!(va_fourcc(drm::YUV420), Some(VA_FOURCC_I420));
 		assert_eq!(va_fourcc(u32::from_le_bytes(*b"ZZZZ")), None);
+	}
+
+	#[test]
+	fn four_two_zero_dimensions_are_nonzero_and_even() {
+		for format in [drm::NV12, drm::P010, drm::YUV420, drm::YVU420] {
+			for size in [(0, 2), (2, 0), (1, 2), (2, 1), (3, 3)] {
+				assert!(
+					validate_dimensions(format, size.0, size.1).is_err(),
+					"{format:#x} {size:?}"
+				);
+			}
+			assert!(validate_dimensions(format, 2, 2).is_ok());
+		}
+		assert!(validate_dimensions(drm::YUYV, 1, 3).is_ok());
+		assert!(validate_dimensions(drm::XRGB8888, 1, 1).is_ok());
 	}
 }

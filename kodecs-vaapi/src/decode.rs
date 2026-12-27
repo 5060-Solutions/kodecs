@@ -383,7 +383,13 @@ impl ExportedFrame {
 	/// not export it.
 	pub fn from_surface(surface: Surface<()>, timestamp: u64) -> anyhow::Result<Self> {
 		let size = surface.size();
-		surface.sync()?;
+		if let Err(error) = surface.sync_checked() {
+			if error.ambiguous {
+				surface.retire();
+				std::mem::forget(surface);
+			}
+			return Err(error.error.into());
+		}
 		Ok(Self::export(
 			Arc::new(PooledSurface::unpooled(surface)),
 			timestamp,
@@ -546,6 +552,10 @@ struct H264 {
 	ready: Vec<Handle>,
 	/// Whether the driver is Mesa's for AMD, which [`declared_references`] works around.
 	radeonsi: bool,
+	poisoned: Rc<Cell<bool>>,
+	/// Set when a mid-picture failure rebuilt the active context. The submit
+	/// transaction must keep that replacement instead of restoring the wedged one.
+	rebuilt_context: bool,
 	/// Drop order: everything above borrows the display.
 	display: Display,
 }
@@ -617,6 +627,9 @@ impl Decoder {
 	/// reordering. A full queue rejects the unit before parsing. On a stream error,
 	/// pictures already made due remain available to either receive method.
 	pub fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> Result<(), DecodeError> {
+		if self.is_poisoned() {
+			return Err(DecodeError::output(anyhow!("decoder session is poisoned")));
+		}
 		if self.is_full() {
 			return Err(DecodeError::stream(anyhow!(DecodeErrorKind::QueueFull)));
 		}
@@ -636,16 +649,23 @@ impl Decoder {
 	/// Waits for the next picture in display order and replaces `out` with tightly packed
 	/// NV12. Returns `None` if no picture is due. A failed read loses just this picture.
 	pub fn receive(&mut self, out: &mut Vec<u8>) -> Result<Option<Decoded>, DecodeError> {
+		if self.is_poisoned() {
+			return Err(DecodeError::output(anyhow!("decoder session is poisoned")));
+		}
 		if self.ready().is_empty() {
 			return Ok(None);
 		}
 		let handle = self.ready().remove(0);
 		let visible = (handle.width, handle.height);
-		handle
+		let sync = handle
 			.sync()
 			.and_then(|()| read_back(handle.surface.get(), visible, &handle.sequence.staging, out))
 			.with_context(|| format!("download the picture at timestamp {}", handle.timestamp))
-			.map_err(DecodeError::output)?;
+			.map_err(DecodeError::output);
+		if sync.is_err() && self.is_poisoned() {
+			self.poison();
+		}
+		sync?;
 		Ok(Some(Decoded {
 			timestamp: handle.timestamp,
 			width: handle.width,
@@ -657,28 +677,32 @@ impl Decoder {
 	/// A failed status query leaves the picture queued. Use [`Self::receive`] or
 	/// [`Self::receive_exported`] to finish it without polling.
 	pub fn try_receive(&mut self, out: &mut Vec<u8>) -> Result<Option<Decoded>, DecodeError> {
+		if self.is_poisoned() {
+			return Err(DecodeError::output(anyhow!("decoder session is poisoned")));
+		}
 		let Some(handle) = self.ready().first() else {
 			return Ok(None);
 		};
-		if !handle
-			.surface
-			.get()
-			.ready()
-			.context("query decoded surface")
-			.map_err(DecodeError::output)?
-		{
-			return Ok(None);
+		match handle.surface.get().ready() {
+			Ok(false) => Ok(None),
+			Ok(true) => self.receive(out),
+			Err(error) => Err(DecodeError::output(anyhow!(error).context("query decoded surface"))),
 		}
-		self.receive(out)
 	}
 
 	/// Waits for the next picture and exports its surface. An export failure keeps the
 	/// picture queued for [`Self::receive`]. A failed sync loses the picture.
 	pub fn receive_exported(&mut self) -> Result<Option<ExportedFrame>, DecodeError> {
+		if self.is_poisoned() {
+			return Err(DecodeError::output(anyhow!("decoder session is poisoned")));
+		}
 		let Some(handle) = self.ready().first() else {
 			return Ok(None);
 		};
 		if let Err(error) = handle.sync() {
+			if self.is_poisoned() {
+				self.poison();
+			}
 			self.ready().remove(0);
 			return Err(DecodeError::output(error));
 		}
@@ -714,6 +738,20 @@ impl Decoder {
 		}
 	}
 
+	fn is_poisoned(&self) -> bool {
+		match &self.inner {
+			Inner::H264(decoder) => decoder.poisoned.get(),
+			Inner::H265(decoder) => decoder.poisoned.get(),
+		}
+	}
+
+	fn poison(&mut self) {
+		match &mut self.inner {
+			Inner::H264(decoder) => decoder.poison(),
+			Inner::H265(decoder) => decoder.poison(),
+		}
+	}
+
 	/// The VA state of the active sequence, for tests that look at its pool.
 	#[cfg(test)]
 	fn sequence(&self) -> Option<&Sequence> {
@@ -725,6 +763,34 @@ impl Decoder {
 }
 
 impl H264 {
+	fn poison(&mut self) {
+		self.poisoned.set(true);
+		let mut handles: Vec<Handle> = self.ready.clone();
+		for entry in self.dpb.entries() {
+			if let Some(handle) = &entry.reference {
+				handles.push(Rc::clone(handle));
+			}
+			if let Some(handle) = &entry.decoded_frame {
+				handles.push(Rc::clone(handle));
+			}
+		}
+		for handle in handles {
+			handle.surface.retire();
+			std::mem::forget(Arc::clone(&handle.surface));
+			std::mem::forget(Rc::clone(&handle.sequence));
+			if let Some(references) = handle.pending.take() {
+				for reference in references {
+					reference.retire();
+					std::mem::forget(reference);
+				}
+			}
+		}
+		if let Some(sequence) = &self.sequence {
+			std::mem::forget(Rc::clone(sequence));
+		}
+		std::mem::forget(self.display.clone());
+	}
+
 	fn new(display: Display) -> Self {
 		Self {
 			// The access unit is already in memory, so the budget only has to
@@ -746,6 +812,8 @@ impl H264 {
 			radeonsi: display
 				.query_vendor_string()
 				.is_ok_and(|vendor| vendor.contains("radeonsi")),
+			poisoned: Rc::new(Cell::new(false)),
+			rebuilt_context: false,
 			display,
 		}
 	}
@@ -837,16 +905,29 @@ impl H264 {
 		let prev_ref = self.prev_ref_pic_info;
 		let prev = self.prev_pic_info;
 		let max_long = self.max_long_term_frame_idx_plus1;
+		self.rebuilt_context = false;
 		if let Err(error) = update(self) {
+			let keep_sequence = self.rebuilt_context;
+			let sequence_changed = match (&sequence, &self.sequence) {
+				(Some(old), Some(current)) => old.format != current.format,
+				(None, None) => false,
+				_ => true,
+			};
+			// Restore the metadata transaction in either case. A size change
+			// also restores the healthy old sequence below, while a same-size
+			// rebuild keeps its replacement context.
 			self.dpb = dpb;
 			self.ready.truncate(ready);
-			self.sequence = sequence;
+			if (!keep_sequence || sequence_changed) && !self.poisoned.get() {
+				self.sequence = sequence;
+			}
 			self.active = active;
 			self.prev_ref_pic_info = prev_ref;
 			self.prev_pic_info = prev;
 			self.max_long_term_frame_idx_plus1 = max_long;
 			return Err(error);
 		}
+		self.rebuilt_context = false;
 		Ok(())
 	}
 
@@ -964,7 +1045,12 @@ impl H264 {
 		let format = h264_format(sps)?;
 		let frames = format.max_dpb_frames;
 		if self.sequence.as_ref().map(|sequence| &sequence.format) != Some(&format) {
-			self.sequence = Some(Sequence::new(&self.display, format, self.bounds.depth)?);
+			self.sequence = Some(Sequence::new_with_poison(
+				&self.display,
+				format,
+				self.bounds.depth,
+				Rc::clone(&self.poisoned),
+			)?);
 		}
 
 		// C.4.5.3: the DPB limits follow the active SPS whether or not the VA
@@ -1067,10 +1153,16 @@ impl H264 {
 			..
 		} = current;
 
-		run(
+		if let Err(error) = run(
 			picture,
 			self.dpb.entries().iter().filter_map(|entry| entry.reference.as_ref()),
-		)?;
+		) {
+			if error.is_mid() {
+				self.rebuild_context()?;
+				self.rebuilt_context = true;
+			}
+			return Err(error.into_anyhow());
+		}
 		tracing::trace!("decoded picture POC {}", pic.pic_order_cnt);
 
 		if pic.is_ref() {
@@ -1098,6 +1190,36 @@ impl H264 {
 			self.bounds.depth,
 		);
 
+		Ok(())
+	}
+
+	/// Replaces a context left mid-picture by a render or end failure.
+	///
+	/// The snapshot [`Self::try_update`] restores needs no sync of its own: every picture the
+	/// transaction evicted was due for output, so it is in the ready queue or already received.
+	fn rebuild_context(&mut self) -> anyhow::Result<()> {
+		let handles: Vec<_> = self
+			.ready
+			.iter()
+			.cloned()
+			.chain(self.dpb.entries().iter().flat_map(|entry| {
+				[entry.reference.clone(), entry.decoded_frame.clone()]
+					.into_iter()
+					.flatten()
+			}))
+			.collect();
+		for handle in handles {
+			if let Err(error) = handle.sync() {
+				if self.poisoned.get() {
+					self.poison();
+					return Err(error);
+				}
+				// A corrupt picture can report Ready/Skipped with a decode
+				// error. It is failed for references, but no longer owns DMA.
+			}
+		}
+		let sequence = self.sequence.as_ref().context("missing decode sequence")?;
+		self.sequence = Some(sequence.rebuild(&self.display, self.bounds.depth)?);
 		Ok(())
 	}
 
@@ -1443,8 +1565,23 @@ struct Target {
 
 impl Target {
 	fn sync(&self) -> anyhow::Result<()> {
-		if let Some(_references) = self.pending.take() {
-			self.failed.set(self.surface.get().sync().err());
+		if let Some(references) = self.pending.take() {
+			match self.surface.get().sync_checked() {
+				Ok(()) => {}
+				Err(error) => {
+					if error.ambiguous {
+						self.sequence.poisoned.set(true);
+						std::mem::forget(Rc::clone(&self.sequence));
+						self.surface.retire();
+						std::mem::forget(Arc::clone(&self.surface));
+						for reference in references {
+							reference.retire();
+							std::mem::forget(reference);
+						}
+					}
+					self.failed.set(Some(error.error));
+				}
+			}
 		}
 		if let Some(status) = self.failed.get() {
 			return Err(anyhow!(status).context("sync decoded picture"));
@@ -1523,6 +1660,7 @@ struct Format {
 struct Sequence {
 	staging: Arc<Mutex<Readback>>,
 	format: Format,
+	poisoned: Rc<Cell<bool>>,
 	pool: SurfacePool,
 	// Drop order: the context must go before the config it was created from.
 	context: Rc<Context>,
@@ -1530,7 +1668,17 @@ struct Sequence {
 }
 
 impl Sequence {
+	#[cfg(test)]
 	fn new(display: &Display, format: Format, depth: NonZeroUsize) -> anyhow::Result<Rc<Self>> {
+		Self::new_with_poison(display, format, depth, Rc::new(Cell::new(false)))
+	}
+
+	fn new_with_poison(
+		display: &Display,
+		format: Format,
+		depth: NonZeroUsize,
+		poisoned: Rc<Cell<bool>>,
+	) -> anyhow::Result<Rc<Self>> {
 		let attrs = vec![VAConfigAttrib {
 			type_: VAConfigAttribType::VAConfigAttribRTFormat,
 			value: VA_RT_FORMAT_YUV420,
@@ -1601,9 +1749,21 @@ impl Sequence {
 				capacity,
 			),
 			format,
+			poisoned,
 			context,
 			_config: config,
 		}))
+	}
+
+	/// Replaces the VA state after a picture that failed part way wedged its context.
+	///
+	/// The caller has synced every picture that can outlive the context, so a failure closes the
+	/// session without leaking anything.
+	fn rebuild(&self, display: &Display, depth: NonZeroUsize) -> anyhow::Result<Rc<Self>> {
+		self.context.destroy();
+		Self::new_with_poison(display, self.format.clone(), depth, Rc::clone(&self.poisoned))
+			.inspect_err(|_| self.poisoned.set(true))
+			.context("rebuild VA decode context")
 	}
 
 	/// Returns a surface to decode a picture coded at `timestamp` into.
@@ -1623,18 +1783,46 @@ impl Sequence {
 
 /// libva consumes parameter buffers by EndPicture. The context orders GPU
 /// reference reads. Pin every named surface until the target itself completes.
+#[derive(Debug)]
+pub(super) enum RunError {
+	Before(anyhow::Error),
+	Mid(anyhow::Error),
+}
+
+impl RunError {
+	fn is_mid(&self) -> bool {
+		matches!(self, Self::Mid(_))
+	}
+
+	fn into_anyhow(self) -> anyhow::Error {
+		match self {
+			Self::Before(error) | Self::Mid(error) => error,
+		}
+	}
+}
+
+impl std::fmt::Display for RunError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Before(error) | Self::Mid(error) => error.fmt(f),
+		}
+	}
+}
+
+impl std::error::Error for RunError {}
+
 fn run<'a>(
 	picture: Picture<crate::PictureNew, Handle>,
 	references: impl Iterator<Item = &'a Handle>,
-) -> anyhow::Result<()> {
+) -> Result<(), RunError> {
 	let pinned = references.map(|handle| Arc::clone(&handle.surface)).collect();
 	let picture = picture
 		.begin::<()>()
-		.context("picture begin")?
+		.map_err(|error| RunError::Before(anyhow!(error).context("picture begin")))?
 		.render()
-		.context("picture render")?
+		.map_err(|error| RunError::Mid(anyhow!(error).context("picture render")))?
 		.end()
-		.context("picture end")?;
+		.map_err(|error| RunError::Mid(anyhow!(error).context("picture end")))?;
 	picture.as_ref().pending.set(Some(pinned));
 	Ok(())
 }
@@ -1747,6 +1935,10 @@ fn read_back(
 }
 
 fn pack_nv12(image: &Image<'_>, (width, height): (u32, u32), out: &mut Vec<u8>) -> anyhow::Result<()> {
+	anyhow::ensure!(
+		width != 0 && height != 0 && width.is_multiple_of(2) && height.is_multiple_of(2),
+		"NV12 dimensions need nonzero even 4:2:0 dimensions, got {width}x{height}"
+	);
 	let va_image = image.image();
 	let (width, height) = (width as usize, height as usize);
 	let total = height
