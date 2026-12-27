@@ -29,6 +29,7 @@ fn data_packet(encryption: DataEncryption, payload: &str) -> DataPacket {
 
 fn decrypt(decryption: &Decryption, packet: &DataPacket) -> Result<DataPacket, DecryptionError> {
 	let mut packet = packet.clone();
+	let mut decryption = decryption.clone();
 	decryption.decrypt(&mut packet)?;
 	Ok(packet)
 }
@@ -38,13 +39,14 @@ fn round_trip() {
 	let settings = new_settings();
 	let original_packet = data_packet(DataEncryption::None, "test round_trip");
 
-	let decryption = Decryption::new(Some(settings.peer(&encryption())));
+	let mut decryption = Decryption::new(Some(settings.peer(&encryption())));
 	let mut encryption = Encryption::new(Some(settings));
 	let mut encrypted_packet = original_packet.clone();
 	let key_material = encryption
-		.encrypt(&mut encrypted_packet, 0, DataEncryption::None)
+		.prepare(&mut encrypted_packet, 0, DataEncryption::None)
 		.unwrap();
-	assert_ne!(encrypted_packet, original_packet);
+	let encrypted_packet = encryption.wire_packet(&encrypted_packet);
+	assert_ne!(encrypted_packet.payload, original_packet.payload);
 	assert_eq!(key_material, None);
 
 	let mut decrypted_packet = encrypted_packet;
@@ -77,41 +79,57 @@ fn a_key_covers_less_than_one_sequence_space_including_unsent_packets() {
 	let mut sender = Encryption::new(Some(new_settings()));
 	let packet = data_packet(DataEncryption::None, "payload");
 	let mut first = packet.clone();
-	sender.encrypt(&mut first, 0, DataEncryption::None).unwrap();
+	sender.prepare(&mut first, 0, DataEncryption::None).unwrap();
 	let mut last = packet.clone();
 	last.seq_number = packet.seq_number - 1;
 	sender
-		.encrypt(&mut last, u64::from(SeqNumber::MAX) - 1, DataEncryption::Even)
+		.prepare(&mut last, u64::from(SeqNumber::MAX) - 1, DataEncryption::Even)
 		.unwrap();
 	let mut repeated = packet.clone();
 	assert_eq!(
-		sender.encrypt(&mut repeated, u64::from(SeqNumber::MAX), DataEncryption::Even),
+		sender.prepare(&mut repeated, u64::from(SeqNumber::MAX), DataEncryption::Even),
 		Err(KeyExpired)
 	);
 	assert_eq!(repeated, packet);
 }
 
-/// A payload nothing else shares is transformed where it lies; a shared one is copied, leaving
-/// the other holder's bytes alone.
 #[test]
-fn payloads_are_encrypted_in_place_when_unshared() {
+fn shared_plaintext_and_datagrams_survive_retransmission() {
 	let settings = new_settings();
-	let decryption = Decryption::new(Some(settings.peer(&encryption())));
-	let mut encryption = Encryption::new(Some(settings));
+	let mut receiver = Decryption::new(Some(settings.peer(&encryption())));
+	let mut sender = Encryption::new(Some(settings));
+	let mut packet = data_packet(DataEncryption::None, "shared payload");
+	let shared = packet.payload.clone();
+	sender.prepare(&mut packet, 0, DataEncryption::None).unwrap();
+	let mut batch = vec![7; 16];
+	sender.serialize(&packet, &mut batch);
+	let mut wire = sender.wire_packet(&packet);
+	let encrypted = wire.payload.clone();
+	assert_eq!(&batch[..16], &[7; 16]);
+	assert_eq!(&batch[32..], &encrypted[..]);
+	assert_eq!(packet.payload.as_ptr(), shared.as_ptr());
+	assert_ne!(encrypted, shared);
+	receiver.decrypt(&mut wire).unwrap();
+	assert_eq!(wire.payload, shared);
+	packet.retransmitted = true;
+	let mut retry = sender.wire_packet(&packet);
+	assert_eq!(retry.payload, encrypted);
+	receiver.decrypt(&mut retry).unwrap();
+	assert_eq!(retry.payload, shared);
+	assert_eq!(wire.payload.as_ptr().wrapping_add(shared.len()), retry.payload.as_ptr());
+}
 
-	let mut packet = data_packet(DataEncryption::None, "unshared payload");
-	packet.payload = bytes::Bytes::from(b"unshared payload".to_vec());
-	let address = packet.payload.as_ptr();
-	encryption.encrypt(&mut packet, 0, DataEncryption::None).unwrap();
-	assert_eq!(packet.payload.as_ptr(), address);
-	decryption.decrypt(&mut packet).unwrap();
-	assert_eq!(packet.payload.as_ptr(), address);
-	assert_eq!(&packet.payload[..], b"unshared payload");
-
-	let shared = bytes::Bytes::from(b"shared payload".to_vec());
-	let mut packet = data_packet(DataEncryption::None, "");
-	packet.payload = shared.clone();
-	encryption.encrypt(&mut packet, 1, DataEncryption::None).unwrap();
-	assert_eq!(&shared[..], b"shared payload");
-	assert_ne!(packet.payload, shared);
+#[test]
+fn receive_slabs_recycle_only_unshared_storage() {
+	let mut slabs = ReceiveSlabs::default();
+	let batch = u16::MAX as usize;
+	let mut retained = slabs.take(batch);
+	retained.fill(42);
+	let retained = retained.freeze();
+	let recycled = slabs.take(batch).as_ptr();
+	drop(slabs.take(batch));
+	let next = slabs.take(batch);
+	assert_ne!(next.as_ptr(), retained.as_ptr());
+	assert!(retained.iter().all(|&b| b == 42));
+	assert_eq!(slabs.take(batch).as_ptr(), recycled);
 }

@@ -63,7 +63,7 @@ fn wire(count: u64) -> ByteCount {
 impl SendBuffer {
 	fn take(&mut self, now: Instant) -> Option<DataPacket> {
 		match self.transmit(now, None, usize::MAX) {
-			Action::Data(packet) => Some(packet.clone()),
+			Action::Data(packet, keys) => Some(keys.wire_packet(packet)),
 			Action::Idle => None,
 			action => panic!("expected media or idle, got {action:?}"),
 		}
@@ -116,7 +116,7 @@ fn queued_plaintext_rotates_at_send_and_retains_retransmittable_keys() {
 		}
 		let (mut packet, km) = match buffer.transmit(ts, None, usize::MAX) {
 			Action::Announce(km) => (buffer.take(ts).unwrap(), Some(km)),
-			Action::Data(packet) => (packet.clone(), None),
+			Action::Data(packet, keys) => (keys.wire_packet(packet), None),
 			other => panic!("{other:?}"),
 		};
 		if n == 0 {
@@ -398,7 +398,7 @@ fn closing_retries_the_tail_once() {
 	assert!(buffer.has_packets_to_send(Instant::ZERO, tight));
 	assert_eq!(
 		buffer.transmit(Instant::ZERO, tight, usize::MAX),
-		Action::Data(&test_data_packet(1, true))
+		Action::Data(&test_data_packet(1, true), &Encryption::new(None))
 	);
 	assert_eq!(buffer.len(), 2);
 	assert!(!buffer.has_packets_to_send(Instant::ZERO, tight), "once");

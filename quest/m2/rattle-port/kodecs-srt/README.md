@@ -17,7 +17,7 @@ the landed sender redesign and carries its control-only `Output`, demand-driven
 Non-goals are replacing `kodecs-srt`'s HaiCrypt RustCrypto primitives
 (`aes`, `aes-kw`, `ctr`, `hmac`, `pbkdf2`, `sha1`, `zeroize`) or `chacha20` RNG,
 and implementing the paged O(1) receive ring and fused TX encryption from
-[kodecs-srt-zero-copy-ring.md](/quest/m2/kodecs-srt-zero-copy-ring.md) from
+kodecs-srt-zero-copy-ring.md from
 scratch (however, per the 2026-12-27 decision unblocking Rust quests, if that
 quest lands in Rust ahead of this port, migrate and preserve its paged ring and
 fused TX encryption cleanly rather than regressing them).
@@ -35,5 +35,4 @@ isolated generated runtime, and offline plain `.rs` package verification.
 
 - [wire and handshake](/quest/m2/rattle-port/kodecs-srt/wire-and-handshake.md)
 - [ARQ, TSBPD, and engine](/quest/m2/rattle-port/kodecs-srt/arq-tsbpd-and-engine.md)
-- [SRT zero-copy ring](/quest/m2/kodecs-srt-zero-copy-ring.md)
 - [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)

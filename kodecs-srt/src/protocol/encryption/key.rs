@@ -8,7 +8,8 @@ use std::{
 
 use aes::{Aes128, Aes192, Aes256};
 use aes_kw::AesKw;
-use cipher::{InnerIvInit, KeyInit, StreamCipher};
+use cipher::{InOutBuf, InnerIvInit, KeyInit, StreamCipherCore};
+use ctr::{CtrCore, flavors::Ctr64BE};
 use sha1::{Digest, Sha1};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -196,19 +197,14 @@ impl StreamKey {
 		&self.key
 	}
 
-	/// Applies the AES-CTR keystream at `iv` to `data`, which encrypts and decrypts alike.
-	pub(crate) fn apply(&self, iv: &StreamInitializationVector, data: &mut [u8]) {
+	/// Each datagram consumes its own CTR stream, including any partial final block.
+	pub(crate) fn apply(&self, iv: &StreamInitializationVector, input: &[u8], output: &mut [u8]) {
 		let iv = iv.as_bytes().into();
+		let data = InOutBuf::new(input, output).expect("output sized for this payload");
 		match &self.cipher {
-			BlockCipher::Aes128(c) => {
-				ctr::Ctr64BE::<&Aes128>::from_core(ctr::CtrCore::inner_iv_init(c, iv)).apply_keystream(data)
-			}
-			BlockCipher::Aes192(c) => {
-				ctr::Ctr64BE::<&Aes192>::from_core(ctr::CtrCore::inner_iv_init(c, iv)).apply_keystream(data)
-			}
-			BlockCipher::Aes256(c) => {
-				ctr::Ctr64BE::<&Aes256>::from_core(ctr::CtrCore::inner_iv_init(c, iv)).apply_keystream(data)
-			}
+			BlockCipher::Aes128(c) => CtrCore::<_, Ctr64BE>::inner_iv_init(c, iv).apply_keystream_partial(data),
+			BlockCipher::Aes192(c) => CtrCore::<_, Ctr64BE>::inner_iv_init(c, iv).apply_keystream_partial(data),
+			BlockCipher::Aes256(c) => CtrCore::<_, Ctr64BE>::inner_iv_init(c, iv).apply_keystream_partial(data),
 		}
 	}
 }

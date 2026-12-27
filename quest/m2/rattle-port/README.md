@@ -79,7 +79,7 @@ Decided 2026-12-27 (maintainer, `/quest-plan` first-principles strategic audit):
   [kodecs-h264-encoder-speed.md](/quest/m2/kodecs-h264-encoder-speed.md),
   [h264-streaming-slice-header.md](/quest/m2/h264-streaming-slice-header.md),
   [kodecs-rtmp-throughput.md](/quest/m2/kodecs-rtmp-throughput.md),
-  [kodecs-srt-zero-copy-ring.md](/quest/m2/kodecs-srt-zero-copy-ring.md),
+  kodecs-srt-zero-copy-ring.md,
   [unify-video-poc-and-au-framing-in-codec-crates.md](/quest/m2/unify-video-poc-and-au-framing-in-codec-crates.md),
   and [wasm-browser-demo.md](/quest/m2/dx-and-demos/wasm-browser-demo.md)) plus
   new H.264 encoder work

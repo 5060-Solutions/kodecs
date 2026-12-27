@@ -458,9 +458,9 @@ impl SendBuffer {
 			let oldest = self.buffer[0].packet.encryption;
 			let packet = &mut self.buffer[index].packet;
 			// An announcement can occupy the driver's last segment. The
-			// prepared ciphertext stays unsent in its original buffer slot.
+			// packet keeps its key selection until the next poll.
 			if packet.encryption == DataEncryption::None {
-				match self.encryption.encrypt(packet, ordinal, oldest) {
+				match self.encryption.prepare(packet, ordinal, oldest) {
 					Ok(Some(km)) => return Action::Announce(km),
 					Ok(None) => {}
 					Err(_) => return Action::Close,
@@ -468,7 +468,8 @@ impl SendBuffer {
 			}
 			self.next_send += 1;
 		}
-		Action::Data(self.send_packet(now, index, nak))
+		self.send_packet(now, index, nak);
+		Action::Data(&self.buffer[index].packet, &self.encryption)
 	}
 
 	/// Whether the peer's report of `entry` left before its last retransmission could have
@@ -494,7 +495,7 @@ impl SendBuffer {
 
 	// All packets that are sent go through this function
 	// It records transmit count and arms the per entry RTO timer
-	fn send_packet(&mut self, now: Instant, index: usize, nak_repair: bool) -> &DataPacket {
+	fn send_packet(&mut self, now: Instant, index: usize, nak_repair: bool) {
 		self.unanswered_since.get_or_insert(now);
 		let count = self.buffer[index].transmit_count.saturating_add(1);
 		// A NAK may be the only feedback before playout if this repair is
@@ -513,7 +514,6 @@ impl SendBuffer {
 		entry.sent = Some(Sent { at: now, armed });
 		entry.transmit_count = count;
 		entry.packet.retransmitted = count > 1;
-		&entry.packet
 	}
 
 	/// Drop the packets too late to deliver, with their wire bytes.
@@ -653,7 +653,7 @@ pub(super) enum Loss {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action<'a> {
-	Data(&'a DataPacket),
+	Data(&'a DataPacket, &'a Encryption),
 	Announce(KeyingMaterialMessage),
 	Close,
 	Leave,

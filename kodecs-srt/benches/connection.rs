@@ -359,6 +359,64 @@ fn srt_idle_turn((end, now): &mut (End, Instant)) -> Instant {
 	end.turn(*now, None, LISTENER, |_| {})
 }
 
+/// Hold back the same run in the middle of each window. Only filling the gap is timed,
+/// so the cost of shifting already-buffered packets shows up directly.
+struct Reordered {
+	receiver: Connection,
+	now: Instant,
+	missing: Vec<Received>,
+	window: u64,
+}
+
+fn reordered(window: u32) -> Reordered {
+	let case = Case {
+		encrypted: false,
+		burst: 1,
+		loss: 0,
+	};
+	let (mut sender, receiver, now) = open(case, true, LATENCY);
+	let mut receiver = receiver.connection;
+	let mut wire = Vec::new();
+	let payload = Given::Payloads(vec![Bytes::from_static(&[7; PAYLOAD])]);
+	sender.turn(now, Some(payload), LISTENER, |packet| {
+		if packet[0] & 0x80 == 0 {
+			wire.extend_from_slice(packet);
+		}
+	});
+	assert_eq!(wire.len(), 16 + PAYLOAD);
+	// Replay this single-packet message at consecutive 31-bit sequence numbers.
+	let base = u32::from_be_bytes(wire[..4].try_into().unwrap());
+	let gap = (window - MEASURED) / 2;
+	let mut missing = Vec::new();
+	for i in 0..window {
+		wire[..4].copy_from_slice(&((base + i) & 0x7fff_ffff).to_be_bytes());
+		let packet = Received::new(CALLER.into(), None, &wire[..]);
+		if (gap..gap + MEASURED).contains(&i) {
+			missing.push(packet);
+		} else {
+			receiver.handle(now, packet);
+		}
+	}
+	let stats = receiver.stats(now);
+	assert_eq!(stats.rx_unique_data, u64::from(window - MEASURED));
+	assert_eq!(stats.rx_loss_data, u64::from(MEASURED));
+	Reordered {
+		receiver,
+		now,
+		missing,
+		window: window.into(),
+	}
+}
+
+#[bench(args = [4096u32, 8192], setup = reordered, items = |_| MEASURED)]
+fn srt_recover(mut session: Reordered) -> Reordered {
+	for packet in session.missing.drain(..) {
+		session.receiver.handle(session.now, packet);
+	}
+	assert_eq!(session.receiver.stats(session.now).rx_unique_data, session.window);
+	session
+}
+
 /// The callers a listener holds connections to, named `callers_<count>`.
 #[derive(Clone, Copy)]
 struct Callers {

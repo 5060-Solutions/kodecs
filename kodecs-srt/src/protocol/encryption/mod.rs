@@ -23,18 +23,46 @@ pub(crate) enum DecryptionError {
 	DecryptionFailure,
 }
 
+/// A UDP batch at a time. Two retired batches cover the benchmark's 50 packets in
+/// playout at 1,316 bytes each. Only reclaim when all slices have been released, even
+/// those held by the application. Otherwise retire our handle and let the last reader free it.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+struct ReceiveSlabs {
+	active: BytesMut,
+	previous: [BytesMut; 2],
+}
+
+impl ReceiveSlabs {
+	fn take(&mut self, size: usize) -> BytesMut {
+		const BATCH: usize = u16::MAX as usize;
+		if self.active.capacity() < size {
+			self.previous.rotate_left(1);
+			std::mem::swap(&mut self.active, &mut self.previous[1]);
+			if !self.active.try_reclaim(BATCH) {
+				self.active = BytesMut::with_capacity(BATCH);
+			}
+		}
+		self.active.resize(size, 0);
+		self.active.split()
+	}
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct Decryption {
 	cipher: Option<CipherSettings>,
+	slabs: ReceiveSlabs,
 }
 
 impl Decryption {
 	pub(crate) fn new(cipher: Option<CipherSettings>) -> Self {
-		Self { cipher }
+		Self {
+			cipher,
+			slabs: ReceiveSlabs::default(),
+		}
 	}
 
-	/// Decrypts `packet` in place, returning the bytes it decrypted.
-	pub(crate) fn decrypt(&self, packet: &mut DataPacket) -> Result<usize, DecryptionError> {
+	/// Decrypts directly from the datagram into a slice of the receive pool.
+	pub(crate) fn decrypt(&mut self, packet: &mut DataPacket) -> Result<usize, DecryptionError> {
 		use DecryptionError::*;
 		match (packet.encryption, &self.cipher) {
 			(DataEncryption::None, None) => Ok(0),
@@ -44,10 +72,13 @@ impl Decryption {
 				if !cipher.stream_keys.has_key(selected_sek) {
 					return Err(DecryptionFailure);
 				}
-				let bytes = apply_in_place(&mut packet.payload, |data| {
-					cipher.stream_keys.apply(selected_sek, packet.seq_number, data)
-				})
-				.ok_or(DecryptionFailure)?;
+				let bytes = packet.payload.len();
+				let mut output = self.slabs.take(bytes);
+				cipher
+					.stream_keys
+					.apply(selected_sek, packet.seq_number, &packet.payload, &mut output)
+					.ok_or(DecryptionFailure)?;
+				packet.payload = output.freeze();
 				packet.encryption = DataEncryption::None;
 				Ok(bytes)
 			}
@@ -69,16 +100,6 @@ impl Decryption {
 		cipher.stream_keys.refresh(&keying_material)?;
 		Ok(keying_material)
 	}
-}
-
-/// Runs `apply` over a payload's bytes in place when nothing else shares them, or over a copy.
-fn apply_in_place(payload: &mut Bytes, apply: impl FnOnce(&mut [u8]) -> Option<usize>) -> Option<usize> {
-	let mut data = std::mem::take(payload)
-		.try_into_mut()
-		.unwrap_or_else(|shared| BytesMut::from(&shared[..]));
-	let applied = apply(&mut data);
-	*payload = data.freeze();
-	applied
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -117,8 +138,8 @@ impl Encryption {
 		}))
 	}
 
-	/// Encrypts a packet on its first send. The ordinal includes sequences skipped before transmission.
-	pub(crate) fn encrypt(
+	/// Select a key on first send. The ordinal includes sequences skipped before transmission.
+	pub(crate) fn prepare(
 		&mut self,
 		packet: &mut DataPacket,
 		ordinal: u64,
@@ -154,11 +175,6 @@ impl Encryption {
 			state.rotation = Rotation::Announced(km);
 			state.until_retry = 0;
 		}
-		let keys = &state.cipher.stream_keys;
-		apply_in_place(&mut packet.payload, |data| {
-			keys.apply(state.active_sek, packet.seq_number, data)
-		})
-		.expect("active key is installed");
 		packet.encryption = state.active_sek;
 		state.sent += 1;
 
@@ -171,6 +187,36 @@ impl Encryption {
 			state.until_retry -= 1;
 		}
 		Ok(None)
+	}
+
+	/// Each retained packet pins its key slot until it leaves the send window. Reuse
+	/// that slot and sequence number for repairs, reading the same immutable plaintext.
+	pub(crate) fn serialize(&self, packet: &DataPacket, buf: &mut Vec<u8>) {
+		let Some(state) = &self.0 else {
+			packet.serialize(buf);
+			return;
+		};
+		buf.reserve(Packet::SRT_HEADER_SIZE as usize + packet.payload.len());
+		// Let the wire codec write just the header, without cloning the shared payload.
+		DataPacket {
+			payload: Bytes::new(),
+			..*packet
+		}
+		.serialize(buf);
+		let start = buf.len();
+		buf.resize(start + packet.payload.len(), 0);
+		state
+			.cipher
+			.stream_keys
+			.apply(packet.encryption, packet.seq_number, &packet.payload, &mut buf[start..])
+			.expect("retained key is installed");
+	}
+
+	#[cfg(test)]
+	pub(crate) fn wire_packet(&self, packet: &DataPacket) -> DataPacket {
+		let mut buf = Vec::new();
+		self.serialize(packet, &mut buf);
+		DataPacket::parse(&mut Bytes::from(buf)).unwrap()
 	}
 
 	#[cfg(any(test, feature = "fuzz"))]

@@ -224,8 +224,8 @@ impl Engine {
 					now,
 					ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(Box::new(km))),
 				),
-				MediaAction::Data(data) => {
-					data.serialize(buf);
+				MediaAction::Data(data, keys) => {
+					keys.serialize(data, buf);
 					let bytes = data.wire_size() as u64;
 					self.timers.sent();
 					self.output.sent(now);

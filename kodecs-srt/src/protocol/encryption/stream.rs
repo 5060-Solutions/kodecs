@@ -223,12 +223,17 @@ impl StreamEncryptionKeys {
 		})
 	}
 
-	/// Encrypts or decrypts `data` in place with the selected key, returning its length, or
-	/// `None` without that key.
-	pub(crate) fn apply(&self, sek_selection: DataEncryption, seq_number: SeqNumber, data: &mut [u8]) -> Option<usize> {
-		let sek = self.get_key(sek_selection)?;
-		sek.apply(&self.salt.generate_stream_iv_for(seq_number), data);
-		Some(data.len())
+	/// Apply AES-CTR directly from the shared input to an equally sized destination.
+	pub(crate) fn apply(
+		&self,
+		selected: DataEncryption,
+		seq: SeqNumber,
+		input: &[u8],
+		output: &mut [u8],
+	) -> Option<()> {
+		self.get_key(selected)?
+			.apply(&self.salt.generate_stream_iv_for(seq), input, output);
+		Some(())
 	}
 
 	/// Whether `sek_selection` names a key this side has.

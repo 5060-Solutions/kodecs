@@ -247,7 +247,7 @@ impl Arq {
 		self.send.drop_too_late_packets(now);
 		while self.room().0 {
 			match self.send.transmit(now, None, usize::MAX) {
-				Action::Data(packet) => {
+				Action::Data(packet, _) => {
 					let packet = packet.clone();
 					self.send_forward(ToReceiver::Data(packet));
 				}

@@ -1,9 +1,7 @@
-use std::{
-	collections::{BTreeMap, VecDeque},
-	convert::TryFrom,
-	ops::Range,
-	time::Duration,
-};
+mod ring;
+use ring::Ring;
+
+use std::{collections::BTreeMap, convert::TryFrom, ops::Range, time::Duration};
 
 use crate::Instant;
 
@@ -53,7 +51,9 @@ pub(super) struct ReceiveBuffer {
 	remote_clock: SynchronizedRemoteClock,
 	/// The packets that arrived, in order. With `lost`, this costs what the peer sent rather than
 	/// what its sequence numbers span: anything from `start` to `end` in neither was dropped.
-	received: VecDeque<DataPacket>,
+	received: Ring,
+	/// Fragments already checked at the head, up to the first missing packet or LAST.
+	prefix: u32,
 	/// The packets still missing, by the first of each run. A received or dropped packet separates
 	/// two runs, and a received one follows the last.
 	lost: BTreeMap<SeqNumber, Loss>,
@@ -78,7 +78,8 @@ impl ReceiveBuffer {
 			start: init_seq_num,
 			end: init_seq_num,
 			remote_clock: SynchronizedRemoteClock::new(peer_clock),
-			received: VecDeque::new(),
+			received: Ring::new(max_buffer_size.into(), init_seq_num),
+			prefix: 0,
 			lost: BTreeMap::new(),
 			max_buffer_size,
 		}
@@ -86,7 +87,7 @@ impl ReceiveBuffer {
 
 	/// Whether every packet that arrived was released or dropped.
 	pub(super) fn is_drained(&self) -> bool {
-		self.received.is_empty()
+		self.received.front().is_none()
 	}
 
 	/// Data Sequence Number of the packet following the last acknowledged packet: the first loss,
@@ -104,13 +105,7 @@ impl ReceiveBuffer {
 			self.len()
 		);
 		let window = self.end - self.start;
-		let offsets = || self.received.iter().map(|data| data.seq_number - self.start);
-		assert!(
-			offsets().is_sorted_by(|a, b| a < b) && offsets().all(|offset| offset < window),
-			"the received packets are out of order or outside {:?}..{:?}",
-			self.start,
-			self.end
-		);
+		self.received.assert_bounded(self.start, self.end);
 		let mut previous = None;
 		for (first, loss) in &self.lost {
 			assert!(
@@ -124,8 +119,8 @@ impl ReceiveBuffer {
 				"the run at {first:?} touches the one before"
 			);
 			assert_eq!(
-				self.position(*first),
-				Err(self.position(loss.end).unwrap_or_else(|index| index)),
+				self.received.next(*first, loss.end),
+				None,
 				"a received packet is lost too"
 			);
 			previous = Some(loss.end);
@@ -141,6 +136,8 @@ impl ReceiveBuffer {
 	pub(super) fn clear(&mut self) {
 		self.start = self.end;
 		self.received.clear();
+		self.received.advance_to(self.start);
+		self.prefix = 0;
 		self.lost.clear();
 	}
 
@@ -148,20 +145,24 @@ impl ReceiveBuffer {
 	/// soon as the rest is due.
 	pub(super) fn finish(&mut self) {
 		let mut count = 0;
-		// Without too-late drop, nothing behind a loss may be delivered.
-		if !self.too_late_packet_drop {
-			let deliverable = self.position(self.next_ack_dsn()).unwrap_or_else(|index| index);
-			count += self.received.len() - deliverable;
-			self.received.truncate(deliverable);
-		}
-		count += self.take_losses(self.start..self.end);
-		// The last message, when its end never arrived.
-		while let Some(last) = self.received.back()
-			&& !last.message_loc.contains(PacketLocation::LAST)
-		{
-			self.received.pop_back();
+		// Without too-late drop, nothing behind a loss may be delivered. Discard the
+		// unfinished tail of the remaining prefix in the same reverse pass.
+		let limit = if self.too_late_packet_drop {
+			self.end
+		} else {
+			self.next_ack_dsn()
+		};
+		for offset in (0..self.len()).rev() {
+			let seq = self.start + offset as u32;
+			let Some(data) = self.received.get(seq) else { continue };
+			if seq < limit && data.message_loc.contains(PacketLocation::LAST) {
+				break;
+			}
+			self.received.remove(seq, self.end);
 			count += 1;
 		}
+		self.prefix = 0;
+		count += self.take_losses(self.start..self.end);
 		self.permanent_drops += count as u64;
 		self.discard_abandoned_prefix();
 	}
@@ -173,12 +174,6 @@ impl ReceiveBuffer {
 	/// Buffer available, in packets
 	pub(super) fn buffer_available(&self) -> usize {
 		usize::from(self.max_buffer_size) - self.len()
-	}
-
-	/// Where `received` holds the packet, or would.
-	fn position(&self, seq_number: SeqNumber) -> Result<usize, usize> {
-		self.received
-			.binary_search_by_key(&(seq_number - self.start), |data| data.seq_number - self.start)
 	}
 
 	/// The packets the window spans, received or not.
@@ -250,45 +245,40 @@ impl ReceiveBuffer {
 	}
 
 	pub(super) fn pop_next_message(&mut self, now: Instant) -> Result<Option<(Instant, Bytes)>, MessageError> {
-		self.discard_abandoned_prefix();
-		let timestamp = match self.front_ts() {
-			Some(timestamp) => timestamp,
-			None => return self.drop_too_late_packets(now),
+		if !self
+			.received
+			.get(self.start)
+			.is_some_and(|head| head.message_loc == PacketLocation::ONLY)
+		{
+			self.discard_abandoned_prefix();
+		}
+		let Some(first) = self.received.get(self.start) else {
+			return self.drop_too_late_packets(now);
 		};
-
-		if now < self.remote_clock.deadline(timestamp, self.tsbpd_latency) {
+		if now < self.remote_clock.deadline(first.timestamp, self.tsbpd_latency) {
 			return Ok(None);
 		}
-
-		let packet_count = match self.message_packet_count_at(0) {
-			Some(packet_count) => packet_count,
-			None => return self.drop_too_late_packets(now),
+		let Some(packet_count) = self.received.message_len(first) else {
+			return self.drop_too_late_packets(now);
 		};
-
-		let release_time = self.remote_clock.monotonic_instant_from(timestamp);
-		Ok(self
-			.release_message(packet_count)
-			.map(|payload| (release_time, payload)))
+		let release_time = self.remote_clock.monotonic_instant_from(first.timestamp);
+		Ok(Some((release_time, self.release_message(packet_count))))
 	}
 
-	fn front_ts(&self) -> Option<TimeStamp> {
-		self.received
-			.front()
-			.filter(|d| d.seq_number == self.start)
-			.map(|d| d.timestamp)
-	}
-
-	/// Takes the message in the first `packet_count` packets.
-	fn release_message(&mut self, packet_count: usize) -> Option<Bytes> {
-		self.start += packet_count as u32;
+	/// Takes the complete message at the head.
+	fn release_message(&mut self, packet_count: usize) -> Bytes {
+		self.prefix = 0;
+		self.discarding_fragments = false;
+		let first = self.received.remove(self.start.increment(), self.end);
 		if packet_count == 1 {
-			return self.received.pop_front().map(|data| data.payload);
+			return first.payload;
 		}
-		let mut message = BytesMut::new();
-		for data in self.received.drain(..packet_count) {
-			message.extend(data.payload);
+		let mut message = BytesMut::from(&first.payload[..]);
+		for _ in 1..packet_count {
+			let data = self.received.remove(self.start.increment(), self.end);
+			message.extend_from_slice(&data.payload);
 		}
-		Some(message.freeze())
+		message.freeze()
 	}
 
 	/// The losses due feedback at `now`, in at most `capacity` loss list entries.
@@ -366,34 +356,29 @@ impl ReceiveBuffer {
 
 	// Skip messages broken by a dropped packet or, without expiry, by invalid framing.
 	fn discard_abandoned_prefix(&mut self) {
-		// The packets at the front that may yet make a whole message.
-		let mut count = 0;
 		loop {
-			let next = self.start + count as u32;
-			let received = self.received.get(count);
-			match received.filter(|data| data.seq_number == next) {
-				Some(data)
-					if (self.discarding_fragments || !self.too_late_packet_drop)
-						&& !Self::valid_fragment(&self.received[0], count, data) =>
-				{
-					// Drop an orphan at the head. Otherwise retry this packet as a possible FIRST.
-					self.discard_before(if count == 0 { next + 1 } else { next });
-					count = 0;
-				}
+			let next = self.start + self.prefix;
+			match self.received.get(next) {
 				Some(data) => {
+					if (self.discarding_fragments || !self.too_late_packet_drop)
+						&& !Self::valid_fragment(self.received.get(self.start).unwrap(), self.prefix, data)
+					{
+						// Drop an orphan at the head. Otherwise retry this packet as a possible FIRST.
+						self.discard_before(if self.prefix == 0 { next + 1 } else { next });
+						continue;
+					}
 					self.discarding_fragments = false;
 					if data.message_loc.contains(PacketLocation::LAST) {
 						return;
 					}
-					count += 1;
+					self.prefix += 1;
 				}
 				None if next == self.end || self.lost.contains_key(&next) => return,
 				None => {
 					self.discarding_fragments = true;
-					let received = received.map(|data| data.seq_number);
+					let received = self.received.next(next, self.end);
 					let lost = self.lost.range(next..).next().map(|(first, _)| *first);
 					self.discard_before(received.into_iter().chain(lost).min().unwrap_or(self.end));
-					count = 0;
 				}
 			}
 		}
@@ -401,7 +386,7 @@ impl ReceiveBuffer {
 
 	pub(super) fn next_message_release_time(&self) -> Option<Instant> {
 		let first = self.received.front()?;
-		let delay = if first.seq_number == self.start && self.message_packet_count_at(0).is_some() {
+		let delay = if first.seq_number == self.start && self.received.message_len(first).is_some() {
 			self.tsbpd_latency
 		} else if self.too_late_packet_drop {
 			self.tsbpd_latency.saturating_add(self.tsbpd_tolerance)
@@ -413,11 +398,10 @@ impl ReceiveBuffer {
 
 	fn recover_data(&mut self, data: DataPacket) -> Result<DataPacketAction, DataPacketError> {
 		let seq_number = data.seq_number;
-		if self.take_losses(seq_number..seq_number + 1) == 0 {
+		if self.received.get(seq_number).is_some() || self.take_losses(seq_number..seq_number + 1) == 0 {
 			return Err(DataPacketError::DiscardedDuplicate { seq_number });
 		}
-		let index = self.position(seq_number).unwrap_or_else(|index| index);
-		self.received.insert(index, data);
+		self.received.insert(data, self.start);
 		Ok(DataPacketAction::Received {
 			lrsn: self.next_ack_dsn(),
 			recovered: true,
@@ -426,26 +410,12 @@ impl ReceiveBuffer {
 
 	/// Adds the packet at `end`.
 	fn append_data(&mut self, data: DataPacket) {
-		self.received.push_back(data);
+		self.received.insert(data, self.start);
 		self.end += 1;
 	}
 
-	fn valid_fragment(first: &DataPacket, index: usize, data: &DataPacket) -> bool {
+	fn valid_fragment(first: &DataPacket, index: u32, data: &DataPacket) -> bool {
 		data.message_loc.contains(PacketLocation::FIRST) == (index == 0) && data.message_number == first.message_number
-	}
-
-	/// How many packets the message starting at `received[start]` takes, if they all arrived.
-	fn message_packet_count_at(&self, start: usize) -> Option<usize> {
-		let first = self.received.get(start)?;
-		for (index, data) in self.received.range(start..).enumerate() {
-			if data.seq_number != first.seq_number + index as u32 || !Self::valid_fragment(first, index, data) {
-				return None;
-			}
-			if data.message_loc.contains(PacketLocation::LAST) {
-				return Some(index + 1);
-			}
-		}
-		None
 	}
 
 	fn drop_too_late_packets(&mut self, now: Instant) -> Result<Option<(Instant, Bytes)>, MessageError> {
@@ -455,7 +425,8 @@ impl ReceiveBuffer {
 		let mut first_ts = None;
 		let begin_packet = self.start;
 		let mut end_packet = begin_packet;
-		for (index, data) in self.received.iter().enumerate() {
+		let mut packet = self.received.front();
+		while let Some(data) = packet {
 			if now
 				< self
 					.remote_clock
@@ -464,12 +435,16 @@ impl ReceiveBuffer {
 				break;
 			}
 			first_ts.get_or_insert(data.timestamp);
-			if self.message_packet_count_at(index).is_some() {
+			if self.received.message_len(data).is_some() {
 				// Its missing predecessors can expire; this message is ready to deliver.
 				end_packet = data.seq_number;
 				break;
 			}
 			end_packet = data.seq_number + 1;
+			packet = self
+				.received
+				.next(end_packet, self.end)
+				.and_then(|seq| self.received.get(seq));
 		}
 
 		let Some(first_ts) = first_ts.filter(|_| end_packet != begin_packet) else {
@@ -489,19 +464,18 @@ impl ReceiveBuffer {
 		while let Some(first) = self.received.front()
 			&& first.seq_number < end
 		{
-			self.received.pop_front();
+			self.received.remove(first.seq_number, self.end);
 			count += 1;
 		}
 		self.permanent_drops += count as u64;
 		self.start = end;
+		self.prefix = 0;
+		self.received.advance_to(end);
 	}
 
 	pub(super) fn rx_acknowledged_time(&self) -> Duration {
-		let last = self.position(self.start.max(self.next_ack_dsn() - 1));
-		if let (Some(s), Some(e)) = (
-			self.received.front().filter(|s| s.seq_number == self.start),
-			last.ok().and_then(|index| self.received.get(index)),
-		) {
+		let last = self.start.max(self.next_ack_dsn() - 1);
+		if let (Some(s), Some(e)) = (self.received.get(self.start), self.received.get(last)) {
 			Duration::from_micros(u64::try_from((e.timestamp - s.timestamp).as_micros()).unwrap_or(0))
 		} else {
 			Duration::from_micros(0)

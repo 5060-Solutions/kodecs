@@ -135,7 +135,7 @@ impl KeyRotation {
 
 	fn decrypt(&self, data: &Data) -> Option<Bytes> {
 		let mut packet = data.packet.clone();
-		self.receiver.decrypt(&mut packet).ok()?;
+		self.receiver.clone().decrypt(&mut packet).ok()?;
 		Some(packet.payload)
 	}
 
@@ -157,7 +157,7 @@ impl KeyRotation {
 			.first()
 			.map_or(DataEncryption::None, |data| data.message.packet.encryption);
 		let active = self.state().active_sek;
-		let announcement = self.sender.encrypt(&mut packet, ordinal, oldest);
+		let announcement = self.sender.prepare(&mut packet, ordinal, oldest);
 		self.ordinal += 1;
 		self.budget.packets -= 1;
 		for age in self.in_flight_ages() {
@@ -172,6 +172,7 @@ impl KeyRotation {
 			self.key_start = Some(ordinal);
 		}
 		self.key_start.get_or_insert(ordinal);
+		let packet = self.sender.wire_packet(&packet);
 		let mut keystream = plaintext(ordinal);
 		for (byte, sent) in keystream.iter_mut().zip(&packet.payload[..]) {
 			*byte ^= sent;
@@ -308,7 +309,7 @@ impl Machine for KeyRotation {
 		let active = self.state().active_sek;
 		let probe = |keys: Option<&StreamEncryptionKeys>| {
 			let mut block = [0; 16];
-			keys?.apply(active, SeqNumber::new_truncate(0), &mut block)?;
+			keys?.apply(active, SeqNumber::new_truncate(0), &[0; 16], &mut block)?;
 			Some(block)
 		};
 		if probe(self.receiver.stream_keys()) != probe(self.sender.stream_keys()) {

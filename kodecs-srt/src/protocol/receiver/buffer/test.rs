@@ -992,15 +992,58 @@ fn memory_follows_what_arrived() {
 		SeqNumber(0),
 		PacketCount(8192),
 	);
-	assert_eq!(buf.received.capacity(), 0);
+	assert_eq!(buf.received.allocated_slots(), 0);
 	let far = DataPacket {
 		seq_number: SeqNumber(8000),
 		..basic_pack()
 	};
 	buf.push_packet(start, far).unwrap();
 	assert_eq!(buf.buffer_available(), 8192 - 8001);
-	assert_eq!((buf.received.len(), buf.lost.len()), (1, 1));
-	assert!(buf.received.capacity() < 16);
+	assert_eq!(buf.lost.len(), 1);
+	assert_eq!(buf.received.allocated_slots(), 64);
+	assert_eq!(buf.drop_packets(SeqNumber(0)..SeqNumber(8000)), 8000);
+	assert!(
+		buf.pop_next_message(start.saturating_add(Duration::from_secs(1)))
+			.unwrap()
+			.is_some()
+	);
+	assert_eq!(buf.received.allocated_slots(), 0);
+}
+
+/// Fill a gap between fragment runs across a page and the sequence wrap. A full
+/// second window then reuses the same slots, including both ends of a split page.
+#[test]
+fn reordered_fragments_join_across_wrap_and_reuse_pages() {
+	let now = Instant::ZERO;
+	let base = SeqNumber(SeqNumber::MAX - 63);
+	let mut buf = ReceiveBuffer::new(TimeBase::new(now), Duration::ZERO, true, base, PacketCount(128));
+	for round in 0..3 {
+		let start = base + round * 128;
+		for i in (0..128).rev().filter(|&i| i != 63).chain([63]) {
+			let packet = DataPacket {
+				seq_number: start + i,
+				message_loc: match i {
+					0 => PacketLocation::FIRST,
+					127 => PacketLocation::LAST,
+					_ => PacketLocation::MIDDLE,
+				},
+				payload: Bytes::from(vec![i as u8]),
+				..basic_pack()
+			};
+			buf.push_packet(now, packet.clone()).unwrap();
+			assert!(matches!(buf.push_packet(now, packet), Err(DiscardedDuplicate { .. })));
+			buf.assert_bounded();
+			if i != 63 {
+				assert_eq!(buf.pop_next_message(now), Ok(None));
+			}
+		}
+		assert_eq!(buf.next_message_release_time(), Some(now));
+		assert_eq!(
+			buf.pop_next_message(now),
+			Ok(Some((now, Bytes::from((0..128).collect::<Vec<u8>>()))))
+		);
+		assert_eq!(buf.received.allocated_slots(), 0);
+	}
 }
 
 /// Once nothing more can arrive, only what is still deliverable waits for its time.
