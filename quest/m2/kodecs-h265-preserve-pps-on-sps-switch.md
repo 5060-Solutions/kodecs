@@ -57,7 +57,6 @@ Implementation steps:
 ## Hosts
 
 - linux - `just ci`, `just reference`, and Rattle proof checks run on Linux
-- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
 ## Required
 

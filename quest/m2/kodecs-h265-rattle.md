@@ -2,7 +2,7 @@
 
 ## Goal
 
-`kodecs-h265` is built from proven Rattle source in this repository, and its
+`kodecs-h265` and `rbsp` are graduated on top of shared Rattle workspace plumbing, and their
 crates.io package builds with plain `cargo`, no `snek`, and no network.
 
 Non-goals: folding the extra API redesign from the 2026-12-25 audit comment
@@ -26,24 +26,23 @@ Decided 2026-12-25 (maintainer, `/quest-import`, building on `kixel-ai/rattle2#2
   (rejected: folding the extra API redesign into the same breaking release;
   closing until `rattle2` prerequisites ship).
 
+Decided 2026-12-26 (maintainer, `/quest-plan`): split shared snek, CI, MIR,
+packaging, and release plumbing into
+[rattle-workspace-plumbing](/quest/m2/rattle-workspace-plumbing.md), then track
+the container-safe and ARM64 release in
+[rattle-snek-pin-bump](/quest/m2/rattle-snek-pin-bump.md). This quest now
+graduates only `rattle/rbsp` and `rattle/kodecs_h265` on top of those shared
+quests.
+
 Implementation steps:
 
-1. **Toolchain, CI, and packaging integration**:
-   - Wire pinned `snek` into `flake.nix`, `justfile`, `quest.toml`, and
-     CI/merge-queue workflows (`.github/workflows/queue-build.yml`,
-     `.github/workflows/nightly.yml`, `.github/workflows/release.yml`,
-     `.github/workflows/nix-cache.yml` — none wire `snek` today).
-   - Git checkouts and git dependencies use `snek` (with HTTPS MIR fetch); only
-     the published crates.io tarball materializes `.rs` sources so downstream
-     crates.io `cargo` builds need no `snek` and no network.
-   - MIR upload flow: R2 write credentials are scoped to `main` (under a
-     protected environment), so PR and merge-queue jobs (`queue-build.yml`)
-     stay read-only. They fetch the remote MIR over HTTPS when already present,
-     and when a PR adds or edits `.rt` files whose MIR is not yet in R2
-     (including the graduation PR itself), build and check the MIR locally
-     without uploading (rather than failing on a missing remote artifact and
-     deadlocking the queue); the protected `main` / release workflow uploads
-     the MIR to R2 on `main` and verifies the published artifact before release.
+1. **Consume the shared workspace plumbing**:
+   - Reuse [rattle-workspace-plumbing](/quest/m2/rattle-workspace-plumbing.md)'s
+     pinned snek, dynamic Rattle discovery, path triggers, unprivileged package
+     verification, MIR release isolation, and offline crates.io materialization.
+   - Wait for [rattle-snek-pin-bump](/quest/m2/rattle-snek-pin-bump.md) before
+     proving on self-hosted public runners. PR #642 can rebase and trim its
+     duplicated plumbing after the shared quest lands.
 2. **Replace parser and migrate callers**:
    - Replace the handwritten `kodecs-h265` parser and shared bit-reader /
      Annex-B glue (`kodecs-h265/src/bits.rs:6,40`, `kodecs-h265/src/nal.rs:265`)
@@ -88,11 +87,11 @@ Implementation steps:
 ## Hosts
 
 - linux - `just ci`, `just reference`, and Rattle proof checks run on Linux
-- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`; `kodecs` agents normally run on `azure-arm`)
 
-## Waiting
+## Required
 
-- kixel-ai/rattle2: cut over MIR storage to `https://mir.moq.dev` (`quest/m9/graduate/r2-bucket-cutover.md`) and publish a `snek-v*` release (`snek-standalone`, `mir-https-r2`, and `crates-io-materialize` have already landed on `kixel-ai/rattle2` `main`). Clear when `quest/m9/graduate/r2-bucket-cutover.md` is deleted on `kixel-ai/rattle2` `main` and a `snek-v*` release tag is published.
+- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) - establishes the generalized snek, MIR, CI, and packaging path
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe proving and native ARM64 proving
 
 ## Closes
 
@@ -102,5 +101,5 @@ Implementation steps:
 
 - [H.264 streaming slice header](/quest/m2/h264-streaming-slice-header.md) - leaves handwritten `kodecs-h265` untouched ahead of Rattle graduation
 - [kodecs-h264 API spike](/quest/m2/kodecs-h264-api-spike.md) - keeps `kodecs-h264`'s bit reader separate from `kodecs-h265` graduation
-- [Port pure-Rust codecs and protocols to native Rattle](/quest/m2/rattle-port/README.md) - downstream Rattle ports of `kodecs-h264`, `kodecs-rtmp`, `kodecs-mpegts`, `kodecs-srt`, and `kodecs-opus` plus new Rattle crates (`kodecs-mp4`, `kodecs-flv`) build on this quest's `snek` toolchain
+- [Port pure-Rust codecs and protocols to native Rattle](/quest/m2/rattle-port/README.md) - downstream Rattle ports use the shared workspace plumbing; only H.264 syntax and MPEG-TS video timing consume this quest's graduated codec sources
 - [Enforce H.265 §7.4.3.2.1 PCM coding block size bounds in Sps::parse](/quest/m2/kodecs-h265-pcm-bounds.md) - parser fix deferred until graduation lands

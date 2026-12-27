@@ -15,7 +15,7 @@ Decided 2026-12-24 (maintainer, `/quest-plan` API audit):
 - ✅ Run as a breaking spike and evaluate the implemented shape + `moq-video`/`kodecs-vaapi` diffs before merging or dropping (rejected: dropping; keeping compatibility shims).
 - ✅ Batch [moq-dev/kodecs#537](https://github.com/moq-dev/kodecs/issues/537) (`Encoder::encode` IDR flag) into this breaking release so `kodecs-h264` takes one breaking bump instead of multiple (rejected: leaving `#537` separate).
 - ✅ Settled 2026-12-24 (maintainer, `/quest-plan` audit): return `Result<encode::Encoded, Error>` with `#[non_exhaustive] pub struct Encoded { pub keyframe: bool }` from `Encoder::encode`, keeping the caller-owned `out: &mut Vec<u8>` buffer (rejected: plain `Result<bool, Error>`; returning `Vec<u8>` inside `Encoded`), and expose a dedicated `decode::Error` (wrapping syntax `crate::Error` with `source()`) classifying `PictureLoss` vs `Stream`/`Unsupported` at the SPS vs slice decode site (rejected: adding `is_picture_loss()` on `crate::Error`).
-- ✅ Settled 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy): block behind [kodecs-h264's native Rattle port](/quest/m2/rattle-port/kodecs-h264.md) so the breaking `kodecs-h264` API spike shapes the graduated Rattle shell and `.rt` exports once instead of breaking `kodecs-h264` twice (keeping Rattle MIR proofs passing instead of Verus once the port retires Verus).
+- ✅ Settled 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy): block behind [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) and [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) so the breaking `kodecs-h264` API spike shapes the graduated Rattle shell and `.rt` exports once instead of breaking `kodecs-h264` twice (keeping Rattle MIR proofs passing instead of Verus once the port retires Verus).
 - ✅ Settled 2026-12-25 (maintainer-delegated, `/quest-plan` untrusted-media audit): enforce at most one coded picture per access unit in `decode_access_unit` and evaluate lowering `Config::default().max_level` from `Level::L6_2` here rather than in non-breaking `m1` (rejected: breaking `Config::default().max_level` in `m1`).
 - ✅ Settled 2026-12-26 (maintainer, `/quest-import` [#653](https://github.com/moq-dev/kodecs/issues/653)): evaluate NV12 I/O support alongside `Yuv420<'a>` here rather than inside a workspace-wide `kodecs-media` crate (rejected: creating `kodecs-media` for shared frame types; ignoring NV12 altogether).
 
@@ -41,11 +41,11 @@ Changes to build and evaluate:
 ## Hosts
 
 - linux - `just ci`, `just reference`, and Rattle proof checks run on Linux
-- x86_64 - proving any `.rt` export adjustments requires x86-64 Linux (`azure-x64`)
 
 ## Required
 
-- [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264.md) - ports `kodecs-h264` to native Rattle first so the breaking API redesign shapes the graduated Rattle shell once
+- [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - ports the decoder to native Rattle before the breaking API redesign
+- [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) - ports the encoder to native Rattle before the breaking API redesign
 
 ## Closes
 

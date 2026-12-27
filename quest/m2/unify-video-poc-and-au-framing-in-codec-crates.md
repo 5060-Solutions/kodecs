@@ -121,11 +121,11 @@ Implementation (in native Rattle once `kodecs-h265` and `kodecs-h264` graduate):
      garbage-tolerant test-only splitter.
 3. **Ordering independence with `kodecs-mpegts` Rattle port**:
    - This quest does not block
-     [rattle-port/kodecs-mpegts.md](/quest/m2/rattle-port/kodecs-mpegts.md):
-     if `rattle-port/kodecs-mpegts.md` lands first, this quest replaces the
+     [rattle-port/kodecs-mpegts/framing-and-clocks.md](/quest/m2/rattle-port/kodecs-mpegts/demux-and-video-timing.md):
+     if `rattle-port/kodecs-mpegts/demux-and-video-timing.md` lands first, this quest replaces the
      Rattle/shell `AvcPoc`, `HevcPoc`, and `Codec::boundary` logic directly
      with calls into the graduated `kodecs-h264` and `kodecs-h265` `.rt`
-     helpers; if this quest lands first, `rattle-port/kodecs-mpegts.md`
+     helpers; if this quest lands first, `rattle-port/kodecs-mpegts/demux-and-video-timing.md`
      inherits them automatically.
 4. **Verification**:
    - Prove all new `.rt` modules via `snek` on x86-64 Linux, verify
@@ -136,16 +136,17 @@ Implementation (in native Rattle once `kodecs-h265` and `kodecs-h264` graduate):
 ## Hosts
 
 - linux - runs `just ci`, `just vaapi`, and Rattle proof checks
-- x86_64 - proving `.rt` edits requires x86-64 Linux (`azure-x64`)
 
 ## Required
 
 - [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes native Rattle `kodecs-h265` and `rbsp`
-- [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264.md) - establishes native Rattle `kodecs-h264` syntax so POC and boundary helpers land once in Rattle
+- [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) - establishes native Rattle `kodecs-h264` syntax so POC and boundary helpers land once in Rattle
+- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md)
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)
 
 ## Related
 
-- [Port kodecs-mpegts demux, mux, clocks, and T-STD scheduler to native Rattle](/quest/m2/rattle-port/kodecs-mpegts.md) - orthogonal ordering; whichever lands second consumes the shared `kodecs-h264`/`kodecs-h265` `.rt` helpers directly
+- [Port kodecs-mpegts demux, mux, clocks, and T-STD scheduler to native Rattle](/quest/m2/rattle-port/kodecs-mpegts/demux-and-video-timing.md) - orthogonal ordering; whichever lands second consumes the shared `kodecs-h264`/`kodecs-h265` `.rt` helpers directly
 - [Spike: Add typed decode_access_unit, shared Yuv420, borrowed Parser units, and IDR reporting to kodecs-h264](/quest/m2/kodecs-h264-api-spike.md) - complementary `kodecs-h264` access-unit API work
 - [PR #668](https://github.com/moq-dev/kodecs/pull/668) - shared native Rattle H.264 `Dpb<H>` driving `kodecs-h264` and `kodecs-vaapi`
 - [PR #663](https://github.com/moq-dev/kodecs/pull/663) - H.264 VA-API multi-slice boundary and gap-POC hardening in `kodecs-vaapi/src/decode.rs`

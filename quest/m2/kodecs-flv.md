@@ -34,9 +34,9 @@ Decided 2026-12-25 (afk, `/quest-afk` backlog pruning):
 Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
 
 - ✅ Write `kodecs-flv` in native Rattle via `snek` (gated on
-  [kodecs-h265 graduation](/quest/m2/kodecs-h265-rattle.md) for the shared
-  `snek` toolchain, R2 MIR fetch/upload, and offline crates.io `.rs`
-  materialization) with proven `#![total]` / `#![never_panics]` `.rt` modules
+  [shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) and
+  [the snek pin bump](/quest/m2/rattle-snek-pin-bump.md) for shared CI, R2 MIR
+  fetch/upload, and offline crates.io `.rs` materialization) with proven `#![total]` / `#![never_panics]` `.rt` modules
   behind a thin Rust API shell and plain `.rs` materialized in crates.io
   tarballs (rejected: writing `kodecs-flv` in handwritten Rust first and
   porting it later).
@@ -93,11 +93,11 @@ Verification and verdict:
 ## Hosts
 
 - linux - `just ci` and Rattle proof checks run on Linux
-- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
 ## Required
 
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes the shared `snek` toolchain, R2 MIR fetch/upload, and offline crates.io `.rs` materialization
+- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) - establishes shared snek, R2 MIR, CI, and offline crates.io `.rs` materialization
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving
 
 ## Closes
 
@@ -106,5 +106,5 @@ Verification and verdict:
 ## Related
 
 - [kodecs-mp4 box core](/quest/m2/kodecs-mp4/box-core.md) - sibling native Rattle sans-IO container extraction keeping raw codec config bytes
-- [Port kodecs-rtmp wire layer and session state machines to native Rattle](/quest/m2/rattle-port/kodecs-rtmp.md) - sibling Rattle port sharing FLV tag / AMF0 script-tag concepts
+- [Port kodecs-rtmp wire layer and session state machines to native Rattle](/quest/m2/rattle-port/kodecs-rtmp/README.md) - sibling Rattle port sharing FLV tag / AMF0 script-tag concepts
 - [moq-dev/moq#13816](https://github.com/moq-dev/moq/issues/13816) - aligns `moq-dev/moq`'s `quest/0.24/kodecs-flv.md` wait with `[patch.crates-io]` evaluation

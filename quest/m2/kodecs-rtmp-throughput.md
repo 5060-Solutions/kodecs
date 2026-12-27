@@ -20,7 +20,7 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime performance audit):
 
 Decided 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy):
 
-- ✅ Block behind [kodecs-rtmp's native Rattle port](/quest/m2/rattle-port/kodecs-rtmp.md)
+- ✅ Block behind [kodecs-rtmp's native Rattle port](/quest/m2/rattle-port/kodecs-rtmp/sessions.md)
   so the direct-indexed `ChunkDeserializer` rewrite and zero-copy vectored TX
   shell land directly on the graduated native Rattle crate rather than
   rewriting handwritten Rust right before porting it.
@@ -73,11 +73,10 @@ in the thin Rust `Io` shell):
 ## Hosts
 
 - linux - `just ci` and Rattle proof checks run on Linux
-- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
 ## Required
 
-- [Port kodecs-rtmp wire layer and session state machines to native Rattle](/quest/m2/rattle-port/kodecs-rtmp.md) - graduates `rattle/kodecs_rtmp_wire` and ports `kodecs-rtmp` to native Rattle first so the fast chunk deserializer and vectored TX rewrite happen once in Rattle
+- [Port kodecs-rtmp wire layer and session state machines to native Rattle](/quest/m2/rattle-port/kodecs-rtmp/sessions.md) - graduates `rattle/kodecs_rtmp_wire` and ports `kodecs-rtmp` to native Rattle first so the fast chunk deserializer and vectored TX rewrite happen once in Rattle
 
 ## Related
 

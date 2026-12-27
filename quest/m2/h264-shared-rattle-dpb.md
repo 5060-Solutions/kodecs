@@ -20,7 +20,7 @@ Non-goals: creating new workspace crates (`kodecs-bitstream`,
 DPB (`kodecs-vaapi/src/codec/h265/`) or H.265/AV1 header writers
 (`kodecs-vaapi/src/encode/{bits,h265,av1}.rs`), or porting the rest of
 `kodecs-h264` (handled in
-[kodecs-h264.md](/quest/m2/rattle-port/kodecs-h264.md)).
+[decoder-core.md](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)).
 
 ## Plan
 
@@ -29,13 +29,13 @@ Settled (2026-12-26, maintainer, `/quest-import` for
 
 - ✅ Build one proven native Rattle `Dpb<H>` inside `kodecs-h264` (no new
   published crates), wire both `kodecs-h264` and `kodecs-vaapi` after
-  [kodecs-h265-rattle.md](/quest/m2/kodecs-h265-rattle.md) (PR #642) and
+  [rattle-workspace-plumbing.md](/quest/m2/rattle-workspace-plumbing.md) and
   vaapi-h264-dpb-rollback-and-conformance.md
   (PR #663), delete `kodecs-vaapi/src/codec/h264/`, and defer
   `kodecs-bitstream`, `kodecs-hevc-core`, and `kodecs-av1-core` until a second
   consumer justifies separate crates.
   - Rejected: folding generic `Dpb<H>` into
-    [kodecs-h264.md](/quest/m2/rattle-port/kodecs-h264.md) (widens an already
+    [decoder-core.md](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) (widens an already
     `[L]` port PR to also refactor `kodecs-vaapi` and require `just vaapi` GPU
     validation).
   - Rejected: full 4-crate split (`kodecs-bitstream`,
@@ -53,6 +53,8 @@ Settled (2026-12-26, maintainer, `/quest-import` for
     documented public API rather than hidden behind `#[doc(hidden)]`).
   - Rejected: unconditional public API under `default-features = false`
     (compiles the DPB into syntax-only dependents like `kodecs-mpegts`).
+
+Decided 2026-12-26 (maintainer, `/quest-plan`): remove the stale H.265 graduation and r2-bucket waits. This DPB can run in parallel on shared workspace plumbing and the snek pin, coordinating with the decoder child only for `refs.rs`.
 
 Implementation steps:
 
@@ -119,10 +121,12 @@ Implementation steps:
    - Switch `kodecs-h264/src/decode/decoder.rs` onto the new Rattle `Dpb<H>`
      (instantiated with `Arc<Picture>`), deleting `kodecs-h264/src/decode/refs.rs`
      and retiring its Verus DPB proofs once Rattle proves them.
-   - Keep `kodecs-h264`'s remaining Verus proofs (`syntax/*`, `cavlc.rs`,
-     `picture.rs`, and `decode::mc` kernel contracts via
-     `kodecs-h264/verify/lib.rs`) intact and passing `just verify` until
-     [kodecs-h264.md](/quest/m2/rattle-port/kodecs-h264.md) retires them.
+   - Keep `kodecs-h264`'s remaining Verus proofs (`cavlc.rs` and `picture.rs`)
+     intact and passing `just verify` until
+     [decoder-core.md](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) retires
+     them. The syntax proofs belong to
+     [syntax-and-transforms.md](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md),
+     and the `decode::mc` kernel contracts belong to the CABAC/MC quest.
    - Update `kodecs-h264/README.md` to document what Rattle proves vs. what
      Verus still checks.
 
@@ -162,12 +166,12 @@ Implementation steps:
 
 ## Hosts
 
-- linux - `just ci`, `just vaapi`, `just reference`, `just miri`, and Rattle proof checks run on Linux
-- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
+- linux - `just ci`, Verus, `just vaapi`, and Rattle proof checks run on Linux
 
 ## Required
 
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes shared `snek`, R2 MIR, and offline crates.io `.rs` materialization
+- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) - establishes shared snek, MIR, CI, and offline packaging
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving
 
 ## Closes
 
@@ -175,4 +179,4 @@ Implementation steps:
 
 ## Related
 
-- [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264.md) - coordinates so `refs.rs` is ported to native Rattle once rather than twice
+- [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/README.md) - coordinates so `refs.rs` is ported to native Rattle once rather than twice

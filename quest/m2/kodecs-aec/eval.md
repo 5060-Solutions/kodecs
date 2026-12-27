@@ -76,7 +76,6 @@ maintainer keep verdict.
 ## Hosts
 
 - linux - `just ci`, `kodecs-aec-harness`, and `wasm32` evaluation run on Linux
-- x86_64 - proving any `.rt` edits requires x86-64 Linux (`azure-x64`)
 
 ## Required
 

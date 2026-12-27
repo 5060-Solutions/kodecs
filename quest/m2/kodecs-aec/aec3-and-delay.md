@@ -62,7 +62,6 @@ MIR proof boundaries, `mir2rs` targets, and zero per-quantum heap allocations.
 ## Hosts
 
 - linux - `just ci`, `kodecs-aec-harness`, and Rattle proof checks run on Linux
-- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
 ## Required
 

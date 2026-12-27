@@ -12,6 +12,8 @@ Prior maintainer decision (2026-12-25, on [kixel-ai/rattle2#325](https://github.
 
 - ✅ Port `kodecs-h264`'s CABAC engine and motion compensation first to native Rattle through `rattle2`'s `m9/graduate` pipeline (rejected: porting the full decoder at once; keeping handwritten `unsafe` intrinsics and assembly).
 
+Decided 2026-12-26 (maintainer, `/quest-plan`): this kernel quest depends only on shared workspace plumbing and the snek pin, so it can run in parallel with `kodecs-h265-rattle.md`.
+
 Implementation:
 
 1. **CABAC engine (`kodecs-h264/src/decode/cabac.rs`)**:
@@ -24,21 +26,17 @@ Implementation:
    - Retire `kodecs-h264/src/decode/mc.rs`'s Verus raw-pointer memory-contract proofs once Rattle contracts cover those calls, keeping CAVLC, `refs.rs`, `picture.rs`, and `syntax/*` Verus proofs intact.
    - Update `kodecs-h264/README.md` and `kodecs-h264/src/decode/mod.rs` to state clearly what Rattle proves about MIR, what Verus proves, and what is tested only (including `mir2rs` codegen and its isolated generated runtime).
 4. **Toolchain, packaging & verification**:
-   - Reuse the `snek`, HTTPS MIR fetch, and crates.io `.rs` materialization integration established for [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md).
+   - Reuse the shared snek, HTTPS MIR fetch, and crates.io `.rs` materialization integration from [rattle-workspace-plumbing](/quest/m2/rattle-workspace-plumbing.md) and [rattle-snek-pin-bump](/quest/m2/rattle-snek-pin-bump.md).
    - Verify bit-exact 99/99 ITU-T H.264.1 conformance in debug, release, ASan, and `wasm32`, verify `cargo package` builds offline with plain `cargo` and no `snek`, run `nix develop --command just ci` (including `just verify`) and `just reference`, and report before/after x86-64, ARM64 NEON, and `wasm32` `simd128` decode benchmarks in PR `## Validation`.
 
 ## Hosts
 
 - linux - `just ci`, Verus, `just reference`, and Rattle proof checks run on Linux
-- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
-
-## Waiting
-
-- kixel-ai/rattle2: cut over MIR storage to `https://mir.moq.dev` (`quest/m9/graduate/r2-bucket-cutover.md`) and publish a `snek-v*` release (`h264-mc-simd-fusion`, `snek-standalone`, `mir-https-r2`, and `crates-io-materialize` have already landed on `kixel-ai/rattle2` `main`). Clear when `quest/m9/graduate/r2-bucket-cutover.md` is deleted on `kixel-ai/rattle2` `main` and a `snek-v*` release tag is published.
 
 ## Required
 
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes the shared `snek`, R2 MIR, and crates.io `.rs` materialization integration in `flake.nix`, `justfile`, `quest.toml`, and workflows that this quest reuses
+- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) - establishes the shared snek, MIR, CI, and offline packaging integration
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks proving on self-hosted public runners
 
 ## Closes
 
@@ -46,4 +44,4 @@ Implementation:
 
 ## Related
 
-- [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264.md) - follows this quest to port the rest of `kodecs-h264` to native Rattle
+- [kodecs-h264 native Rattle port](/quest/m2/rattle-port/kodecs-h264/README.md) - follows this quest to port the rest of `kodecs-h264` to native Rattle

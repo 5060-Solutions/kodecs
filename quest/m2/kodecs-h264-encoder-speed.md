@@ -24,7 +24,7 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime performance audit):
 Decided 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy):
 
 - ✅ Move from `m1` to `m2` and block behind
-  [kodecs-h264's native Rattle port](/quest/m2/rattle-port/kodecs-h264.md) so
+  [kodecs-h264's native Rattle port](/quest/m2/rattle-port/kodecs-h264/encoder.md) so
   half-pel plane caching, complexity ME reuse, the 64-bit `BitWriter`, and
   zero-copy aligned input land once in Rattle (and its thin Rust shell) instead
   of being written twice.
@@ -70,11 +70,10 @@ Verify with `snek` proofs, `just ci`, byte-identity across 1/2/4/8 threads,
 ## Hosts
 
 - linux - `just ci`, `just compression`, and Rattle proof checks run on Linux
-- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
 ## Required
 
-- [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264.md) - ports `kodecs-h264`'s encoder and bitstream writer to native Rattle first so these speed optimizations land once directly in Rattle
+- [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/encoder.md) - ports `kodecs-h264`'s encoder and bitstream writer to native Rattle first so these speed optimizations land once directly in Rattle
 
 ## Related
 

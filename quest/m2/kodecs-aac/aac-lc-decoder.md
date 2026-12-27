@@ -77,7 +77,6 @@ boundaries, `mir2rs` targets, and release gating.
 ## Hosts
 
 - linux - `just ci`, `kodecs-aac-harness`, and Rattle proof checks run on Linux
-- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
 ## Related
 

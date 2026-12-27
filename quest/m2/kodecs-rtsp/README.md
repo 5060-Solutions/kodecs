@@ -22,7 +22,8 @@ Settled (2026-12-25, maintainer, `/quest-import` of
 [#574](https://github.com/moq-dev/kodecs/issues/574)):
 
 - ✅ Write `kodecs-rtsp` in native Rattle, split into two `[M]` quests behind
-  [kodecs-h265 graduation](/quest/m2/kodecs-h265-rattle.md) (rejected: bumping
+  [shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) and
+  [the snek pin bump](/quest/m2/rattle-snek-pin-bump.md) (rejected: bumping
   `retina`'s dependencies upstream, as `moq-dev/moq#14105` also rejected;
   closing `#574` and keeping `retina` as is; a handwritten Rust exception to
   the Rattle rule from [#575](https://github.com/moq-dev/kodecs/pull/575)).
@@ -46,7 +47,7 @@ Shared rules for both quests:
   `kodecs-rtsp/README.md` states what Rattle proves and what is only tested.
 - **Crypto and entropy stay outside the core**: the MD5 and SHA-256 primitives
   for Digest auth live in the Rust shell, as `kodecs-srt`'s crypto does in
-  [its Rattle port](/quest/m2/rattle-port/kodecs-srt.md). The caller supplies
+  [its Rattle port](/quest/m2/rattle-port/kodecs-srt/README.md). The caller supplies
   the clock and the auth nonce, so the crate needs no `rand` or `getrandom`.
 - **No duplicate majors in `moq-rtsp`'s tree**: use the versions `moq-rtsp`
   keeps once `retina` leaves: `base64 0.23`, `bytes 1`, and `md-5 0.11` /
@@ -59,11 +60,11 @@ Shared rules for both quests:
 ## Hosts
 
 - linux - `just ci` and Rattle proof checks run on Linux
-- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
 ## Required
 
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes the shared `snek` toolchain, R2 MIR fetch/upload, and offline crates.io `.rs` materialization
+- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) - establishes shared snek, R2 MIR, CI, and offline crates.io `.rs` materialization
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving
 
 ## Related
 

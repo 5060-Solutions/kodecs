@@ -30,7 +30,7 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime performance audit):
 Decided 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy):
 
 - ✅ Move from `m1` to `m2` and block behind
-  [kodecs-h264's native Rattle port](/quest/m2/rattle-port/kodecs-h264.md) so
+  [kodecs-h264's native Rattle port](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) so
   streaming EBSP slice-header parsing lands once in Rattle's shared `rbsp` /
   `kodecs-h264` modules (aligning with
   [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290)) rather
@@ -78,11 +78,10 @@ Work:
 ## Hosts
 
 - linux - `just ci` and Rattle proof checks run on Linux
-- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
 ## Required
 
-- [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264.md) - graduates `kodecs-h264` syntax onto shared Rattle `rbsp` first so streaming EBSP lands once in Rattle (aligned with [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290))
+- [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) - graduates `kodecs-h264` syntax onto shared Rattle `rbsp` first so streaming EBSP lands once in Rattle (aligned with [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290))
 
 ## Related
 

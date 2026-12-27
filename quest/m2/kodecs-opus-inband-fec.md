@@ -11,9 +11,9 @@ packet inspection (`packet::has_lbrr`), verified differentially against
 
 Non-goals: Opus 1.5 neural DRED (deep redundancy) or OSCE/LACE/NoLACE neural
 features (explicitly dropped from scope per maintainer decision and matching
-[kodecs-opus Rattle port](/quest/m2/rattle-port/kodecs-opus.md)'s non-goals);
+[kodecs-opus Rattle port](/quest/m2/rattle-port/kodecs-opus/celt-and-api.md)'s non-goals);
 implementing LBRR on the pre-port handwritten Rust core ahead of
-`rattle-port/kodecs-opus.md`.
+`rattle-port/kodecs-opus/celt-and-api.md`.
 
 ## Plan
 
@@ -23,7 +23,7 @@ Settled (2026-12-26, maintainer, `/quest-import` of
 [#583](https://github.com/moq-dev/kodecs/issues/583)):
 
 - ✅ Scope this quest strictly to RFC 6716 in-band FEC (`LBRR`) in `m2` gated
-  on [Port kodecs-opus range coder, SILK, and CELT to native Rattle](/quest/m2/rattle-port/kodecs-opus.md),
+  on [Port kodecs-opus range coder, SILK, and CELT to native Rattle](/quest/m2/rattle-port/kodecs-opus/celt-and-api.md),
   and drop Opus 1.5 neural DRED from scope (rejected: implementing LBRR in
   handwritten Rust first and porting it again; splitting DRED into a separate
   speculative follow-up issue now; closing `#583`).
@@ -90,11 +90,10 @@ proofs):
 ## Hosts
 
 - linux - `just ci`, `kodecs-opus-harness`, and Rattle proof checks run on Linux
-- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
 ## Required
 
-- [Port kodecs-opus range coder, SILK, and CELT to native Rattle](/quest/m2/rattle-port/kodecs-opus.md) - ports `kodecs-opus` to native Rattle so LBRR lands once without duplicating work
+- [Port kodecs-opus range coder, SILK, and CELT to native Rattle](/quest/m2/rattle-port/kodecs-opus/celt-and-api.md) - ports `kodecs-opus` to native Rattle so LBRR lands once without duplicating work
 
 ## Closes
 

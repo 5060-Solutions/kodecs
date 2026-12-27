@@ -56,9 +56,9 @@ v0.18.0 safety, API, and DX audit):
 Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
 
 - ✅ Write `kodecs-mp4` in native Rattle via `snek` (gated on
-  [kodecs-h265 graduation](/quest/m2/kodecs-h265-rattle.md) for the shared
-  `snek` toolchain, R2 MIR fetch/upload, and offline crates.io `.rs`
-  materialization), reconciling and graduating the pure non-MoQ ISOBMFF/fMP4
+  [shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) and
+  [the snek pin bump](/quest/m2/rattle-snek-pin-bump.md) for shared CI, R2 MIR
+  fetch/upload, and offline crates.io `.rs` materialization), reconciling and graduating the pure non-MoQ ISOBMFF/fMP4
   modules from `kixel-ai/rattle2` (`moq_mux_core`'s `fmp4.rt`, `edit.rt`,
   `time.rt`, `whole.rt`, `written.rt`; `mux_init`; `mux_write`; `mux_timing`;
   `mux_cut`) while keeping MoQ catalog/broadcast crates (`mux_catalog`,
@@ -198,11 +198,11 @@ Implementation:
 ## Hosts
 
 - linux - `just ci` and Rattle proof checks run on Linux
-- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
 ## Required
 
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes the shared `snek` toolchain, R2 MIR fetch/upload, and offline crates.io `.rs` materialization in `flake.nix`, `justfile`, `quest.toml`, and workflows
+- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) - establishes shared snek, R2 MIR, CI, and offline crates.io `.rs` materialization
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving
 
 ## Related
 

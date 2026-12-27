@@ -27,7 +27,7 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime performance audit):
 Decided 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy):
 
 - ✅ Move from `m1` to `m2` and block behind
-  [kodecs-srt's native Rattle port](/quest/m2/rattle-port/kodecs-srt.md) so the
+  [kodecs-srt's native Rattle port](/quest/m2/rattle-port/kodecs-srt/arq-tsbpd-and-engine.md) so the
   paged O(1) receive ring and fused TX encryption land directly on the Rattle
   protocol core and its thin Rust crypto shell rather than being written twice.
 
@@ -81,11 +81,10 @@ encryption across the thin Rust crypto/transmit shell):
 ## Hosts
 
 - linux - `just ci` and Rattle proof checks run on Linux
-- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
 ## Required
 
-- [Port kodecs-srt wire framing, ARQ, TSBPD, and connection state machines to native Rattle](/quest/m2/rattle-port/kodecs-srt.md) - ports `kodecs-srt`'s `ReceiveBuffer` and `poll_transmit` core to native Rattle first so the paged O(1) ring and fused TX encryption land directly on the Rattle implementation
+- [Port kodecs-srt wire framing, ARQ, TSBPD, and connection state machines to native Rattle](/quest/m2/rattle-port/kodecs-srt/arq-tsbpd-and-engine.md) - ports `kodecs-srt`'s `ReceiveBuffer` and `poll_transmit` core to native Rattle first so the paged O(1) ring and fused TX encryption land directly on the Rattle implementation
 
 ## Related
 

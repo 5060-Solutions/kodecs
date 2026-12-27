@@ -33,7 +33,8 @@ Settled (2026-12-26, maintainer, `/quest-import` of
 
 - ✅ Plan `kodecs-aec` as a native-Rattle epic in `m2` split into four quests
   (`core-resampler-and-limiter`, `aec3-and-delay`, `ns-and-agc2`, and `eval`)
-  gated on [kodecs-h265 graduation](/quest/m2/kodecs-h265-rattle.md), targeting
+  using [shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) and
+  [the snek pin bump](/quest/m2/rattle-snek-pin-bump.md), targeting
   `mir2rs` native + `wasm32 +simd128` and holding `release = false` in
   `.release-plz.toml` until `moq-dev/moq` evaluation passes (rejected: bounded
   pilot quest deferring NS/AGC2; leaving `#582` untracked until `kodecs-aac`
@@ -69,14 +70,14 @@ Shared rules for every quest in this epic:
 ## Hosts
 
 - linux - `just ci`, `kodecs-aec-harness`, and Rattle proof checks run on Linux
-- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
 ## Required
 
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes the shared `snek` toolchain, R2 MIR fetch/upload, and offline crates.io `.rs` materialization
+- [Wire shared Rattle workspace plumbing](/quest/m2/rattle-workspace-plumbing.md) - establishes shared snek, R2 MIR, CI, and offline crates.io `.rs` materialization
+- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving
 
 ## Related
 
 - [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352) - completed float-DSP (`f32`/`Simd<f32, N>`) and `wasm32 +simd128` feasibility spike (`bbcd7c6a1`)
-- [Port kodecs-opus range coder, SILK, and CELT to native Rattle](/quest/m2/rattle-port/kodecs-opus.md) - sibling native-Rattle audio crate targeting `wasm32 +simd128`
+- [Port kodecs-opus range coder, SILK, and CELT to native Rattle](/quest/m2/rattle-port/kodecs-opus/README.md) - sibling native-Rattle audio crate targeting `wasm32 +simd128`
 - [#556](https://github.com/moq-dev/kodecs/issues/556) - sibling native-Rattle `kodecs-aac` audio codec
