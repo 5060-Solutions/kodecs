@@ -9,11 +9,14 @@ landable children keep 99/99 bit-exact ITU-T H.264.1 conformance, 1..N-thread
 encoder determinism, clean-room compliance, and offline crates.io `.rs`
 packaging intact.
 
-Non-goals are half-pel encoder caching, complexity ME reuse, and a 64-bit
-`BitWriter` ([encoder speed](/quest/m2/kodecs-h264-encoder-speed.md)), breaking
-public API redesign ([API spike](/quest/m2/kodecs-h264-api-spike.md)), and
-support beyond progressive 8-bit 4:2:0 High-profile decode or Constrained
-Baseline encode.
+Non-goals are implementing half-pel encoder caching, complexity ME reuse, and a
+64-bit `BitWriter` ([encoder speed](/quest/m2/kodecs-h264-encoder-speed.md)),
+screen-content compression ([screen content](/quest/m2/kodecs-h264-screen-content.md)),
+opt-in Main/CABAC encoding ([Main/CABAC encode](/quest/m2/kodecs-h264-main-cabac-encode.md)),
+or breaking public API redesign ([API spike](/quest/m2/kodecs-h264-api-spike.md))
+from scratch if they have not yet landed — however, if any of those unblocked
+Rust quests land on `main` before the corresponding child ports, migrate and
+preserve them cleanly in the Rattle port rather than regressing them.
 
 ## Plan
 

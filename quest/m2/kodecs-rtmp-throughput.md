@@ -18,12 +18,15 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime performance audit):
   [moq-dev/moq#13808](https://github.com/moq-dev/moq/issues/13808) (rejected:
   internal deserializer rewrite only).
 
-Decided 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy):
+Decided 2026-12-27 (maintainer, `/quest-plan` first-principles audit — overriding the 2026-12-25 Rattle-first blocking decision):
 
-- ✅ Block behind [kodecs-rtmp's native Rattle port](/quest/m2/rattle-port/kodecs-rtmp/sessions.md)
-  so the direct-indexed `ChunkDeserializer` rewrite and zero-copy vectored TX
-  shell land directly on the graduated native Rattle crate rather than
-  rewriting handwritten Rust right before porting it.
+- ✅ Unblock from [kodecs-rtmp's wire](/quest/m2/rattle-port/kodecs-rtmp/wire.md)
+  and [sessions](/quest/m2/rattle-port/kodecs-rtmp/sessions.md) native Rattle
+  ports so the direct-indexed `ChunkDeserializer` rewrite and zero-copy
+  vectored TX can land in Rust now (or directly in Rattle for whichever layer
+  has already graduated) and be migrated into Rattle as `wire.md` (`chunk_io/`)
+  and `sessions.md` (`io.rs`) land (rejected: keeping the measured 9–13×
+  receive slowdown frozen behind the Rattle port).
 
 Measured baseline on Neoverse-V3 (`swole bench -p kodecs-rtmp`):
 
@@ -45,9 +48,8 @@ Root causes:
 4. `kodecs-rtmp/src/io.rs:230` (`ChunkSerializer::serialize_into`) copies the
    full video `Bytes` payload into `self.outgoing: BytesMut` for every viewer.
 
-Work (building on the graduated Rattle `kodecs-rtmp` crate — fast chunk
-deserialization in proven `.rt` modules and vectored `Bytes`/`IoSlice` framing
-in the thin Rust `Io` shell):
+Work (in Rust today — preserving `#![forbid(unsafe_code)]` — or directly in the
+graduated Rattle `kodecs-rtmp` crate and thin Rust `Io` shell if already ported):
 
 - **Deserializer**: Collapse `previous_headers` and `assemblies` into a single
   direct-indexed `[Option<CsidSlot>; 64]` fast table (with compact overflow map
@@ -67,17 +69,15 @@ in the thin Rust `Io` shell):
   the `Bytes` handle instead of copying frame bytes per viewer.
 - Preserve `replies` backpressure semantics (`wants_read()` blocks until reply
   bytes are drained) and all `klaw` / fuzz / `assert_bounded` invariants.
-- Verify with `snek` proofs, `just ci`, `klaw` models, and before/after
-  `swole bench -p kodecs-rtmp`.
+- Verify with `just ci`, `klaw` models, `just interop`, and before/after
+  `swole bench -p kodecs-rtmp` (plus `snek` proofs if already ported).
 
 ## Hosts
 
-- linux - `just ci` and Rattle proof checks run on Linux
-
-## Required
-
-- [Port kodecs-rtmp wire layer and session state machines to native Rattle](/quest/m2/rattle-port/kodecs-rtmp/sessions.md) - graduates `rattle/kodecs_rtmp_wire` and ports `kodecs-rtmp` to native Rattle first so the fast chunk deserializer and vectored TX rewrite happen once in Rattle
+- linux - `just ci` and `just interop` run on Linux
 
 ## Related
 
+- [Graduate the kodecs-rtmp wire layer](/quest/m2/rattle-port/kodecs-rtmp/wire.md) - migrates the direct-indexed `ChunkDeserializer` (`chunk_io/`) into Rattle if this lands in Rust first
+- [Port kodecs-rtmp sessions and sans-IO Io to native Rattle](/quest/m2/rattle-port/kodecs-rtmp/sessions.md) - migrates the vectored `Io` TX shell (`io.rs`) into Rattle if this lands in Rust first
 - [moq-dev/moq#13808](https://github.com/moq-dev/moq/issues/13808) - downstream `moq-rtmp` adoption of vectored `kodecs-rtmp::Io` TX

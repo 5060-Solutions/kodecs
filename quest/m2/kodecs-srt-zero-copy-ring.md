@@ -24,12 +24,13 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime performance audit):
   `try_into_mut()` copy-on-share model; a single flat ring that eagerly allocates
   the full flow window on a far-ahead sequence number).
 
-Decided 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy):
+Decided 2026-12-27 (maintainer, `/quest-plan` first-principles audit — overriding the 2026-12-25 Rattle-first blocking decision):
 
-- ✅ Move from `m1` to `m2` and block behind
-  [kodecs-srt's native Rattle port](/quest/m2/rattle-port/kodecs-srt/arq-tsbpd-and-engine.md) so the
-  paged O(1) receive ring and fused TX encryption land directly on the Rattle
-  protocol core and its thin Rust crypto shell rather than being written twice.
+- ✅ Unblock from [kodecs-srt's native Rattle port](/quest/m2/rattle-port/kodecs-srt/arq-tsbpd-and-engine.md) so the
+  paged O(1) receive ring and fused TX encryption can land in Rust now (or
+  directly in Rattle if the port lands first) and be migrated cleanly into
+  Rattle when the ARQ/engine port lands (rejected: keeping O(N) receive shifts
+  and 1.85× encrypted overhead frozen behind the Rattle port).
 
 Measured baseline on Neoverse-V3 (`swole bench -p kodecs-srt --bench connection`,
 240 × 1,316 B):
@@ -54,9 +55,9 @@ Root causes:
    Shared payloads require a copy in `apply_in_place`, then `Engine::transmit`
    copies the ciphertext into the driver's buffer during serialization.
 
-Work (building on the graduated Rattle `kodecs-srt` crate — paged O(1) receive
-ring in proven `.rt` `ReceiveBuffer` and fused serialization + AES-CTR
-encryption across the thin Rust crypto/transmit shell):
+Work (in Rust today — preserving `#![forbid(unsafe_code)]` — or directly in the
+graduated Rattle `kodecs-srt` `ReceiveBuffer` and thin Rust crypto/transmit
+shell if already ported):
 
 - Replace `ReceiveBuffer.received` with a **two-level paged sequence-indexed
   ring** (fixed-size lazily allocated pages of e.g. 64 `Option<DataPacket>`
@@ -75,19 +76,18 @@ encryption across the thin Rust crypto/transmit shell):
   into a reusable TX slab retained by `SendBuffer`), eliminating shared-`Bytes` allocs and redundant TX copies.
 - On RX, copy/decrypt incoming datagrams in a single pass into a pooled receive
   slab (avoiding `Bytes::try_into_mut()` fallback copies and minor page faults).
-- Verify with `snek` proofs, `just ci`, existing `klaw` SRT state-machine
-  models, fuzz targets, and before/after `swole bench -p kodecs-srt --bench connection`.
+- Verify with `just ci`, existing `klaw` SRT state-machine models, fuzz
+  targets, `just interop`, and before/after
+  `swole bench -p kodecs-srt --bench connection` (plus `snek` proofs if already
+  ported).
 
 ## Hosts
 
-- linux - `just ci` and Rattle proof checks run on Linux
-
-## Required
-
-- [Port kodecs-srt wire framing, ARQ, TSBPD, and connection state machines to native Rattle](/quest/m2/rattle-port/kodecs-srt/arq-tsbpd-and-engine.md) - ports `kodecs-srt`'s `ReceiveBuffer` and `poll_transmit` core to native Rattle first so the paged O(1) ring and fused TX encryption land directly on the Rattle implementation
+- linux - `just ci` and `just interop` run on Linux
 
 ## Related
 
+- [Port kodecs-srt ARQ, TSBPD, and connection engine](/quest/m2/rattle-port/kodecs-srt/arq-tsbpd-and-engine.md) - migrates the paged O(1) ring and fused TX encryption into Rattle if this lands in Rust first
 - [moq-dev/moq#13014](https://github.com/moq-dev/moq/issues/13014) - steady-state SRT playback CPU regression in `moq-srt`
 - [#435](https://github.com/moq-dev/kodecs/issues/435) - separate vanished-peer retransmit rate fix
 - [#448](https://github.com/moq-dev/kodecs/issues/448) - separate initial send pacing fix

@@ -4,10 +4,11 @@
 
 Eliminate duplicated H.264/H.265 Picture Order Count (POC) state machines and
 Annex-B access-unit / primary-picture boundary checks across `kodecs-mpegts`,
-`kodecs-vaapi`, `kodecs-h264`, and `kodecs-h264-harness` by exposing proven
-native Rattle POC and boundary helpers directly in `kodecs-h264`
-(`default-features = false`) and `kodecs-h265` — reusing dependencies callers
-already carry with zero new workspace crates and zero breaking API changes.
+`kodecs-vaapi`, `kodecs-h264`, and `kodecs-h264-harness` by exposing shared
+POC and boundary helpers directly in `kodecs-h264` (`default-features = false`)
+and `kodecs-h265` (in Rust today, or native Rattle once each crate graduates) —
+reusing dependencies callers already carry with zero new workspace crates and
+zero breaking API changes.
 
 Non-goals: creating a new `kodecs-bitstream` or `kodecs-hevc-core` crate
 (explicitly deferred on [#652](https://github.com/moq-dev/kodecs/issues/652) /
@@ -26,10 +27,10 @@ following the clean-public-API / no-new-crates precedent settled on
 
 - ✅ Export clean, documented, additive public `PocTracker`, `PictureId`
   (H.264 7.4.1.2.4), and header-byte `au_boundary` helpers directly from
-  `kodecs-h264` (`default-features = false`) and `kodecs-h265` once their
-  native Rattle ports graduate, aligning with `kodecs-h264`'s documented
-  remuxing/timestamping scope and serving downstream `moq-mux` with zero new
-  crates.
+  `kodecs-h264` (`default-features = false`) and `kodecs-h265` (the original
+  "wait for native Rattle graduation" timing was superseded by the 2026-12-27
+  decision below), aligning with `kodecs-h264`'s documented remuxing/timestamping
+  scope and serving downstream `moq-mux` with zero new crates.
   - Rejected: `#[doc(hidden)]` shims (already rejected by maintainer on
     [#652](https://github.com/moq-dev/kodecs/issues/652) for shared codec
     helpers, and leaves downstream remuxers unable to use them).
@@ -39,6 +40,19 @@ following the clean-public-API / no-new-crates precedent settled on
     and the API spike explicitly excludes `kodecs-h265`).
   - Rejected: keeping separate copies across `kodecs-mpegts`, `kodecs-vaapi`,
     and `kodecs-h264-harness` (active bug-breeding duplication).
+
+Decided 2026-12-27 (maintainer, `/quest-plan` first-principles audit):
+
+- ✅ Unblock from [kodecs-h265-rattle.md](/quest/m2/kodecs-h265-rattle.md) and
+  [rattle-port/kodecs-h264/syntax-and-transforms.md](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md)
+  so duplicated POC/boundary state machines can be unified now in Rust (or
+  directly in native Rattle for whichever crate has already graduated) and
+  migrated cleanly when the remaining Rattle port lands. If this quest lands
+  before [PR #642](https://github.com/moq-dev/kodecs/pull/642) graduates
+  `kodecs-h265`, [kodecs-h265-rattle.md](/quest/m2/kodecs-h265-rattle.md)
+  carries the follow-on step to port the additive `kodecs-h265`
+  `PocTracker`/`au_boundary` helpers into native Rattle and rebase
+  `kodecs-mpegts/src/video/timing.rs` and `kodecs-vaapi/src/decode/h265.rs`.
 
 Verified cross-crate duplication on syntax crates that callers already depend on:
 
@@ -71,14 +85,16 @@ Verified cross-crate duplication on syntax crates that callers already depend on
     compare parsed `(NaluHeader, SliceHeader, Sps)` primary-picture identity
     fields.
 
-Implementation (in native Rattle once `kodecs-h265` and `kodecs-h264` graduate):
+Implementation (in Rust today — or directly in native Rattle for whichever
+crate has already graduated; `rattle-port` migrates any Rust helpers when
+porting):
 
-1. **Expose two-phase (`derive` + `commit`) proven `PocTracker`s in `kodecs-h264` (syntax-only) and `kodecs-h265`**:
-   - Add a proven `#![total]` / `#![never_panics]` `PocTracker` in
-     `kodecs-h264` under `default-features = false` (handling frames and
-     PAFF/MBAFF fields, POC types 0/1/2, `frame_num` wrap, MMCO 5 reset, and
-     overflow refusal) and a matching proven `PocTracker` in `kodecs-h265`
-     (ITU-T 8.3.1 `PrevTid0Pic` + checked MSB/LSB wrap + IRAP/CRA/BLA reset).
+1. **Expose two-phase (`derive` + `commit`) `PocTracker`s in `kodecs-h264` (syntax-only) and `kodecs-h265`**:
+   - Add `PocTracker` in `kodecs-h264` under `default-features = false`
+     (handling frames and PAFF/MBAFF fields, POC types 0/1/2, `frame_num` wrap,
+     MMCO 5 reset, and overflow refusal; proven in `.rt` if ported, or keeping
+     Verus green in Rust) and a matching `PocTracker` in `kodecs-h265` (ITU-T
+     8.3.1 `PrevTid0Pic` + checked MSB/LSB wrap + IRAP/CRA/BLA reset).
    - **Two-phase commit contract**: `derive(&self, ...) -> Result<PocOutput, Error>`
      is strictly non-mutating and returns the derived count(s) (both
      `top_field_order_cnt` and `bottom_field_order_cnt` for H.264, which
@@ -128,23 +144,21 @@ Implementation (in native Rattle once `kodecs-h265` and `kodecs-h264` graduate):
      helpers; if this quest lands first, `rattle-port/kodecs-mpegts/demux-and-video-timing.md`
      inherits them automatically.
 4. **Verification**:
-   - Prove all new `.rt` modules via `snek` on x86-64 Linux, verify
-     `nix develop --command just ci`, `kodecs-mpegts` video timing/damage/fuzz
-     tests, `kodecs-vaapi` H.264/H.265 mock + DPB rollback tests + `just vaapi`,
-     `kodecs-h264-harness` split/conformance tests, and offline `cargo package`.
+   - Verify `nix develop --command just ci` (including Verus `just verify`, and
+     `snek` proofs for any `.rt` modules), `kodecs-mpegts` video
+     timing/damage/fuzz tests, `kodecs-vaapi` H.264/H.265 mock + DPB rollback
+     tests + `just vaapi`, `kodecs-h264-harness` split/conformance tests, and
+     offline `cargo package`.
 
 ## Hosts
 
-- linux - runs `just ci`, `just vaapi`, and Rattle proof checks
-
-## Required
-
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes native Rattle `kodecs-h265` and `rbsp`
-- [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) - establishes native Rattle `kodecs-h264` syntax so POC and boundary helpers land once in Rattle
+- linux - runs `just ci`, Verus, and `just vaapi`
 
 ## Related
 
-- [Port kodecs-mpegts demux, mux, clocks, and T-STD scheduler to native Rattle](/quest/m2/rattle-port/kodecs-mpegts/demux-and-video-timing.md) - orthogonal ordering; whichever lands second consumes the shared `kodecs-h264`/`kodecs-h265` `.rt` helpers directly
+- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - if `#642` lands first, add `kodecs-h265`'s `PocTracker`/`au_boundary` in `.rt`; otherwise `#642` ports them and rebases `kodecs-mpegts`/`kodecs-vaapi` callers
+- [Port kodecs-h264 syntax and transforms to native Rattle](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) - migrates `kodecs-h264`'s `PocTracker`/`PictureId`/`au_boundary` into Rattle if this lands in Rust first
+- [Port kodecs-mpegts demux, mux, clocks, and T-STD scheduler to native Rattle](/quest/m2/rattle-port/kodecs-mpegts/demux-and-video-timing.md) - orthogonal ordering; whichever lands second consumes the shared `kodecs-h264`/`kodecs-h265` helpers directly
 - [Spike: Add typed decode_access_unit, shared Yuv420, borrowed Parser units, and IDR reporting to kodecs-h264](/quest/m2/kodecs-h264-api-spike.md) - complementary `kodecs-h264` access-unit API work
 - [PR #668](https://github.com/moq-dev/kodecs/pull/668) - shared native Rattle H.264 `Dpb<H>` driving `kodecs-h264` and `kodecs-vaapi`
 - [PR #663](https://github.com/moq-dev/kodecs/pull/663) - H.264 VA-API multi-slice boundary and gap-POC hardening in `kodecs-vaapi/src/decode.rs`

@@ -29,8 +29,10 @@ Preserve its control-only `Output`, demand-driven `poll_transmit`, NAK
 
 Do not replace HaiCrypt's RustCrypto primitives or `chacha20` with custom
 unproven crypto. Do not implement the paged O(1) receive ring or fused TX
-encryption here. Those changes belong to
-[kodecs-srt-zero-copy-ring.md](/quest/m2/kodecs-srt-zero-copy-ring.md).
+encryption from scratch here (those belong to
+[kodecs-srt-zero-copy-ring.md](/quest/m2/kodecs-srt-zero-copy-ring.md)), but if
+that unblocked quest lands in Rust ahead of this port, migrate and preserve its
+paged ring and fused TX encryption cleanly rather than regressing them.
 
 ## Hosts
 

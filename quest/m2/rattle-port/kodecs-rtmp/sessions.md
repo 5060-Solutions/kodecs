@@ -10,8 +10,12 @@ including #658's additive error taxonomy.
 ## Plan
 
 Decided 2026-12-26 (maintainer, `/quest-plan`): land session state machines on
-top of the wire child and preserve the throughput quest's scope for a later
-chunk-deserializer and vectored-TX rewrite.
+top of the wire child. Per the 2026-12-27 decision unblocking Rust quests, if
+[RTMP throughput](/quest/m2/kodecs-rtmp-throughput.md) lands its vectored `Io`
+TX shell (`io.rs`) in Rust first, preserve and migrate that vectored TX shell
+here rather than regressing it (the `ChunkDeserializer` half lives in
+[wire.md](/quest/m2/rattle-port/kodecs-rtmp/wire.md)); otherwise leave that
+optimization to the throughput quest.
 
 - Port `src/{messages/*,capabilities.rs,connection.rs,client/*,server/*,drive/*,io.rs}`
   to `#![total]` / `#![never_panics]` `.rt` modules enforcing

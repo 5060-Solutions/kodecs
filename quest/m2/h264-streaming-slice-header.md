@@ -20,22 +20,15 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime performance audit):
   (matching `kodecs-h265` and `kodecs-h264::Decoder`, which validate slice data
   during decode) rather than keeping full-NAL body emulation validation in
   `Parser` (rejected: zero-alloc full-NAL SWAR validation, which stays
-  O(payload); superseded below from handwritten Verus `bits.rs` to Rattle
-  `rbsp`/`kodecs-h264`).
+  O(payload)).
 - ✅ Leave `kodecs-h265` untouched ahead of
   [#539](https://github.com/moq-dev/kodecs/issues/539) and file the RBSP
   streaming change in [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290)
   (rejected: duplicating work in hand-written `kodecs-h265`).
 
-Decided 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy):
+Decided 2026-12-27 (maintainer, `/quest-plan` first-principles audit — overriding the 2026-12-25 Rattle-first blocking decision):
 
-- ✅ Move from `m1` to `m2` and block behind
-  [kodecs-h264's native Rattle port](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) so
-  streaming EBSP slice-header parsing lands once in Rattle's shared `rbsp` /
-  `kodecs-h264` modules (aligning with
-  [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290)) rather
-  than building a second handwritten Verus streaming reader in Rust
-  `kodecs-h264/src/syntax/bits.rs`.
+- ✅ Unblock from [kodecs-h264's syntax Rattle port](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) so zero-alloc streaming EBSP slice-header parsing and VA-API double-framing removal can land in Rust now (keeping Verus proofs green, or directly in Rattle if `syntax-and-transforms.md` lands first) and migrate cleanly into Rattle when `kodecs-h264` syntax ports (rejected: keeping IDR slice-header allocations frozen behind the Rattle port).
 
 Root causes:
 
@@ -54,13 +47,14 @@ Root causes:
 
 Work:
 
-1. In the graduated Rattle `rbsp` / `kodecs-h264` parser (if not already landed
-   upstream via [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290)),
-   add a proven `#![total]` / `#![never_panics]` zero-allocation streaming EBSP
-   bit reader that strips `00 00 03` emulation-prevention bytes on the fly
-   (rejecting illegal `00 00 00/01/02` and `00 00 03 [>3]` sequences encountered
-   within the header) inside a fast refill loop, touching only the bytes
-   consumed by `SliceHeader::pps_id` / `SliceHeader::parse`.
+1. In `kodecs-h264/src/syntax/bits.rs` (keeping Verus bounds proofs intact) — or
+   in the graduated Rattle `rbsp` / `kodecs-h264` parser if already ported
+   (aligned with [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290)) —
+   add a zero-allocation streaming EBSP bit reader that strips `00 00 03`
+   emulation-prevention bytes on the fly (rejecting illegal `00 00 00/01/02`
+   and `00 00 03 [>3]` sequences encountered within the header) inside a fast
+   refill loop, touching only the bytes consumed by `SliceHeader::pps_id` /
+   `SliceHeader::parse`.
 2. Switch `Parser::parse_unit` to use the streaming EBSP reader for
    `Slice | SliceIdr | SliceDpa` and skip dead full-payload `unescape()` on
    `Other` and unsupported partition NALs (keeping byte-budget checks intact).
@@ -71,19 +65,16 @@ Work:
    double-framing (`:634, 655`) by framing each NAL once and feeding it directly
    to `Parser::parse_unit` (or `self.parser.next` alone), while keeping the
    no-start-code error guard (`:525`) and the Level 6.2 `Parser` budget intact.
-4. Prove `.rt` edits via `snek`, keep `nix develop --command just ci` green,
-   and add a benchmark measuring 1080p/4K IDR slice-header parsing before and
-   after.
+4. Keep `nix develop --command just ci` (including Verus `just verify`, or
+   `snek` proofs if already ported) green, and add a benchmark measuring
+   1080p/4K IDR slice-header parsing before and after.
 
 ## Hosts
 
-- linux - `just ci` and Rattle proof checks run on Linux
-
-## Required
-
-- [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) - graduates `kodecs-h264` syntax onto shared Rattle `rbsp` first so streaming EBSP lands once in Rattle (aligned with [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290))
+- linux - `just ci` and Verus run on Linux
 
 ## Related
 
+- [Port kodecs-h264 syntax and transforms to native Rattle](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) - migrates the streaming EBSP reader into Rattle if this lands in Rust first
 - [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290) - matching streaming EBSP reader in `rattle/rbsp` for `kodecs-h265`
 - [#539](https://github.com/moq-dev/kodecs/issues/539) - Rattle graduation of `kodecs-h265` and `rbsp`

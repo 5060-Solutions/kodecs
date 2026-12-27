@@ -17,7 +17,10 @@ the landed sender redesign and carries its control-only `Output`, demand-driven
 Non-goals are replacing `kodecs-srt`'s HaiCrypt RustCrypto primitives
 (`aes`, `aes-kw`, `ctr`, `hmac`, `pbkdf2`, `sha1`, `zeroize`) or `chacha20` RNG,
 and implementing the paged O(1) receive ring and fused TX encryption from
-[kodecs-srt-zero-copy-ring.md](/quest/m2/kodecs-srt-zero-copy-ring.md).
+[kodecs-srt-zero-copy-ring.md](/quest/m2/kodecs-srt-zero-copy-ring.md) from
+scratch (however, per the 2026-12-27 decision unblocking Rust quests, if that
+quest lands in Rust ahead of this port, migrate and preserve its paged ring and
+fused TX encryption cleanly rather than regressing them).
 
 Shared rules are `#![total]` / `#![never_panics]` Rattle cores, thin shell
 modules for HaiCrypt, `chacha20`, `Bytes`, `Instant`, tracing, and public APIs,

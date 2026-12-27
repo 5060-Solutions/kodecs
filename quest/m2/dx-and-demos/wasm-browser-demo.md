@@ -12,9 +12,9 @@ Decided 2026-12-25 (maintainer, `/quest-plan` — delegated):
 
 - ✅ Build a self-contained static browser demo under `demo/` with an isolated Cargo `[workspace]` (`demo/wasm/Cargo.toml`) targeting Cloudflare Pages, verified by a headless Chromium smoke test, while dropping standalone npm package publishing from `kodecs` (rejected: adding `wasm-bindgen` to root `Cargo.toml`; publishing `@moq/kodecs-*` npm packages prematurely alongside `moq-dev/moq`'s `0.24` WASM plan).
 
-Decided 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy):
+Decided 2026-12-27 (maintainer, `/quest-plan` first-principles audit — overriding the 2026-12-25 Rattle-first blocking decision):
 
-- ✅ Block behind the native Rattle ports of `kodecs-h265`, `kodecs-h264`, and `kodecs-opus` so the browser demo showcases and measures the graduated Rattle codecs (and re-evaluate `snek js` / `mir2wasmgc` alongside `mir2rs` `wasm32` + `wasm-bindgen` once those ports land).
+- ✅ Unblock from the native Rattle ports of `kodecs-h265`, `kodecs-h264`, and `kodecs-opus` so the browser demo ships immediately against the current Rust crates; once any of those crates graduates to native Rattle, `just demo-build` materializes its generated `.rs` sources via `just rattle-check` / `snek` (kept in `.#demo` alongside `wasm-bindgen-cli`) so the demo builds cleanly across graduations (rejected: holding the demo until all three Rattle ports finish).
 
 Implementation:
 
@@ -25,7 +25,7 @@ Implementation:
      - Opus encoder + decoder (`Mapping::family0`, bitrate, frame duration, DTX, exact-length PLC, `final_range`, `in_dtx`, TOC mode/bandwidth inspection).
    - Build with release size profile (`opt-level = "z"`, `lto = true`, `codegen-units = 1`) and `wasm-opt -Oz`, recording raw + brotli `.wasm` sizes for display in the UI.
 2. **Static browser frontend (`demo/web/`)**:
-   - Keep zero backend requirements (plain static assets built via an isolated `just demo-build` recipe / dedicated `.#demo` Nix shell in `flake.nix` carrying `wasm-bindgen-cli`, `binaryen`, and `bun` or `esbuild`).
+   - Keep zero backend requirements (plain static assets built via an isolated `just demo-build` recipe / dedicated `.#demo` Nix shell in `flake.nix` carrying `wasm-bindgen-cli`, `binaryen`, `snek-tools` so `just demo-build` hydrates/materializes any graduated Rattle crate's generated `.rs` sources, and `bun` or `esbuild`).
    - Bundle tiny, permissively licensed test fixtures (total binary assets strictly under 500 KiB—e.g. a compact cropped High-profile B-frame `.h264` fixture, an `.h265` fixture, and synthetic/short PCM speech+music audio) plus drag-and-drop for local `.h264`/`.265`/`.mp4` files.
    - Implement three interactive tabs:
      1. **H.264 / H.265 Inspector & WebCodecs Diff**: Web Worker decoding with `kodecs-h264` WASM (WebGL2 YUV420→RGB shader) alongside browser WebCodecs `VideoDecoder` when supported, displaying live max pixel Δ, PSNR, SHA-256 match badge, frame decode time, a 1200-byte RTP partial-NAL chunking slider visualizing macroblock decode progress before NAL end, and an expandable NAL/SPS/PPS/VUI/slice syntax tree (including H.265 via `kodecs-h265`).
@@ -43,14 +43,11 @@ Implementation:
 
 - linux - build WASM demo and run headless Chromium smoke tests
 
-## Required
-
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - builds the demo against the graduated Rattle `kodecs-h265` API
-- [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - builds the demo against the graduated Rattle `kodecs-h264` codec
-- [Port the kodecs-h264 encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/encoder.md) - supplies the native Rattle H.264 encode-to-decode round trip
-- [Port kodecs-opus range coder, SILK, and CELT to native Rattle](/quest/m2/rattle-port/kodecs-opus/celt-and-api.md) - builds the demo against the graduated Rattle `kodecs-opus` codec
-
 ## Related
 
+- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - once `demo/` lands, run `just demo-build` during graduation to verify Rattle `.rs` materialization
+- [Port kodecs-h264 decoder core to native Rattle](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - once `demo/` lands, run `just demo-build` during graduation
+- [Port the kodecs-h264 encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/encoder.md) - once `demo/` lands, run `just demo-build` during graduation
+- [Port Opus CELT and top-level API cores to native Rattle](/quest/m2/rattle-port/kodecs-opus/celt-and-api.md) - once `demo/` lands, run `just demo-build` during graduation
 - [Spike: Add typed decode_access_unit, shared Yuv420, borrowed Parser units, and IDR reporting to kodecs-h264](/quest/m2/kodecs-h264-api-spike.md) - simplifies the H.264 WASM binding if landed first
 - [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)

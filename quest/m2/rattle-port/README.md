@@ -68,7 +68,39 @@ Decided 2026-12-26 (maintainer, `/quest-plan`):
   `decoder-core.md`, `encoder.md`, `celt-and-api.md`, `sessions.md`,
   `arq-tsbpd-and-engine.md`, or `framing-and-clocks.md`.
 
+Decided 2026-12-27 (maintainer, `/quest-plan` first-principles strategic audit):
+
+- ✅ Keep native Rattle as the long-term target for all six pure-Rust crates and
+  write all new pure-Rust crates (including all five greenfield epics and the
+  `kodecs-yuv` SIMD spike) in native Rattle going forward, **but stop blocking
+  existing-crate Rust feature, performance, API, and demo quests behind
+  `rattle-port/*`**: unblock the seven non-H.265 quests
+  ([kodecs-h264-api-spike.md](/quest/m2/kodecs-h264-api-spike.md),
+  [kodecs-h264-encoder-speed.md](/quest/m2/kodecs-h264-encoder-speed.md),
+  [h264-streaming-slice-header.md](/quest/m2/h264-streaming-slice-header.md),
+  [kodecs-rtmp-throughput.md](/quest/m2/kodecs-rtmp-throughput.md),
+  [kodecs-srt-zero-copy-ring.md](/quest/m2/kodecs-srt-zero-copy-ring.md),
+  [unify-video-poc-and-au-framing-in-codec-crates.md](/quest/m2/unify-video-poc-and-au-framing-in-codec-crates.md),
+  and [wasm-browser-demo.md](/quest/m2/dx-and-demos/wasm-browser-demo.md)) plus
+  new H.264 encoder work
+  ([kodecs-h264-screen-content.md](/quest/m2/kodecs-h264-screen-content.md),
+  [kodecs-h264-main-cabac-encode.md](/quest/m2/kodecs-h264-main-cabac-encode.md))
+  to land in Rust now (or directly in Rattle if the port lands first), and
+  migrate whatever lands in Rust into Rattle when each crate's port catches up.
+  Keep only the two small `kodecs-h265` bug fixes
+  ([kodecs-h265-pcm-bounds.md](/quest/m2/kodecs-h265-pcm-bounds.md) and
+  [kodecs-h265-preserve-pps-on-sps-switch.md](/quest/m2/kodecs-h265-preserve-pps-on-sps-switch.md))
+  gated on already-open graduation PR [#642](https://github.com/moq-dev/kodecs/pull/642).
+  (Overrides the 2026-12-25 blocking decision above; rejected: dropping the four
+  safe-Rust Rattle ports; keeping core rewrites frozen behind `rattle-port/*`;
+  re-baselining `#642` for the two H.265 fixes.)
+
 Shared rules for every child quest in this epic:
+
+- **Migrate landed Rust improvements**: if an unblocked Rust feature,
+  performance, or API quest lands on `main` ahead of a crate's Rattle port,
+  preserve and migrate its behavior, benchmarks, and tests into the `.rt` core
+  and thin Rust shell rather than regressing it.
 
 - **Proof & safety boundary**: write `.rt` modules with `#![total]`,
   `#![never_panics]`, and zero `unsafe`. Keep handwritten Rust shell modules

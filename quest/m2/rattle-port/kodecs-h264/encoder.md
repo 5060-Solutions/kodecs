@@ -17,8 +17,9 @@ and the existing row scheduler remains a thin Rust shell.
   `src/encode/{cavlc,colour,intra,macroblock,macroblock/inter,rate,slice,mod}.rs`
   to `#![total]` / `#![never_panics]` `.rt` modules.
 - Keep `encode/rows.rs`'s `std::thread` row-parallel dispatch outside the core.
-  Preserve deterministic byte identity for 1..N threads and the existing
-  Constrained Baseline scope.
+  Preserve deterministic byte identity for 1..N threads and whatever encoder
+  capabilities have already landed on `main` (including any landed speed,
+  screen-content, Main/CABAC, or API changes from the unblocked Rust quests).
 - Reuse `rattle/h264_transform` from syntax/transforms, retire the upstream
   `rattle/kodecs_h264` and `rattle/h264_transform` shadows only after unique
   parity vectors become permanent tests.

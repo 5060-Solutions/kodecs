@@ -41,9 +41,8 @@ release packaging.
     non-prover error message accordingly.
   - Update `just/rattle.just` docstrings, the Rattle section of `AGENTS.md`,
     and remaining `"x86-64 Linux"` proving instructions in `quest/` (such as
-    `quest/m2/kodecs-aac/`, `quest/m2/kodecs-rtsp/`, `quest/m2/kodecs-aec/`,
-    and `quest/m2/unify-video-poc-and-au-framing-in-codec-crates.md`) to
-    reflect dual-arch Linux proving (`x86_64` and `aarch64`, including
+    `quest/m2/kodecs-aac/`, `quest/m2/kodecs-rtsp/`, and `quest/m2/kodecs-aec/`)
+    to reflect dual-arch Linux proving (`x86_64` and `aarch64`, including
     `azure-arm`) rather than `x86-64 Linux` only.
 - **Remove the remaining AppArmor workaround**:
   - Remove the `Enable the proof sandbox` step
