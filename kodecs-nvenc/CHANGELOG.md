@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking** — `Encoder::try_receive` relied on undocumented driver behavior. Use
+  `Encoder::receive` to wait for the oldest picture. See [MIGRATE.md](MIGRATE.md).
+
 ## [0.7.1](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.7.0...kodecs-nvenc-v0.7.1) - 2026-12-27
 
 ### Other

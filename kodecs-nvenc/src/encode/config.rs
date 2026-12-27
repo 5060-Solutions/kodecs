@@ -370,8 +370,9 @@ pub struct Config {
 	/// eight.
 	///
 	/// With one, each picture is received before the next is submitted. More let NVENC start a picture
-	/// as soon as the last is done, and allow [`Encoder::try_receive`](super::Encoder::try_receive),
-	/// for which a GPU with several NVENC engines gives up splitting an H.265 picture between them.
+	/// as soon as the last is done. Submit up to this depth, then drain with blocking
+	/// [`Encoder::receive`](super::Encoder::receive) calls. A GPU with several NVENC engines can still
+	/// split an H.265 picture between them.
 	pub queue_depth: NonZeroUsize,
 }
 

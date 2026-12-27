@@ -22,17 +22,6 @@ use crate::{
 	EncodeError, ErrorKind,
 };
 
-/// [`NV_ENC_LOCK_BITSTREAM::hwEncodeStatus`] of a picture the GPU has not started, is encoding, and
-/// has finished.
-///
-/// The header calls it an interface status, but it is no [`NVENCSTATUS`]: a lock that does not wait
-/// succeeds for an unfinished picture too, and only this tells. Driver 580.196.07 on an RTX 3070 Ti
-/// counts each picture of a full queue from 0 to 2 in order, given `enableSubFrameWrite`. The next lock
-/// after 2 reports 0 again.
-pub(super) const QUEUED: u32 = 0;
-pub(super) const ENCODING: u32 = 1;
-pub(super) const FINISHED: u32 = 2;
-
 /// A failed driver call.
 #[derive(Debug, Clone)]
 pub(super) struct Failure {
@@ -258,38 +247,6 @@ impl Session {
 		Ok(params.bitstreamBuffer)
 	}
 
-	/// Whether the GPU has finished the picture in `output`, so that [`read`](Self::read) hardly waits.
-	///
-	/// Only that call may read the bytes. Driver 580.196.07 can report a picture finished a few
-	/// microseconds before the last of them arrive: on an RTX 3070 Ti, polling alone read the end of 58
-	/// of 44,871 pictures too early, and a lock that waits after polling read none of 43,710 so.
-	///
-	/// # Safety
-	///
-	/// As [`read`](Self::read), on a session opened with `enableSubFrameWrite`.
-	pub(super) unsafe fn is_finished(&self, output: *mut c_void) -> Result<bool, Failure> {
-		// SAFETY: the caller vouches for `output`.
-		let lock = match unsafe { self.lock(output, false) } {
-			Ok(lock) => lock,
-			// Documented for a lock that does not wait, though that driver locks every time.
-			Err(failure) if failure.error.kind() == ErrorKind::LockBusy => return Ok(false),
-			Err(failure) => return Err(failure),
-		};
-		// SAFETY: `output` was just locked, and nothing refers to its bytes.
-		unsafe { self.unlock(output) }?;
-		match lock.hwEncodeStatus {
-			QUEUED | ENCODING => Ok(false),
-			FINISHED => Ok(true),
-			status => Err(Failure {
-				call: "NvEncLockBitstream",
-				error: EncodeError::new(
-					ErrorKind::Generic,
-					Some(format!("the picture has an unknown status of {status}")),
-				),
-			}),
-		}
-	}
-
 	/// Wait for the picture the driver is encoding into `output`, append its bytes to `data`, and return
 	/// its type. A failure leaves `data` alone.
 	///
@@ -298,8 +255,16 @@ impl Session {
 	/// `output` must come from [`create_output`](Self::create_output) on this session, and hold a
 	/// picture the driver accepted and this has not returned yet.
 	pub(super) unsafe fn read(&self, output: *mut c_void, data: &mut Vec<u8>) -> Result<NV_ENC_PIC_TYPE, Failure> {
-		// SAFETY: the caller vouches for `output`.
-		let lock = unsafe { self.lock(output, true) }?;
+		let mut lock = NV_ENC_LOCK_BITSTREAM {
+			version: NV_ENC_LOCK_BITSTREAM_VER,
+			outputBitstream: output,
+			// Leave doNotWait clear so the driver waits for the complete picture.
+			..Default::default()
+		};
+		// SAFETY: the session is open, and the caller vouches for `output`.
+		self.check("NvEncLockBitstream", unsafe {
+			(self.api.lock_bitstream)(self.raw, &mut lock)
+		})?;
 		let (bytes, len) = (lock.bitstreamBufferPtr.cast::<u8>(), lock.bitstreamSizeInBytes as usize);
 		let start = data.len();
 		let picture = match len {
@@ -316,35 +281,11 @@ impl Session {
 			}
 		};
 		// SAFETY: `output` was locked above, and nothing refers to its bytes any more.
-		unsafe { self.unlock(output) }.inspect_err(|_| data.truncate(start))?;
-		picture
-	}
-
-	/// # Safety
-	///
-	/// `output` must belong to this session.
-	unsafe fn lock(&self, output: *mut c_void, wait: bool) -> Result<NV_ENC_LOCK_BITSTREAM, Failure> {
-		let mut lock = NV_ENC_LOCK_BITSTREAM {
-			version: NV_ENC_LOCK_BITSTREAM_VER,
-			outputBitstream: output,
-			..Default::default()
-		};
-		lock.set_doNotWait((!wait).into());
-		// SAFETY: the session is open, and the caller vouches for `output`.
-		self.check("NvEncLockBitstream", unsafe {
-			(self.api.lock_bitstream)(self.raw, &mut lock)
-		})?;
-		Ok(lock)
-	}
-
-	/// # Safety
-	///
-	/// `output` must be locked, and nothing may use its bytes again.
-	unsafe fn unlock(&self, output: *mut c_void) -> Result<(), Failure> {
-		// SAFETY: the session is open, and the caller vouches for `output`.
 		self.check("NvEncUnlockBitstream", unsafe {
 			(self.api.unlock_bitstream)(self.raw, output)
 		})
+		.inspect_err(|_| data.truncate(start))?;
+		picture
 	}
 
 	/// Register `buffer` as an input of pictures `width` pixels wide.

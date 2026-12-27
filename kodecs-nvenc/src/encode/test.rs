@@ -1,6 +1,6 @@
 use super::{
 	mock::{calls, driver, API},
-	session::{Failure, Session, ENCODING, QUEUED},
+	session::{Failure, Session},
 	*,
 };
 use crate::{
@@ -115,7 +115,6 @@ fn a_queue_returns_pictures_in_order() {
 	let inputs = [(); 4].map(|()| buffer(&device));
 	let mut out = vec![9];
 	assert!(encoder.receive(&mut out).unwrap().is_none());
-	assert!(encoder.try_receive(&mut out).unwrap().is_none());
 	for round in 0..3 {
 		for input in &inputs[..3] {
 			assert!(!encoder.is_full());
@@ -132,11 +131,7 @@ fn a_queue_returns_pictures_in_order() {
 
 		for (index, input) in inputs[..3].iter().enumerate() {
 			driver(|driver| driver.picture.0 = Some(vec![round * 3 + index as u8]));
-			let encoded = match index % 2 {
-				0 => encoder.receive(&mut out),
-				_ => encoder.try_receive(&mut out),
-			};
-			let encoded = encoded.unwrap().unwrap();
+			let encoded = encoder.receive(&mut out).unwrap().unwrap();
 			assert!(Arc::ptr_eq(&encoded.input, input));
 			assert_eq!(Arc::strong_count(input), 2, "only the caller's and the returned share");
 		}
@@ -163,89 +158,23 @@ fn a_queued_buffer_is_refused() {
 	encode(&mut encoder, &input, Force::None).unwrap();
 }
 
-/// A lock that does not wait succeeds for a picture the GPU has yet to finish, which stays queued.
+/// Sub-frame writes would prevent the driver from splitting an H.265 picture across engines.
 #[test]
-fn polling_leaves_an_unfinished_picture() {
-	let device = Mock::new();
-	let mut encoder = open_ring(&device, 2);
-	let input = buffer(&device);
-	encoder.submit(input.clone(), Force::None).unwrap();
-	calls();
-	driver(|driver| driver.status = [QUEUED, ENCODING].into());
-	let mut out = Vec::new();
-	for _ in 0..2 {
-		assert!(encoder.try_receive(&mut out).unwrap().is_none());
-		assert_eq!(encoder.queue.len(), 1);
-		assert_eq!(calls(), ["lock", "unlock"]);
-	}
-	fail("lock", NVENCSTATUS::NV_ENC_ERR_LOCK_BUSY);
-	assert!(encoder.try_receive(&mut out).unwrap().is_none());
-	assert_eq!(calls(), ["lock"]);
-	assert!(out.is_empty());
-
-	// Only a lock that waits is sure to hold every byte.
-	assert!(encoder.try_receive(&mut out).unwrap().is_some());
-	assert_eq!(calls(), ["lock", "unlock", "lock", "unlock", "unmap"]);
-	assert_eq!(out, [1, 2, 3]);
-	assert!(encoder.try_receive(&mut out).unwrap().is_none());
-	assert!(calls().is_empty(), "asked for a picture that is not there");
-	drop((encoder, input));
-	assert_eq!(device.live(), 0);
-}
-
-/// Only a session opened with sub-frame writes may be polled, so an encoder that has no use for them or
-/// a GPU without them refuses to, and both still wait for pictures.
-#[test]
-fn polling_takes_sub_frame_writes() {
-	for (depth, supported, polls) in [(1, 1, false), (2, 1, true), (2, 0, false), (2, -1, false)] {
-		let device = Mock::new();
-		driver(|driver| {
-			driver.reset();
-			driver.caps = vec![(NV_ENC_CAPS::NV_ENC_CAPS_SUPPORT_SUBFRAME_READBACK, supported)];
-		});
-		let mut config = config();
-		config.queue_depth = NonZeroUsize::new(depth).unwrap();
-		let mut encoder = Encoder::with_driver(&API, device.shared(), &config).unwrap();
-		encoder.set_bitrate(1_000_000).unwrap();
-		driver(|driver| {
-			for (params, _) in &driver.settings {
-				assert_eq!(params.enableSubFrameWrite(), polls.into());
-			}
-			assert_eq!(driver.settings.len(), 2);
-		});
-		encoder.submit(buffer(&device), Force::None).unwrap();
-		calls();
-		let mut out = Vec::new();
-		match encoder.try_receive(&mut out) {
-			Ok(encoded) => assert!(polls && encoded.is_some()),
-			Err(error) => {
-				assert!(!polls && matches!(error, Error::Unsupported(_)), "{error}");
-				assert!(calls().is_empty());
-				assert!(encoder.receive(&mut out).unwrap().is_some());
-			}
+fn a_deeper_queue_keeps_whole_picture_output() {
+	driver(|driver| driver.reset());
+	let mut config = config();
+	config.codec = Codec::H265;
+	config.queue_depth = NonZeroUsize::new(3).unwrap();
+	let mut encoder = Encoder::with_driver(&API, Mock::new().shared(), &config).unwrap();
+	encoder.set_bitrate(500_000).unwrap();
+	driver(|driver| {
+		// Only the four picture size limits.
+		assert_eq!(driver.queried, [NV_ENC_CODEC_HEVC_GUID; 4]);
+		assert_eq!(driver.settings.len(), 2);
+		for (params, _) in &driver.settings {
+			assert_eq!(params.enableSubFrameWrite(), 0);
 		}
-		assert_eq!(out, [1, 2, 3]);
-	}
-}
-
-/// Polling reports a status it does not know, and a failure to unlock even an unfinished picture.
-#[test]
-fn leaks_on_a_failed_poll_and_ends_the_encoder() {
-	for (status, unlocks) in [(3, true), (QUEUED, false), (ENCODING, false)] {
-		let device = Mock::new();
-		let mut encoder = open_ring(&device, 2);
-		encoder.submit(buffer(&device), Force::None).unwrap();
-		driver(|driver| driver.status = [status].into());
-		if !unlocks {
-			fail("unlock", GENERIC);
-		}
-		let mut out = vec![7];
-		let ended = encoder.try_receive(&mut out);
-		assert!(matches!(ended, Err(Error::Ended { .. })), "{ended:?}");
-		assert_eq!(out, [7]);
-		drop(encoder);
-		assert_eq!(device.live(), 1);
-	}
+	});
 }
 
 /// A flush waits for every picture, leaves them to be received, and the encoder goes on.
@@ -268,7 +197,7 @@ fn a_flushed_encoder_goes_on() {
 		assert!(encoder.is_full());
 		let mut out = Vec::new();
 		for input in &inputs {
-			let encoded = encoder.try_receive(&mut out).unwrap().unwrap();
+			let encoded = encoder.receive(&mut out).unwrap().unwrap();
 			assert!(Arc::ptr_eq(&encoded.input, input));
 		}
 		assert_eq!(out, [1, 2, 3, 1, 2, 3]);
@@ -299,7 +228,6 @@ fn leaks_on_a_failed_flush_and_keeps_finished_pictures() {
 	assert!(Arc::ptr_eq(&encoded.input, &inputs[0]));
 	assert_eq!(out, [1, 2, 3]);
 	assert!(matches!(encoder.receive(&mut out), Err(Error::Ended { .. })));
-	assert!(matches!(encoder.try_receive(&mut out), Err(Error::Ended { .. })));
 	assert!(matches!(encoder.flush(), Err(Error::Ended { .. })));
 
 	drop((encoder, encoded));
@@ -867,7 +795,7 @@ fn session(device: &Arc<Mock>) -> Session {
 
 fn initialize(session: &mut Session) -> Result<(), Failure> {
 	let mut settings = NV_ENC_CONFIG::default();
-	let mut params = initialize_params(&config(), &mut settings, false);
+	let mut params = initialize_params(&config(), &mut settings);
 	// SAFETY: `params` points at `settings`.
 	unsafe { session.initialize(&mut params) }
 }

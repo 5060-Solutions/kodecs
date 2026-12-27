@@ -1,6 +1,6 @@
 //! H.264 and H.265 encoding on NVENC, from [`cuda::Buffer`]s.
 
-use std::{collections::VecDeque, ffi::c_void, fmt, mem, num::NonZeroUsize, ptr, sync::Arc};
+use std::{collections::VecDeque, ffi::c_void, fmt, mem, ptr, sync::Arc};
 
 use cudarc::driver::CudaContext;
 
@@ -165,8 +165,6 @@ pub struct Encoder {
 	/// Pictures the driver accepted and [`Self::receive`] has not returned, oldest first.
 	queue: VecDeque<Submitted>,
 	inputs: Vec<Input>,
-	/// Whether the session can be asked for a picture without waiting for it.
-	polls: bool,
 	/// Why the session is over.
 	ended: Option<Failure>,
 }
@@ -210,10 +208,8 @@ impl Encoder {
 		check_size(&session, config)?;
 		let mut settings = session.preset(config.codec.guid(), config.preset.guid(), TUNING)?;
 		config.apply(&mut settings);
-		let polls = config.queue_depth > NonZeroUsize::MIN
-			&& session.caps(config.codec.guid(), NV_ENC_CAPS::NV_ENC_CAPS_SUPPORT_SUBFRAME_READBACK)? > 0;
 
-		let mut params = initialize_params(config, &mut settings, polls);
+		let mut params = initialize_params(config, &mut settings);
 		// SAFETY: `params` points at `settings`. The driver copies both during the call, as `set_bitrate`
 		// relies on too.
 		unsafe { session.initialize(&mut params) }?;
@@ -226,7 +222,6 @@ impl Encoder {
 			next_output: 0,
 			queue: VecDeque::with_capacity(depth),
 			inputs: Vec::new(),
-			polls,
 			ended: None,
 		};
 		// Should one fail, dropping the encoder destroys those before it.
@@ -333,27 +328,6 @@ impl Encoder {
 	/// are [retired](cuda::Buffer). Where a VA-API encoder would recover with a new IDR picture, this
 	/// needs a new encoder.
 	pub fn receive(&mut self, out: &mut Vec<u8>) -> Result<Option<Encoded>, Error> {
-		self.take(out, true)
-	}
-
-	/// Like [`receive`](Self::receive), but without waiting: also returns `None` when the oldest
-	/// picture is unfinished, which stays in the queue for a later call.
-	///
-	/// # Errors
-	///
-	/// As [`receive`](Self::receive). Also returns [`Error::Unsupported`] when
-	/// [`Config::queue_depth`] is one, or on a GPU that cannot be polled.
-	pub fn try_receive(&mut self, out: &mut Vec<u8>) -> Result<Option<Encoded>, Error> {
-		if !self.polls {
-			return Err(Error::Unsupported(match self.config.queue_depth.get() {
-				1 => "polling takes a queue depth of at least two".into(),
-				_ => format!("this GPU cannot be polled for {} pictures", self.config.codec),
-			}));
-		}
-		self.take(out, false)
-	}
-
-	fn take(&mut self, out: &mut Vec<u8>, wait: bool) -> Result<Option<Encoded>, Error> {
 		let keyframe = match self.queue.front() {
 			// Even once the encoder ended.
 			Some(Submitted {
@@ -365,9 +339,6 @@ impl Encoder {
 			}
 			_ => {
 				self.check_open()?;
-				if !wait && !self.is_finished()? {
-					return Ok(None);
-				}
 				self.finish(0, out)?
 			}
 		};
@@ -394,20 +365,6 @@ impl Encoder {
 			}
 		}
 		Ok(())
-	}
-
-	/// Whether the GPU is done with the oldest picture, if there is one it was still encoding.
-	fn is_finished(&mut self) -> Result<bool, Error> {
-		let Some(&Submitted {
-			stage: Stage::Encoding { output, .. },
-			..
-		}) = self.queue.front()
-		else {
-			return Ok(false);
-		};
-		// SAFETY: the driver accepted a picture for `output`, which was not read yet, and `polls` tells
-		// how the session was opened.
-		unsafe { self.session.is_finished(output) }.map_err(|failure| self.end(failure))
 	}
 
 	/// Wait for the picture at `index`, append its bytes to `out`, and let go of its input, returning
@@ -450,7 +407,7 @@ impl Encoder {
 		rate.apply(&mut settings.rcParams);
 		let mut params = NV_ENC_RECONFIGURE_PARAMS {
 			version: NV_ENC_RECONFIGURE_PARAMS_VER,
-			reInitEncodeParams: initialize_params(&self.config, &mut settings, self.polls),
+			reInitEncodeParams: initialize_params(&self.config, &mut settings),
 			// SAFETY: every field is an integer or a pointer, which can be zero. The flags to reset
 			// the encoder and force a keyframe stay clear.
 			..unsafe { mem::zeroed() }
@@ -588,10 +545,9 @@ impl fmt::Debug for Encoder {
 /// no faster at a lower quality, and high quality failed to encode at P7.
 const TUNING: NV_ENC_TUNING_INFO = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_LOW_LATENCY;
 
-/// The parameters of a session for `config`, pointing at its `settings`, which `polls` for pictures or
-/// only waits for them.
-fn initialize_params(config: &Config, settings: &mut NV_ENC_CONFIG, polls: bool) -> NV_ENC_INITIALIZE_PARAMS {
-	let mut params = NV_ENC_INITIALIZE_PARAMS {
+/// The parameters of a session for `config`, pointing at its `settings`.
+fn initialize_params(config: &Config, settings: &mut NV_ENC_CONFIG) -> NV_ENC_INITIALIZE_PARAMS {
+	NV_ENC_INITIALIZE_PARAMS {
 		version: NV_ENC_INITIALIZE_PARAMS_VER,
 		encodeGUID: config.codec.guid(),
 		presetGUID: config.preset.guid(),
@@ -604,12 +560,7 @@ fn initialize_params(config: &Config, settings: &mut NV_ENC_CONFIG, polls: bool)
 		enablePTD: 1,
 		encodeConfig: ptr::from_mut(settings),
 		..Default::default()
-	};
-	// The only mode the header documents polling for. Without it driver 580.196.07 answers an H.265
-	// poll once the picture is done, and gives the first picture a length of tens of megabytes. With it
-	// the pictures are the same, but the driver does not split them between several NVENC engines.
-	params.set_enableSubFrameWrite(polls.into());
-	params
+	}
 }
 
 /// Refuse a codec or size the GPU does not encode, which the driver refuses without a reason.

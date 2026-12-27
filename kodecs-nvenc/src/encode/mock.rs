@@ -3,12 +3,12 @@
 
 use std::{
 	cell::RefCell,
-	collections::{BTreeMap, VecDeque},
+	collections::BTreeMap,
 	ffi::{c_char, c_int, c_void, CStr},
 	ptr,
 };
 
-use super::{api::EncodeAPI, session::FINISHED};
+use super::api::EncodeAPI;
 use crate::sys::nvEncodeAPI::{
 	GUID, NVENCSTATUS, NV_ENC_CAPS, NV_ENC_CAPS_PARAM, NV_ENC_CONFIG, NV_ENC_CREATE_BITSTREAM_BUFFER,
 	NV_ENC_INITIALIZE_PARAMS, NV_ENC_INPUT_PTR, NV_ENC_LOCK_BITSTREAM, NV_ENC_MAP_INPUT_RESOURCE,
@@ -39,9 +39,7 @@ pub(super) struct Driver {
 	pub(super) flags: Vec<u32>,
 	/// What an output lock returns: the bytes, none for a null address, and the picture type.
 	pub(super) picture: (Option<Vec<u8>>, NV_ENC_PIC_TYPE),
-	/// The status of the oldest picture at each lock that does not wait, finished once empty.
-	pub(super) status: VecDeque<u32>,
-	/// The outputs holding a picture that was not read yet, and whether a lock that waits holds one.
+	/// Unread outputs and whether each is locked.
 	outputs: BTreeMap<usize, bool>,
 	/// The sessions destroyed, in order.
 	pub(super) destroyed: Vec<usize>,
@@ -58,13 +56,12 @@ impl Default for Driver {
 			fail: Vec::new(),
 			fail_after: None,
 			partial_open: false,
-			caps: vec![(NV_ENC_CAPS::NV_ENC_CAPS_SUPPORT_SUBFRAME_READBACK, 1)],
+			caps: Vec::new(),
 			queried: Vec::new(),
 			settings: Vec::new(),
 			inputs: BTreeMap::new(),
 			flags: Vec::new(),
 			picture: (Some(vec![1, 2, 3]), NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_P),
-			status: VecDeque::new(),
 			outputs: BTreeMap::new(),
 			destroyed: Vec::new(),
 			handles: 0,
@@ -207,8 +204,6 @@ unsafe extern "C" fn destroy_output(_: *mut c_void, _: NV_ENC_OUTPUT_PTR) -> NVE
 	driver(|driver| driver.call("destroy_output"))
 }
 
-/// As driver 580.196.07 does, this locks an unfinished picture too when it is not to wait, and only
-/// its status tells. Its bytes may not all be there even once it is finished, so this gives none.
 unsafe extern "C" fn lock_output(_: *mut c_void, params: *mut NV_ENC_LOCK_BITSTREAM) -> NVENCSTATUS {
 	driver(|driver| {
 		let status = driver.call("lock");
@@ -217,13 +212,16 @@ unsafe extern "C" fn lock_output(_: *mut c_void, params: *mut NV_ENC_LOCK_BITSTR
 		}
 		// SAFETY: the encoder passes valid parameters.
 		let params = unsafe { &mut *params };
-		let waits = params.doNotWait() == 0;
-		let locked = driver.outputs.get_mut(&params.outputBitstream.addr());
-		*locked.expect("locked an output without a picture") = waits;
-		if !waits {
-			params.hwEncodeStatus = driver.status.pop_front().unwrap_or(FINISHED);
-			return OK;
-		}
+		assert_eq!(
+			params.doNotWait(),
+			0,
+			"only a blocking lock guarantees a complete picture"
+		);
+		let locked = driver
+			.outputs
+			.get_mut(&params.outputBitstream.addr())
+			.expect("locked an output without a picture");
+		assert!(!std::mem::replace(locked, true), "locked an output twice");
 		let (data, picture_type) = &mut driver.picture;
 		params.pictureType = *picture_type;
 		(params.bitstreamBufferPtr, params.bitstreamSizeInBytes) = match data {
@@ -238,8 +236,12 @@ unsafe extern "C" fn lock_output(_: *mut c_void, params: *mut NV_ENC_LOCK_BITSTR
 unsafe extern "C" fn unlock_output(_: *mut c_void, output: NV_ENC_OUTPUT_PTR) -> NVENCSTATUS {
 	driver(|driver| {
 		let status = driver.call("unlock");
-		if status == OK && driver.outputs[&output.addr()] {
-			driver.outputs.remove(&output.addr());
+		if status == OK {
+			assert_eq!(
+				driver.outputs.remove(&output.addr()),
+				Some(true),
+				"unlocked an output without a lock"
+			);
 		}
 		status
 	})

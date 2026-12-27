@@ -33,11 +33,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`encode::Encoder` turns 8-bit NV12 `cuda::Buffer`s into H.264 or H.265. `submit` starts
-a picture and `receive` waits for the oldest, so a `Config::queue_depth` above its
-default of one keeps the GPU busy between them. Every keyframe carries its parameter
-sets, and there are no B pictures or lookahead, so no picture waits for a later one. A
-GPU that cannot do what `Config` asks says why, such as the smallest size it encodes.
+`encode::Encoder` turns 8-bit NV12 `cuda::Buffer`s into H.264 or H.265. Every keyframe
+carries its parameter sets. There are no B pictures or lookahead, so no picture waits
+for a later one. A GPU that cannot do what `Config` asks says why, such as the smallest
+size it encodes.
+
+`submit` starts a picture and `receive` blocks until the oldest is ready. To keep several
+pictures in flight, raise `Config::queue_depth` above one and receive a picture whenever
+the queue fills. After the last submission, call `receive` until it returns `None`. Waiting
+until the queue fills holds completed pictures, so latency-sensitive callers should receive sooner
+or use a smaller queue depth. The driver can still split H.265 pictures across multiple NVENC engines.
 
 `decode::Decoder` takes H.264, H.265, and AV1 access units and returns 8-bit NV12
 `cuda::Buffer`s, in output order. They stay on the GPU: `Encoder::submit` takes one

@@ -3,8 +3,6 @@
 use std::{
 	num::{NonZeroU32, NonZeroUsize},
 	sync::Arc,
-	thread,
-	time::{Duration, Instant},
 };
 
 use kodecs_nvenc::{
@@ -288,13 +286,12 @@ fn an_encoder_runs_on_a_thread_without_the_context() {
 	assert!(mean_error(&decoded(codec, &[unit])[0], &picture(0)) < 1.0);
 }
 
-/// Three pictures at a time, received only by polling, come back in order, each with its own input,
-/// and decode to what went in. The encoder takes more after a flush.
+/// Three pictures at a time come back in order, each with its own input, and decode to what went in.
+/// The encoder takes more after a flush.
 #[test]
 #[ignore = "requires an NVIDIA GPU with NVENC, NVDEC, and its driver"]
-fn three_in_flight_poll_in_order() {
+fn three_in_flight_receive_in_order() {
 	const PICTURES: usize = 15;
-	// The GPU encodes a smaller picture before the first poll.
 	let size = Size::new(1920, 1088);
 	let pictures: Vec<_> = (0..PICTURES).map(|index| picture_of(size, index)).collect();
 	let cuda = cuda::open(0).expect("an NVIDIA GPU");
@@ -303,29 +300,6 @@ fn three_in_flight_poll_in_order() {
 		config.size = size;
 		config.queue_depth = NonZeroUsize::new(3).unwrap();
 		let mut encoder = Encoder::open(&cuda, &config).unwrap();
-		let (mut units, mut submitted, mut unfinished) = (Vec::new(), Vec::new(), 0);
-		let mut poll = |encoder: &mut Encoder, submitted: &mut Vec<Arc<Buffer>>| {
-			// Appended after what is there already.
-			let mut data = vec![0xAA];
-			let started = Instant::now();
-			let encoded = loop {
-				match encoder.try_receive(&mut data).unwrap() {
-					Some(encoded) => break encoded,
-					None => unfinished += 1,
-				}
-				assert!(
-					started.elapsed() < Duration::from_secs(10),
-					"the picture never finished"
-				);
-				thread::yield_now();
-			};
-			assert!(Arc::ptr_eq(&encoded.input, &submitted.remove(0)));
-			assert_eq!(data.remove(0), 0xAA);
-			units.push(Unit {
-				data,
-				keyframe: encoded.keyframe,
-			});
-		};
 		// Uploading waits for the GPU, which would finish the pictures in flight.
 		let inputs: Vec<_> = pictures
 			.iter()
@@ -335,28 +309,39 @@ fn three_in_flight_poll_in_order() {
 				input
 			})
 			.collect();
-		for (index, input) in inputs.into_iter().enumerate() {
+		let mut units = Vec::new();
+		let mut receive = |encoder: &mut Encoder| {
+			// Appended after what is there already.
+			let mut data = vec![0xAA];
+			let encoded = encoder.receive(&mut data).unwrap().expect("a picture was submitted");
+			assert!(Arc::ptr_eq(&encoded.input, &inputs[units.len()]));
+			assert_eq!(data.remove(0), 0xAA);
+			units.push(Unit {
+				data,
+				keyframe: encoded.keyframe,
+			});
+		};
+		for (index, input) in inputs.iter().enumerate() {
+			if encoder.is_full() {
+				receive(&mut encoder);
+			}
 			let force = if matches!(index, 7 | 8) {
 				Force::Idr
 			} else {
 				Force::None
 			};
 			encoder.submit(input.clone(), force).unwrap();
-			submitted.push(input);
 			if index == PICTURES / 2 {
 				encoder.flush().unwrap();
-				// Which takes the session's parameters again, polling included.
+				assert!(encoder.is_full());
 				encoder.set_bitrate(20_000_000).unwrap();
 			}
-			if encoder.is_full() {
-				(0..3).for_each(|_| poll(&mut encoder, &mut submitted));
-			}
 		}
-		assert!(encoder.try_receive(&mut Vec::new()).unwrap().is_none());
-		assert!(
-			unfinished > 0,
-			"no poll found a picture unfinished, so this tested nothing"
-		);
+		encoder.flush().unwrap();
+		for _ in 0..config.queue_depth.get() {
+			receive(&mut encoder);
+		}
+		assert!(encoder.receive(&mut Vec::new()).unwrap().is_none());
 
 		let keyframes: Vec<_> = (0..units.len()).filter(|index| units[*index].keyframe).collect();
 		assert_eq!(keyframes, [0, 7, 8]);

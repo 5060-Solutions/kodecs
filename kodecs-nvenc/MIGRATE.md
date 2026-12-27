@@ -2,6 +2,22 @@
 
 How to update your code for each breaking change, newest first.
 
+## kodecs-nvenc 0.7 -> 0.8
+
+Replace `Encoder::try_receive` with `encoder.receive(&mut out)?`. It waits for the oldest
+submitted picture and returns `None` only when the queue is empty. If your event loop cannot
+block, open and use the encoder on a dedicated thread.
+
+To pipeline pictures, set `encode::Config::queue_depth` above one. When `encoder.is_full()`
+is true, receive one picture before submitting the next. After the last submission, call
+`receive` until it returns `None`. You can also call `flush` to wait for all queued pictures
+at once. They stay queued until you receive them. Receiving only when the queue is full
+holds completed pictures until later submissions, so latency-sensitive callers should receive sooner
+or use a smaller queue depth.
+
+Polling depended on undocumented driver status values on Linux. Queued sessions now leave
+sub-frame writes disabled so the driver can split H.265 pictures across NVENC engines.
+
 ## kodecs-nvenc 0.6 -> 0.7
 
 `Encoder::submit` and `Encoder::receive` replace `Encoder::encode`. `submit` starts a picture and
@@ -34,8 +50,8 @@ With a deeper queue:
 - `submit` returns `Error::QueueFull` until a picture is received. Any error from `submit` drops the
   `Arc` it was given and forgets the `Force`, so keep a clone to try again, or check
   `Encoder::is_full` first.
-- `try_receive` returns `None` rather than wait. It takes a depth of at least two, and returns
-  `Error::Unsupported` otherwise.
+- In 0.7, `try_receive` polls for the oldest picture on GPUs that support it. This method
+  was removed in 0.8.
 - A buffer still in the queue cannot be submitted again.
 - `Error::Ended` loses every picture that had not finished, and retires their inputs. Unlike
   `kodecs-vaapi`, which recovers with a new IDR picture, this needs a new encoder.
