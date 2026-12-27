@@ -2,7 +2,7 @@ use crate::bindings::{
 	VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK, VA_STATUS_ERROR_INVALID_BUFFER, VA_STATUS_ERROR_INVALID_PARAMETER,
 };
 use crate::mock::{context, Call, Segment, State};
-use crate::{BufferType, MappedCodedBuffer};
+use crate::MappedCodedBuffer;
 
 #[test]
 fn coded_segments_read_in_order_until_unmapped() {
@@ -82,14 +82,16 @@ fn a_failed_map_does_not_unmap() {
 fn a_buffer_is_destroyed_on_drop_and_only_if_created() {
 	let (_config, context, mock) = context(State::default());
 	let buffer = context
-		.create_buffer(BufferType::SliceData(vec![1, 2, 3]))
+		.create_bytes(crate::bindings::VABufferType::VASliceDataBufferType, &[1, 2, 3])
 		.expect("create a buffer");
 	let id = buffer.id;
 	drop(buffer);
 	assert_eq!(mock.take_calls(), [Call::CreateBuffer(id), Call::DestroyBuffer(id)]);
 
 	mock.state().fail_buffers = true;
-	assert!(context.create_buffer(BufferType::SliceData(vec![1])).is_err());
+	assert!(context
+		.create_bytes(crate::bindings::VABufferType::VASliceDataBufferType, &[1])
+		.is_err());
 	assert_eq!(mock.take_calls(), []);
 }
 
@@ -108,7 +110,7 @@ fn a_buffer_keeps_its_context_alive() {
 	let (_config, context, mock) = context(State::default());
 	let context_id = context.id();
 	let buffer = context
-		.create_buffer(BufferType::SliceData(vec![1]))
+		.create_bytes(crate::bindings::VABufferType::VASliceDataBufferType, &[1])
 		.expect("create a buffer");
 	let id = buffer.id;
 	drop(context);

@@ -126,8 +126,7 @@ impl bindings::VASurfaceAttrib {
 }
 
 impl<D: SurfaceMemoryDescriptor> Surface<D> {
-	/// Create `Surfaces` by wrapping around a `vaCreateSurfaces` call. This is just a helper for
-	/// [`Display::create_surfaces`].
+	/// Allocate a surface backed by one descriptor.
 	pub(crate) fn new(
 		display: Display,
 		rt_format: u32,
@@ -135,51 +134,45 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 		width: u32,
 		height: u32,
 		usage_hint: Option<UsageHint>,
-		descriptors: Vec<D>,
-	) -> Result<Vec<Self>, VaError> {
-		let mut surfaces = vec![];
+		mut descriptor: D,
+	) -> Result<Self, VaError> {
+		let mut attrs = vec![];
 
-		for mut descriptor in descriptors {
-			let mut attrs = vec![];
-
-			if let Some(usage_hint) = usage_hint {
-				attrs.push(bindings::VASurfaceAttrib::new_usage_hint(usage_hint));
-			}
-
-			if let Some(fourcc) = va_fourcc {
-				attrs.push(bindings::VASurfaceAttrib::new_pixel_format(fourcc));
-			}
-
-			let mut surface_id: VASurfaceID = 0;
-			descriptor.create_with(attrs, |attrs| {
-				// Safe because `display` is a valid VADisplay, `surface_id` holds the one surface
-				// asked for, `attrs` is passed with its length, and what its pointers name lives
-				// until `create_with` returns.
-				va_check(unsafe {
-					display.api().vaCreateSurfaces(
-						display.handle(),
-						rt_format,
-						width,
-						height,
-						&mut surface_id,
-						1,
-						attrs.as_mut_ptr(),
-						ffi_int(attrs.len())?,
-					)
-				})
-			})?;
-			surfaces.push(Self {
-				display: display.clone(),
-				id: surface_id,
-				descriptor: Some(descriptor),
-				retired: AtomicBool::new(false),
-				rt_format: va_fourcc.and_then(crate::dmabuf::rt_format).unwrap_or(rt_format),
-				width,
-				height,
-			});
+		if let Some(usage_hint) = usage_hint {
+			attrs.push(bindings::VASurfaceAttrib::new_usage_hint(usage_hint));
 		}
 
-		Ok(surfaces)
+		if let Some(fourcc) = va_fourcc {
+			attrs.push(bindings::VASurfaceAttrib::new_pixel_format(fourcc));
+		}
+
+		let mut surface_id: VASurfaceID = 0;
+		descriptor.create_with(attrs, |attrs| {
+			// Safe because `display` is a valid VADisplay, `surface_id` holds the one surface
+			// asked for, `attrs` is passed with its length, and what its pointers name lives
+			// until `create_with` returns.
+			va_check(unsafe {
+				display.api().vaCreateSurfaces(
+					display.handle(),
+					rt_format,
+					width,
+					height,
+					&mut surface_id,
+					1,
+					attrs.as_mut_ptr(),
+					ffi_int(attrs.len())?,
+				)
+			})
+		})?;
+		Ok(Self {
+			display,
+			id: surface_id,
+			descriptor: Some(descriptor),
+			retired: AtomicBool::new(false),
+			rt_format: va_fourcc.and_then(crate::dmabuf::rt_format).unwrap_or(rt_format),
+			width,
+			height,
+		})
 	}
 
 	/// The display that created this surface.

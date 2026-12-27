@@ -239,10 +239,8 @@ impl DmaBuf {
 		validate_dimensions(buffer.drm_format, width, height)?;
 
 		display
-			.create_surfaces(rt_format, Some(fourcc), width, height, usage_hint, vec![owner])
-			.map_err(|e| anyhow::anyhow!("import a {width}x{height} DMA-BUF as a surface: {e:?}"))?
-			.pop()
-			.ok_or_else(|| anyhow::anyhow!("vaCreateSurfaces returned no surface"))
+			.create_surface(rt_format, Some(fourcc), width, height, usage_hint, owner)
+			.map_err(|e| anyhow::anyhow!("import a {width}x{height} DMA-BUF as a surface: {e:?}"))
 	}
 }
 

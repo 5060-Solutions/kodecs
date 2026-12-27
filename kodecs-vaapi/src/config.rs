@@ -2,29 +2,18 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use thiserror::Error;
 use tracing::error;
 
 use crate::bindings;
 use crate::display::Display;
 use crate::ffi_int;
-use crate::generic_value::GenericValue;
 use crate::va_check;
-use crate::GenericValueError;
 use crate::VaError;
 
 /// A configuration for a given [`Display`].
 pub struct Config {
 	display: Display,
 	id: bindings::VAConfigID,
-}
-
-#[derive(Debug, Error)]
-pub enum QuerySurfaceAttributesError {
-	#[error("error while calling vaQuerySurfaceAttributes: {0}")]
-	VaError(#[from] VaError),
-	#[error("error while converting attribute: {0}")]
-	GenericValueError(#[from] GenericValueError),
 }
 
 impl Config {
@@ -66,7 +55,7 @@ impl Config {
 	// This function queries for all supported attributes for this configuration. In particular, if
 	// the underlying hardware supports the creation of VA surfaces in various formats, then this
 	// function will enumerate all pixel formats that are supported.
-	fn query_surface_attributes(&mut self) -> Result<Vec<bindings::VASurfaceAttrib>, VaError> {
+	pub(crate) fn query_surface_attributes(&self) -> Result<Vec<bindings::VASurfaceAttrib>, VaError> {
 		// Safe because `self` represents a valid VAConfig. We first query how
 		// much space is needed by the C API by passing in NULL in the first
 		// call to `vaQuerySurfaceAttributes`.
@@ -101,21 +90,6 @@ impl Config {
 		}
 
 		Ok(attrs)
-	}
-
-	/// Query the surface attributes of type `attr_type`. The attribute may or may not be defined by
-	/// the driver.
-	pub fn query_surface_attributes_by_type(
-		&mut self,
-		attr_type: bindings::VASurfaceAttribType::Type,
-	) -> Result<Vec<GenericValue>, QuerySurfaceAttributesError> {
-		let surface_attributes = self.query_surface_attributes()?;
-
-		surface_attributes
-			.into_iter()
-			.filter(|attr| attr.type_ == attr_type)
-			.map(|attr| GenericValue::try_from(attr.value).map_err(QuerySurfaceAttributesError::GenericValueError))
-			.collect()
 	}
 }
 

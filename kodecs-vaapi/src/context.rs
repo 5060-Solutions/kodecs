@@ -9,7 +9,6 @@ use tracing::error;
 
 use crate::bindings;
 use crate::buffer::Buffer;
-use crate::buffer::BufferType;
 use crate::display::Display;
 use crate::ffi_int;
 use crate::va_check;
@@ -96,12 +95,25 @@ impl Context {
 		}
 	}
 
-	/// Create a new buffer of type `type_`.
-	pub fn create_buffer(self: &Rc<Self>, type_: BufferType) -> Result<Buffer, VaError> {
-		Buffer::new(Rc::clone(self), type_)
+	/// Creates a parameter buffer from a stack-borrowed libva structure.
+	pub(crate) fn create_param<T>(
+		self: &Rc<Self>,
+		kind: bindings::VABufferType::Type,
+		data: &T,
+	) -> Result<Buffer, VaError> {
+		Buffer::from_param(Rc::clone(self), kind, data)
 	}
 
-	/// Create a new buffer of type `type_`.
+	/// Creates a byte buffer from a borrowed slice.
+	pub(crate) fn create_bytes(
+		self: &Rc<Self>,
+		kind: bindings::VABufferType::Type,
+		data: &[u8],
+	) -> Result<Buffer, VaError> {
+		Buffer::from_bytes(Rc::clone(self), kind, data)
+	}
+
+	/// Request driver storage for coded output.
 	pub fn create_enc_coded(self: &Rc<Self>, size: usize) -> Result<EncCodedBuffer, VaError> {
 		EncCodedBuffer::new(Rc::clone(self), size)
 	}

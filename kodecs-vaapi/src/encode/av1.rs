@@ -4,12 +4,11 @@
 
 use anyhow::{anyhow, ensure};
 
-use super::{alignment, bits::Rbsp, packed_header, Config, PictureInfo};
+use super::{bits::Rbsp, packed_header, Config, PictureInfo};
+
 use crate::{
-	bindings as va, BufferType, Config as VaConfig, Display, EncPackedHeaderType, EncPictureParameter,
-	EncPictureParameterBufferAV1, EncSequenceParameter, EncSequenceParameterBufferAV1, EncSliceParameter,
-	EncTileGroupBufferAV1, VAConfigAttrib, VAConfigAttribType as Attr, VAEntrypoint, VAProfile,
-	VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_PICTURE, VA_ENC_PACKED_HEADER_RAW_DATA,
+	bindings as va, Display, Picture, VAConfigAttrib, VAConfigAttribType as Attr, VAEncPackedHeaderType, VAEntrypoint,
+	VAProfile, VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_PICTURE, VA_ENC_PACKED_HEADER_RAW_DATA,
 	VA_ENC_PACKED_HEADER_SEQUENCE, VA_INVALID_ID,
 };
 
@@ -173,7 +172,7 @@ impl Stream {
 	pub(super) fn new(
 		display: &Display,
 		entrypoint: VAEntrypoint::Type,
-		va_config: &mut VaConfig,
+		attrs: &[va::VASurfaceAttrib],
 		config: &Config,
 	) -> anyhow::Result<Self> {
 		let tools = Tools::query(display, entrypoint)?;
@@ -186,7 +185,7 @@ impl Stream {
 				config.bitrate
 			)
 		})?;
-		let (x, y) = round(alignment(va_config));
+		let (x, y) = round(super::alignment(attrs));
 		let coded = (config.width.next_multiple_of(x), config.height.next_multiple_of(y));
 		Ok(Self {
 			coded,
@@ -196,28 +195,34 @@ impl Stream {
 		})
 	}
 
-	pub(super) fn buffers(&self, config: &Config, info: &PictureInfo<'_>, qp: (u8, u8)) -> Vec<BufferType> {
-		let mut buffers = Vec::new();
+	pub(super) fn buffers<T>(
+		&self,
+		picture_out: &mut Picture<crate::PictureNew, T>,
+		config: &Config,
+		info: &PictureInfo<'_>,
+		qp: (u8, u8),
+	) -> anyhow::Result<()> {
 		if info.idr {
 			let mut seq = va::VAEncSequenceParameterBufferAV1 {
+				seq_profile: 0,
 				seq_level_idx: self.level.index,
 				seq_tier: u8::from(self.level.high),
+				hierarchical_flag: 0,
 				intra_period: config.gop.get(),
 				ip_period: 1,
 				bits_per_second: info.bitrate,
+				seq_fields: va::_VAEncSequenceParameterBufferAV1__bindgen_ty_1 { value: 0 },
 				order_hint_bits_minus_1: 7,
-				..Default::default()
+				va_reserved: Default::default(),
 			};
-			// SAFETY: the default-initialized union contains only integer fields.
+			// SAFETY: the zeroed union contains only integer fields.
 			unsafe {
 				seq.seq_fields.bits.set_enable_order_hint(1);
 				seq.seq_fields.bits.set_enable_cdef(1);
 				seq.seq_fields.bits.set_subsampling_x(1);
 				seq.seq_fields.bits.set_subsampling_y(1);
 			}
-			buffers.push(BufferType::EncSequenceParameter(EncSequenceParameter::Av1(
-				EncSequenceParameterBufferAV1(Box::new(seq)),
-			)));
+			picture_out.add_param(va::VABufferType::VAEncSequenceParameterBufferType, &seq)?;
 		}
 		let mut pic = va::VAEncPictureParameterBufferAV1 {
 			frame_width_minus_1: (config.width - 1) as u16,
@@ -225,15 +230,73 @@ impl Stream {
 			reconstructed_frame: info.recon,
 			coded_buf: info.coded.id(),
 			reference_frames: [VA_INVALID_ID; 8],
+			ref_frame_idx: [0; 7],
+			hierarchical_level_plus1: 0,
 			primary_ref_frame: if info.idr { 7 } else { 0 },
 			order_hint: info.count as u8,
 			refresh_frame_flags: if info.idr { 255 } else { 1 << (info.count & 1) },
+			reserved8bits1: 0,
+			ref_frame_ctrl_l0: va::VARefFrameCtrlAV1 { value: 0 },
+			ref_frame_ctrl_l1: va::VARefFrameCtrlAV1 { value: 0 },
+			picture_flags: va::_VAEncPictureParameterBufferAV1__bindgen_ty_1 { value: 0 },
+			seg_id_block_size: 0,
+			num_tile_groups_minus1: 0,
+			temporal_id: 0,
+			filter_level: [0; 2],
+			filter_level_u: 0,
+			filter_level_v: 0,
+			loop_filter_flags: va::_VAEncPictureParameterBufferAV1__bindgen_ty_2 { value: 0 },
+			superres_scale_denominator: 0,
+			interpolation_filter: 0,
+			ref_deltas: [0; 8],
+			mode_deltas: [0; 2],
 			base_qindex: qp.0.midpoint(qp.1).max(1),
+			y_dc_delta_q: 0,
+			u_dc_delta_q: 0,
+			u_ac_delta_q: 0,
+			v_dc_delta_q: 0,
+			v_ac_delta_q: 0,
 			min_base_qindex: qp.0.max(1),
 			max_base_qindex: qp.1,
+			qmatrix_flags: va::_VAEncPictureParameterBufferAV1__bindgen_ty_3 { value: 0 },
+			reserved16bits1: 0,
+			mode_control_flags: va::_VAEncPictureParameterBufferAV1__bindgen_ty_4 { value: 0 },
+			segments: va::VAEncSegParamAV1 {
+				seg_flags: va::_VAEncSegParamAV1__bindgen_ty_1 { value: 0 },
+				segment_number: 0,
+				feature_data: [[0; 8]; 8],
+				feature_mask: [0; 8],
+				va_reserved: Default::default(),
+			},
 			tile_cols: 1,
 			tile_rows: 1,
-			..Default::default()
+			reserved16bits2: 0,
+			width_in_sbs_minus_1: [0; 63],
+			height_in_sbs_minus_1: [0; 63],
+			context_update_tile_id: 0,
+			cdef_damping_minus_3: 0,
+			cdef_bits: 0,
+			cdef_y_strengths: [0; 8],
+			cdef_uv_strengths: [0; 8],
+			loop_restoration_flags: va::_VAEncPictureParameterBufferAV1__bindgen_ty_5 { value: 0 },
+			wm: [va::VAEncWarpedMotionParamsAV1 {
+				wmtype: 0,
+				wmmat: [0; 8],
+				invalid: 0,
+				va_reserved: Default::default(),
+			}; 7],
+			bit_offset_qindex: 0,
+			bit_offset_segmentation: 0,
+			bit_offset_loopfilter_params: 0,
+			bit_offset_cdef_params: 0,
+			size_in_bits_cdef_params: 0,
+			byte_offset_frame_hdr_obu_size: 0,
+			size_in_bits_frame_hdr_obu: 0,
+			tile_group_obu_hdr_info: va::_VAEncPictureParameterBufferAV1__bindgen_ty_6 { value: 0 },
+			number_skip_frames: 0,
+			reserved16bits3: 0,
+			skip_frames_reduced_size: 0,
+			va_reserved: Default::default(),
 		};
 		if let Some(reference) = &info.reference {
 			let last = (reference.count & 1) as usize;
@@ -259,22 +322,34 @@ impl Stream {
 		}
 		pic.byte_offset_frame_hdr_obu_size = prefix as u32 + 1;
 		let frame = frame_header(&mut pic, info.idr, &self.tools);
-		buffers.push(BufferType::EncPictureParameter(EncPictureParameter::Av1(
-			EncPictureParameterBufferAV1(Box::new(pic)),
-		)));
-		buffers.push(BufferType::EncSliceParameter(EncSliceParameter::Av1(
-			EncTileGroupBufferAV1(Box::default()),
-		)));
-		buffers.extend(packed_header(EncPackedHeaderType::RawData, &DELIMITER, 16));
+		picture_out.add_param(va::VABufferType::VAEncPictureParameterBufferType, &pic)?;
+		let tile = va::VAEncTileGroupBufferAV1 {
+			tg_start: 0,
+			tg_end: 0,
+			va_reserved: Default::default(),
+		};
+		picture_out.add_param(va::VABufferType::VAEncSliceParameterBufferType, &tile)?;
+		packed_header(
+			picture_out,
+			VAEncPackedHeaderType::VAEncPackedHeaderRawData,
+			&DELIMITER,
+			16,
+		)?;
 		if info.idr {
-			buffers.extend(packed_header(
-				EncPackedHeaderType::Sequence,
+			packed_header(
+				picture_out,
+				VAEncPackedHeaderType::VAEncPackedHeaderSequence,
 				&self.sequence,
 				self.sequence.len() * 8,
-			));
+			)?;
 		}
-		buffers.extend(packed_header(EncPackedHeaderType::Picture, &frame, frame.len() * 8));
-		buffers
+		packed_header(
+			picture_out,
+			VAEncPackedHeaderType::VAEncPackedHeaderPicture,
+			&frame,
+			frame.len() * 8,
+		)?;
+		Ok(())
 	}
 }
 

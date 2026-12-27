@@ -6,11 +6,22 @@ use crate::{
 };
 
 #[test]
+fn the_parameters_point_at_nothing() {
+	let (display, _mock) = Mock::open(State::default());
+	let rgb = blank_surface(&display, VA_FOURCC_BGRX, VA_RT_FORMAT_RGB32, (64, 64));
+	let params = pipeline(&rgb, VA_RT_FORMAT_YUV420, Colors::Explicit, None, Some(Color::BT709));
+	assert_eq!(params.surface, rgb.id());
+	assert!(params.surface_region.is_null() && params.output_region.is_null());
+	assert!(params.filters.is_null() && params.forward_references.is_null());
+	assert!(params.backward_references.is_null() && params.additional_outputs.is_null());
+	assert!(params.blend_state.is_null() && params.output_hdr_metadata.is_null());
+}
+
+#[test]
 fn explicit_pipeline_describes_rgb_and_420_siting() {
 	let (display, _mock) = Mock::open(State::default());
 	let rgb = blank_surface(&display, VA_FOURCC_BGRX, VA_RT_FORMAT_RGB32, (64, 64));
-	let mut params = pipeline(&rgb, VA_RT_FORMAT_YUV420, Colors::Explicit, None, Some(Color::BT709));
-	let inner = params.inner_mut();
+	let inner = pipeline(&rgb, VA_RT_FORMAT_YUV420, Colors::Explicit, None, Some(Color::BT709));
 	assert_eq!(
 		inner.surface_color_standard as u8,
 		bindings::_VAProcColorStandardType_VAProcColorStandardExplicit as u8
@@ -23,8 +34,7 @@ fn explicit_pipeline_describes_rgb_and_420_siting() {
 	assert_eq!(inner.output_color_properties.chroma_sample_location, 6);
 
 	let yuv = blank_surface(&display, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, (64, 64));
-	let mut untagged = pipeline(&yuv, VA_RT_FORMAT_YUV420, Colors::Explicit, None, None);
-	let inner = untagged.inner_mut();
+	let inner = pipeline(&yuv, VA_RT_FORMAT_YUV420, Colors::Explicit, None, None);
 	assert_eq!(inner.surface_color_standard as u8, 0);
 	assert_eq!(inner.input_color_properties.chroma_sample_location, 0);
 }

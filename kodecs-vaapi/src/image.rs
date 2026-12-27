@@ -14,6 +14,29 @@ use crate::Surface;
 use crate::SurfaceMemoryDescriptor;
 use crate::VaError;
 
+/// Checks the bounds of a strided image plane without touching its bytes.
+///
+/// The last row only needs `width` bytes, so a valid plane may end before the
+/// end of its final pitch. Callers retain their own directional copy loops.
+pub(crate) fn validate_strided_plane(
+	len: usize,
+	offset: usize,
+	pitch: usize,
+	width: usize,
+	rows: usize,
+) -> anyhow::Result<()> {
+	if rows == 0 {
+		return Ok(());
+	}
+	let end = (rows - 1)
+		.checked_mul(pitch)
+		.and_then(|start| start.checked_add(offset)?.checked_add(width));
+	if pitch < width || end.is_none_or(|end| end > len) {
+		anyhow::bail!("VA image plane (offset {offset}, pitch {pitch}) does not hold {rows} rows of {width} bytes");
+	}
+	Ok(())
+}
+
 /// A `VAImage` libva created, destroyed on drop.
 pub(crate) struct Created {
 	display: Display,

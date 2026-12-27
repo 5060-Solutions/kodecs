@@ -27,10 +27,9 @@ fn a_failed_surface_destroys_those_made_before_it() {
 #[test]
 fn a_surface_keeps_its_display_alive() {
 	let (display, mock) = Mock::open(State::default());
-	let mut surfaces = display
-		.create_surfaces(VA_RT_FORMAT_YUV420, Some(VA_FOURCC_NV12), 64, 64, None, vec![()])
+	let surface = display
+		.create_surface(VA_RT_FORMAT_YUV420, Some(VA_FOURCC_NV12), 64, 64, None, ())
 		.expect("create a surface");
-	let surface = surfaces.pop().expect("one surface");
 	let id = surface.id();
 	drop(display);
 	drop(surface);

@@ -6,6 +6,9 @@ use std::borrow::Borrow;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
+use anyhow::Context as _;
+
+use crate::bindings;
 use crate::buffer::Buffer;
 use crate::context::Context;
 use crate::ffi_int;
@@ -103,9 +106,26 @@ impl<T> Picture<PictureNew, T> {
 		}
 	}
 
-	/// Add `buffer` to the picture.
-	pub fn add_buffer(&mut self, buffer: Buffer) {
+	/// Creates and adds one stack-borrowed parameter buffer.
+	pub(crate) fn add_param<U>(&mut self, kind: bindings::VABufferType::Type, data: &U) -> anyhow::Result<()> {
+		let buffer = self
+			.inner
+			.context
+			.create_param(kind, data)
+			.context("create VA parameter buffer")?;
 		self.inner.buffers.push(buffer);
+		Ok(())
+	}
+
+	/// Creates and adds one borrowed byte buffer.
+	pub(crate) fn add_bytes(&mut self, kind: bindings::VABufferType::Type, data: &[u8]) -> anyhow::Result<()> {
+		let buffer = self
+			.inner
+			.context
+			.create_bytes(kind, data)
+			.context("create VA data buffer")?;
+		self.inner.buffers.push(buffer);
+		Ok(())
 	}
 
 	/// Wrapper around `vaBeginPicture`.

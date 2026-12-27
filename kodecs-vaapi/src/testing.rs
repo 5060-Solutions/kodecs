@@ -101,17 +101,15 @@ pub fn ffmpeg_decode(codec: Codec, stream: &[u8]) -> Vec<u8> {
 /// Returns a driver surface of `fourcc` on `display` whose pixels are unspecified.
 pub fn blank_surface(display: &Display, fourcc: u32, rt_format: u32, (width, height): (u32, u32)) -> Surface<()> {
 	display
-		.create_surfaces(
+		.create_surface(
 			rt_format,
 			Some(fourcc),
 			width,
 			height,
 			Some(UsageHint::USAGE_HINT_EXPORT),
-			vec![()],
+			(),
 		)
 		.expect("allocate a surface")
-		.pop()
-		.expect("one surface")
 }
 
 /// Returns the driver's image format for `fourcc`.

@@ -18,14 +18,12 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context as _};
 use kodecs_h265::{Level, Nalu, NaluType, Parser, Pps, ScalingLists, Slice, SliceHeader, Sps};
 
-use super::{create_buffer, run, Bounds, DecodeErrorKind, Format, Handle, Sequence};
+use super::{run, Bounds, DecodeErrorKind, Format, Handle, Sequence};
 use crate::codec::h265::dpb::{Dpb, DpbEntry};
 use crate::codec::h265::picture::{PictureData, Reference};
 use crate::codec::Codec;
 use crate::{
-	BufferType, Display, HevcLongSliceFlags, HevcPicFields, HevcSliceParsingFields, IQMatrix, IQMatrixBufferHEVC,
-	Picture, PictureHEVC, PictureParameter, PictureParameterBufferHEVC, SliceParameter, SliceParameterBufferHEVC,
-	VAProfile, VA_INVALID_ID, VA_PICTURE_HEVC_INVALID, VA_PICTURE_HEVC_LONG_TERM_REFERENCE,
+	bindings, Display, Picture, VAProfile, VA_INVALID_ID, VA_PICTURE_HEVC_INVALID, VA_PICTURE_HEVC_LONG_TERM_REFERENCE,
 	VA_PICTURE_HEVC_RPS_LT_CURR, VA_PICTURE_HEVC_RPS_ST_CURR_AFTER, VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE,
 	VA_SLICE_DATA_FLAG_ALL,
 };
@@ -84,7 +82,7 @@ enum Rollback {
 }
 
 /// The picture being assembled, held across the slices that make it up.
-struct CurrentPicture {
+struct CurrentPicture<'a> {
 	pic: PictureData,
 	/// The SPS the picture was begun with.
 	sps: Arc<Sps>,
@@ -97,7 +95,7 @@ struct CurrentPicture {
 	picture: Picture<crate::PictureNew, Handle>,
 	/// The last slice's parameters and data, held back one slice so the final
 	/// one can be marked as the last of the picture.
-	last_slice: Option<(SliceParameterBufferHEVC, Vec<u8>)>,
+	last_slice: Option<(bindings::VASliceParameterBufferHEVC, Nalu<'a>)>,
 }
 
 /// The reference picture set of one picture (8.3.2). A missing entry is a
@@ -243,7 +241,7 @@ impl Decoder {
 
 	fn submit_inner(&mut self, access_unit: &[u8], timestamp: u64, rollback: &mut Rollback) -> anyhow::Result<()> {
 		// A skipped RASL still owns its dependent segments until the picture ends.
-		let mut current: Option<(SliceHeader, Arc<Pps>, Option<CurrentPicture>)> = None;
+		let mut current: Option<(SliceHeader, Arc<Pps>, Option<CurrentPicture<'_>>)> = None;
 		let mut started = false;
 
 		for nalu in nalus(access_unit)? {
@@ -309,7 +307,7 @@ impl Decoder {
 						current = Some((slice.header.clone(), pps, picture));
 					}
 					if let Some((_, _, Some(picture))) = current.as_mut() {
-						self.decode_slice(picture, &slice)?;
+						self.decode_slice(picture, slice)?;
 					}
 				}
 				kind @ (NaluType::Eos | NaluType::Eob) => {
@@ -384,12 +382,12 @@ impl Decoder {
 	///
 	/// Returns `None` for a RASL picture whose IRAP picture started the stream
 	/// over, which may refer to pictures that were never decoded (8.1.3).
-	fn begin_picture(
+	fn begin_picture<'a>(
 		&mut self,
-		slice: &Slice,
+		slice: &Slice<'a>,
 		timestamp: u64,
 		rollback: &mut Rollback,
-	) -> anyhow::Result<Option<CurrentPicture>> {
+	) -> anyhow::Result<Option<CurrentPicture<'a>>> {
 		let pps = Arc::clone(
 			self.parser
 				.get_pps(slice.header.pic_parameter_set_id)
@@ -444,14 +442,14 @@ impl Decoder {
 
 		// `apply_sps` above either kept the sequence or built a new one.
 		let sequence = self.sequence.as_ref().expect("sequence built by apply_sps");
-		let context = Rc::clone(&sequence.context);
 		let handle = sequence.handle(timestamp)?;
 
-		let mut picture = Picture::new(Rc::clone(&context), handle.clone());
+		let mut picture = Picture::new(Rc::clone(&sequence.context), handle.clone());
 		let pic_param = build_pic_param(&pic, handle.surface.id(), &references, &rps, &sps, &pps);
-		picture.add_buffer(create_buffer(&context, pic_param)?);
+		picture.add_param(bindings::VABufferType::VAPictureParameterBufferType, &pic_param)?;
 		if let Some(lists) = scaling_lists(&sps, &pps) {
-			picture.add_buffer(create_buffer(&context, build_iq_matrix(lists))?);
+			let iq = build_iq_matrix(lists);
+			picture.add_param(bindings::VABufferType::VAIQMatrixBufferType, &iq)?;
 		}
 
 		if pic.nalu_type.is_irap() {
@@ -598,7 +596,7 @@ impl Decoder {
 
 	/// Hands the driver one slice. The slice before it goes now; this one waits
 	/// for the next, or for [`Decoder::finish_picture`] to mark it as the last.
-	fn decode_slice(&mut self, current: &mut CurrentPicture, slice: &Slice) -> anyhow::Result<()> {
+	fn decode_slice<'a>(&mut self, current: &mut CurrentPicture<'a>, slice: Slice<'a>) -> anyhow::Result<()> {
 		// A slice may refer to a different PPS than the one that started the
 		// picture, as long as it names the same sequence.
 		let pps = Arc::clone(
@@ -632,20 +630,19 @@ impl Decoder {
 				}
 			}
 		}
-		let slice_param = build_slice_param(slice, &pps.sps, &list0, &list1, &current.references)?;
+		let slice_param = build_slice_param(&slice, &pps.sps, &list0, &list1, &current.references)?;
 
-		let context = &self.sequence.as_ref().expect("sequence built by apply_sps").context;
 		if let Some((param, data)) = current.last_slice.take() {
-			add_slice(&mut current.picture, context, param, data)?;
+			add_slice(&mut current.picture, &param, data.as_ref())?;
 		}
-		current.last_slice = Some((slice_param, slice.nalu.as_ref().to_vec()));
+		current.last_slice = Some((slice_param, slice.nalu));
 
 		Ok(())
 	}
 
 	/// Submits the picture to the hardware, stores it in the DPB, and outputs
 	/// what the store leaves over the reorder limit (C.5.2.3).
-	fn finish_picture(&mut self, current: CurrentPicture, rollback: &mut Rollback) -> anyhow::Result<()> {
+	fn finish_picture(&mut self, current: CurrentPicture<'_>, rollback: &mut Rollback) -> anyhow::Result<()> {
 		let CurrentPicture {
 			pic,
 			handle,
@@ -654,10 +651,10 @@ impl Decoder {
 			..
 		} = current;
 
-		let context = &self.sequence.as_ref().expect("sequence built by apply_sps").context;
 		if let Some((mut param, data)) = last_slice {
-			param.set_as_last();
-			add_slice(&mut picture, context, param, data)?;
+			// Safe because the union is the initialized integer bitfield view.
+			unsafe { param.LongSliceFlags.fields.set_LastSliceOfPic(1) };
+			add_slice(&mut picture, &param, data.as_ref())?;
 		}
 		if let Err(error) = run(picture, current.references.iter().map(|entry| &entry.1)) {
 			if error.is_mid() {
@@ -853,21 +850,17 @@ fn format(sps: &Sps) -> anyhow::Result<Format> {
 /// Adds a slice's parameters and data to `picture`.
 fn add_slice(
 	picture: &mut Picture<crate::PictureNew, Handle>,
-	context: &Rc<crate::Context>,
-	param: SliceParameterBufferHEVC,
-	data: Vec<u8>,
+	param: &bindings::VASliceParameterBufferHEVC,
+	data: &[u8],
 ) -> anyhow::Result<()> {
-	picture.add_buffer(create_buffer(
-		context,
-		BufferType::SliceParameter(SliceParameter::Hevc(param)),
-	)?);
-	picture.add_buffer(create_buffer(context, BufferType::SliceData(data))?);
+	picture.add_param(bindings::VABufferType::VASliceParameterBufferType, param)?;
+	picture.add_bytes(bindings::VABufferType::VASliceDataBufferType, data)?;
 	Ok(())
 }
 
 /// Describes a DPB picture to the driver, flagged with the part of the current
 /// reference picture set it is in.
-fn va_picture(entry: &DpbEntry<Handle>, rps: &RefPicSet) -> PictureHEVC {
+fn va_picture(entry: &DpbEntry<Handle>, rps: &RefPicSet) -> bindings::VAPictureHEVC {
 	let pic = entry.0.borrow();
 	let contains =
 		|list: &[Option<DpbEntry<Handle>>]| list.iter().flatten().any(|other| Rc::ptr_eq(&other.0, &entry.0));
@@ -884,7 +877,12 @@ fn va_picture(entry: &DpbEntry<Handle>, rps: &RefPicSet) -> PictureHEVC {
 		flags |= VA_PICTURE_HEVC_RPS_LT_CURR;
 	}
 
-	PictureHEVC::new(entry.1.surface.id(), pic.pic_order_cnt_val, flags)
+	bindings::VAPictureHEVC {
+		picture_id: entry.1.surface.id(),
+		pic_order_cnt: pic.pic_order_cnt_val,
+		flags,
+		va_reserved: Default::default(),
+	}
 }
 
 fn build_pic_param(
@@ -894,104 +892,116 @@ fn build_pic_param(
 	rps: &RefPicSet,
 	sps: &Sps,
 	pps: &Pps,
-) -> BufferType {
-	let mut reference_frames = [PictureHEVC::new(VA_INVALID_ID, 0, VA_PICTURE_HEVC_INVALID); MAX_VA_REFERENCES];
+) -> bindings::VAPictureParameterBufferHEVC {
+	let mut reference_frames = [bindings::VAPictureHEVC {
+		picture_id: VA_INVALID_ID,
+		pic_order_cnt: 0,
+		flags: VA_PICTURE_HEVC_INVALID,
+		va_reserved: Default::default(),
+	}; MAX_VA_REFERENCES];
 	for (slot, entry) in reference_frames.iter_mut().zip(references) {
 		*slot = va_picture(entry, rps);
 	}
 
-	let pic_fields = HevcPicFields::new(
-		u32::from(sps.chroma_format_idc),
-		u32::from(sps.separate_colour_plane_flag),
-		u32::from(sps.pcm_enabled_flag),
-		u32::from(sps.scaling_list_enabled_flag),
-		u32::from(pps.transform_skip_enabled_flag),
-		u32::from(sps.amp_enabled_flag),
-		u32::from(sps.strong_intra_smoothing_enabled_flag),
-		u32::from(pps.sign_data_hiding_enabled_flag),
-		u32::from(pps.constrained_intra_pred_flag),
-		u32::from(pps.cu_qp_delta_enabled_flag),
-		u32::from(pps.weighted_pred_flag),
-		u32::from(pps.weighted_bipred_flag),
-		u32::from(pps.transquant_bypass_enabled_flag),
-		u32::from(pps.tiles_enabled_flag),
-		u32::from(pps.entropy_coding_sync_enabled_flag),
-		u32::from(pps.loop_filter_across_slices_enabled_flag),
-		u32::from(pps.loop_filter_across_tiles_enabled_flag),
-		u32::from(sps.pcm_loop_filter_disabled_flag),
-		// NoPicReorderingFlag and NoBiPredFlag are hints, which ffmpeg and
-		// GStreamer leave unset too.
-		0,
-		0,
-	);
+	let pic_fields = {
+		let mut bits = bindings::_VAPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::default();
+		bits.set_chroma_format_idc(u32::from(sps.chroma_format_idc));
+		bits.set_separate_colour_plane_flag(u32::from(sps.separate_colour_plane_flag));
+		bits.set_pcm_enabled_flag(u32::from(sps.pcm_enabled_flag));
+		bits.set_scaling_list_enabled_flag(u32::from(sps.scaling_list_enabled_flag));
+		bits.set_transform_skip_enabled_flag(u32::from(pps.transform_skip_enabled_flag));
+		bits.set_amp_enabled_flag(u32::from(sps.amp_enabled_flag));
+		bits.set_strong_intra_smoothing_enabled_flag(u32::from(sps.strong_intra_smoothing_enabled_flag));
+		bits.set_sign_data_hiding_enabled_flag(u32::from(pps.sign_data_hiding_enabled_flag));
+		bits.set_constrained_intra_pred_flag(u32::from(pps.constrained_intra_pred_flag));
+		bits.set_cu_qp_delta_enabled_flag(u32::from(pps.cu_qp_delta_enabled_flag));
+		bits.set_weighted_pred_flag(u32::from(pps.weighted_pred_flag));
+		bits.set_weighted_bipred_flag(u32::from(pps.weighted_bipred_flag));
+		bits.set_transquant_bypass_enabled_flag(u32::from(pps.transquant_bypass_enabled_flag));
+		bits.set_tiles_enabled_flag(u32::from(pps.tiles_enabled_flag));
+		bits.set_entropy_coding_sync_enabled_flag(u32::from(pps.entropy_coding_sync_enabled_flag));
+		bits.set_pps_loop_filter_across_slices_enabled_flag(u32::from(pps.loop_filter_across_slices_enabled_flag));
+		bits.set_loop_filter_across_tiles_enabled_flag(u32::from(pps.loop_filter_across_tiles_enabled_flag));
+		bits.set_pcm_loop_filter_disabled_flag(u32::from(sps.pcm_loop_filter_disabled_flag));
+		bits.set_NoPicReorderingFlag(0);
+		bits.set_NoBiPredFlag(0);
+		bindings::_VAPictureParameterBufferHEVC__bindgen_ty_1 { bits }
+	};
 
 	// RapPicFlag: BLA_W_LP through CRA_NUT, the IRAP pictures less the reserved types.
 	let rap_pic_flag = (16..=21).contains(&pic.nalu_type.value());
-	let slice_parsing_fields = HevcSliceParsingFields::new(
-		u32::from(pps.lists_modification_present_flag),
-		u32::from(sps.long_term_ref_pics_present_flag),
-		u32::from(sps.temporal_mvp_enabled_flag),
-		u32::from(pps.cabac_init_present_flag),
-		u32::from(pps.output_flag_present_flag),
-		u32::from(pps.dependent_slice_segments_enabled_flag),
-		u32::from(pps.slice_chroma_qp_offsets_present_flag),
-		u32::from(sps.sample_adaptive_offset_enabled_flag),
-		u32::from(pps.deblocking_filter_override_enabled_flag),
-		u32::from(pps.deblocking_filter_disabled_flag),
-		u32::from(pps.slice_segment_header_extension_present_flag),
-		u32::from(rap_pic_flag),
-		u32::from(pic.nalu_type.is_idr()),
-		u32::from(pic.nalu_type.is_irap()),
-	);
+	let slice_parsing_fields = {
+		let mut bits = bindings::_VAPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1::default();
+		bits.set_lists_modification_present_flag(u32::from(pps.lists_modification_present_flag));
+		bits.set_long_term_ref_pics_present_flag(u32::from(sps.long_term_ref_pics_present_flag));
+		bits.set_sps_temporal_mvp_enabled_flag(u32::from(sps.temporal_mvp_enabled_flag));
+		bits.set_cabac_init_present_flag(u32::from(pps.cabac_init_present_flag));
+		bits.set_output_flag_present_flag(u32::from(pps.output_flag_present_flag));
+		bits.set_dependent_slice_segments_enabled_flag(u32::from(pps.dependent_slice_segments_enabled_flag));
+		bits.set_pps_slice_chroma_qp_offsets_present_flag(u32::from(pps.slice_chroma_qp_offsets_present_flag));
+		bits.set_sample_adaptive_offset_enabled_flag(u32::from(sps.sample_adaptive_offset_enabled_flag));
+		bits.set_deblocking_filter_override_enabled_flag(u32::from(pps.deblocking_filter_override_enabled_flag));
+		bits.set_pps_disable_deblocking_filter_flag(u32::from(pps.deblocking_filter_disabled_flag));
+		bits.set_slice_segment_header_extension_present_flag(u32::from(
+			pps.slice_segment_header_extension_present_flag,
+		));
+		bits.set_RapPicFlag(u32::from(rap_pic_flag));
+		bits.set_IdrPicFlag(u32::from(pic.nalu_type.is_idr()));
+		bits.set_IntraPicFlag(u32::from(pic.nalu_type.is_irap()));
+		bindings::_VAPictureParameterBufferHEVC__bindgen_ty_2 { bits }
+	};
 
-	let pic_param = PictureParameterBufferHEVC::new(
-		va_current_picture(pic, surface_id),
-		reference_frames,
-		sps.pic_width_in_luma_samples,
-		sps.pic_height_in_luma_samples,
-		&pic_fields,
-		sps.max_dec_pic_buffering_minus1[usize::from(sps.max_sub_layers_minus1)],
-		sps.bit_depth_luma_minus8,
-		sps.bit_depth_chroma_minus8,
-		sps.pcm_sample_bit_depth_luma_minus1,
-		sps.pcm_sample_bit_depth_chroma_minus1,
-		sps.log2_min_luma_coding_block_size_minus3,
-		sps.log2_diff_max_min_luma_coding_block_size,
-		sps.log2_min_luma_transform_block_size_minus2,
-		sps.log2_diff_max_min_luma_transform_block_size,
-		sps.log2_min_pcm_luma_coding_block_size_minus3,
-		sps.log2_diff_max_min_pcm_luma_coding_block_size,
-		sps.max_transform_hierarchy_depth_intra,
-		sps.max_transform_hierarchy_depth_inter,
-		pps.init_qp_minus26,
-		pps.diff_cu_qp_delta_depth,
-		pps.cb_qp_offset,
-		pps.cr_qp_offset,
-		pps.log2_parallel_merge_level_minus2,
-		pps.num_tile_columns_minus1,
-		pps.num_tile_rows_minus1,
-		// VA takes the signalled sizes only; the last of each is inferred.
-		std::array::from_fn(|i| pps.column_width_minus1[i] as u16),
-		std::array::from_fn(|i| pps.row_height_minus1[i] as u16),
-		&slice_parsing_fields,
-		sps.log2_max_pic_order_cnt_lsb_minus4,
-		sps.num_short_term_ref_pic_sets,
-		sps.num_long_term_ref_pics_sps,
-		pps.num_ref_idx_l0_default_active_minus1,
-		pps.num_ref_idx_l1_default_active_minus1,
-		pps.beta_offset_div2,
-		pps.tc_offset_div2,
-		pps.num_extra_slice_header_bits,
-		pic.short_term_ref_pic_set_size_bits,
-	);
-
-	BufferType::PictureParameter(PictureParameter::Hevc(pic_param))
+	bindings::VAPictureParameterBufferHEVC {
+		CurrPic: va_current_picture(pic, surface_id),
+		ReferenceFrames: reference_frames,
+		pic_width_in_luma_samples: sps.pic_width_in_luma_samples,
+		pic_height_in_luma_samples: sps.pic_height_in_luma_samples,
+		pic_fields,
+		sps_max_dec_pic_buffering_minus1: sps.max_dec_pic_buffering_minus1[usize::from(sps.max_sub_layers_minus1)],
+		bit_depth_luma_minus8: sps.bit_depth_luma_minus8,
+		bit_depth_chroma_minus8: sps.bit_depth_chroma_minus8,
+		pcm_sample_bit_depth_luma_minus1: sps.pcm_sample_bit_depth_luma_minus1,
+		pcm_sample_bit_depth_chroma_minus1: sps.pcm_sample_bit_depth_chroma_minus1,
+		log2_min_luma_coding_block_size_minus3: sps.log2_min_luma_coding_block_size_minus3,
+		log2_diff_max_min_luma_coding_block_size: sps.log2_diff_max_min_luma_coding_block_size,
+		log2_min_transform_block_size_minus2: sps.log2_min_luma_transform_block_size_minus2,
+		log2_diff_max_min_transform_block_size: sps.log2_diff_max_min_luma_transform_block_size,
+		log2_min_pcm_luma_coding_block_size_minus3: sps.log2_min_pcm_luma_coding_block_size_minus3,
+		log2_diff_max_min_pcm_luma_coding_block_size: sps.log2_diff_max_min_pcm_luma_coding_block_size,
+		max_transform_hierarchy_depth_intra: sps.max_transform_hierarchy_depth_intra,
+		max_transform_hierarchy_depth_inter: sps.max_transform_hierarchy_depth_inter,
+		init_qp_minus26: pps.init_qp_minus26,
+		diff_cu_qp_delta_depth: pps.diff_cu_qp_delta_depth,
+		pps_cb_qp_offset: pps.cb_qp_offset,
+		pps_cr_qp_offset: pps.cr_qp_offset,
+		log2_parallel_merge_level_minus2: pps.log2_parallel_merge_level_minus2,
+		num_tile_columns_minus1: pps.num_tile_columns_minus1,
+		num_tile_rows_minus1: pps.num_tile_rows_minus1,
+		column_width_minus1: std::array::from_fn(|i| pps.column_width_minus1[i] as u16),
+		row_height_minus1: std::array::from_fn(|i| pps.row_height_minus1[i] as u16),
+		slice_parsing_fields,
+		log2_max_pic_order_cnt_lsb_minus4: sps.log2_max_pic_order_cnt_lsb_minus4,
+		num_short_term_ref_pic_sets: sps.num_short_term_ref_pic_sets,
+		num_long_term_ref_pic_sps: sps.num_long_term_ref_pics_sps,
+		num_ref_idx_l0_default_active_minus1: pps.num_ref_idx_l0_default_active_minus1,
+		num_ref_idx_l1_default_active_minus1: pps.num_ref_idx_l1_default_active_minus1,
+		pps_beta_offset_div2: pps.beta_offset_div2,
+		pps_tc_offset_div2: pps.tc_offset_div2,
+		num_extra_slice_header_bits: pps.num_extra_slice_header_bits,
+		st_rps_bits: pic.short_term_ref_pic_set_size_bits,
+		va_reserved: Default::default(),
+	}
 }
 
 /// Describes the picture being decoded, which is in no reference picture set
 /// of its own.
-fn va_current_picture(pic: &PictureData, surface_id: crate::VASurfaceID) -> PictureHEVC {
-	PictureHEVC::new(surface_id, pic.pic_order_cnt_val, 0)
+fn va_current_picture(pic: &PictureData, surface_id: crate::VASurfaceID) -> bindings::VAPictureHEVC {
+	bindings::VAPictureHEVC {
+		picture_id: surface_id,
+		pic_order_cnt: pic.pic_order_cnt_val,
+		flags: 0,
+		va_reserved: Default::default(),
+	}
 }
 
 /// The scaling lists a picture is dequantized with, or `None` for the flat
@@ -1037,19 +1047,20 @@ fn raster<const N: usize>(list: &[u8; N], scan: &[usize; N]) -> [u8; N] {
 	out
 }
 
-fn build_iq_matrix(lists: &ScalingLists) -> BufferType {
+fn build_iq_matrix(lists: &ScalingLists) -> bindings::VAIQMatrixBufferHEVC {
 	// VA carries the 32x32 lists for luma only: matrixId 0 (intra) and 3
 	// (inter) of the six the syntax indexes.
-	BufferType::IQMatrix(IQMatrix::Hevc(IQMatrixBufferHEVC::new(
-		lists.scaling_list_4x4.map(|list| raster(&list, &UP_RIGHT_DIAGONAL_4X4)),
-		lists.scaling_list_8x8.map(|list| raster(&list, &UP_RIGHT_DIAGONAL_8X8)),
-		lists
+	bindings::VAIQMatrixBufferHEVC {
+		ScalingList4x4: lists.scaling_list_4x4.map(|list| raster(&list, &UP_RIGHT_DIAGONAL_4X4)),
+		ScalingList8x8: lists.scaling_list_8x8.map(|list| raster(&list, &UP_RIGHT_DIAGONAL_8X8)),
+		ScalingList16x16: lists
 			.scaling_list_16x16
 			.map(|list| raster(&list, &UP_RIGHT_DIAGONAL_8X8)),
-		[0, 3].map(|id| raster(&lists.scaling_list_32x32[id], &UP_RIGHT_DIAGONAL_8X8)),
-		lists.scaling_list_dc_coef_minus8_16x16.map(|dc| (dc + 8) as u8),
-		[0, 3].map(|id| (lists.scaling_list_dc_coef_minus8_32x32[id] + 8) as u8),
-	)))
+		ScalingList32x32: [0, 3].map(|id| raster(&lists.scaling_list_32x32[id], &UP_RIGHT_DIAGONAL_8X8)),
+		ScalingListDC16x16: lists.scaling_list_dc_coef_minus8_16x16.map(|dc| (dc + 8) as u8),
+		ScalingListDC32x32: [0, 3].map(|id| (lists.scaling_list_dc_coef_minus8_32x32[id] + 8) as u8),
+		va_reserved: Default::default(),
+	}
 }
 
 /// Maps a slice's reference list onto indices into the picture parameters'
@@ -1075,24 +1086,25 @@ fn build_slice_param(
 	list0: &[Option<DpbEntry<Handle>>],
 	list1: &[Option<DpbEntry<Handle>>],
 	references: &[DpbEntry<Handle>],
-) -> anyhow::Result<SliceParameterBufferHEVC> {
+) -> anyhow::Result<bindings::VASliceParameterBufferHEVC> {
 	let hdr = &slice.header;
 
-	let long_slice_flags = HevcLongSliceFlags::new(
-		// Set on the last slice by `finish_picture`, once it is known to be last.
-		0,
-		u32::from(hdr.dependent_slice_segment_flag),
-		hdr.type_ as u32,
-		u32::from(hdr.colour_plane_id),
-		u32::from(hdr.sao_luma_flag),
-		u32::from(hdr.sao_chroma_flag),
-		u32::from(hdr.mvd_l1_zero_flag),
-		u32::from(hdr.cabac_init_flag),
-		u32::from(hdr.temporal_mvp_enabled_flag),
-		u32::from(hdr.deblocking_filter_disabled_flag),
-		u32::from(hdr.collocated_from_l0_flag),
-		u32::from(hdr.loop_filter_across_slices_enabled_flag),
-	);
+	let long_slice_flags = {
+		let mut bits = bindings::_VASliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::default();
+		bits.set_LastSliceOfPic(0);
+		bits.set_dependent_slice_segment_flag(u32::from(hdr.dependent_slice_segment_flag));
+		bits.set_slice_type(hdr.type_ as u32);
+		bits.set_color_plane_id(u32::from(hdr.colour_plane_id));
+		bits.set_slice_sao_luma_flag(u32::from(hdr.sao_luma_flag));
+		bits.set_slice_sao_chroma_flag(u32::from(hdr.sao_chroma_flag));
+		bits.set_mvd_l1_zero_flag(u32::from(hdr.mvd_l1_zero_flag));
+		bits.set_cabac_init_flag(u32::from(hdr.cabac_init_flag));
+		bits.set_slice_temporal_mvp_enabled_flag(u32::from(hdr.temporal_mvp_enabled_flag));
+		bits.set_slice_deblocking_filter_disabled_flag(u32::from(hdr.deblocking_filter_disabled_flag));
+		bits.set_collocated_from_l0_flag(u32::from(hdr.collocated_from_l0_flag));
+		bits.set_slice_loop_filter_across_slices_enabled_flag(u32::from(hdr.loop_filter_across_slices_enabled_flag));
+		bindings::_VASliceParameterBufferHEVC__bindgen_ty_1 { fields: bits }
+	};
 
 	let collocated_ref_idx = if hdr.temporal_mvp_enabled_flag {
 		hdr.collocated_ref_idx
@@ -1138,38 +1150,40 @@ fn build_slice_param(
 		Default::default()
 	};
 
-	Ok(SliceParameterBufferHEVC::new(
-		u32::try_from(slice.nalu.as_ref().len()).context("slice NAL unit too large")?,
-		0,
-		VA_SLICE_DATA_FLAG_ALL,
-		hdr.header_bit_size / 8,
-		hdr.segment_address,
-		[va_ref_pic_list(list0, references), va_ref_pic_list(list1, references)],
-		&long_slice_flags,
+	Ok(bindings::VASliceParameterBufferHEVC {
+		slice_data_size: u32::try_from(slice.nalu.as_ref().len()).context("slice NAL unit too large")?,
+		slice_data_offset: 0,
+		slice_data_flag: VA_SLICE_DATA_FLAG_ALL,
+		slice_data_byte_offset: hdr.header_bit_size / 8,
+		slice_segment_address: hdr.segment_address,
+		RefPicList: [va_ref_pic_list(list0, references), va_ref_pic_list(list1, references)],
+		LongSliceFlags: long_slice_flags,
 		collocated_ref_idx,
-		hdr.num_ref_idx_l0_active_minus1,
-		hdr.num_ref_idx_l1_active_minus1,
-		hdr.qp_delta,
-		hdr.cb_qp_offset,
-		hdr.cr_qp_offset,
-		hdr.beta_offset_div2,
-		hdr.tc_offset_div2,
-		pwt.luma_log2_weight_denom,
-		pwt.delta_chroma_log2_weight_denom,
-		pwt.delta_luma_weight_l0,
-		luma_offset(pwt.luma_offset_l0)?,
-		pwt.delta_chroma_weight_l0,
-		chroma_offset_l0,
+		num_ref_idx_l0_active_minus1: hdr.num_ref_idx_l0_active_minus1,
+		num_ref_idx_l1_active_minus1: hdr.num_ref_idx_l1_active_minus1,
+		slice_qp_delta: hdr.qp_delta,
+		slice_cb_qp_offset: hdr.cb_qp_offset,
+		slice_cr_qp_offset: hdr.cr_qp_offset,
+		slice_beta_offset_div2: hdr.beta_offset_div2,
+		slice_tc_offset_div2: hdr.tc_offset_div2,
+		luma_log2_weight_denom: pwt.luma_log2_weight_denom,
+		delta_chroma_log2_weight_denom: pwt.delta_chroma_log2_weight_denom,
+		delta_luma_weight_l0: pwt.delta_luma_weight_l0,
+		luma_offset_l0: luma_offset(pwt.luma_offset_l0)?,
+		delta_chroma_weight_l0: pwt.delta_chroma_weight_l0,
+		ChromaOffsetL0: chroma_offset_l0,
 		delta_luma_weight_l1,
 		luma_offset_l1,
 		delta_chroma_weight_l1,
-		chroma_offset_l1,
-		hdr.five_minus_max_num_merge_cand,
-		u16::try_from(hdr.num_entry_point_offsets).context("too many entry points for a VA slice")?,
-		0,
-		u16::try_from(hdr.n_emulation_prevention_bytes)
+		ChromaOffsetL1: chroma_offset_l1,
+		five_minus_max_num_merge_cand: hdr.five_minus_max_num_merge_cand,
+		num_entry_point_offsets: u16::try_from(hdr.num_entry_point_offsets)
+			.context("too many entry points for a VA slice")?,
+		entry_offset_to_subset_array: 0,
+		slice_data_num_emu_prevn_bytes: u16::try_from(hdr.n_emulation_prevention_bytes)
 			.context("too many emulation prevention bytes for a VA slice")?,
-	))
+		va_reserved: Default::default(),
+	})
 }
 
 #[cfg(test)]

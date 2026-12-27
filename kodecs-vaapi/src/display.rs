@@ -299,6 +299,22 @@ impl Display {
 		usage_hint: Option<UsageHint>,
 		descriptors: Vec<D>,
 	) -> Result<Vec<Surface<D>>, VaError> {
+		descriptors
+			.into_iter()
+			.map(|descriptor| self.create_surface(rt_format, va_fourcc, width, height, usage_hint, descriptor))
+			.collect()
+	}
+
+	/// Creates one surface with the given backing descriptor.
+	pub(crate) fn create_surface<D: SurfaceMemoryDescriptor>(
+		&self,
+		rt_format: u32,
+		va_fourcc: Option<u32>,
+		width: u32,
+		height: u32,
+		usage_hint: Option<UsageHint>,
+		descriptor: D,
+	) -> Result<Surface<D>, VaError> {
 		Surface::new(
 			self.clone(),
 			rt_format,
@@ -306,7 +322,7 @@ impl Display {
 			width,
 			height,
 			usage_hint,
-			descriptors,
+			descriptor,
 		)
 	}
 

@@ -38,9 +38,8 @@ use crate::dmabuf::DmaBuf;
 use crate::pool::SurfacePool;
 use crate::surface::SyncError;
 use crate::{
-	bindings, BufferType, Color, Config as VaConfig, Context, Display, Error, Picture, ProcColorProperties,
-	ProcPipelineParameterBuffer, Surface, SurfaceMemoryDescriptor, UsageHint, VAConfigAttrib, VAConfigAttribType,
-	VAEntrypoint, VAProfile,
+	bindings, Color, Config as VaConfig, Context, Display, Error, Picture, Surface, SurfaceMemoryDescriptor, UsageHint,
+	VAConfigAttrib, VAConfigAttribType, VAEntrypoint, VAProfile,
 };
 
 /// ITU-T H.273 code points for an explicitly described side of a blit.
@@ -389,14 +388,12 @@ impl Destination {
 fn run_blit<E: SurfaceMemoryDescriptor>(
 	context: &Rc<Context>,
 	output: &Surface<E>,
-	parameters: ProcPipelineParameterBuffer,
+	parameters: bindings::VAProcPipelineParameterBuffer,
 ) -> Result<(), Error> {
-	let buffer = context
-		.create_buffer(BufferType::ProcPipelineParameter(parameters))
-		.map_err(|e| Error::Failed(anyhow::anyhow!("create VPP pipeline buffer: {e:?}")))?;
-
 	let mut picture = Picture::new(Rc::clone(context), output);
-	picture.add_buffer(buffer);
+	picture
+		.add_param(bindings::VABufferType::VAProcPipelineParameterBufferType, &parameters)
+		.map_err(Error::Failed)?;
 	picture
 		.begin()
 		.map_err(|e| Error::Failed(anyhow::anyhow!("vaBeginPicture: {e:?}")))?
@@ -457,7 +454,7 @@ fn pipeline<D: SurfaceMemoryDescriptor>(
 	colors: Colors,
 	input_color: Option<Color>,
 	output_color: Option<Color>,
-) -> ProcPipelineParameterBuffer {
+) -> bindings::VAProcPipelineParameterBuffer {
 	let named = input_color.is_some() || output_color.is_some() || input.rt_format == bindings::VA_RT_FORMAT_RGB32;
 	let side = |format, color: Option<Color>| {
 		let siting = match format {
@@ -473,25 +470,72 @@ fn pipeline<D: SurfaceMemoryDescriptor>(
 				};
 				(
 					bindings::_VAProcColorStandardType_VAProcColorStandardExplicit as u8,
-					ProcColorProperties::new(siting, range, PRIMARIES_BT709, TRANSFER_BT709, matrix),
+					bindings::VAProcColorProperties {
+						chroma_sample_location: siting,
+						color_range: range,
+						colour_primaries: PRIMARIES_BT709,
+						transfer_characteristics: TRANSFER_BT709,
+						matrix_coefficients: matrix,
+						reserved: Default::default(),
+					},
 				)
 			}
 			(_, Some(color)) => (
 				color.va_standard(),
-				ProcColorProperties::new(siting, color.va_range(), 0, 0, 0),
+				bindings::VAProcColorProperties {
+					chroma_sample_location: siting,
+					color_range: color.va_range(),
+					colour_primaries: 0,
+					transfer_characteristics: 0,
+					matrix_coefficients: 0,
+					reserved: Default::default(),
+				},
 			),
-			(_, None) => (0, ProcColorProperties::default()),
+			(_, None) => (
+				0,
+				bindings::VAProcColorProperties {
+					chroma_sample_location: 0,
+					color_range: 0,
+					colour_primaries: 0,
+					transfer_characteristics: 0,
+					matrix_coefficients: 0,
+					reserved: Default::default(),
+				},
+			),
 		}
 	};
 	let (input_standard, input_properties) = side(input.rt_format, input_color);
 	let (output_standard, output_properties) = side(output_format, output_color);
-	ProcPipelineParameterBuffer::new(
-		input.id(),
-		input_standard,
-		output_standard,
-		input_properties,
-		output_properties,
-	)
+	// libva copies the struct now, but the driver follows pointers at render
+	// time. A whole-surface blit needs no regions, filters, or other pointers.
+	bindings::VAProcPipelineParameterBuffer {
+		surface: input.id(),
+		surface_region: std::ptr::null(),
+		surface_color_standard: input_standard as _,
+		output_region: std::ptr::null(),
+		output_background_color: 0,
+		output_color_standard: output_standard as _,
+		pipeline_flags: 0,
+		filter_flags: 0,
+		filters: std::ptr::null_mut(),
+		num_filters: 0,
+		forward_references: std::ptr::null_mut(),
+		num_forward_references: 0,
+		backward_references: std::ptr::null_mut(),
+		num_backward_references: 0,
+		rotation_state: 0,
+		blend_state: std::ptr::null(),
+		mirror_state: 0,
+		additional_outputs: std::ptr::null_mut(),
+		num_additional_outputs: 0,
+		input_surface_flag: 0,
+		output_surface_flag: 0,
+		input_color_properties: input_properties,
+		output_color_properties: output_properties,
+		processing_mode: 0,
+		output_hdr_metadata: std::ptr::null_mut(),
+		va_reserved: Default::default(),
+	}
 }
 
 #[cfg(test)]

@@ -61,17 +61,15 @@ impl SurfacePool {
 			None => {
 				let surface = self
 					.display
-					.create_surfaces::<()>(
+					.create_surface(
 						VA_RT_FORMAT_YUV420,
 						Some(VA_FOURCC_NV12),
 						self.width,
 						self.height,
 						Some(self.hint),
-						vec![()],
+						(),
 					)
-					.with_context(|| format!("create a {}x{} surface", self.width, self.height))?
-					.pop()
-					.context("VA-API returned an empty surface list")?;
+					.with_context(|| format!("create a {}x{} surface", self.width, self.height))?;
 				self.allocated.set(self.allocated.get() + 1);
 				tracing::debug!(
 					"allocated surface {} at {}x{}",

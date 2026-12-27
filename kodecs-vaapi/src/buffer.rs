@@ -1,57 +1,10 @@
-// Copyright 2022 The ChromiumOS Authors
+// Copyright 2022, 2024 The ChromiumOS Authors
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Wrappers and helpers around `VABuffer`s.
-
-#![expect(
-	clippy::too_many_arguments,
-	reason = "each constructor takes one argument per field of the libva struct it fills"
-)]
-
-macro_rules! va_bitfield_wrapper {
-	(
-		$(#[$meta:meta])*
-		pub struct $name:ident($outer:ident, $field:ident: $inner:ident $(, trailing: $trailing:expr)? $(, padding: $pad:ident)?);
-		$(#[$new_meta:meta])*
-		fields: [$($arg:ident: $ty:ty),* $(,)?]
-	) => {
-		$(#[$meta])*
-		pub struct $name(bindings::$outer);
-
-		impl $name {
-			$(#[$new_meta])*
-			pub fn new($($arg: $ty),*) -> Self {
-				let _bitfield_1 = bindings::$inner::new_bitfield_1(
-					$($arg,)*
-					$($trailing,)?
-				);
-				Self(bindings::$outer {
-					$field: bindings::$inner {
-						_bitfield_align_1: Default::default(),
-						_bitfield_1,
-						$($pad: Default::default(),)?
-					},
-				})
-			}
-		}
-	};
-}
-
-mod av1;
-mod enc_misc;
-mod h264;
-mod hevc;
-mod proc_pipeline;
-
-pub use av1::*;
-pub use enc_misc::*;
-pub use h264::*;
-pub use hevc::*;
-pub use proc_pipeline::*;
+//! Helpers around `VABuffer`s.
 
 use std::rc::Rc;
-
 use tracing::error;
 
 use crate::bindings;
@@ -60,75 +13,64 @@ use crate::va_check;
 use crate::Context;
 use crate::VaError;
 
-/// Wrapper type representing a buffer created with `vaCreateBuffer`.
-pub struct Buffer {
+/// A driver buffer owned by its context and allocated with `vaCreateBuffer`.
+pub(crate) struct Buffer {
 	context: Rc<Context>,
 	id: bindings::VABufferID,
 }
 
 impl Buffer {
-	/// Creates a new buffer by wrapping a `vaCreateBuffer` call. This is just a helper for
-	/// [`Context::create_buffer`].
-	pub(crate) fn new(context: Rc<Context>, mut type_: BufferType) -> Result<Self, VaError> {
+	fn create(
+		context: Rc<Context>,
+		kind: bindings::VABufferType::Type,
+		ptr: *mut std::ffi::c_void,
+		size: usize,
+	) -> Result<Self, VaError> {
 		let mut buffer_id = 0;
-		let kind = type_.inner();
-
-		// Each parameter struct is borrowed once, so the pointer libva reads comes from the
-		// last borrow taken. H.264 sends all its slice parameters as one array.
-		let (ptr, size, nb_elements): (*mut std::ffi::c_void, usize, usize) = match &mut type_ {
-			BufferType::PictureParameter(PictureParameter::H264(wrapper)) => one(wrapper.inner_mut()),
-			BufferType::PictureParameter(PictureParameter::Hevc(wrapper)) => one(wrapper.inner_mut()),
-			BufferType::SliceParameter(SliceParameter::H264(wrapper)) => {
-				let params = wrapper.inner_mut();
-				(
-					params.as_mut_ptr().cast(),
-					std::mem::size_of::<bindings::VASliceParameterBufferH264>(),
-					params.len(),
-				)
-			}
-			BufferType::SliceParameter(SliceParameter::Hevc(wrapper)) => one(wrapper.inner_mut()),
-			BufferType::IQMatrix(IQMatrix::H264(wrapper)) => one(wrapper.inner_mut()),
-			BufferType::IQMatrix(IQMatrix::Hevc(wrapper)) => one(wrapper.inner_mut()),
-			BufferType::SliceData(data) => (data.as_mut_ptr().cast(), data.len(), 1),
-			BufferType::EncSequenceParameter(EncSequenceParameter::H264(wrapper)) => one(wrapper.inner_mut()),
-			BufferType::EncSequenceParameter(EncSequenceParameter::Hevc(wrapper)) => one(wrapper.inner_mut()),
-			BufferType::EncSequenceParameter(EncSequenceParameter::Av1(wrapper)) => one(wrapper.0.as_mut()),
-			BufferType::EncPictureParameter(EncPictureParameter::H264(wrapper)) => one(wrapper.inner_mut()),
-			BufferType::EncPictureParameter(EncPictureParameter::Hevc(wrapper)) => one(wrapper.inner_mut()),
-			BufferType::EncPictureParameter(EncPictureParameter::Av1(wrapper)) => one(wrapper.0.as_mut()),
-			BufferType::EncSliceParameter(EncSliceParameter::H264(wrapper)) => one(wrapper.inner_mut()),
-			BufferType::EncSliceParameter(EncSliceParameter::Hevc(wrapper)) => one(wrapper.inner_mut()),
-			BufferType::EncSliceParameter(EncSliceParameter::Av1(wrapper)) => one(wrapper.0.as_mut()),
-			BufferType::EncCodedBuffer(size) => (std::ptr::null_mut(), *size, 1),
-			BufferType::EncMiscParameter(EncMiscParameter::FrameRate(wrapper)) => one(wrapper.inner_mut()),
-			BufferType::EncMiscParameter(EncMiscParameter::RateControl(wrapper)) => one(wrapper.inner_mut()),
-			BufferType::EncMiscParameter(EncMiscParameter::Hrd(wrapper)) => one(wrapper.inner_mut()),
-			BufferType::ProcPipelineParameter(wrapper) => one(wrapper.inner_mut()),
-			BufferType::EncPackedHeaderParameter(wrapper) => one(wrapper.inner_mut()),
-			BufferType::EncPackedHeaderData(data) => (data.as_mut_ptr().cast(), data.len(), 1),
-		};
-
 		let display = context.display();
-		// Safe because `context` is a valid `VAContext` of `display`, and `ptr` is null (for a
-		// coded buffer, which libva allocates) or `nb_elements` elements of `size` bytes owned
-		// by `type_`, which outlives the call. libva copies them before returning.
+		// The context belongs to this display. For input, libva copies one element
+		// synchronously without writing through its non-const pointer. For coded
+		// output a null pointer requests driver-allocated storage.
 		va_check(unsafe {
 			display.api().vaCreateBuffer(
 				display.handle(),
 				context.id(),
 				kind,
 				ffi_int(size)?,
-				ffi_int(nb_elements)?,
+				1,
 				ptr,
 				&mut buffer_id,
 			)
 		})?;
-
 		Ok(Self { context, id: buffer_id })
 	}
 
-	/// Convenience function to return a `VABufferID` vector from a slice of `Buffer`s in order to
-	/// easily interface with the C API where a buffer array might be needed.
+	pub(crate) fn from_param<T>(
+		context: Rc<Context>,
+		kind: bindings::VABufferType::Type,
+		data: &T,
+	) -> Result<Self, VaError> {
+		Self::create(
+			context,
+			kind,
+			std::ptr::from_ref(data).cast_mut().cast(),
+			std::mem::size_of::<T>(),
+		)
+	}
+
+	pub(crate) fn from_bytes(
+		context: Rc<Context>,
+		kind: bindings::VABufferType::Type,
+		data: &[u8],
+	) -> Result<Self, VaError> {
+		let ptr = if data.is_empty() {
+			std::ptr::null_mut()
+		} else {
+			data.as_ptr().cast_mut().cast()
+		};
+		Self::create(context, kind, ptr, data.len())
+	}
+
 	pub fn as_id_vec(buffers: &[Self]) -> Vec<bindings::VABufferID> {
 		buffers.iter().map(|buffer| buffer.id).collect()
 	}
@@ -136,145 +78,51 @@ impl Buffer {
 
 impl Drop for Buffer {
 	fn drop(&mut self) {
-		// Safe because `self` represents a valid buffer, created with
-		// vaCreateBuffers.
+		// Safe because this buffer was created by `vaCreateBuffer` on this context.
 		let status = va_check(unsafe {
 			self.context
 				.display()
 				.api()
 				.vaDestroyBuffer(self.context.display().handle(), self.id)
 		});
-
 		if let Err(e) = status {
 			error!("vaDestroyBuffer failed: {e}");
 		}
 	}
 }
 
-/// Returns one parameter struct as the pointer, size, and element count `vaCreateBuffer` takes.
-fn one<T>(params: &mut T) -> (*mut std::ffi::c_void, usize, usize) {
-	(std::ptr::from_mut(params).cast(), std::mem::size_of::<T>(), 1)
+/// The stack layout used by `VAEncMiscParameterBuffer` submissions.
+#[repr(C)]
+pub(crate) struct MiscEncParamBuffer<T> {
+	hdr: bindings::VAEncMiscParameterBuffer,
+	pub(crate) value: T,
 }
 
-/// Abstraction over `VABufferType`s.
-pub enum BufferType {
-	/// Abstraction over `VAPictureParameterBufferType`. Needed for H264, HEVC.
-	PictureParameter(PictureParameter),
-	/// Abstraction over `VASliceParameterBufferType`. Needed for H264, HEVC.
-	SliceParameter(SliceParameter),
-	/// Abstraction over `VAIQMatrixBufferType`. Needed for H264, HEVC.
-	IQMatrix(IQMatrix),
-	/// Abstraction over `VASliceDataBufferType`. Needed for H264, HEVC.
-	SliceData(Vec<u8>),
-	/// Abstraction over `VAEncSequenceParameterBufferType`. Needed for H264, HEVC.
-	EncSequenceParameter(EncSequenceParameter),
-	/// Abstraction over `VAEncPictureParameterBufferType`. Needed for H264, HEVC.
-	EncPictureParameter(EncPictureParameter),
-	/// Abstraction over `VAEncSliceParameterBufferType`. Needed for H264, HEVC.
-	EncSliceParameter(EncSliceParameter),
-	/// Abstraction over `VAEncCodedBufferType`. Needed for H264, HEVC.
-	EncCodedBuffer(usize),
-	/// Abstraction over `VAEncMiscParameterBuffer`.
-	EncMiscParameter(EncMiscParameter),
-	/// Abstraction over `VAProcPipelineParameterBuffer`.
-	ProcPipelineParameter(proc_pipeline::ProcPipelineParameterBuffer),
-	/// Abstraction over `VAEncPackedHeaderParameterBufferType`.
-	EncPackedHeaderParameter(EncPackedHeaderParameter),
-	/// Abstraction over `VAEncPackedHeaderDataBufferType`.
-	EncPackedHeaderData(Vec<u8>),
-}
-
-impl BufferType {
-	/// Returns the inner FFI buffer type.
-	pub(crate) fn inner(&self) -> bindings::VABufferType::Type {
-		match self {
-			BufferType::PictureParameter(_) => bindings::VABufferType::VAPictureParameterBufferType,
-			BufferType::SliceParameter(_) => bindings::VABufferType::VASliceParameterBufferType,
-			BufferType::IQMatrix(_) => bindings::VABufferType::VAIQMatrixBufferType,
-			BufferType::SliceData { .. } => bindings::VABufferType::VASliceDataBufferType,
-
-			BufferType::EncSequenceParameter(_) => bindings::VABufferType::VAEncSequenceParameterBufferType,
-
-			BufferType::EncPictureParameter(_) => bindings::VABufferType::VAEncPictureParameterBufferType,
-
-			BufferType::EncSliceParameter(_) => bindings::VABufferType::VAEncSliceParameterBufferType,
-
-			BufferType::EncCodedBuffer(_) => bindings::VABufferType::VAEncCodedBufferType,
-
-			BufferType::EncMiscParameter(_) => bindings::VABufferType::VAEncMiscParameterBufferType,
-
-			BufferType::ProcPipelineParameter(_) => bindings::VABufferType::VAProcPipelineParameterBufferType,
-
-			BufferType::EncPackedHeaderParameter(_) => bindings::VABufferType::VAEncPackedHeaderParameterBufferType,
-
-			BufferType::EncPackedHeaderData(_) => bindings::VABufferType::VAEncPackedHeaderDataBufferType,
+impl<T> MiscEncParamBuffer<T> {
+	pub(crate) fn new(type_: bindings::VAEncMiscParameterType::Type, value: T) -> Self {
+		Self {
+			hdr: bindings::VAEncMiscParameterBuffer {
+				type_,
+				data: Default::default(),
+			},
+			value,
 		}
 	}
 }
 
-/// Abstraction over the `PictureParameterBuffer` types we support.
-pub enum PictureParameter {
-	/// Wrapper over VAPictureParameterBufferH264.
-	H264(h264::PictureParameterBufferH264),
-	/// Wrapper over VAPictureParameterBufferHEVC
-	Hevc(hevc::PictureParameterBufferHEVC),
-}
-
-/// Abstraction over the `SliceParameterBuffer` types we support
-pub enum SliceParameter {
-	/// Wrapper over VASliceParameterBufferH264
-	H264(h264::SliceParameterBufferH264),
-	/// Wrapper over VASliceParameterBufferHEVC
-	Hevc(hevc::SliceParameterBufferHEVC),
-}
-
-/// Abstraction over the `IQMatrixBuffer` types we support.
-pub enum IQMatrix {
-	/// Abstraction over `VAIQMatrixBufferH264`
-	H264(h264::IQMatrixBufferH264),
-	/// Abstraction over `VAIQMatrixBufferHEVC`
-	Hevc(hevc::IQMatrixBufferHEVC),
-}
-
-/// Abstraction over the `EncSequenceParameter` types we support.
-pub enum EncSequenceParameter {
-	/// AV1 EncSequenceParameterBufferAV1.
-	Av1(av1::EncSequenceParameterBufferAV1),
-	/// Abstraction over `VAEncSequenceParameterBufferH264`
-	H264(h264::EncSequenceParameterBufferH264),
-	/// Abstraction over `VAEncSequenceParameterBufferHEVC`
-	Hevc(hevc::EncSequenceParameterBufferHEVC),
-}
-
-/// Abstraction over the `EncPictureParameter` types we support.
-pub enum EncPictureParameter {
-	/// AV1 EncPictureParameterBufferAV1.
-	Av1(av1::EncPictureParameterBufferAV1),
-	/// Abstraction over `VAEncPictureParameterBufferH264`
-	H264(h264::EncPictureParameterBufferH264),
-	/// Abstraction over `VAEncPictureParameterBufferHEVC`
-	Hevc(hevc::EncPictureParameterBufferHEVC),
-}
-
-/// Abstraction over the `EncSliceParameter` types we support.
-pub enum EncSliceParameter {
-	/// AV1 EncTileGroupBufferAV1.
-	Av1(av1::EncTileGroupBufferAV1),
-	/// Abstraction over `VAEncSliceParameterBufferH264`
-	H264(h264::EncSliceParameterBufferH264),
-	/// Abstraction over `VAEncSliceParameterBufferHEVC`
-	Hevc(hevc::EncSliceParameterBufferHEVC),
-}
-
-/// Wrapper type representing a buffer created with `vaCreateBuffer` with VAEncCodedBufferType.
+/// Wrapper type representing a buffer created with `VAEncCodedBufferType`.
 pub struct EncCodedBuffer(Buffer);
 
 impl EncCodedBuffer {
 	pub(crate) fn new(context: Rc<Context>, size: usize) -> Result<Self, VaError> {
-		Ok(Self(Buffer::new(context, BufferType::EncCodedBuffer(size))?))
+		Ok(Self(Buffer::create(
+			context,
+			bindings::VABufferType::VAEncCodedBufferType,
+			std::ptr::null_mut(),
+			size,
+		)?))
 	}
 
-	/// Convenience function to return buffer's `VABufferID`.
 	pub fn id(&self) -> bindings::VABufferID {
 		self.0.id
 	}
@@ -350,49 +198,6 @@ impl<'p> Drop for MappedCodedBuffer<'p> {
 		if let Err(e) = status {
 			error!("vaUnmapBuffer failed: {e}");
 		}
-	}
-}
-
-/// Abstraction over the `EncMiscParameterBuffer` types we support.
-pub enum EncMiscParameter {
-	/// Wrapper over `VAEncMiscParameterBuffer` with `VAEncMiscParameterFrameRate`.
-	FrameRate(EncMiscParameterFrameRate),
-	/// Wrapper over `VAEncMiscParameterBuffer` with `VAEncMiscParameterRateControl`.
-	RateControl(EncMiscParameterRateControl),
-	/// Wrapper over `VAEncMiscParameterBuffer` with `VAEncMiscParameterHRD`.
-	Hrd(EncMiscParameterHRD),
-}
-
-/// Abstraction over the `VAEncPackedHeaderType` enum values we support.
-#[repr(u32)]
-pub enum EncPackedHeaderType {
-	/// A complete raw header, such as an AV1 temporal delimiter.
-	RawData = bindings::VAEncPackedHeaderType::VAEncPackedHeaderRawData,
-	/// Sequence header
-	Sequence = bindings::VAEncPackedHeaderType::VAEncPackedHeaderSequence,
-	/// Picture header
-	Picture = bindings::VAEncPackedHeaderType::VAEncPackedHeaderPicture,
-	/// Slice header
-	Slice = bindings::VAEncPackedHeaderType::VAEncPackedHeaderSlice,
-}
-
-/// Abstraction over `EncPackedHeaderParameterBuffer` types we support
-pub struct EncPackedHeaderParameter(Box<bindings::VAEncPackedHeaderParameterBuffer>);
-
-impl EncPackedHeaderParameter {
-	/// Creates a new `EncPackedHeaderParameter` from the given `VAEncPackedHeaderParameterBuffer`.
-	pub fn new(type_: EncPackedHeaderType, length_in_bits: u32, has_emulation: bool) -> Self {
-		Self(Box::new(bindings::VAEncPackedHeaderParameterBuffer {
-			type_: type_ as _,
-			bit_length: length_in_bits,
-			has_emulation_bytes: has_emulation as u8,
-			..Default::default()
-		}))
-	}
-
-	/// Returns a mutable reference to the inner `VAEncPackedHeaderParameterBuffer`.
-	pub fn inner_mut(&mut self) -> &mut bindings::VAEncPackedHeaderParameterBuffer {
-		&mut self.0
 	}
 }
 

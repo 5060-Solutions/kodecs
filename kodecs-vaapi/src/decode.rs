@@ -54,12 +54,10 @@ use crate::codec::h264::picture::{PictureData, Reference};
 use crate::codec::Codec;
 use crate::pool::{PooledSurface, SurfacePool};
 use crate::{
-	bindings, image::Image, Buffer, BufferType, Config as VaConfig, Context, Display, DrmPrimeSurfaceDescriptor,
-	DrmPrimeSurfaceDescriptorLayer, H264PicFields, H264SeqFields, IQMatrix, IQMatrixBufferH264, Picture, PictureH264,
-	PictureParameter, PictureParameterBufferH264, SliceParameter, SliceParameterBufferH264, Surface, UsageHint,
-	VAConfigAttrib, VAConfigAttribType, VAEntrypoint, VAProfile, VaError, VA_FOURCC_NV12, VA_INVALID_ID,
-	VA_PICTURE_H264_INVALID, VA_PICTURE_H264_LONG_TERM_REFERENCE, VA_PICTURE_H264_SHORT_TERM_REFERENCE,
-	VA_RT_FORMAT_YUV420, VA_SLICE_DATA_FLAG_ALL,
+	bindings, image::Image, Config as VaConfig, Context, Display, DrmPrimeSurfaceDescriptor,
+	DrmPrimeSurfaceDescriptorLayer, Picture, Surface, UsageHint, VAConfigAttrib, VAConfigAttribType, VAEntrypoint,
+	VAProfile, VaError, VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID, VA_PICTURE_H264_LONG_TERM_REFERENCE,
+	VA_PICTURE_H264_SHORT_TERM_REFERENCE, VA_RT_FORMAT_YUV420, VA_SLICE_DATA_FLAG_ALL,
 };
 use kodecs_h264::{
 	Level, Limits, Marking, Matrix, Mmco, Modification, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, Pps, Profile,
@@ -1068,10 +1066,9 @@ impl H264 {
 
 		// `submit` applies the SPS before beginning the picture.
 		let sequence = self.sequence.as_ref().expect("sequence built by apply_sps");
-		let context = Rc::clone(&sequence.context);
 		let handle = sequence.handle(timestamp)?;
 
-		let mut picture = Picture::new(Rc::clone(&context), handle.clone());
+		let mut picture = Picture::new(Rc::clone(&sequence.context), handle.clone());
 		let references = declared_references(sps, self.radeonsi);
 		let pic_param = build_pic_param(
 			&slice.header,
@@ -1082,8 +1079,9 @@ impl H264 {
 			pps,
 			references,
 		);
-		picture.add_buffer(create_buffer(&context, pic_param)?);
-		picture.add_buffer(create_buffer(&context, build_iq_matrix(sps, pps))?);
+		picture.add_param(bindings::VABufferType::VAPictureParameterBufferType, &pic_param)?;
+		let iq = build_iq_matrix(sps, pps);
+		picture.add_param(bindings::VABufferType::VAIQMatrixBufferType, &iq)?;
 
 		tracing::trace!("starting picture POC {}", pic.pic_order_cnt);
 		Ok(CurrentPicture {
@@ -1132,13 +1130,14 @@ impl H264 {
 			}
 			_ => {}
 		}
-		let context = &self.sequence.as_ref().expect("sequence built by apply_sps").context;
 
 		let slice_param = build_slice_param(&slice.header, slice.data.len(), &list0, &list1, &slice.pps);
-		current.picture.add_buffer(create_buffer(context, slice_param)?);
 		current
 			.picture
-			.add_buffer(create_buffer(context, BufferType::SliceData(slice.data.to_vec()))?);
+			.add_param(bindings::VABufferType::VASliceParameterBufferType, &slice_param)?;
+		current
+			.picture
+			.add_bytes(bindings::VABufferType::VASliceDataBufferType, slice.data)?;
 
 		Ok(())
 	}
@@ -1969,19 +1968,10 @@ fn copy_plane(
 	width: usize,
 	rows: usize,
 ) -> anyhow::Result<()> {
-	if rows == 0 {
-		return Ok(());
-	}
-	// The driver picks the offset and pitch, so they may be anything: the last row needs only
-	// `width` bytes, and a sum past `usize` holds nothing.
-	let end = (rows - 1)
-		.checked_mul(pitch)
-		.and_then(|start| start.checked_add(offset)?.checked_add(width));
-	if pitch < width
-		|| end.is_none_or(|end| end > src.len())
-		|| rows
-			.checked_mul(width)
-			.is_none_or(|len| len > dst.capacity() - dst.len())
+	crate::image::validate_strided_plane(src.len(), offset, pitch, width, rows)?;
+	if rows
+		.checked_mul(width)
+		.is_none_or(|len| len > dst.capacity() - dst.len())
 	{
 		bail!("VA image plane (offset {offset}, pitch {pitch}) does not hold {rows} rows of {width} bytes");
 	}
@@ -2073,10 +2063,6 @@ fn va_profile(profile: Profile) -> anyhow::Result<VAProfile::Type> {
 			return Err(anyhow!(DecodeErrorKind::Unsupported).context(format!("unsupported H.264 profile {other:?}")))
 		}
 	})
-}
-
-fn create_buffer(context: &Rc<Context>, buffer: BufferType) -> anyhow::Result<Buffer> {
-	context.create_buffer(buffer).context("create VA buffer")
 }
 
 /// 8.2.5.2: validate both field counts throughout the gap before changing the
@@ -2318,7 +2304,7 @@ fn va_surface_id(handle: &Option<Handle>) -> bindings::VASurfaceID {
 }
 
 /// Ported from cros-codecs `fill_va_h264_pic` (BSD-3-Clause), for frames.
-fn fill_va_h264_pic(pic: &PictureData, surface_id: bindings::VASurfaceID) -> PictureH264 {
+fn fill_va_h264_pic(pic: &PictureData, surface_id: bindings::VASurfaceID) -> bindings::VAPictureH264 {
 	let mut flags = 0;
 	let frame_idx = match pic.reference() {
 		Reference::LongTerm => {
@@ -2332,23 +2318,31 @@ fn fill_va_h264_pic(pic: &PictureData, surface_id: bindings::VASurfaceID) -> Pic
 		Reference::None => pic.frame_num,
 	};
 
-	PictureH264::new(
-		surface_id,
+	bindings::VAPictureH264 {
+		picture_id: surface_id,
 		frame_idx,
 		flags,
-		pic.top_field_order_cnt,
-		pic.bottom_field_order_cnt,
-	)
+		TopFieldOrderCnt: pic.top_field_order_cnt,
+		BottomFieldOrderCnt: pic.bottom_field_order_cnt,
+		va_reserved: Default::default(),
+	}
 }
 
 /// Builds the picture used to fill the array slots there is no reference for.
-fn build_invalid_va_h264_pic() -> PictureH264 {
-	PictureH264::new(VA_INVALID_ID, 0, VA_PICTURE_H264_INVALID, 0, 0)
+fn build_invalid_va_h264_pic() -> bindings::VAPictureH264 {
+	bindings::VAPictureH264 {
+		picture_id: VA_INVALID_ID,
+		frame_idx: 0,
+		flags: VA_PICTURE_H264_INVALID,
+		TopFieldOrderCnt: 0,
+		BottomFieldOrderCnt: 0,
+		va_reserved: Default::default(),
+	}
 }
 
 /// Ported from cros-codecs `build_iq_matrix` (BSD-3-Clause). VA-API wants the
 /// scaling lists in raster order, the parameter sets carry them zig-zag.
-fn build_iq_matrix(sps: &Sps, pps: &Pps) -> BufferType {
+fn build_iq_matrix(sps: &Sps, pps: &Pps) -> bindings::VAIQMatrixBufferH264 {
 	const ZIGZAG_4X4: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 	#[rustfmt::skip]
 	const ZIGZAG_8X8: [usize; 64] = [
@@ -2378,10 +2372,11 @@ fn build_iq_matrix(sps: &Sps, pps: &Pps) -> BufferType {
 		}
 	}
 
-	BufferType::IQMatrix(IQMatrix::H264(IQMatrixBufferH264::new(
-		scaling_list4x4,
-		scaling_list8x8,
-	)))
+	bindings::VAIQMatrixBufferH264 {
+		ScalingList4x4: scaling_list4x4,
+		ScalingList8x8: scaling_list8x8,
+		va_reserved: Default::default(),
+	}
 }
 
 /// The `num_ref_frames` the driver is told: the SPS's `max_num_ref_frames`, or one more on AMD
@@ -2405,85 +2400,84 @@ fn build_pic_param(
 	sps: &Sps,
 	pps: &Pps,
 	references: u8,
-) -> BufferType {
+) -> bindings::VAPictureParameterBufferH264 {
 	let curr_pic = fill_va_h264_pic(pic, surface_id);
 
 	let short_term = dpb.short_term_refs_iter().filter(|entry| !entry.pic.nonexisting);
-	let mut refs: Vec<PictureH264> = short_term
-		.chain(dpb.long_term_refs_iter())
-		.take(16)
-		.map(|entry| fill_va_h264_pic(&entry.pic, va_surface_id(&entry.reference)))
-		.collect();
-	refs.resize_with(16, build_invalid_va_h264_pic);
-	let refs: [PictureH264; 16] = refs.try_into().unwrap_or_else(|_| unreachable!("resized to 16"));
+	let mut refs = [build_invalid_va_h264_pic(); 16];
+	for (slot, entry) in refs.iter_mut().zip(short_term.chain(dpb.long_term_refs_iter())) {
+		*slot = fill_va_h264_pic(&entry.pic, va_surface_id(&entry.reference));
+	}
 
 	let (pic_order_cnt_type, log2_max_lsb, delta_always_zero) = match sps.pic_order_cnt {
 		PicOrderCnt::Lsb { log2_max_lsb } => (0, log2_max_lsb, false),
 		PicOrderCnt::Cycle { delta_always_zero, .. } => (1, 4, delta_always_zero),
 		PicOrderCnt::Decode => (2, 4, false),
 	};
-	let seq_fields = H264SeqFields::new(
-		1, // chroma_format_idc: 4:2:0
-		0, // separate_colour_plane_flag
-		sps.gaps_in_frame_num_allowed as u32,
-		1, // frame_mbs_only_flag
-		0, // mb_adaptive_frame_field_flag
-		sps.direct_8x8_inference as u32,
-		// See A.3.3.2.
-		(sps.level.value() >= 31) as u32,
-		u32::from(sps.log2_max_frame_num - 4),
-		pic_order_cnt_type,
-		u32::from(log2_max_lsb - 4),
-		delta_always_zero as u32,
-	);
+	let seq_fields = {
+		let mut bits = bindings::_VAPictureParameterBufferH264__bindgen_ty_1__bindgen_ty_1::default();
+		bits.set_chroma_format_idc(1);
+		bits.set_residual_colour_transform_flag(0);
+		bits.set_gaps_in_frame_num_value_allowed_flag(sps.gaps_in_frame_num_allowed as u32);
+		bits.set_frame_mbs_only_flag(1);
+		bits.set_mb_adaptive_frame_field_flag(0);
+		bits.set_direct_8x8_inference_flag(sps.direct_8x8_inference as u32);
+		// H.264 A.3.3.2.
+		bits.set_MinLumaBiPredSize8x8((sps.level.value() >= 31) as u32);
+		bits.set_log2_max_frame_num_minus4(u32::from(sps.log2_max_frame_num - 4));
+		bits.set_pic_order_cnt_type(pic_order_cnt_type);
+		bits.set_log2_max_pic_order_cnt_lsb_minus4(u32::from(log2_max_lsb - 4));
+		bits.set_delta_pic_order_always_zero_flag(delta_always_zero as u32);
+		bindings::_VAPictureParameterBufferH264__bindgen_ty_1 { bits }
+	};
 
-	let pic_fields = H264PicFields::new(
-		pps.entropy_coding_mode as u32,
-		pps.weighted_pred as u32,
-		u32::from(pps.weighted_bipred_idc),
-		pps.transform_8x8_mode as u32,
-		0, // field_pic_flag
-		pps.constrained_intra_pred as u32,
-		pps.bottom_field_pic_order_in_frame_present as u32,
-		pps.deblocking_filter_control_present as u32,
-		pps.redundant_pic_cnt_present as u32,
-		(pic.nal_ref_idc != 0) as u32,
-	);
+	let pic_fields = {
+		let mut bits = bindings::_VAPictureParameterBufferH264__bindgen_ty_2__bindgen_ty_1::default();
+		bits.set_entropy_coding_mode_flag(pps.entropy_coding_mode as u32);
+		bits.set_weighted_pred_flag(pps.weighted_pred as u32);
+		bits.set_weighted_bipred_idc(u32::from(pps.weighted_bipred_idc));
+		bits.set_transform_8x8_mode_flag(pps.transform_8x8_mode as u32);
+		bits.set_field_pic_flag(0);
+		bits.set_constrained_intra_pred_flag(pps.constrained_intra_pred as u32);
+		bits.set_pic_order_present_flag(pps.bottom_field_pic_order_in_frame_present as u32);
+		bits.set_deblocking_filter_control_present_flag(pps.deblocking_filter_control_present as u32);
+		bits.set_redundant_pic_cnt_present_flag(pps.redundant_pic_cnt_present as u32);
+		bits.set_reference_pic_flag((pic.nal_ref_idc != 0) as u32);
+		bindings::_VAPictureParameterBufferH264__bindgen_ty_2 { bits }
+	};
 
 	// The parser bounds the frame to 1055 macroblocks a side, the quantizer
 	// parameters to -26..=25 from 26, and frame_num below 2^16.
-	BufferType::PictureParameter(PictureParameter::H264(PictureParameterBufferH264::new(
-		curr_pic,
-		refs,
-		(sps.width_mbs - 1) as u16,
-		(sps.height_mbs - 1) as u16,
-		0, // bit_depth_luma_minus8
-		0, // bit_depth_chroma_minus8
-		references,
-		&seq_fields,
+	bindings::VAPictureParameterBufferH264 {
+		CurrPic: curr_pic,
+		ReferenceFrames: refs,
+		picture_width_in_mbs_minus1: (sps.width_mbs - 1) as u16,
+		picture_height_in_mbs_minus1: (sps.height_mbs - 1) as u16,
+		bit_depth_luma_minus8: 0,
+		bit_depth_chroma_minus8: 0,
+		num_ref_frames: references,
+		seq_fields,
 		// FMO is not expressible in VA-API.
-		0,
-		0,
-		0,
-		(pps.pic_init_qp - 26) as i8,
-		(pps.pic_init_qs - 26) as i8,
-		pps.chroma_qp_index_offset as i8,
-		pps.second_chroma_qp_index_offset as i8,
-		&pic_fields,
-		hdr.frame_num as u16,
-	)))
+		num_slice_groups_minus1: 0,
+		slice_group_map_type: 0,
+		slice_group_change_rate_minus1: 0,
+		pic_init_qp_minus26: (pps.pic_init_qp - 26) as i8,
+		pic_init_qs_minus26: (pps.pic_init_qs - 26) as i8,
+		chroma_qp_index_offset: pps.chroma_qp_index_offset as i8,
+		second_chroma_qp_index_offset: pps.second_chroma_qp_index_offset as i8,
+		pic_fields,
+		frame_num: hdr.frame_num as u16,
+		va_reserved: Default::default(),
+	}
 }
 
 /// Ported from cros-codecs `fill_ref_pic_list` (BSD-3-Clause).
-fn fill_ref_pic_list(list: &[&DpbEntry<Handle>]) -> [PictureH264; 32] {
-	let mut pics: Vec<PictureH264> = list
-		.iter()
-		.take(32)
-		.map(|entry| fill_va_h264_pic(&entry.pic, va_surface_id(&entry.reference)))
-		.collect();
-	pics.resize_with(32, build_invalid_va_h264_pic);
-
-	pics.try_into().unwrap_or_else(|_| unreachable!("resized to 32"))
+fn fill_ref_pic_list(list: &[&DpbEntry<Handle>]) -> [bindings::VAPictureH264; 32] {
+	let mut pics = [build_invalid_va_h264_pic(); 32];
+	for (slot, entry) in pics.iter_mut().zip(list) {
+		*slot = fill_va_h264_pic(&entry.pic, va_surface_id(&entry.reference));
+	}
+	pics
 }
 
 /// Ported from cros-codecs `build_slice_param` (BSD-3-Clause).
@@ -2493,7 +2487,7 @@ fn build_slice_param(
 	list0: &[&DpbEntry<Handle>],
 	list1: &[&DpbEntry<Handle>],
 	pps: &Pps,
-) -> BufferType {
+) -> bindings::VASliceParameterBufferH264 {
 	let mut luma_weight_l0 = [0i16; 32];
 	let mut luma_offset_l0 = [0i16; 32];
 	let mut chroma_weight_l0 = [[0i16; 2]; 32];
@@ -2542,38 +2536,39 @@ fn build_slice_param(
 
 	// The parser bounds the quantizer and the deblocking offsets to their VA
 	// fields; the caller checked the macroblock and bit offsets.
-	BufferType::SliceParameter(SliceParameter::H264(SliceParameterBufferH264::new(
-		slice_size as u32,
-		0,
-		VA_SLICE_DATA_FLAG_ALL,
-		hdr.header_bit_size as u16,
-		hdr.first_mb_in_slice as u16,
-		hdr.slice_type_raw % 5,
-		hdr.direct_spatial_mv_pred as u8,
-		hdr.num_ref_idx_l0_active.saturating_sub(1),
-		hdr.num_ref_idx_l1_active.saturating_sub(1),
-		hdr.cabac_init_idc,
-		(hdr.slice_qp - pps.pic_init_qp) as i8,
-		hdr.disable_deblocking_filter_idc,
-		hdr.slice_alpha_c0_offset_div2 as i8,
-		hdr.slice_beta_offset_div2 as i8,
-		fill_ref_pic_list(list0),
-		fill_ref_pic_list(list1),
-		weights.map_or(0, |w| w.luma_log2_denom),
-		weights.map_or(0, |w| w.chroma_log2_denom),
-		fill_l0 as u8,
+	bindings::VASliceParameterBufferH264 {
+		slice_data_size: slice_size as u32,
+		slice_data_offset: 0,
+		slice_data_flag: VA_SLICE_DATA_FLAG_ALL,
+		slice_data_bit_offset: hdr.header_bit_size as u16,
+		first_mb_in_slice: hdr.first_mb_in_slice as u16,
+		slice_type: hdr.slice_type_raw % 5,
+		direct_spatial_mv_pred_flag: hdr.direct_spatial_mv_pred as u8,
+		num_ref_idx_l0_active_minus1: hdr.num_ref_idx_l0_active.saturating_sub(1),
+		num_ref_idx_l1_active_minus1: hdr.num_ref_idx_l1_active.saturating_sub(1),
+		cabac_init_idc: hdr.cabac_init_idc,
+		slice_qp_delta: (hdr.slice_qp - pps.pic_init_qp) as i8,
+		disable_deblocking_filter_idc: hdr.disable_deblocking_filter_idc,
+		slice_alpha_c0_offset_div2: hdr.slice_alpha_c0_offset_div2 as i8,
+		slice_beta_offset_div2: hdr.slice_beta_offset_div2 as i8,
+		RefPicList0: fill_ref_pic_list(list0),
+		RefPicList1: fill_ref_pic_list(list1),
+		luma_log2_weight_denom: weights.map_or(0, |w| w.luma_log2_denom),
+		chroma_log2_weight_denom: weights.map_or(0, |w| w.chroma_log2_denom),
+		luma_weight_l0_flag: fill_l0 as u8,
 		luma_weight_l0,
 		luma_offset_l0,
-		fill_l0 as u8,
+		chroma_weight_l0_flag: fill_l0 as u8,
 		chroma_weight_l0,
 		chroma_offset_l0,
-		fill_l1 as u8,
+		luma_weight_l1_flag: fill_l1 as u8,
 		luma_weight_l1,
 		luma_offset_l1,
-		fill_l1 as u8,
+		chroma_weight_l1_flag: fill_l1 as u8,
 		chroma_weight_l1,
 		chroma_offset_l1,
-	)))
+		va_reserved: Default::default(),
+	}
 }
 
 /// Takes the next non-empty Annex B unit. Unlike `Nalu::next`, a header that breaks the spec is

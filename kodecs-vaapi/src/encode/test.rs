@@ -6,6 +6,28 @@ use crate::testing::Unit as Encoded;
 use crate::{Color, Error, VAEntrypoint, VA_FOURCC_NV12};
 
 #[test]
+fn surface_attribute_integer_helper_ignores_other_types() {
+	use crate::VASurfaceAttribType::{VASurfaceAttribMinHeight, VASurfaceAttribMinWidth};
+	let integer = crate::VASurfaceAttrib {
+		type_: VASurfaceAttribMinWidth,
+		flags: 0,
+		value: 640.into(),
+	};
+	let float = crate::VASurfaceAttrib {
+		type_: VASurfaceAttribMinWidth,
+		flags: 0,
+		value: 640.0f32.into(),
+	};
+	assert_eq!(
+		super::surface_attrib_i32(&[float, integer], VASurfaceAttribMinWidth),
+		Some(640)
+	);
+	assert_eq!(super::surface_attrib_i32(&[float], VASurfaceAttribMinWidth), None);
+	assert_eq!(super::surface_attrib_i32(&[integer], VASurfaceAttribMinHeight), None);
+	assert_eq!(super::alignment(&[integer]), (1, 1));
+}
+
+#[test]
 fn a_size_past_usize_or_u32_is_refused() {
 	coded_size((u32::MAX, 16)).expect_err("a width past u32 once rounded up");
 	#[cfg(target_pointer_width = "64")]

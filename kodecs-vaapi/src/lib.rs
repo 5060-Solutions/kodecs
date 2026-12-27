@@ -24,7 +24,6 @@ mod buffer;
 mod config;
 mod context;
 mod display;
-mod generic_value;
 mod image;
 mod picture;
 mod pool;
@@ -61,7 +60,6 @@ use bindings::*;
 use buffer::*;
 use config::*;
 use context::*;
-use generic_value::*;
 use picture::*;
 use surface::*;
 

@@ -19,14 +19,11 @@
 
 use anyhow::{anyhow, bail};
 
-use super::{alignment, bits::Rbsp, Config, Reference};
+use super::{bits::Rbsp, Config, Reference};
 use crate::{
-	bindings, BufferType, Config as VaConfig, Display, EncCodedBuffer, EncPackedHeaderType, EncPictureParameter,
-	EncPictureParameterBufferHEVC, EncSequenceParameter, EncSequenceParameterBufferHEVC, EncSliceParameter,
-	EncSliceParameterBufferHEVC, HEVCEncPicFields, HEVCEncSeqFields, HevcEncPicSccFields, HevcEncSeqSccFields,
-	HevcEncSliceFields, PictureHEVC, VAConfigAttrib, VAConfigAttribType, VAEntrypoint, VAProfile,
-	VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE, VA_INVALID_ID,
-	VA_PICTURE_HEVC_INVALID, VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE, VA_PREDICTION_DIRECTION_BI_NOT_EMPTY,
+	bindings, Display, EncCodedBuffer, Picture, VAConfigAttrib, VAConfigAttribType, VAEncPackedHeaderType,
+	VAEntrypoint, VAProfile, VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE,
+	VA_INVALID_ID, VA_PICTURE_HEVC_INVALID, VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE, VA_PREDICTION_DIRECTION_BI_NOT_EMPTY,
 };
 
 /// NAL unit types, H.265 Table 7-1.
@@ -188,7 +185,7 @@ pub(super) struct Stream {
 }
 
 impl Stream {
-	/// Settles the parameters for `config` on `display`'s encoder at `entrypoint`, configured as `va_config`.
+	/// Settles the parameters for `config` on `display`'s encoder at `entrypoint`.
 	///
 	/// # Errors
 	///
@@ -196,11 +193,11 @@ impl Stream {
 	pub(super) fn new(
 		display: &Display,
 		entrypoint: VAEntrypoint::Type,
-		va_config: &mut VaConfig,
+		attrs: &[bindings::VASurfaceAttrib],
 		config: &Config,
 	) -> anyhow::Result<Self> {
 		let tools = Tools::query(display, entrypoint)?;
-		Self::with_tools(tools, alignment(va_config), config)
+		Self::with_tools(tools, super::alignment(attrs), config)
 	}
 
 	/// `alignment` is the driver's surface alignment, in samples across and down.
@@ -233,14 +230,30 @@ impl Stream {
 		self.coded
 	}
 
-	/// Returns the VA buffers for one picture, in the order the driver takes them: sequence, picture, slice, then packed headers.
-	pub(super) fn buffers(&self, config: &Config, picture: &super::PictureInfo<'_>, packed: u32) -> Vec<BufferType> {
+	/// Adds the VA buffers for one picture, in the order the driver takes them: sequence, picture, slice, then packed headers.
+	pub(super) fn buffers<T>(
+		&self,
+		picture_out: &mut Picture<crate::PictureNew, T>,
+		config: &Config,
+		picture: &super::PictureInfo<'_>,
+		packed: u32,
+	) -> anyhow::Result<()> {
 		let tools = &self.tools;
 		let poc = picture.count as i32;
-		let current = PictureHEVC::new(picture.recon, poc, 0);
-		let reference = picture.reference.map(|Reference { surface, count }| {
-			PictureHEVC::new(surface, count as i32, VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE)
-		});
+		let current = bindings::VAPictureHEVC {
+			picture_id: picture.recon,
+			pic_order_cnt: poc,
+			flags: 0,
+			va_reserved: Default::default(),
+		};
+		let reference = picture
+			.reference
+			.map(|Reference { surface, count }| bindings::VAPictureHEVC {
+				picture_id: surface,
+				pic_order_cnt: count as i32,
+				flags: VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE,
+				va_reserved: Default::default(),
+			});
 		let slice_type = match (reference.is_some(), tools.gpb) {
 			(false, _) => SLICE_I,
 			(true, false) => SLICE_P,
@@ -248,27 +261,30 @@ impl Stream {
 		};
 		let nal_type = if picture.idr { IDR_W_RADL } else { TRAIL_R };
 
-		let mut buffers = vec![
-			self.sequence_parameters(config, picture.bitrate),
-			self.picture_parameters(picture.coded, current, reference.as_ref(), nal_type),
-			self.slice_parameters(slice_type, reference.as_ref()),
-		];
+		let sequence = self.sequence_parameters(config, picture.bitrate);
+		let pic = self.picture_parameters(picture.coded, current, reference.as_ref(), nal_type);
+		let slice = self.slice_parameters(slice_type, reference.as_ref());
+		picture_out.add_param(bindings::VABufferType::VAEncSequenceParameterBufferType, &sequence)?;
+		picture_out.add_param(bindings::VABufferType::VAEncPictureParameterBufferType, &pic)?;
+		picture_out.add_param(bindings::VABufferType::VAEncSliceParameterBufferType, &slice)?;
 		if picture.idr && packed & VA_ENC_PACKED_HEADER_SEQUENCE != 0 {
-			buffers.extend(super::packed_header(
-				EncPackedHeaderType::Sequence,
+			super::packed_header(
+				picture_out,
+				VAEncPackedHeaderType::VAEncPackedHeaderSequence,
 				&self.headers,
 				self.headers.len() * 8,
-			));
+			)?;
 		}
 		if packed & VA_ENC_PACKED_HEADER_SLICE != 0 {
 			let header = self.slice_header(nal_type, slice_type, picture.count);
-			buffers.extend(super::packed_header(
-				EncPackedHeaderType::Slice,
+			super::packed_header(
+				picture_out,
+				VAEncPackedHeaderType::VAEncPackedHeaderSlice,
 				&header,
 				header.len() * 8,
-			));
+			)?;
 		}
-		buffers
+		Ok(())
 	}
 
 	fn ctb_count(&self) -> u32 {
@@ -276,172 +292,185 @@ impl Stream {
 		self.coded.0.div_ceil(ctb) * self.coded.1.div_ceil(ctb)
 	}
 
-	fn sequence_parameters(&self, config: &Config, bitrate: u32) -> BufferType {
+	fn sequence_parameters(&self, config: &Config, bitrate: u32) -> bindings::VAEncSequenceParameterBufferHEVC {
 		let tools = &self.tools;
-		let fields = HEVCEncSeqFields::new(
-			1, // chroma_format_idc: 4:2:0
-			0,
-			0,
-			0,
-			0,
-			0,
-			tools.amp as u32,
-			tools.sao as u32,
-			0,
-			0,
-			tools.temporal_mvp as u32,
-			0,
-			0,
-		);
-		BufferType::EncSequenceParameter(EncSequenceParameter::Hevc(EncSequenceParameterBufferHEVC::new(
-			MAIN,
-			self.level_idc,
-			0, // Main tier
-			config.gop.get(),
-			config.gop.get(),
-			1, // ip_period: no B pictures
-			bitrate,
-			self.coded.0 as u16,
-			self.coded.1 as u16,
-			&fields,
-			(tools.log2_min_cb - 3) as u8,
-			(tools.log2_ctb - tools.log2_min_cb) as u8,
-			(tools.log2_min_tb - 2) as u8,
-			(tools.log2_max_tb - tools.log2_min_tb) as u8,
-			tools.depth_inter as u8,
-			tools.depth_intra as u8,
-			0,
-			0,
-			0,
-			0,
-			// The VUI is in the packed SPS, which is what goes out.
-			None,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			&HevcEncSeqSccFields::new(0),
-		)))
+		let fields = {
+			let mut bits = bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::default();
+			bits.set_chroma_format_idc(1);
+			bits.set_separate_colour_plane_flag(0);
+			bits.set_bit_depth_luma_minus8(0);
+			bits.set_bit_depth_chroma_minus8(0);
+			bits.set_scaling_list_enabled_flag(0);
+			bits.set_strong_intra_smoothing_enabled_flag(0);
+			bits.set_amp_enabled_flag(tools.amp as u32);
+			bits.set_sample_adaptive_offset_enabled_flag(tools.sao as u32);
+			bits.set_pcm_enabled_flag(0);
+			bits.set_pcm_loop_filter_disabled_flag(0);
+			bits.set_sps_temporal_mvp_enabled_flag(tools.temporal_mvp as u32);
+			bits.set_low_delay_seq(0);
+			bits.set_hierachical_flag(0);
+			bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_1 { bits }
+		};
+		bindings::VAEncSequenceParameterBufferHEVC {
+			general_profile_idc: MAIN,
+			general_level_idc: self.level_idc,
+			general_tier_flag: 0,
+			intra_period: config.gop.get(),
+			intra_idr_period: config.gop.get(),
+			ip_period: 1,
+			bits_per_second: bitrate,
+			pic_width_in_luma_samples: self.coded.0 as u16,
+			pic_height_in_luma_samples: self.coded.1 as u16,
+			seq_fields: fields,
+			log2_min_luma_coding_block_size_minus3: (tools.log2_min_cb - 3) as u8,
+			log2_diff_max_min_luma_coding_block_size: (tools.log2_ctb - tools.log2_min_cb) as u8,
+			log2_min_transform_block_size_minus2: (tools.log2_min_tb - 2) as u8,
+			log2_diff_max_min_transform_block_size: (tools.log2_max_tb - tools.log2_min_tb) as u8,
+			max_transform_hierarchy_depth_inter: tools.depth_inter as u8,
+			max_transform_hierarchy_depth_intra: tools.depth_intra as u8,
+			pcm_sample_bit_depth_luma_minus1: 0,
+			pcm_sample_bit_depth_chroma_minus1: 0,
+			log2_min_pcm_luma_coding_block_size_minus3: 0,
+			log2_max_pcm_luma_coding_block_size_minus3: 0,
+			vui_parameters_present_flag: 0,
+			vui_fields: bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_2 { value: 0 },
+			aspect_ratio_idc: 0,
+			sar_width: 0,
+			sar_height: 0,
+			vui_num_units_in_tick: 0,
+			vui_time_scale: 0,
+			min_spatial_segmentation_idc: 0,
+			max_bytes_per_pic_denom: 0,
+			max_bits_per_min_cu_denom: 0,
+			scc_fields: bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_3 { value: 0 },
+			va_reserved: Default::default(),
+		}
 	}
 
 	fn picture_parameters(
 		&self,
 		coded: &EncCodedBuffer,
-		current: PictureHEVC,
-		reference: Option<&PictureHEVC>,
+		current: bindings::VAPictureHEVC,
+		reference: Option<&bindings::VAPictureHEVC>,
 		nal_type: u8,
-	) -> BufferType {
+	) -> bindings::VAEncPictureParameterBufferHEVC {
 		let tools = &self.tools;
 		let idr = nal_type == IDR_W_RADL;
-		let fields = HEVCEncPicFields::new(
-			idr as u32,
-			if reference.is_some() { 2 } else { 1 }, // coding_type: P (or GPB), else I
-			1,                                       // reference_pic_flag
-			0,
-			0,
-			0,
-			tools.transform_skip as u32,
-			tools.cu_qp_delta as u32,
-			0,
-			0,
-			0,
-			0,
-			0,
-			0,
-			1, // pps_loop_filter_across_slices_enabled_flag
-			0,
-			0,
-			0,
-			0,
-		);
-		let mut references: [PictureHEVC; 15] = std::array::from_fn(|_| invalid());
+		let fields = {
+			let mut bits = bindings::_VAEncPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::default();
+			bits.set_idr_pic_flag(idr as u32);
+			bits.set_coding_type(if reference.is_some() { 2 } else { 1 });
+			bits.set_reference_pic_flag(1);
+			bits.set_dependent_slice_segments_enabled_flag(0);
+			bits.set_sign_data_hiding_enabled_flag(0);
+			bits.set_constrained_intra_pred_flag(0);
+			bits.set_transform_skip_enabled_flag(tools.transform_skip as u32);
+			bits.set_cu_qp_delta_enabled_flag(tools.cu_qp_delta as u32);
+			bits.set_weighted_pred_flag(0);
+			bits.set_weighted_bipred_flag(0);
+			bits.set_transquant_bypass_enabled_flag(0);
+			bits.set_tiles_enabled_flag(0);
+			bits.set_entropy_coding_sync_enabled_flag(0);
+			bits.set_loop_filter_across_tiles_enabled_flag(0);
+			bits.set_pps_loop_filter_across_slices_enabled_flag(1);
+			bits.set_scaling_list_data_present_flag(0);
+			bits.set_screen_content_flag(0);
+			bits.set_enable_gpu_weighted_prediction(0);
+			bits.set_no_output_of_prior_pics_flag(0);
+			bindings::_VAEncPictureParameterBufferHEVC__bindgen_ty_1 { bits }
+		};
+		let mut references = [invalid(); 15];
 		if let Some(reference) = reference {
 			references[0] = *reference;
 		}
-		BufferType::EncPictureParameter(EncPictureParameter::Hevc(EncPictureParameterBufferHEVC::new(
-			current,
-			references,
-			coded.id(),
-			if tools.temporal_mvp { 0 } else { 0xff },
-			0,
-			INIT_QP as u8,
-			self.diff_cu_qp_delta_depth() as u8,
-			0,
-			0,
-			0,
-			0,
-			[0; 19],
-			[0; 21],
-			0,
-			0,
-			0,
-			0,
-			0,
-			nal_type,
-			&fields,
-			0,
-			0,
-			&HevcEncPicSccFields::new(0),
-		)))
+		bindings::VAEncPictureParameterBufferHEVC {
+			decoded_curr_pic: current,
+			reference_frames: references,
+			coded_buf: coded.id(),
+			collocated_ref_pic_index: if tools.temporal_mvp { 0 } else { 0xff },
+			last_picture: 0,
+			pic_init_qp: INIT_QP as u8,
+			diff_cu_qp_delta_depth: self.diff_cu_qp_delta_depth() as u8,
+			pps_cb_qp_offset: 0,
+			pps_cr_qp_offset: 0,
+			num_tile_columns_minus1: 0,
+			num_tile_rows_minus1: 0,
+			column_width_minus1: [0; 19],
+			row_height_minus1: [0; 21],
+			log2_parallel_merge_level_minus2: 0,
+			ctu_max_bitsize_allowed: 0,
+			num_ref_idx_l0_default_active_minus1: 0,
+			num_ref_idx_l1_default_active_minus1: 0,
+			slice_pic_parameter_set_id: 0,
+			nal_unit_type: nal_type,
+			pic_fields: fields,
+			hierarchical_level_plus1: 0,
+			va_byte_reserved: 0,
+			scc_fields: bindings::_VAEncPictureParameterBufferHEVC__bindgen_ty_2 { value: 0 },
+			va_reserved: Default::default(),
+		}
 	}
 
-	fn slice_parameters(&self, slice_type: u8, reference: Option<&PictureHEVC>) -> BufferType {
+	fn slice_parameters(
+		&self,
+		slice_type: u8,
+		reference: Option<&bindings::VAPictureHEVC>,
+	) -> bindings::VAEncSliceParameterBufferHEVC {
 		let tools = &self.tools;
-		let mut list0: [PictureHEVC; 15] = std::array::from_fn(|_| invalid());
-		let mut list1: [PictureHEVC; 15] = std::array::from_fn(|_| invalid());
+		let mut list0 = [invalid(); 15];
+		let mut list1 = [invalid(); 15];
 		if let Some(reference) = reference {
 			list0[0] = *reference;
 			if slice_type == SLICE_B {
 				list1[0] = *reference;
 			}
 		}
-		let fields = HevcEncSliceFields::new(
-			1, // last_slice_of_pic_flag
-			0,
-			0,
-			(tools.temporal_mvp && reference.is_some()) as u32,
-			tools.sao as u32,
-			tools.sao as u32,
-			0,
-			0,
-			0,
-			0,
-			0,
-			1, // collocated_from_l0_flag
-		);
-		BufferType::EncSliceParameter(EncSliceParameter::Hevc(EncSliceParameterBufferHEVC::new(
-			0,
-			self.ctb_count(),
+		let fields = {
+			let mut bits = bindings::_VAEncSliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::default();
+			bits.set_last_slice_of_pic_flag(1);
+			bits.set_dependent_slice_segment_flag(0);
+			bits.set_colour_plane_id(0);
+			bits.set_slice_temporal_mvp_enabled_flag((tools.temporal_mvp && reference.is_some()) as u32);
+			bits.set_slice_sao_luma_flag(tools.sao as u32);
+			bits.set_slice_sao_chroma_flag(tools.sao as u32);
+			bits.set_num_ref_idx_active_override_flag(0);
+			bits.set_mvd_l1_zero_flag(0);
+			bits.set_cabac_init_flag(0);
+			bits.set_slice_deblocking_filter_disabled_flag(0);
+			bits.set_slice_loop_filter_across_slices_enabled_flag(0);
+			bits.set_collocated_from_l0_flag(1);
+			bindings::_VAEncSliceParameterBufferHEVC__bindgen_ty_1 { bits }
+		};
+		bindings::VAEncSliceParameterBufferHEVC {
+			slice_segment_address: 0,
+			num_ctu_in_slice: self.ctb_count(),
 			slice_type,
-			0,
-			0,
-			0,
-			list0,
-			list1,
-			0,
-			0,
-			[0; 15],
-			[0; 15],
-			[[0; 2]; 15],
-			[[0; 2]; 15],
-			[0; 15],
-			[0; 15],
-			[[0; 2]; 15],
-			[[0; 2]; 15],
-			5, // max_num_merge_cand
-			0,
-			0,
-			0,
-			0,
-			0,
-			&fields,
-			0,
-			0,
-		)))
+			slice_pic_parameter_set_id: 0,
+			num_ref_idx_l0_active_minus1: 0,
+			num_ref_idx_l1_active_minus1: 0,
+			ref_pic_list0: list0,
+			ref_pic_list1: list1,
+			luma_log2_weight_denom: 0,
+			delta_chroma_log2_weight_denom: 0,
+			delta_luma_weight_l0: [0; 15],
+			luma_offset_l0: [0; 15],
+			delta_chroma_weight_l0: [[0; 2]; 15],
+			chroma_offset_l0: [[0; 2]; 15],
+			delta_luma_weight_l1: [0; 15],
+			luma_offset_l1: [0; 15],
+			delta_chroma_weight_l1: [[0; 2]; 15],
+			chroma_offset_l1: [[0; 2]; 15],
+			max_num_merge_cand: 5,
+			slice_qp_delta: 0,
+			slice_cb_qp_offset: 0,
+			slice_cr_qp_offset: 0,
+			slice_beta_offset_div2: 0,
+			slice_tc_offset_div2: 0,
+			slice_fields: fields,
+			pred_weight_table_bit_offset: 0,
+			pred_weight_table_bit_length: 0,
+			va_reserved: Default::default(),
+		}
 	}
 
 	fn diff_cu_qp_delta_depth(&self) -> u32 {
@@ -658,8 +687,13 @@ impl Stream {
 }
 
 /// Returns an empty reference slot.
-fn invalid() -> PictureHEVC {
-	PictureHEVC::new(VA_INVALID_ID, 0, VA_PICTURE_HEVC_INVALID)
+fn invalid() -> bindings::VAPictureHEVC {
+	bindings::VAPictureHEVC {
+		picture_id: VA_INVALID_ID,
+		pic_order_cnt: 0,
+		flags: VA_PICTURE_HEVC_INVALID,
+		va_reserved: Default::default(),
+	}
 }
 
 /// Writes the one set of sub-layer ordering limits, for IPPP coding: one reference and the current picture, nothing reordered.
@@ -669,7 +703,7 @@ fn ordering(w: &mut Rbsp) {
 	w.ue(0); // max_latency_increase_plus1
 }
 
-/// Returns the multiple, across and down, the encoder on `display` at `entrypoint`, configured as `va_config`, codes a frame's size at.
+/// Returns the multiple, across and down, the encoder on `display` at `entrypoint`, codes a frame's size at.
 ///
 /// # Errors
 ///
@@ -677,9 +711,9 @@ fn ordering(w: &mut Rbsp) {
 pub(super) fn round(
 	display: &Display,
 	entrypoint: VAEntrypoint::Type,
-	va_config: &mut VaConfig,
+	attrs: &[bindings::VASurfaceAttrib],
 ) -> anyhow::Result<(u32, u32)> {
-	Ok(Tools::query(display, entrypoint)?.round(alignment(va_config)))
+	Ok(Tools::query(display, entrypoint)?.round(super::alignment(attrs)))
 }
 
 /// Writes the timing a VPS and a VUI share: one tick per frame, and an order count step per picture.
