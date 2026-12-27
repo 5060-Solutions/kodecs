@@ -11,5 +11,5 @@ speed, streaming slice headers, and API spike; RTMP throughput; SRT zero-copy
 ring; browser WASM demo), Linux FFI async hardware pipelines for NVENC and
 VA-API, `klaw 0.7` model migration, dependency trimming, developer experience
 (docs, examples, benchmarks, `llms.txt`, and `wasm32` compile gate), and
-recurring audits and upstream syncs, which run on their own schedules without
+recurring upstream syncs, which run on their own schedule without
 waiting for `m1`.
