@@ -14,6 +14,8 @@ After editing Rattle, run `just rattle-prove` on x86-64 or ARM64 Linux (such as 
 
 On a non-proving host, copy the matching `*.rpkg.zst` and any `*.lines` files from the prover's `${XDG_CACHE_HOME:-$HOME/.cache}/snek/mir/` to the same cache directory locally. Leave the `seen*` files behind so `just rattle-check` rechecks the bytes. Run it before building. `just rattle-package` temporarily materializes `src/generated/` and checks and tests the unpacked crates offline without snek.
 
+When porting or writing Rattle crates, file GitHub issues for any improvements you want in the Rattle language, compiler, stdlib, SIMD/intrinsics, or prover on `kixel-ai/rattle`, and for `snek`, translation (`mir2rs`, `mir2llvm`, `snek js`), FFI, or packaging improvements on `kixel-ai/snek` (include the `moq-dev/kodecs` crate/PR, concrete use-case, and any workaround).
+
 # Rules
 
 - No crate here depends on a MoQ crate or MoQ concept; code that needs one stays in moq-dev/moq. A crate moq-dev/moq publishes that is itself useful without MoQ, such as `kio`, doesn't count.
@@ -30,7 +32,7 @@ On a non-proving host, copy the matching `*.rpkg.zst` and any `*.lines` files fr
 
 # Upstreams & Downstreams
 
-- **Upstreams**: `kixel-ai/rattle2`, `kixel-ai/rind`, `kixel-ai/klaw`, `kixel-ai/swole`, and `kixel-ai/quest`.
+- **Upstreams**: `kixel-ai/rattle`, `kixel-ai/snek`, `kixel-ai/rind`, `kixel-ai/klaw`, `kixel-ai/swole`, and `kixel-ai/quest`.
 - **Downstreams**: `moq-dev/moq` (crates.io) and `kixel-ai/kixel.ai` (private).
 
 Quests: before any work, run `quest context` and follow it, or read https://github.com/kixel-ai/quest/blob/main/docs/context.md where `quest` is not installed, unless this session already holds its rules.
