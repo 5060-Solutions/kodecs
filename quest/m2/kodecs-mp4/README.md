@@ -1,4 +1,4 @@
-# Sans-IO ISOBMFF, fMP4/CMAF, and MP4 container engine (kodecs-mp4)
+# [M] Sans-IO ISOBMFF, fMP4/CMAF, and MP4 container engine (kodecs-mp4)
 
 ## Goal
 
@@ -45,3 +45,12 @@ unregistered crate prematurely. Per `AGENTS.md`, evaluate the finished crate in
 (~12,300 non-test LOC extracted: `fmp4` ~8,130, `mp4`/`mp4.rs`/`isobmff.rs`
 ~4,205) and follow `.release-plz.toml`'s first-release procedure only on `moq`'s
 keep verdict.
+
+The 2026-12-28 pre-publish evaluation was repeated against the uncommitted
+`moq` patch at `a37df1a` and dropped because the wider swap still changed the
+HLS packaging digest and lost error distinctions. The durationless producer
+failure from that initial trial was fixed here in `ba4afc28` and covered by
+`all_optionals_have_uniform_presence_and_durationless_runs_are_allowed`, so it
+is not a remaining blocker. The first-release gate remains. A future keep verdict must then
+follow the first-release steps and add the crate to the root `README.md` and
+`llms.txt`.

@@ -15,6 +15,38 @@ use crate::{
 	tables::*,
 };
 
+pub(crate) fn tkhd_layout(data: &[u8]) -> Result<(u16, [i32; 9])> {
+	let version = data.first().copied().ok_or(Error::Eof)?;
+	let times = match version {
+		0 => 20,
+		1 => 32,
+		_ => return Err(Error::Invalid(FourCC::new(*b"tkhd"))),
+	};
+	let matrix = 4usize
+		.checked_add(times)
+		.and_then(|n| n.checked_add(16))
+		.ok_or(Error::Eof)?;
+	let volume_at = matrix.checked_sub(4).ok_or(Error::Eof)?;
+	let volume_end = volume_at.checked_add(2).ok_or(Error::Eof)?;
+	let volume = u16::from_be_bytes(
+		data.get(volume_at..volume_end)
+			.ok_or(Error::Eof)?
+			.try_into()
+			.map_err(|_| Error::Eof)?,
+	);
+	let matrix_end = matrix.checked_add(36).ok_or(Error::Eof)?;
+	let bytes = data.get(matrix..matrix_end).ok_or(Error::Eof)?;
+	let mut values = [0i32; 9];
+	let (words, rest) = bytes.as_chunks::<4>();
+	if !rest.is_empty() {
+		return Err(Error::Eof);
+	}
+	for (value, word) in values.iter_mut().zip(words) {
+		*value = i32::from_be_bytes(*word);
+	}
+	Ok((volume, values))
+}
+
 /// Movie header and borrowed track descriptions.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
@@ -58,7 +90,10 @@ impl<'a> Init<'a> {
 	/// Track headers in file order. No allocation depends on a table count.
 	pub fn tracks(self) -> impl Iterator<Item = Result<Track<'a>>> {
 		siblings(self.moov, id(b"moov"), Some(id(b"trak"))).map(|child| {
-			let track = api::track(child?.body).map_err(Error::fault)?;
+			let child = child?;
+			let track = api::track(child.body).map_err(Error::fault)?;
+			let tkhd = required(child.body, Some(id(b"trak")), b"tkhd")?;
+			let (volume, matrix) = tkhd_layout(tkhd)?;
 			if let Some(edits) = track.edits {
 				ElstView::new(edits)?;
 			}
@@ -93,10 +128,14 @@ impl<'a> Init<'a> {
 				id: track.id,
 				timescale: track.media.value,
 				duration: track.media.duration,
+				language: track.media.language,
 				handler: track.handler.into(),
+				volume,
+				matrix,
 				entries: track.entries,
 				version: track.version,
 				chapter_tracks: track.chapters,
+				encoded: child.encoded,
 			})
 		})
 	}
@@ -121,18 +160,30 @@ pub struct Track<'a> {
 	pub timescale: u32,
 	/// Duration in media ticks.
 	pub duration: Option<u64>,
+	/// Packed ISO-639 language code from `mdhd`, retained for reauthoring.
+	pub language: u16,
 	/// Handler type, for example `vide` or `soun`.
 	pub handler: FourCC,
+	/// Track volume in 8.8 fixed-point units.
+	pub volume: u16,
+	/// The original tkhd transformation matrix in 16.16 fixed-point words.
+	pub matrix: [i32; 9],
 	/// QuickTime chapter track IDs in file order, as big-endian words.
 	pub chapter_tracks: Option<&'a [u8]>,
 	entries: &'a [u8],
 	version: u8,
+	encoded: &'a [u8],
 }
 
 impl<'a> Track<'a> {
 	/// Codec descriptions in sample-description index order (first index is 1).
 	pub fn entries(self) -> impl Iterator<Item = Result<SampleEntry<'a>>> {
 		entries(self.entries, self.version)
+	}
+
+	/// The complete original `trak` box, including its header.
+	pub fn encoded(self) -> &'a [u8] {
+		self.encoded
 	}
 }
 
@@ -152,6 +203,13 @@ pub struct SampleEntry<'a> {
 	/// Image fields for known visual formats.
 	pub visual: Option<Visual<'a>>,
 	pub(crate) encoded: &'a [u8],
+}
+
+impl<'a> SampleEntry<'a> {
+	/// The complete original sample-entry box, including its size and kind.
+	pub fn encoded(self) -> &'a [u8] {
+		self.encoded
+	}
 }
 
 /// Audio fields common to sound descriptions.

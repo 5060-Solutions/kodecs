@@ -47,6 +47,7 @@ exports = [
     "kodecs_mp4::repair::impl-Recovery::push",
     "kodecs_mp4::repair::impl-Recovery::finish",
     "kodecs_mp4::stream::impl-Stream::new",
+    "kodecs_mp4::stream::impl-Stream::set_defaults",
     "kodecs_mp4::stream::impl-Stream::metadata",
     "kodecs_mp4::stream::impl-Stream::step",
     "kodecs_mp4::stream::impl-Stream::finish",

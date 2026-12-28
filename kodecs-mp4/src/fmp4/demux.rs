@@ -18,7 +18,7 @@ pub struct Sample {
 	pub presentation: Option<u64>,
 	/// PTS minus DTS.
 	pub composition: i64,
-	/// Unknown for a zero-duration final sample.
+	/// Unknown when the source did not provide a duration.
 	pub duration: Option<u32>,
 	/// Number of bytes between Start and End.
 	pub size: u32,
@@ -90,6 +90,25 @@ impl Demux {
 		Self {
 			inner: api::Stream::new(limits.into()),
 		}
+	}
+
+	/// Supply one track's `trex` defaults when reading standalone fragments.
+	/// This avoids synthesizing an initialization segment for callers that
+	/// already retain the defaults. Once defaults are supplied, only tracks
+	/// with supplied defaults are emitted.
+	pub fn set_defaults(&mut self, defaults: crate::Defaults) -> Result<()> {
+		self.inner
+			.set_defaults(api::Defaults {
+				id: defaults.id,
+				description: defaults.description,
+				duration: defaults.duration,
+				size: defaults.size,
+				flags: defaults.flags,
+				base: None,
+				moof_relative: false,
+				empty: false,
+			})
+			.map_err(Error::fault)
 	}
 
 	/// Accept any split, including inside headers and samples. Earlier events

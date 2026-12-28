@@ -669,13 +669,24 @@ fn fmp4_init_synthesis_round_trips_inspection() {
 	let parsed = Init::parse(&init).unwrap();
 	let parsed_track = parsed.tracks().next().unwrap().unwrap();
 	assert_eq!((parsed_track.id, parsed_track.timescale), (1, 90_000));
+	assert_eq!(parsed_track.language, 0x55c4);
+	assert_eq!(parsed_track.volume, 0);
+	assert_eq!(parsed_track.matrix, [65536, 0, 0, 0, 65536, 0, 0, 0, 0x40000000]);
+	assert!(!parsed_track.encoded().is_empty());
 	let tkhd_at = init.windows(4).position(|window| window == b"tkhd").unwrap();
 	let tkhd = api::next_box(&init[tkhd_at - 4..], None).unwrap().unwrap();
 	assert_eq!(api::timing(id(b"tkhd"), tkhd.body).unwrap().duration, None);
-	assert_eq!(
-		parsed_track.entries().next().unwrap().unwrap().kind.as_bytes(),
-		*b"avc1"
-	);
+	let entry = parsed_track.entries().next().unwrap().unwrap();
+	assert_eq!(entry.kind.as_bytes(), *b"avc1");
+	assert_eq!(entry.encoded().get(4..8), Some(b"avc1".as_slice()));
+}
+
+#[test]
+fn tkhd_layout_reads_volume_after_alternate_group() {
+	let mut tkhd = vec![0; 76];
+	tkhd[34..36].copy_from_slice(&1u16.to_be_bytes());
+	tkhd[36..38].copy_from_slice(&0x0100u16.to_be_bytes());
+	assert_eq!(crate::inspect::tkhd_layout(&tkhd).unwrap().0, 0x0100);
 }
 
 fn video_init(media_start: Option<u64>, duration: u32, size: u32, flags: u32) -> Vec<u8> {

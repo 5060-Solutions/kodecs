@@ -61,6 +61,23 @@ impl Stream {
 		self.inner.metadata()
 	}
 
+	/// Supply one track's `trex` defaults when reading standalone fragments.
+	/// Once defaults are supplied, only tracks with supplied defaults are emitted.
+	pub fn set_defaults(&mut self, defaults: crate::Defaults) -> Result<()> {
+		self.inner
+			.set_defaults(api::Defaults {
+				id: defaults.id,
+				description: defaults.description,
+				duration: defaults.duration,
+				size: defaults.size,
+				flags: defaults.flags,
+				base: None,
+				moof_relative: false,
+				empty: false,
+			})
+			.map_err(Error::fault)
+	}
+
 	/// Consume a prefix and return its length and any resulting signal.
 	pub fn step(&mut self, input: &[u8]) -> Result<(usize, Signal)> {
 		let (used, signal) = self.inner.step(input).map_err(Error::fault)?;
@@ -113,7 +130,7 @@ pub struct Input<'a> {
 	pub data: &'a [u8],
 	/// Explicit length, which must equal the slice length if present.
 	pub size: Option<u32>,
-	/// Duration in media ticks. Only a final sample may resolve to zero.
+	/// Duration in media ticks. `None` preserves an unknown duration.
 	pub duration: Option<u32>,
 	/// ISO sample flags.
 	pub flags: Option<u32>,

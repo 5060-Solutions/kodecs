@@ -5,7 +5,7 @@
 mod common;
 use common::{Rng, Track, boxed, moov, words};
 use kodecs_mp4::{
-	Error, FourCC, Fragment, Result,
+	Defaults, Error, FourCC, Fragment, Result,
 	fmp4::{Demux, Event, Input, Limits, Mux, Run, Sample},
 };
 
@@ -13,7 +13,7 @@ fn decode(data: &[u8], width: usize) -> Result<Vec<(Sample, Vec<u8>)>> {
 	let mut reader = Demux::new();
 	let mut samples = Vec::new();
 	let mut current = None;
-	let mut payload = Vec::new();
+	let mut payload: Vec<u8> = Vec::new();
 	for chunk in data.chunks(width) {
 		reader.push(chunk, |event| match event {
 			Event::Start(sample) => assert!(current.replace(sample).is_none()),
@@ -127,7 +127,302 @@ fn disjoint_runs_in_wire_order() {
 }
 
 #[test]
-fn all_optionals_have_uniform_presence_and_only_the_last_duration_can_be_unknown() {
+fn absolute_base_offsets_follow_the_stream_position() {
+	fn fragment(base: u64, offset: i32) -> Vec<u8> {
+		let tfhd = boxed(
+			b"tfhd",
+			&words(&[
+				0x19, // base-data-offset, default duration and size
+				1,
+				(base >> 32) as u32,
+				base as u32,
+				1,
+				3,
+			]),
+		);
+		let tfdt = boxed(b"tfdt", &words(&[0x01000000, 0, 0]));
+		let trun = boxed(b"trun", &words(&[1, 1, offset as u32]));
+		let traf = boxed(b"traf", &[tfhd, tfdt, trun].concat());
+		boxed(b"moof", &[boxed(b"mfhd", &words(&[0, 1])), traf].concat())
+	}
+
+	let prefix = boxed(b"free", b"prefix");
+	let first = fragment(prefix.len() as u64, 0);
+	let data_start = prefix.len() + first.len() + 8;
+	let moof = fragment(prefix.len() as u64, i32::try_from(data_start - prefix.len()).unwrap());
+	let bytes = [prefix, moof, boxed(b"mdat", b"abc")].concat();
+	let samples = decode(&bytes, usize::MAX).unwrap();
+	assert_eq!(samples.len(), 1);
+	assert_eq!(samples[0].1, b"abc");
+}
+
+#[test]
+fn explicit_base_offsets_apply_without_a_run_offset() {
+	fn fragment(base: u64) -> Vec<u8> {
+		let tfhd = boxed(b"tfhd", &words(&[0x11, 1, (base >> 32) as u32, base as u32, 3]));
+		let tfdt = boxed(b"tfdt", &words(&[0x01000000, 0, 0]));
+		let trun = boxed(b"trun", &words(&[0, 1]));
+		boxed(
+			b"moof",
+			&[
+				boxed(b"mfhd", &words(&[0, 1])),
+				boxed(b"traf", &[tfhd, tfdt, trun].concat()),
+			]
+			.concat(),
+		)
+	}
+
+	let prefix = boxed(b"free", b"prefix");
+	let first = fragment(0);
+	let base = (prefix.len() + first.len() + 8 + 1) as u64;
+	let bytes = [prefix, fragment(base), boxed(b"mdat", b"0abc")].concat();
+	let samples = decode(&bytes, usize::MAX).unwrap();
+	assert_eq!(samples.len(), 1);
+	assert_eq!(samples[0].1, b"abc");
+}
+
+fn implicit_base_fragment(samples: &[u32]) -> Vec<u8> {
+	let tfhd = boxed(b"tfhd", &words(&[0x10, 1, 3]));
+	let tfdt = boxed(b"tfdt", &words(&[0x01000000, 0, 0]));
+	let trun = |offset: i32| {
+		let mut body = words(&[0x201, samples.len() as u32, offset as u32]);
+		body.extend(samples.iter().flat_map(|size| size.to_be_bytes()));
+		boxed(b"trun", &body)
+	};
+	let traf = |offset: i32| boxed(b"traf", &[tfhd.clone(), tfdt.clone(), trun(offset)].concat());
+	let make = |offset: i32| boxed(b"moof", &[boxed(b"mfhd", &words(&[0, 1])), traf(offset)].concat());
+	let first = make(0);
+	let offset = i32::try_from(first.len() + 8).unwrap();
+	[
+		make(offset),
+		boxed(b"mdat", &vec![b'x'; samples.iter().sum::<u32>() as usize]),
+	]
+	.concat()
+}
+
+fn trex_only_fragment(count: u32) -> Vec<u8> {
+	let tfhd = boxed(b"tfhd", &words(&[0x20000, 1]));
+	let tfdt = boxed(b"tfdt", &words(&[0x01000000, 0, 0]));
+	let trun = |offset: i32| boxed(b"trun", &words(&[1, count, offset as u32]));
+	let make = |offset: i32| {
+		boxed(
+			b"moof",
+			&[
+				boxed(b"mfhd", &words(&[0, 1])),
+				boxed(b"traf", &[tfhd.clone(), tfdt.clone(), trun(offset)].concat()),
+			]
+			.concat(),
+		)
+	};
+	let first = make(0);
+	let offset = i32::try_from(first.len() + 8).unwrap();
+	[make(offset), boxed(b"mdat", &vec![b'x'; count as usize * 3])].concat()
+}
+
+#[test]
+fn tfhd_without_a_base_uses_the_moof_for_data_offsets() {
+	let samples = decode(&implicit_base_fragment(&[3]), usize::MAX).unwrap();
+	assert_eq!(samples.len(), 1);
+	assert_eq!(samples[0].1, b"xxx");
+}
+
+#[test]
+fn durationless_and_zero_sized_samples_are_bounded() {
+	let durationless = decode(&implicit_base_fragment(&[3, 3]), usize::MAX).unwrap();
+	assert_eq!(
+		durationless
+			.iter()
+			.map(|(sample, _)| sample.duration)
+			.collect::<Vec<_>>(),
+		[None, None]
+	);
+
+	let empty = decode(&implicit_base_fragment(&[0, 3]), usize::MAX).unwrap();
+	assert_eq!(empty.len(), 1);
+	assert_eq!(empty[0].1, b"xxx");
+
+	let mut reader = Demux::new();
+	reader
+		.set_defaults(Defaults {
+			id: 1,
+			description: None,
+			duration: Some(1),
+			size: Some(3),
+			flags: None,
+		})
+		.unwrap();
+	let mut payload: Vec<u8> = Vec::new();
+	reader
+		.push(&trex_only_fragment(2), |event| {
+			if let Event::Data(bytes) = event {
+				payload.extend(bytes);
+			}
+		})
+		.unwrap();
+	reader.finish().unwrap();
+	assert_eq!(payload, b"xxxxxx");
+}
+
+#[test]
+fn demux_preserves_open_gop_leading_pictures() {
+	let track = Track::video(5)
+		.keyframes(&[1, 3])
+		.compositions(1, &[0, 0, 200, -100, -100])
+		.edits(&[(400, 0)]);
+	let mut bytes = moov(1000, &[track], &[[1, 1, 100, 10, 0]]);
+	let payloads = vec![vec![0; 10]; 5];
+	let compositions = [0, 0, 200, -100, -100];
+	let flags = [0, 0x01010000, 0, 0x01010000, 0x01010000];
+	let rows: Vec<_> = payloads
+		.iter()
+		.zip(compositions)
+		.zip(flags)
+		.map(|((data, composition), flags)| Input::new(data, 100, flags, composition).unwrap())
+		.collect();
+	Mux::new(Limits {
+		metadata: 4096,
+		samples: 5,
+		media: 50,
+	})
+	.fragment(Run::new(1, 1, 0), &rows, |part| bytes.extend(part))
+	.unwrap();
+
+	let mut reader = Demux::new();
+	let mut samples = Vec::new();
+	reader
+		.push(&bytes, |event| {
+			if let Event::Start(sample) = event {
+				samples.push((sample.dts, sample.pts, sample.presentation, sample.sync));
+			}
+		})
+		.unwrap();
+	reader.finish().unwrap();
+	assert_eq!(
+		samples,
+		[
+			(0, 0, Some(0), true),
+			(100, 100, Some(100), false),
+			(200, 400, Some(400), true),
+			(300, 200, Some(200), false),
+			(400, 300, Some(300), false),
+		]
+	);
+}
+
+#[test]
+fn ignored_tracks_still_advance_the_media_cursor() {
+	let meta = Track {
+		id: 2,
+		handler: *b"meta",
+		..Track::audio(0)
+	};
+	let mut out = moov(
+		1000,
+		&[Track::video(0), meta.clone()],
+		&[[1, 1, 1, 3, 0], [2, 1, 1, 3, 0]],
+	);
+	let traf = |id: u32, offset: i32| {
+		boxed(
+			b"traf",
+			&[
+				boxed(b"tfhd", &words(&[0x20000, id])),
+				boxed(b"tfdt", &words(&[0x01000000, 0, 0])),
+				boxed(b"trun", &words(&[1, 1, offset as u32])),
+			]
+			.concat(),
+		)
+	};
+	let make = |first: i32, second: i32| {
+		boxed(
+			b"moof",
+			&[boxed(b"mfhd", &words(&[0, 1])), traf(1, first), traf(2, second)].concat(),
+		)
+	};
+	let first = make(0, 0);
+	let data = i32::try_from(first.len() + 8).unwrap();
+	out.extend([make(data, data + 3), boxed(b"mdat", b"abcXYZ")].concat());
+	let samples = decode(&out, usize::MAX).unwrap();
+	assert_eq!(samples.len(), 1);
+	assert_eq!(samples[0].1, b"abc");
+
+	let make_no_metadata = |offset: i32| {
+		boxed(
+			b"moof",
+			&[
+				boxed(b"mfhd", &words(&[0, 1])),
+				boxed(b"traf", &boxed(b"tfhd", &words(&[0, 2]))),
+				boxed(
+					b"traf",
+					&[
+						boxed(b"tfhd", &words(&[0, 1])),
+						boxed(b"tfdt", &words(&[0x01000000, 0, 0])),
+						boxed(b"trun", &words(&[1, 1, offset as u32])),
+					]
+					.concat(),
+				),
+			]
+			.concat(),
+		)
+	};
+	let first = make_no_metadata(0);
+	let offset = i32::try_from(first.len() + 8).unwrap();
+	let no_metadata = make_no_metadata(offset);
+	let bytes = [
+		moov(1000, &[Track::video(0), meta], &[[1, 1, 1, 3, 0], [2, 1, 1, 3, 0]]),
+		no_metadata,
+		boxed(b"mdat", b"abc"),
+	]
+	.concat();
+	let samples = decode(&bytes, usize::MAX).unwrap();
+	assert_eq!(samples.len(), 1);
+	assert_eq!(samples[0].1, b"abc");
+}
+
+#[test]
+fn implicit_bases_chain_supported_tracks_and_tfhd_selects_description() {
+	let mut video = Track::video(0);
+	video.entries.push(video.entries[0].clone());
+	let audio = Track {
+		id: 2,
+		..Track::audio(0)
+	};
+	let mut init = moov(1000, &[video, audio], &[[1, 1, 1, 3, 0], [2, 1, 1, 3, 0]]);
+	let traf = |id: u32, description: Option<u32>| {
+		let flags = description.map_or(0, |_| 2);
+		let mut tfhd = words(&[flags, id]);
+		if let Some(description) = description {
+			tfhd.extend(description.to_be_bytes());
+		}
+		boxed(
+			b"traf",
+			&[
+				boxed(b"tfhd", &tfhd),
+				boxed(b"tfdt", &words(&[0x01000000, 0, 0])),
+				boxed(b"trun", &words(&[0, 1])),
+			]
+			.concat(),
+		)
+	};
+	let moof = boxed(
+		b"moof",
+		&[boxed(b"mfhd", &words(&[0, 1])), traf(1, Some(2)), traf(2, None)].concat(),
+	);
+	init.extend([moof, boxed(b"mdat", b"abcXYZ")].concat());
+	let mut reader = Demux::new();
+	let mut samples = Vec::new();
+	reader
+		.push(&init, |event| {
+			if let Event::Start(sample) = event {
+				samples.push((sample.id, sample.description));
+			}
+		})
+		.unwrap();
+	reader.finish().unwrap();
+	assert_eq!(samples, [(1, 2), (2, 1)]);
+}
+
+#[test]
+fn all_optionals_have_uniform_presence_and_durationless_runs_are_allowed() {
 	let mux = Mux::new(Limits {
 		metadata: 1024,
 		samples: 2,
@@ -157,6 +452,8 @@ fn all_optionals_have_uniform_presence_and_only_the_last_duration_can_be_unknown
 	] {
 		assert!(mux.fragment(run, &[bad, row], |_| panic!("partial output")).is_err());
 	}
+	let unknown = Input { duration: None, ..row };
+	assert!(mux.fragment(Run::new(1, 3, 3), &[unknown, unknown], |_| {}).is_ok());
 	let mut bytes = Vec::new();
 	let next = mux
 		.fragment(

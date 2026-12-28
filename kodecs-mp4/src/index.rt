@@ -672,7 +672,12 @@ pub fn fragment_base(header: Defaults, start: u64, after: u64) -> u64 {
 /// Where the data of a `traf` ends whose track is left out. This walks only rows that have a size, so that a count alone
 /// costs nothing.
 pub fn fragment_end(traf: &[u8], header: Defaults, movie: Option<Defaults>, base: u64) -> Result<u64, Fault> {
-    let mut offset = base;
+    fragment_end_from(traf, header, movie, base, base)
+}
+
+/// As [`fragment_end`], with a separate physical start for an offset-less run.
+pub fn fragment_end_from(traf: &[u8], header: Defaults, movie: Option<Defaults>, base: u64, start: u64) -> Result<u64, Fault> {
+    let mut offset = start;
     let mut rest = traf;
     for _ in traf {
         let Some(child) = find(rest, Some(TRAF), TRUN)? else { break };

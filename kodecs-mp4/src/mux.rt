@@ -66,8 +66,8 @@ pub fn fragment(info: Run, rows: Vec<Row>, limits: Limits) -> Result<Written, Fa
         if shape(s) != flags { return Err(Fault::Invalid(TRUN)); }
         n = n.checked_sub(1).ok_or(Fault::Invalid(TRUN))?;
         if s.size.is_none() && info.defaults.size.is_none() { return Err(Fault::Invalid(TRUN)); }
-        if s.duration.is_none() && info.defaults.duration.is_none() && n != 0 { return Err(Fault::Invalid(TRUN)); }
-        let value = resolve(s, defaults, next_dts, n == 0)?;
+        let value = resolve(s, defaults, next_dts)?;
+        if value.size == 0 || (s.duration == Some(0) && n != 0) { return Err(Fault::Invalid(TRUN)); }
         if value.size != row.bytes { return Err(Fault::Invalid(MDAT)); }
         payload = payload.checked_add(row.bytes as u64).ok_or(Fault::TooLarge(MDAT))?;
         if payload > limits.media { return Err(Fault::TooLarge(MDAT)); }
