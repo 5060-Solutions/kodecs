@@ -222,6 +222,8 @@ pub struct State {
     /// How coarse frames are at this bitrate when the savings are as they should be.
     size: f32,
     bitrate: u32,
+    /// The savings to have by now.
+    aim: u32,
     tracks: [Track; 8],
     grids: [Grid; 5],
     spectrum: [f32; 1024],
@@ -237,6 +239,7 @@ impl State {
             rest: 0,
             size: 0.0,
             bitrate: 0,
+            aim: 0,
             tracks: [masking::EMPTY; 8],
             grids: [grid::EMPTY; 5],
             spectrum: [0.0; 1024],
@@ -283,6 +286,10 @@ fn arrange(spectrum: &[f32; 1024], grid: &Grid, swb: &[u16], track: &mut Track) 
     if grid.short() { weave(spectrum, grid, swb, &mut track.lines); } else { track.lines = *spectrum; }
     measure(track, grid);
 }
+
+/// How many frames it takes to build up the savings of a new stream or bitrate. That is about half a second. All at once,
+/// they would starve whatever it starts with, and nothing after it needs them that much more.
+const RAMP: u32 = 24;
 
 /// Works out an element's lines and their noise limits.
 fn analyze_element(plan: &Plan, state: &mut State, at: usize)
@@ -483,9 +490,9 @@ pub fn encode(plan: &Plan, state: &mut State, to: &mut [u8]) -> Result<usize, En
     // savings, it only does down to about 25 dB below the noise limits: a stream that starts quietly has a use for them later.
     let savings = goal > share / 4;
     let steady = state.bitrate == plan.bitrate && savings;
-    let (wanted, saved): (Real, Real) = (goal.max(1).cast(), state.saved.cast());
-    // From 3 for no savings to 0 for those that we want, and on for more.
-    let far = (real(1.0) - saved / wanted) * 3.0;
+    let (wanted, aim, saved): (Real, Real, Real) = (goal.max(1).cast(), state.aim.cast(), state.saved.cast());
+    // From 3 for no savings to 0 for those that we want, and on for more. It is less while they are still to build up.
+    let far = (aim - saved) / wanted * 3.0;
     let guess: u32 = (real(state.size) + far * 5.0).max(real(0.0)).cast();
     let guess = guess.min(COARSEST);
     let size = search(plan, state, middle, if steady { Some(guess) } else { None }, limit, if savings && !steady { 130 } else { 0 });
@@ -507,6 +514,10 @@ pub fn encode(plan: &Plan, state: &mut State, to: &mut [u8]) -> Result<usize, En
         let next = if steady { real(state.size) + far * speed + (size - guess) * 0.25 } else { size };
         state.size = sample(next.max(real(0.0)));
         state.bitrate = plan.bitrate;
+        let pace = goal / RAMP + 1;
+        state.aim = if !steady { state.saved.min(most) }
+            else if state.aim < goal { state.aim.saturating_add(pace).min(goal) }
+            else { state.aim.saturating_sub(pace).max(goal) };
     }
     Ok(length)
 }

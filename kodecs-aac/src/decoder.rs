@@ -1,4 +1,4 @@
-use crate::api::{self, Config, Error, High, Matrix, QmfScratch, SbrFrame, Scratch, Signal, Stereo};
+use crate::api::{self, Error, High, Matrix, QmfScratch, SbrFrame, Scratch, Signal, Stereo};
 use std::fmt;
 
 impl fmt::Display for Error {
@@ -23,7 +23,7 @@ struct History {
 /// An AAC-LC and HE-AAC decoder. Construction allocates all scratch and fixes the
 /// output shape. Each call consumes exactly one packet in the chosen framing.
 pub struct Decoder {
-	config: Config,
+	config: api::Config,
 	adts: bool,
 	seed: u32,
 	history: Vec<History>,
@@ -60,7 +60,7 @@ impl Decoder {
 		Ok(Self::open(api::adts_config(first)?, true))
 	}
 
-	fn open(config: Config, adts: bool) -> Self {
+	fn open(config: api::Config, adts: bool) -> Self {
 		let l = config.layout;
 		let n = usize::from(l.front + l.side + l.back + l.lfe);
 		let doubled = config.rate != config.core_rate;
@@ -89,8 +89,8 @@ impl Decoder {
 	}
 
 	/// Rate, channels and signalling determined at construction.
-	pub fn config(&self) -> Config {
-		self.config
+	pub fn config(&self) -> crate::Config {
+		crate::Config::new(self.config)
 	}
 
 	/// Samples per output channel in one access unit.

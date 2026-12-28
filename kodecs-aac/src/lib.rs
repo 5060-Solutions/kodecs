@@ -1,4 +1,33 @@
-#![doc = include_str!("../README.md")]
+//! Decode AAC-LC, HE-AAC v1 (SBR) and HE-AAC v2 (PS), and encode AAC-LC.
+//!
+//! Pass the MPEG-4 AudioSpecificConfig to [`Decoder::new`] or the first ADTS
+//! frame to [`Decoder::from_adts`]. [`Decoder::config`] fixes the rate and
+//! channel count before the first packet. [`Encoder::config`] supplies the
+//! complete configuration for raw access units. Account for [`Encoder::PRIMING`]
+//! samples per channel when aligning the decoded audio.
+//!
+//! The decoder writes channels in MPEG element order. Reorder multichannel
+//! PCM for the encoder, WAVE or FFmpeg. For 5.1 the decoder gives center,
+//! left, right, left surround, right surround, LFE. For 7.1, configuration
+//! 7 puts a left/right center pair before the main front pair. Configuration
+//! 12 puts side speakers after the main front pair and before the back pair.
+//! See [`Layout::channels`] for the core elements and [`ChannelLayout`] for
+//! encoder input order.
+//!
+//! Rattle proves bounds, integer overflow freedom and termination on the
+//! core's MIR with 64-bit `core` and `alloc`, checking AAC `usize` bounds at
+//! both widths. The Rust shell forbids unsafe code. The isolated generated
+//! `mir2rs` runtime uses checked operations on 32-bit targets (including
+//! WebAssembly) and unchecked operations on 64-bit targets.
+//!
+//! The proof stops at MIR. Interpreter replay tests the translation, and the
+//! harness compares audio against direct `f64` transforms, ISO/IEC 14496-26
+//! vectors and FFmpeg 9.0.
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
 // mir2rs emits lint attributes for its shared runtime. Only these files
 // contain unsafe code, and they need crate-relative paths to one another.
 #[expect(
@@ -11,7 +40,16 @@ mod generated {
 }
 use generated::{api, mir, rt, simd};
 
-pub use api::{Config, EncodeError, Error, Header, Layout, Signal, parse_adts, parse_config};
+/// Invalid encoder settings, samples or buffer dimensions.
+pub use api::EncodeError;
+/// A decoding, framing or configuration error.
+pub use api::Error;
+/// Whether the configuration requires, permits or rules out an extension.
+pub use api::Signal;
+
+#[forbid(unsafe_code)]
+mod config;
+pub use config::{Channel, Config, Header, Layout, Position, parse_adts, parse_config};
 
 #[cfg(feature = "internals")]
 #[doc(hidden)]

@@ -124,13 +124,17 @@ fn book(balance: bool, coarse: bool, time: bool) -> usize {
     }
 }
 
-fn envelopes(bits: &mut BitReader<'_>, b: &Bands, side: &mut Side, prev: &Side, balance: bool) -> Result<(), Error> {
+/// `chain` stays set while time deltas lead all the way back to an earlier block.
+/// A value out of range then says that it isn't the one they count from.
+fn envelopes(bits: &mut BitReader<'_>, b: &Bands, side: &mut Side, prev: &Side, balance: bool, past: &mut bool) -> Result<(), Error> {
     let g = side.grid;
     let old = prev.grid.count;
     if b.n > 64 || old == 0 || old > 5 || g.count > 5 { return Err(Error::Invalid); }
     let step = if balance { 2 } else { 1 };
+    let mut chain = true;
     for e in 0..g.count {
         let time = side.dt[e];
+        chain = chain && time;
         let bands = if g.high[e] { &b.high } else { &b.low };
         let n = if g.high[e] { b.n } else { (b.n + 1) / 2 };
         let tree = book(balance, g.coarse, time);
@@ -146,18 +150,23 @@ fn envelopes(bits: &mut BitReader<'_>, b: &Bands, side: &mut Side, prev: &Side, 
                 bits.bits(7 - balance as u32 - g.coarse as u32)? as i32
             } else { delta(bits, tree)? };
             value = value.saturating_add(change.saturating_mul(step));
-            if value < 0 || value > 127 { return Err(Error::Invalid); }
+            if value < 0 || value > 127 {
+                *past = *past || chain;
+                return Err(Error::Invalid);
+            }
             side.env[e][start..end].fill(value as u8);
         }
     }
     Ok(())
 }
 
-fn noise(bits: &mut BitReader<'_>, b: &Bands, side: &mut Side, prev: &Side, balance: bool) -> Result<(), Error> {
+fn noise(bits: &mut BitReader<'_>, b: &Bands, side: &mut Side, prev: &Side, balance: bool, past: &mut bool) -> Result<(), Error> {
     if b.nq > 5 { return Err(Error::Invalid); }
     let step = if balance { 2 } else { 1 };
+    let mut chain = true;
     for e in 0..side.grid.count.min(2) {
         let time = side.dt[5 + e];
+        chain = chain && time;
         let tree = if !time { book(balance, true, false) }
             else if balance { t::T_HUFFMAN_NOISE_BAL_3_0DB } else { t::T_HUFFMAN_NOISE_3_0DB };
         let mut value = 0i32;
@@ -167,7 +176,10 @@ fn noise(bits: &mut BitReader<'_>, b: &Bands, side: &mut Side, prev: &Side, bala
             }
             let change = if j == 0 && !time { bits.bits(5)? as i32 } else { delta(bits, tree)? };
             value = value.saturating_add(change.saturating_mul(step));
-            if value < 0 || value > 30 { return Err(Error::Invalid); }
+            if value < 0 || value > 30 {
+                *past = *past || chain;
+                return Err(Error::Invalid);
+            }
             side.noise[e][j] = value as u8;
         }
     }
@@ -190,6 +202,8 @@ fn harmonics(bits: &mut BitReader<'_>, b: &Bands, side: &mut Side) -> Result<(),
 pub struct SbrFrame {
     pub bands: Bands,
     pub reset: bool,
+    /// The block has no usable high band, only the core.
+    pub muted: bool,
     pub coupled: bool,
     pub left: Side,
     pub right: Side,
@@ -198,7 +212,18 @@ pub struct SbrFrame {
 
 impl SbrFrame {
     pub fn new() -> SbrFrame {
-        SbrFrame { bands: frequency::EMPTY, reset: true, coupled: false, left: SILENT, right: SILENT, stereo: ps::EMPTY }
+        SbrFrame { bands: frequency::EMPTY, reset: true, muted: true, coupled: false, left: SILENT, right: SILENT, stereo: ps::EMPTY }
+    }
+
+    /// Without the references that time deltas need, play the core alone, and
+    /// count from silence until an envelope arrives without them. The header
+    /// stays, as few streams ever change it.
+    fn restart(&mut self) {
+        self.muted = true;
+        self.coupled = false;
+        self.left = SILENT;
+        self.right = SILENT;
+        self.stereo.restart();
     }
 }
 
@@ -208,7 +233,58 @@ pub fn extension<'a>(bits: &mut BitReader<'a>) -> Result<BitReader<'a>, Error> {
     bits.take(8 * count)
 }
 
+/// What follows the header. Sets `past` where references are at fault.
+fn payload(bits: &mut BitReader<'_>, pair: bool, config: Config, frame: &mut SbrFrame, past: &mut bool) -> Result<(), Error> {
+    let b = &frame.bands;
+    if bits.flag()? { bits.skip(if pair { 8 } else { 4 })?; }
+    let coupled = pair && bits.flag()?;
+    let (mut l, mut r) = (SILENT, SILENT);
+    l.grid = grid(bits, b.coarse)?;
+    if pair { r.grid = if coupled { l.grid } else { grid(bits, b.coarse)? }; }
+    directions(bits, &mut l)?;
+    if pair { directions(bits, &mut r)?; }
+    inverse(bits, b.nq, &mut l)?;
+    if coupled { r.mode = l.mode; } else if pair { inverse(bits, b.nq, &mut r)?; }
+    envelopes(bits, b, &mut l, &frame.left, false, past)?;
+    if pair && !coupled { envelopes(bits, b, &mut r, &frame.right, false, past)?; }
+    noise(bits, b, &mut l, &frame.left, false, past)?;
+    if coupled { envelopes(bits, b, &mut r, &frame.right, true, past)?; }
+    if pair { noise(bits, b, &mut r, &frame.right, coupled, past)?; }
+    harmonics(bits, b, &mut l)?;
+    if pair { harmonics(bits, b, &mut r)?; }
+    frame.coupled = coupled;
+    frame.left = l;
+    frame.right = r;
+    frame.stereo.count = 0;
+    if bits.flag()? {
+        let mut ext = extension(bits)?;
+        let mut seen = false;
+        // Each extension consumes at least a two-bit identifier.
+        for _i in 0..ext.left() / 2 {
+            if ext.left() < 8 { break; }
+            if ext.bits(2)? == 2 {
+                if seen { return Err(Error::Invalid); }
+                if let Signal::Absent = config.ps { return Err(Error::Changed); }
+                ps::parse(&mut ext, &mut frame.stereo)?;
+                seen = true;
+            } else {
+                // No length field follows an unknown ID. The rest of
+                // this bounded extension belongs to that payload.
+                break;
+            }
+        }
+    }
+    if bits.left() >= 8 { return Err(Error::Invalid); }
+    Ok(())
+}
+
 /// Parse into staging storage. Commit only after the last ADTS block.
+///
+/// Nothing in a stream says that blocks are missing, but one after a gap may
+/// lack what went with them. Without its header, fields don't add up. Without
+/// its references, values leave their range. Such a block restarts the extension
+/// and plays its core. One with a header of its own is invalid if it doesn't
+/// parse or its values left their range by themselves, as is a bad checksum.
 pub fn side_info(data: &[u8], span: u32, config: Config, frame: &mut SbrFrame) -> Result<(), Error> {
     if span == 0 {
         *frame = SbrFrame::new();
@@ -233,54 +309,31 @@ pub fn side_info(data: &[u8], span: u32, config: Config, frame: &mut SbrFrame) -
         }
         _ => return Err(Error::Invalid),
     }
+    let muted = frame.muted;
     frame.reset = false;
-    if bits.flag()? {
+    let header = bits.flag()?;
+    if header {
         if config.core_rate > 96000 { return Err(Error::Invalid); }
         let b = frequency::header(&mut bits, config.core_rate * 2)?;
         frame.reset = b.key != frame.bands.key;
         frame.bands = b;
     }
-    let b = &frame.bands;
     // Before the first header, 4.5.2.8.1 specifies delay adjustment only.
-    if b.key == 0 { return Ok(()); }
-    if bits.flag()? { bits.skip(if pair { 8 } else { 4 })?; }
-    let coupled = pair && bits.flag()?;
-    let (mut l, mut r) = (SILENT, SILENT);
-    l.grid = grid(&mut bits, b.coarse)?;
-    if pair { r.grid = if coupled { l.grid } else { grid(&mut bits, b.coarse)? }; }
-    directions(&mut bits, &mut l)?;
-    if pair { directions(&mut bits, &mut r)?; }
-    inverse(&mut bits, b.nq, &mut l)?;
-    if coupled { r.mode = l.mode; } else if pair { inverse(&mut bits, b.nq, &mut r)?; }
-    envelopes(&mut bits, b, &mut l, &frame.left, false)?;
-    if pair && !coupled { envelopes(&mut bits, b, &mut r, &frame.right, false)?; }
-    noise(&mut bits, b, &mut l, &frame.left, false)?;
-    if coupled { envelopes(&mut bits, b, &mut r, &frame.right, true)?; }
-    if pair { noise(&mut bits, b, &mut r, &frame.right, coupled)?; }
-    harmonics(&mut bits, b, &mut l)?;
-    if pair { harmonics(&mut bits, b, &mut r)?; }
-    frame.coupled = coupled;
-    frame.left = l;
-    frame.right = r;
-    frame.stereo.count = 0;
-    if bits.flag()? {
-        let mut ext = extension(&mut bits)?;
-        let mut seen = false;
-        // Each extension consumes at least a two-bit identifier.
-        for _i in 0..ext.left() / 2 {
-            if ext.left() < 8 { break; }
-            if ext.bits(2)? == 2 {
-                if seen { return Err(Error::Invalid); }
-                if let Signal::Absent = config.ps { return Err(Error::Changed); }
-                ps::parse(&mut ext, &mut frame.stereo)?;
-                seen = true;
-            } else {
-                // No length field follows an unknown ID. The rest of
-                // this bounded extension belongs to that payload.
-                break;
-            }
+    if frame.bands.key == 0 { return Ok(()); }
+    let mut past = !header;
+    let mut next = *frame;
+    match payload(&mut bits, pair, config, &mut next, &mut past) {
+        Ok(()) => {
+            // The high band starts over, as after a change of its bands.
+            next.reset = next.reset || muted;
+            next.muted = false;
+            *frame = next;
+        }
+        Err(Error::Changed) => return Err(Error::Changed),
+        Err(e) => {
+            if !past { return Err(e); }
+            frame.restart();
         }
     }
-    if bits.left() >= 8 { return Err(Error::Invalid); }
     Ok(())
 }

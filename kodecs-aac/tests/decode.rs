@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use kodecs_aac::{Decoder, Error, Signal, parse_adts, parse_config};
+use kodecs_aac::{Channel, Decoder, Error, Position, Signal, parse_adts, parse_config};
 
 // Two independent tones at 723 and 1904 Hz, 44.1 kHz stereo, encoded
 // by FFmpeg 9.0 with PNS off. Recipe in the harness README.
@@ -37,6 +37,39 @@ fn framing_and_planes_match_across_window_changes() {
 		assert!(pcm[2048].is_nan());
 	}
 	assert!(signal);
+}
+
+#[test]
+fn core_channels_follow_mpeg_element_order() {
+	use Channel::{Pair, Single};
+	use Position::{Back, Front, Lfe, Side};
+
+	let center = Single(Front);
+	let front = Pair(Front);
+	let side = Pair(Side);
+	let back = Pair(Back);
+	let lfe = Single(Lfe);
+	for (number, channels) in [
+		(1, &[center][..]),
+		(2, &[front, front]),
+		(3, &[center, front, front]),
+		(4, &[center, front, front, Single(Back)]),
+		(5, &[center, front, front, back, back]),
+		(6, &[center, front, front, back, back, lfe]),
+		(7, &[center, front, front, front, front, back, back, lfe]),
+		(11, &[center, front, front, back, back, Single(Back), lfe]),
+		(12, &[center, front, front, side, side, back, back, lfe]),
+	] {
+		let asc = [0x12, number << 3];
+		let config = parse_config(&asc).unwrap();
+		assert_eq!(config.layout.channels(), channels);
+		assert_eq!(Decoder::new(&asc).unwrap().config(), config);
+	}
+	let header = parse_adts(TONES).unwrap();
+	assert_eq!(header.config(), parse_config(STEREO));
+	let ps = parse_config(&[0xeb, 0x8a, 0x08]).unwrap();
+	assert_eq!(ps.channels, 2);
+	assert_eq!(ps.layout.channels(), &[center]);
 }
 
 fn grouped(frames: &[&[u8]], crc: bool) -> Vec<u8> {
@@ -156,6 +189,41 @@ fn packed(fields: &[(usize, usize)]) -> Vec<u8> {
 }
 
 #[test]
+fn program_pairs_are_distinct_from_singles_and_lfe() {
+	// Front CPE tag 15, side CPE tag 0, back SCE tag 7 and LFE tag 0.
+	let mut asc = vec![0x12, 0x00];
+	asc.extend(packed(&[
+		(0, 4),
+		(1, 2),
+		(4, 4),
+		(1, 4),
+		(1, 4),
+		(1, 4),
+		(1, 2),
+		(0, 10),
+		(31, 5),
+		(16, 5),
+		(7, 5),
+		(0, 4),
+	]));
+	asc.push(0);
+	let config = parse_config(&asc).unwrap();
+	use Channel::{Pair, Single};
+	use Position::{Back, Front, Lfe, Side};
+	assert_eq!(
+		config.layout.channels(),
+		&[
+			Pair(Front),
+			Pair(Front),
+			Pair(Side),
+			Pair(Side),
+			Single(Back),
+			Single(Lfe)
+		]
+	);
+}
+
+#[test]
 fn program_tags_route_independent_of_element_order() {
 	// Two front SCEs in declaration order 3, 7.
 	let mut pce = vec![
@@ -176,6 +244,10 @@ fn program_tags_route_independent_of_element_order() {
 	asc.extend(packed(&pce));
 	asc.push(0);
 	let mut decoder = Decoder::new(&asc).unwrap();
+	assert_eq!(
+		decoder.config().layout.channels(),
+		&[Channel::Single(Position::Front); 2]
+	);
 	let mut pcm = [0.0; 2048];
 	// Tag 7 has noise in the lowest band. Tag 3 is silent.
 	let frame = packed(&[
@@ -626,4 +698,127 @@ fn sbr_crc_covers_fill_bits_and_ps_respects_an_explicit_opt_out() {
 		decoder.decode_interleaved(&he::access_unit(20), &mut pcm),
 		Err(Error::Changed)
 	);
+}
+
+// Two tones in 48 kHz HE-AAC v2 by FDK AAC, with time deltas, and SBR and PS
+// headers in only some units. Source in the harness README.
+const HE_V2: &[u8] = include_bytes!("data/he-v2.aac");
+
+/// The access units of `HE_V2` without their ADTS headers.
+fn he_v2() -> Vec<&'static [u8]> {
+	let mut stream = HE_V2;
+	let mut units = Vec::new();
+	while !stream.is_empty() {
+		let header = parse_adts(stream).unwrap();
+		let (packet, rest) = stream.split_at(usize::from(header.frame_bytes));
+		units.push(&packet[usize::from(header.header_bytes)..]);
+		stream = rest;
+	}
+	units
+}
+
+fn he_v2_decoder() -> Decoder {
+	Decoder::new(&[0xeb, 0x09, 0x88]).unwrap()
+}
+
+#[test]
+fn he_aac_v2_decodes_after_any_gap() {
+	let units = he_v2();
+	assert_eq!(units.len(), 10);
+	let mut pcm = [0.0; 4096];
+	for last in 0..units.len() {
+		for next in 0..units.len() {
+			let mut decoder = he_v2_decoder();
+			for (i, unit) in units[..=last].iter().chain(&units[next..]).enumerate() {
+				let result = decoder.decode_interleaved(unit, &mut pcm);
+				assert_eq!(result, Ok(2048), "{last} then {next}, packet {i}");
+				assert!(pcm.iter().all(|x| x.is_finite() && x.abs() < 2.0), "{last} then {next}");
+			}
+		}
+	}
+}
+
+#[test]
+fn a_damaged_packet_in_a_gap_changes_nothing() {
+	let units = he_v2();
+	let (mut a, mut b) = (he_v2_decoder(), he_v2_decoder());
+	let (mut out, mut expected) = ([0.0; 4096], [0.0; 4096]);
+	a.decode_interleaved(units[0], &mut out).unwrap();
+	b.decode_interleaved(units[0], &mut expected).unwrap();
+	// Cut within the core, which doesn't depend on the packets before it.
+	assert!(a.decode_interleaved(&units[8][..units[8].len() / 4], &mut out).is_err());
+	assert_eq!(out, expected);
+	for unit in &units[8..] {
+		assert_eq!(a.decode_interleaved(unit, &mut out), Ok(2048));
+		assert_eq!(b.decode_interleaved(unit, &mut expected), Ok(2048));
+		assert_eq!(out, expected);
+	}
+}
+
+/// One mono SBR block with a flat envelope, either from `Ok(level)`, or with
+/// each band 15 dB below that of the block before.
+fn flat(header: bool, level: Result<usize, ()>) -> Vec<u8> {
+	let mut fields = vec![(13, 4), (usize::from(header), 1)];
+	if header {
+		fields.extend([(0, 1), (4, 4), (14, 4), (0, 5), (2, 2), (0, 5)]);
+	}
+	fields.extend([(0, 1), (1, 5), (usize::from(level.is_err()), 1), (0, 1), (2, 2)]);
+	match level {
+		Ok(level) => fields.extend([(level, 7), (0, 22)]),
+		Err(()) => fields.extend([(0b111_1111_1100, 11); 12]),
+	}
+	fields.extend([(9, 5), (0, 1), (0, 1)]);
+	he::block(false, &packed(&fields))
+}
+
+#[test]
+fn sbr_restarts_where_its_references_are_gone() {
+	let play = |packets: &[Vec<u8>]| {
+		let mut decoder = Decoder::new(&[0x2b, 0x09, 0x88]).unwrap();
+		let mut pcm = [0.0; 4096];
+		for (i, packet) in packets.iter().enumerate() {
+			assert_eq!(decoder.decode_interleaved(packet, &mut pcm), Ok(2048), "packet {i}");
+			assert!(pcm.iter().all(|x| x.is_finite()));
+		}
+		pcm
+	};
+	let first = flat(true, Ok(5));
+	play(&[first.clone(), flat(false, Ok(36)), flat(false, Err(()))]);
+	// Without the second block the third counts from 5 to below zero, with or
+	// without a header. The band is back with the next that counts from nothing.
+	for header in [false, true] {
+		let gap = [first.clone(), flat(header, Err(()))];
+		let next = [flat(false, Ok(36)), flat(false, Err(()))];
+		play(&[&gap[..], &next].concat());
+	}
+}
+
+#[test]
+fn sbr_with_a_fault_of_its_own_is_rejected_after_a_gap() {
+	let open = || Decoder::new(&[0x2b, 0x09, 0x88]).unwrap();
+	let (mut a, mut b) = (open(), open());
+	let (mut out, mut expected) = ([0.0; 4096], [0.0; 4096]);
+	a.decode_interleaved(&flat(true, Ok(36)), &mut out).unwrap();
+	b.decode_interleaved(&flat(true, Ok(36)), &mut expected).unwrap();
+	// It has its own header, and counts from its own first band to below zero.
+	let mut fields = vec![(13, 4), (1, 1), (0, 1), (4, 4), (14, 4), (0, 5), (2, 2), (0, 5)];
+	fields.extend([
+		(0, 1),
+		(1, 5),
+		(0, 2),
+		(2, 2),
+		(5, 7),
+		(0b11_1111_1011, 10),
+		(0, 20),
+		(9, 5),
+		(0, 2),
+	]);
+	let bad = he::block(false, &packed(&fields));
+	assert_eq!(a.decode_interleaved(&bad, &mut out), Err(Error::Invalid));
+	assert_eq!(out, expected);
+	for packet in [flat(false, Err(())), flat(false, Ok(36))] {
+		a.decode_interleaved(&packet, &mut out).unwrap();
+		b.decode_interleaved(&packet, &mut expected).unwrap();
+		assert_eq!(out, expected);
+	}
 }

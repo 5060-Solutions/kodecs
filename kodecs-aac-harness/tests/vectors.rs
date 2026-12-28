@@ -37,21 +37,22 @@ fn shape(code: u8) -> Shape {
 	if code & 1 == 0 { Shape::Sine } else { Shape::Kaiser }
 }
 
-/// Scalefactor bands at 44.1 kHz (ISO/IEC 14496-3:2009, 4.5.4), which al18_44 uses.
+/// Scalefactor bands at 44.1 kHz (ISO/IEC 14496-3:2009, 4.5.4), which each stream with noise uses.
 const LONG: [usize; 50] = [
 	0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 88, 96, 108, 120, 132, 144, 160, 176, 196, 216, 240,
 	264, 292, 320, 352, 384, 416, 448, 480, 512, 544, 576, 608, 640, 672, 704, 736, 768, 800, 832, 864, 896, 928, 1024,
 ];
 const SHORT: [usize; 15] = [0, 4, 8, 12, 16, 20, 28, 36, 44, 56, 68, 80, 96, 112, 128];
 
-/// The window codes and the lines of each frame.
-type Frame = (Vec<u8>, Vec<f32>);
+/// The window codes of a frame, and its lines with two seeds for the noise.
+type Frame = (Vec<u8>, [Vec<f32>; 2]);
 
 /// The standard leaves the noise sequence open, so noise cannot be compared
 /// by sample, only by the energy of each band. The filterbank is orthogonal,
 /// so its forward transform gives back the lines that a reference came from.
-fn compare_bands(frames: &[Frame], reference: &[f32], map: &[usize]) -> Errors {
-	let mut errors = Errors::default();
+/// Lines that don't depend on the seed have no noise, and compare one by one.
+fn compare_bands(frames: &[Frame], reference: &[f32], map: &[usize]) -> [Errors; 2] {
+	let [mut coded, mut noise] = [Errors::default(), Errors::default()];
 	let (mut scratch, mut lines) = (Scratch::new(), [0.0; 1024]);
 	for (ch, &index) in map.iter().enumerate() {
 		let pcm: Vec<_> = reference[index..].iter().step_by(map.len()).copied().collect();
@@ -72,21 +73,28 @@ fn compare_bands(frames: &[Frame], reference: &[f32], map: &[usize]) -> Errors {
 			)
 			.unwrap();
 			before = shape(codes[ch]);
-			let ours = ours[ch * 1024..][..1024].chunks_exact(bands[bands.len() - 1]);
-			for (ours, theirs) in ours.zip(lines.chunks_exact(bands[bands.len() - 1])) {
+			let [ours, other] = ours.each_ref().map(|it| &it[ch * 1024..][..1024]);
+			for window in (0..1024).step_by(bands[bands.len() - 1]) {
 				for band in bands.windows(2) {
+					let band = window + band[0]..window + band[1];
+					let (ours, other, theirs) = (&ours[band.clone()], &other[band.clone()], &lines[band]);
+					if ours == other {
+						for (&a, &b) in ours.iter().zip(theirs) {
+							coded.add(a / 2048f32.sqrt(), f64::from(b) / 2048f64.sqrt());
+						}
+						continue;
+					}
 					// The RMS of the PCM that the band alone would make.
 					let level = |lines: &[f32]| {
-						let lines = &lines[band[0]..band[1]];
 						let sum: f64 = lines.iter().map(|&x| f64::from(x).powi(2)).sum();
 						(sum / lines.len() as f64 / 2048.0).sqrt()
 					};
-					errors.add(level(ours) as f32, level(theirs));
+					noise.add(level(ours) as f32, level(theirs));
 				}
 			}
 		}
 	}
-	errors
+	[coded, noise]
 }
 
 fn compare(dir: &Path, name: &str) {
@@ -99,6 +107,7 @@ fn compare(dir: &Path, name: &str) {
 		.map(|&it| f32::from_le_bytes(it))
 		.collect();
 	let mut decoder = Decoder::from_adts(&stream).unwrap();
+	let config = kodecs_aac::internals::adts_config(&stream).unwrap();
 	// Map MPEG element order to FFmpeg's native speaker order.
 	let map: &[usize] = match decoder.config().channels {
 		1 => &[0],
@@ -121,10 +130,11 @@ fn compare(dir: &Path, name: &str) {
 	let mut fills = vec![0; map.len()];
 	let mut codes = vec![0u8; map.len()];
 	let mut seed = 0x5a3c9e17; // The same as `Decoder::open`.
-	// Noise makes up every line of this one, and none of the others has any.
-	let noise = name == "al18_44";
+	// Noise makes up every line of the first, and some of the second. None of the others has any.
+	let noise = ["al18_44", "speech"].contains(&name);
 	let mut frames = Vec::new();
 	let mut other = spectrum.clone();
+	let mut mixed = false;
 	let (mut pos, mut offset) = (0, 0);
 	let (mut ffmpeg, mut exact, mut rounded) = (Errors::default(), Errors::default(), Errors::default());
 	while pos < stream.len() {
@@ -134,30 +144,16 @@ fn compare(dir: &Path, name: &str) {
 		decoder
 			.decode_interleaved(packet, &mut pcm)
 			.unwrap_or_else(|e| panic!("{name} at byte {pos}, {e}"));
-		spectra(
-			packet,
-			&mut fills,
-			true,
-			decoder.config(),
-			!seed,
-			&mut codes,
-			&mut other,
-		)
-		.unwrap();
-		seed = spectra(
-			packet,
-			&mut fills,
-			true,
-			decoder.config(),
-			seed,
-			&mut codes,
-			&mut spectrum,
-		)
-		.unwrap();
+		spectra(packet, &mut fills, true, config, !seed, &mut codes, &mut other).unwrap();
+		seed = spectra(packet, &mut fills, true, config, seed, &mut codes, &mut spectrum).unwrap();
 		let same = spectrum.iter().zip(&other).filter(|(a, b)| a == b).count();
-		assert_eq!(same, if noise { 0 } else { spectrum.len() }, "{name} at byte {pos}");
+		match name {
+			"al18_44" => assert_eq!(same, 0, "{name} at byte {pos}"),
+			"speech" => mixed |= same > 0 && same < spectrum.len(),
+			_ => assert_eq!(same, spectrum.len(), "{name} at byte {pos}"),
+		}
 		if noise {
-			frames.push((codes.clone(), spectrum.clone()));
+			frames.push((codes.clone(), [spectrum.clone(), other.clone()]));
 		}
 		for (ch, &code) in codes.iter().enumerate() {
 			let shape = shape(code);
@@ -183,16 +179,21 @@ fn compare(dir: &Path, name: &str) {
 	}
 	assert_eq!(offset, reference.len(), "{name}");
 	if noise {
-		ffmpeg = compare_bands(&frames, &reference, map);
+		let [coded, energy] = compare_bands(&frames, &reference, map);
+		assert_eq!((mixed, coded.count > 0), (name == "speech", name == "speech"));
+		if mixed {
+			coded.check(name, "FFmpeg, lines without noise");
+		}
+		ffmpeg = energy;
 	}
-	ffmpeg.check(name, "FFmpeg");
+	ffmpeg.check(name, if noise { "FFmpeg, bands of noise" } else { "FFmpeg" });
 	exact.check(name, "direct f64 IMDCT");
 	// Quantization of the 16-bit reference itself contributes RMS error.
 	// Use the full-precision oracles above for RMS, also check the peak here.
 	if let Some(s16) = s16 {
 		assert_eq!(offset, s16.len());
 		if noise {
-			rounded = compare_bands(&frames, &s16, map);
+			[_, rounded] = compare_bands(&frames, &s16, map);
 		}
 		println!("{name} against the 16-bit reference, peak {:.3e}", rounded.largest);
 		assert!(rounded.largest < 1.0 / 16384.0, "{name} s16");
@@ -206,7 +207,9 @@ fn conformance() {
 	let dir = Path::new(&dir);
 	let coupled = fs::read(dir.join("al07_96.aac")).unwrap();
 	assert!(matches!(Decoder::from_adts(&coupled), Err(Error::Unsupported)));
-	for name in ["al04_44", "al05_44", "al06_44", "al17_44", "al18_44", "5.1", "7.1"] {
+	for name in [
+		"al04_44", "al05_44", "al06_44", "al17_44", "al18_44", "speech", "5.1", "7.1",
+	] {
 		compare(dir, name);
 	}
 }

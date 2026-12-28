@@ -4,10 +4,10 @@
 use kodecs_aac::internals::allow_avx2;
 
 mod adts {
-	pub use kodecs_aac::parse_adts;
+	pub use kodecs_aac::internals::parse_adts;
 }
 mod config {
-	pub use kodecs_aac::{Config, Signal, parse_config};
+	pub use kodecs_aac::internals::{Config, Signal, parse_config};
 }
 mod encode {
 	pub use kodecs_aac::internals::{EncodeError, State, encode, load, plan};

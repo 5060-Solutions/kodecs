@@ -28,11 +28,13 @@ holds the size of each access unit and the sum of all to their limits.
 Synthetic music, speech and castanets (`src/fixtures.rs`) have bounds on their
 SNR, log spectral distance and noise-to-mask ratio, which works much like
 that of PEAQ (`src/quality.rs`). A change that improves them should raise the
-bounds.
+bounds. `data/speech.aac` has bounds on the SNR of its first loud frames
+too, as they come before the encoder has saved any bits.
 
 `vectors.sh` needs FFmpeg 9.0. It first has FFmpeg decode those streams, which
 must match `kodecs-aac` at the full-accuracy limits, and compares the quality
-with that of FFmpeg's encoder. They travel as LOAS (`src/loas.rs`), as ADTS
+with that of FFmpeg's encoder. Where FFmpeg spends less than its bitrate,
+`kodecs-aac` gets only what it spent. They travel as LOAS (`src/loas.rs`), as ADTS
 can't signal 7.1 with side speakers.
 
 It then downloads hash-pinned ISO/IEC 14496-26 vectors and
@@ -40,9 +42,11 @@ reference PCM from the FATE suite. It checks each in-scope stream against
 FFmpeg at the full-accuracy limits and checks the peak error against the
 quantized 16-bit references. It also compares every channel to direct
 `f64` synthesis from the reconstructed spectral lines. The standard leaves the
-random sequence of PNS open, so for `al18_44`, which is all noise, the forward
-MDCT takes both references back to spectral lines and the level of each
-scalefactor band must meet the same limits. The PCE of `al07_96` declares
+random sequence of PNS open, so two correct decoders differ in every sample
+that has noise in it. For `al18_44`, which is all noise, and `data/speech.aac`,
+which has some, the forward MDCT takes the references back to spectral lines.
+The level of each band with noise must meet the same limits, and so must each
+line of the others. Two seeds tell them apart. The PCE of `al07_96` declares
 a coupling channel and must be rejected. The script also generates 96 kHz
 5.1 and 7.1 streams with different test tones on each channel.
 
@@ -83,3 +87,15 @@ run the following command with FFmpeg 9.0.3.
 ffmpeg -f lavfi -i 'aevalsrc=0.1*sin(2*PI*723*t)|0.2*sin(2*PI*1904*t):s=44100:d=0.08' \
     -c:a aac -aac_pns 0 -f adts kodecs-aac/tests/data/tones.aac
 ```
+
+## Streams from moq-audio
+
+Both come from [moq-audio](https://github.com/moq-dev/moq/tree/main/rs/moq-audio/src/decode/test_data),
+which has the source of the recording and the commands.
+
+- `data/speech.aac` is 0.4 seconds of Neil Armstrong's Apollo 11 recording of
+  July 20, 1969, in 44.1 kHz mono at 64 kbit/s by FFmpeg's encoder, with PNS.
+  The recording is in the public domain in the United States. Credit: NASA /
+  Neil Armstrong.
+- `kodecs-aac/tests/data/he-v2.aac` is a tone of 400 Hz on the left and one of
+  1000 Hz on the right, in 48 kHz HE-AAC v2 at 32 kbit/s by FDK AAC.

@@ -57,7 +57,7 @@ fn a_trailing_attack_does_not_start_a_tone_in_the_next_frame() {
 	let render = |trailing, harmonic| {
 		let payload = he::extension(false, trailing, harmonic, &[]);
 		let span = (payload.len() as u32) << 16;
-		let config = kodecs_aac::parse_config(&[0x13, 0x08]).unwrap();
+		let config = kodecs_aac::internals::parse_config(&[0x13, 0x08]).unwrap();
 		let mut frame = SbrFrame::new();
 		let mut state = High::new();
 		let mut bands = Matrix::new();

@@ -1,7 +1,7 @@
 //! What the encoder writes, read back by `kodecs-aac` and by FFmpeg 9.0.
 #![forbid(unsafe_code)]
 
-use kodecs_aac::{ChannelLayout, Decoder, Encoder};
+use kodecs_aac::{ChannelLayout, Decoder, Encoder, parse_adts};
 use kodecs_aac_harness::{
 	fixtures::{clicks, music, onsets, speech, stereo},
 	loas,
@@ -308,8 +308,8 @@ fn fixtures() -> Vec<Fixture> {
 	let length = |rate: u32| rate as usize * 3 / 1024 * 1024;
 	let mut all = Vec::new();
 	for (rate, bitrate, bounds) in [
-		(48000, 64_000, [[47.0, 0.4, -25.0], [22.5, 4.6, 5.9], [16.8, 2.1, 7.2]]),
-		(16000, 32_000, [[38.5, 0.8, -17.8], [18.0, 5.1, 6.3], [23.4, 1.6, 1.6]]),
+		(48000, 64_000, [[51.5, 0.4, -25.4], [22.5, 4.6, 5.9], [16.8, 2.1, 7.2]]),
+		(16000, 32_000, [[39.4, 0.8, -17.8], [18.0, 5.1, 6.3], [23.4, 1.6, 1.6]]),
 	] {
 		let n = length(rate);
 		for ((name, pcm), bounds) in [
@@ -332,8 +332,8 @@ fn fixtures() -> Vec<Fixture> {
 		}
 	}
 	for (rate, bitrate, bounds) in [
-		(44100, 96_000, [[26.9, 2.2, 0.8], [25.5, 3.1, 1.6], [19.2, 0.7, -5.7]]),
-		(48000, 128_000, [[30.0, 1.5, -0.6], [27.1, 2.3, 0.1], [19.1, 0.5, -5.4]]),
+		(44100, 96_000, [[27.4, 2.2, 0.7], [25.7, 3.1, 1.6], [19.2, 0.7, -5.7]]),
+		(48000, 128_000, [[30.3, 1.5, -0.7], [27.1, 2.3, 0.1], [19.1, 0.5, -5.4]]),
 	] {
 		let n = length(rate);
 		for ((name, middle, side), bounds) in [
@@ -486,11 +486,6 @@ fn ffmpeg_reads_the_fixtures_and_codes_them_no_better() {
 	for it in fixtures() {
 		let name = format!("{} {} {:?}", it.name, it.rate, it.layout);
 		let channels = it.layout.channels();
-		let mut stream = Stream::new(it.rate, it.layout, it.bitrate);
-		stream.all(&it.pcm);
-		compare_decoders(&stream, &name);
-		let ours = quality(&it.pcm, &stream.decode()[1024 * channels..], channels, it.rate);
-
 		let (rate, count, bitrate) = (it.rate.to_string(), channels.to_string(), it.bitrate.to_string());
 		let bytes = it.pcm.iter().flat_map(|it| it.to_le_bytes()).collect();
 		let input = ["-f", "f32le", "-ar", &rate, "-ac", &count, "-i", "-"];
@@ -504,11 +499,53 @@ fn ffmpeg_reads_the_fixtures_and_codes_them_no_better() {
 			coded,
 		));
 		let decoded = &decoded[1024 * channels..][..it.pcm.len()];
+
+		// Where FFmpeg took less than it was given, we get no more than that.
+		let frames = it.pcm.len() / channels / 1024 + 1;
+		let taken = (8 * size * it.rate as usize / (1024 * frames)) as u32;
+		let mut stream = Stream::new(it.rate, it.layout, it.bitrate.min(taken));
+		stream.all(&it.pcm);
+		compare_decoders(&stream, &name);
+		let ours = quality(&it.pcm, &stream.decode()[1024 * channels..], channels, it.rate);
 		let theirs = quality(&it.pcm, decoded, channels, it.rate);
 		let spent: usize = stream.units.iter().map(Vec::len).sum();
 		println!("{name}\n  ours   {spent:6} bytes {ours:.2?}\n  FFmpeg {size:6} bytes {theirs:.2?}");
 		assert!(spent <= size);
 		// FFmpeg can take over twice the bitrate, and then proves nothing.
 		assert!(ours.snr > theirs.snr || size > 2 * spent, "{name}");
+	}
+}
+
+/// The first 0.4 seconds of "one small step", of which the first frames are almost silent, with little
+/// time to make up for what the start of the speech doesn't get.
+#[test]
+fn speech_right_after_the_start() {
+	let mut adts = &include_bytes!("../data/speech.aac")[..];
+	let mut decoder = Decoder::from_adts(adts).unwrap();
+	let mut pcm = Vec::new();
+	while !adts.is_empty() {
+		let (unit, rest) = adts.split_at(usize::from(parse_adts(adts).unwrap().frame_bytes));
+		let mut frame = [0.0; 1024];
+		assert_eq!(decoder.decode_interleaved(unit, &mut frame), Ok(1024));
+		pcm.extend(frame);
+		adts = rest;
+	}
+	// About 1 dB below what each reached when they were set.
+	for (bitrate, whole, first) in [
+		(32_000, 20.3, 18.9),
+		(48_000, 25.6, 22.4),
+		(64_000, 31.8, 27.4),
+		(96_000, 40.2, 35.8),
+	] {
+		let mut stream = Stream::new(44100, ChannelLayout::Mono, bitrate);
+		stream.all(&pcm);
+		let decoded = &stream.decode()[1024..];
+		let all = snr(&pcm, decoded);
+		// The five frames from the first loud one on.
+		let start = snr(&pcm[1024..6 * 1024], &decoded[1024..6 * 1024]);
+		assert!(
+			all > whole && start > first,
+			"{bitrate}: {all:.2} dB, {start:.2} dB at the start"
+		);
 	}
 }

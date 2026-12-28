@@ -350,7 +350,7 @@ pub fn reconstruct(frame: &SbrFrame, right: bool, samples: &[f32], state: &mut H
     if g.count > 5 { return Err(Error::Invalid); }
     let start = g.edge[0] as usize;
     let end = g.edge[g.count] as usize;
-    let active = frame.bands.key != 0;
+    let active = !frame.muted;
     let cross = if active { frame.bands.high[0] as usize } else { 32 };
     if start > 6 || end > 38 || cross > 32 { return Err(Error::Invalid); }
     for i in 0..start { out.x[i] = state.tail[i]; }

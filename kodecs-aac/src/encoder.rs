@@ -120,14 +120,17 @@ impl Encoder {
 		[first, second, 0x56, 0xe5, 0]
 	}
 
+	/// Input sample rate in Hz.
 	pub fn sample_rate(&self) -> u32 {
 		self.rate
 	}
 
+	/// Speaker order of the input samples.
 	pub fn layout(&self) -> ChannelLayout {
 		self.layout
 	}
 
+	/// Current target bitrate in bits per second across all channels.
 	pub fn bitrate(&self) -> u32 {
 		self.plan.bitrate()
 	}

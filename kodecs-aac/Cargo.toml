@@ -4,9 +4,14 @@ description = "AAC-LC and HE-AAC audio decoder and AAC-LC encoder with a verifie
 # src/bits.rt derives from ChromiumOS code (LICENSE-rbsp). The rest is MIT (LICENSE).
 license = "MIT AND BSD-3-Clause"
 repository.workspace = true
+authors = ["Luke Curley <kixelated@gmail.com>"]
+readme = "README.md"
+keywords = ["aac", "he-aac", "audio", "codec", "wasm"]
+categories = ["multimedia::audio", "multimedia::encoding", "wasm"]
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+# An allowlist excludes the fuzz workspace while including the gitignored generated Rust.
 include = [
     "/build.rs",
     "/examples/**",

@@ -6,6 +6,25 @@ units or complete MPEG-2 and MPEG-4 ADTS frames. It recognizes `mp4a.40.2`,
 `mp4a.40.02`, `mp4a.67`, `mp4a.40.5`, `mp4a.40.05` and `mp4a.40.29`.
 This crate is under evaluation and has no crates.io release yet.
 
+## Getting started
+
+From a Git checkout, run these commands in the workspace development shell.
+The example encodes a short tone, hands its AudioSpecificConfig to the decoder,
+and flushes the last frame with silence.
+
+```sh
+just rattle-check
+cargo run -p kodecs-aac --example roundtrip
+```
+
+## Decoding
+
+For raw AAC, pass the complete AudioSpecificConfig (ASC) from the container to
+`Decoder::new`, then one access unit per call. The output rate, channel count
+and samples per block are fixed at construction. Size buffers from
+`decoder.config()` and `decoder.frame_len()` before submitting any audio.
+`parse_config` reports the same format without opening a decoder.
+
 ```rust
 use kodecs_aac::Decoder;
 
@@ -33,8 +52,12 @@ A zero channel configuration requires a leading program configuration element
 Block positions are checked. The decoder skips ADTS CRC fields and verifies
 the 10-bit checksum when present on an SBR payload.
 
-The output is unclipped `f32` PCM at unit full scale in MPEG element order,
-which is not the order of WAVE or FFmpeg. By channel configuration:
+The decoder writes unclipped `f32` PCM at unit full scale in MPEG element
+order. **Reorder multichannel audio** before sending it to the encoder,
+a WAVE writer or FFmpeg. For example, to convert 5.1 to WAVE order, read
+each decoded sample frame at zero-based indices `[1, 2, 0, 5, 3, 4]`.
+
+The table shows decoder output order for each numbered configuration.
 
 | Configuration | Channels |
 | --- | --- |
@@ -48,12 +71,18 @@ which is not the order of WAVE or FFmpeg. By channel configuration:
 | 11 (6.1) | center, left, right, left surround, right surround, back center, LFE |
 | 12 (7.1) | center, left, right, left side, right side, left back, right back, LFE |
 
-The encoder takes its input in another order, that of WAVE and FFmpeg, as
-described below. A PCE lists its elements in the order front, side, back, LFE, and a frame
-matches them by element type and tag. For planar output, pass one
-mutable slice per channel to `decode_planar`. Both methods return samples
-per channel and allocate nothing during decode. A rejected packet leaves
-the output and decoder history untouched.
+Use `config.layout.channels()` for the core channels in this order.
+`Channel::Single(position)` identifies one channel and `Channel::Pair(position)`
+appears twice for a pair, left then right. A program configuration element
+(PCE) can, for example, specify two independent front singles. Its elements
+are grouped by position (front, side, back, LFE) and matched by type and tag.
+Parametric stereo can expand one core channel into two output channels.
+Use `config.channels` for the output count.
+
+For planar output, pass one mutable slice per channel to `decode_planar`.
+Both decode methods return samples per channel and allocate nothing during
+decode. A rejected packet leaves the output and decoder history untouched.
+After lost packets, pass the next intact one. Nothing needs a reset.
 
 ## Encoding
 
@@ -105,6 +134,7 @@ wrong size are errors, and leave the stream as it was.
 - The stream never spends more than its bitrate. Frames that need less leave
   up to one largest unit for later ones, and what they never need isn't
   filled up. No access unit is over 6144 bits for each channel but the LFE.
+  A new stream builds these savings up over its first 24 frames.
 - The `AudioSpecificConfig` says that there is no SBR. Decoders, this one
   included, may otherwise expect it at 24 kHz and below, and double the rate.
 
@@ -112,6 +142,20 @@ It uses long and short windows, mid/side stereo, a masking model and a bit
 reservoir, but no TNS, noise substitution or intensity stereo. As it doesn't
 look ahead, an attack early in a frame stays in a long window. The encoder then
 lowers the noise there instead, which hides less of it than short windows do.
+
+## WebAssembly
+
+Build the library for a runtime with WebAssembly SIMD support. With a
+standalone Rust toolchain, install the target with
+`rustup target add wasm32-unknown-unknown` first.
+
+```sh
+RUSTFLAGS="-C target-feature=+simd128" cargo build --release -p kodecs-aac --target wasm32-unknown-unknown
+```
+
+Apply the same flags to the application linking the crate. Omit the SIMD flag
+for engines without SIMD support. The Rust API and buffer sizes are the same
+on both targets. The library provides no JavaScript bindings.
 
 ## Scope
 
@@ -135,8 +179,14 @@ the first packet.
 - A payload that contradicts the configured rate or layout returns
   `Error::Changed`. A rejected multi-block ADTS frame commits no partial
   overlap, SBR or PS history.
+- SBR and PS data often count from the block before and leave out their
+  headers. When they can't be read for that reason, as after lost packets, the
+  block plays without its high band or its stereo image, until one arrives that
+  stands alone. Data that has its header and is still wrong by itself is
+  `Error::Invalid`, as is a bad SBR checksum. A gap whose values stay in range
+  can't be told from an intact stream, and may sound wrong until then.
 
-## Verification and licensing
+## Verification
 
 The native Rattle core has `#![total]` and `#![never_panics]` and contains no
 unsafe code. The proof checks bounds, integer overflow and termination of
@@ -146,20 +196,24 @@ operations on 32-bit targets including WebAssembly and unchecked operations
 on 64-bit targets. The proof does not cover the translation, rustc, Rust
 shell, or audio accuracy. The handwritten shell forbids unsafe code.
 
-In a Git checkout, run `just rattle-check` in the workspace dev shell before
-building. `just rattle-package` checks an unpacked archive with the generated
+`just rattle-package` checks an unpacked archive with the generated
 Rust included, offline with plain Cargo and no snek. The workspace AAC
 harness replays interpreter results and checks the transforms against
 direct `f64` sums and full streams against ISO/IEC 14496-26 tolerances
 and FFmpeg 9.0.
 
-The proof covers the encoder in the same way: it can't panic, overflow or loop
-forever on any input. That its streams are right and sound good is tested.
-Every layout at every rate decodes with this crate and with FFmpeg 9.0 to
-the same samples. Tests also bound the size of the units and the quality of
-music, speech and attacks. On these synthetic fixtures the encoder has a higher
-SNR than FFmpeg's `aac` at no more bytes, but for one where FFmpeg takes twice
-the bitrate that it is given. Nobody has compared them by ear.
+The encoder has the same MIR guarantees. The harness compares decoded PCM
+for every supported encoder layout and rate with FFmpeg 9.0 at the ISO
+full-accuracy tolerances. Tests also check packet sizes and measure
+signal-to-noise ratio, log spectral distance and noise-to-mask ratio on
+synthetic music, speech and attacks. These tests do not assess perceived
+quality in a listening trial.
+
+## Clean-room sources and licenses
+
+The implementation follows ISO/IEC 14496-3. FFmpeg is a binary test oracle.
+The intensity stereo polarity rule for an all-band mask agrees with libxaac.
+No libxaac code or tables are included.
 
 MIT AND BSD-3-Clause. `src/bits.rt` derives from BSD-3-Clause ChromiumOS
 code (LICENSE-rbsp). The rest is MIT, adapted from the AAC bitstream and DSP programs in

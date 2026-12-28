@@ -14,7 +14,7 @@ pub fn aac_sbr(bytes: &[u8]) {
 		return;
 	}
 	let pair = u32::from(kind & 1);
-	let config = parse_config(&[0x13, if pair == 1 { 0x10 } else { 0x08 }]).unwrap();
+	let config = api::parse_config(&[0x13, if pair == 1 { 0x10 } else { 0x08 }]).unwrap();
 	let span = ((payload.len() as u32) << 16) | (pair << 25);
 	let mut frame = api::SbrFrame::new();
 	for _ in 0..2 {
@@ -24,6 +24,7 @@ pub fn aac_sbr(bytes: &[u8]) {
 	}
 }
 
+/// Check output dimensions for arbitrary AudioSpecificConfigs.
 pub fn aac_asc(bytes: &[u8]) {
 	if let Ok(cfg) = parse_config(bytes) {
 		assert!((1..=8).contains(&cfg.channels));
@@ -32,6 +33,7 @@ pub fn aac_asc(bytes: &[u8]) {
 	}
 }
 
+/// Parse and decode an arbitrary ADTS frame.
 pub fn aac_adts(bytes: &[u8]) {
 	if let Ok(header) = parse_adts(bytes) {
 		assert!(usize::from(header.header_bytes) <= bytes.len());
@@ -47,6 +49,7 @@ pub fn aac_adts(bytes: &[u8]) {
 	}
 }
 
+/// Decode arbitrary raw access units.
 pub fn aac_decode(bytes: &[u8]) {
 	// Also accept a bare AU, so reaching the decoder needs no valid container.
 	let mut decoder = Decoder::new(&[0x12, 0x10]).unwrap();

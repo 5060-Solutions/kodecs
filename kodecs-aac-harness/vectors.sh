@@ -40,7 +40,9 @@ for layout in 5.1 7.1; do
     ffmpeg -nostdin -v error -xerror -y -f lavfi -i "aevalsrc=$tones:s=96000:d=0.25:c=$layout" \
         -c:a aac -aac_pce 1 -aac_pns 0 -b:a 512k -f adts "$out/$layout.aac"
 done
-for name in al04_44 al05_44 al06_44 al17_44 al18_44 5.1 7.1; do
+# Speech with noise substitution in some bands, and quantized lines in the others.
+cp kodecs-aac-harness/data/speech.aac "$out/speech.aac"
+for name in al04_44 al05_44 al06_44 al17_44 al18_44 speech 5.1 7.1; do
     ffmpeg -nostdin -v error -xerror -y -i "$out/$name.aac" -c:a pcm_f32le -f f32le "$out/$name.f32"
 done
 AAC_VECTORS="$out" cargo test --locked --release -p kodecs-aac-harness --test vectors -- --ignored --nocapture

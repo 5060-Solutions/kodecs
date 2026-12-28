@@ -46,10 +46,13 @@ pub fn width(mode: u8, phase: bool) -> usize {
     if phase { [5, 11, 17][i] } else { [10, 20, 34][i] }
 }
 
-fn row(bits: &mut BitReader<'_>, kind: u8, mode: u8, last: &[i8; 34]) -> Result<[i8; 34], Error> {
+/// `chain` stays set while time deltas lead all the way back to earlier blocks.
+/// A value out of range then says that those aren't the ones it counts from.
+fn row(bits: &mut BitReader<'_>, kind: u8, mode: u8, last: &[i8; 34], chain: &mut bool, past: &mut bool) -> Result<[i8; 34], Error> {
     let n = width(mode, kind > 1);
     if n > 34 || n == 0 { return Err(Error::Invalid); }
     let time = bits.flag()?;
+    *chain = *chain && time;
     let (freq, temporal, min, max) = match kind {
         0 if mode >= 3 => (t::HUFF_IID_FINE_DF, t::HUFF_IID_FINE_DT, -15, 15),
         0 => (t::HUFF_IID_DF, t::HUFF_IID_DT, -7, 7),
@@ -63,22 +66,29 @@ fn row(bits: &mut BitReader<'_>, kind: u8, mode: u8, last: &[i8; 34]) -> Result<
         if time { value = last[i] as i32; }
         value = value.saturating_add(delta(bits, if time { temporal } else { freq })?);
         if kind > 1 { value &= 7; }
-        if value < min || value > max || value < -15 || value > 15 { return Err(Error::Invalid); }
+        if value < min || value > max || value < -15 || value > 15 {
+            *past = *past || *chain;
+            return Err(Error::Invalid);
+        }
         out[i] = value as i8;
     }
     Ok(out)
 }
 
-pub fn parse(bits: &mut BitReader<'_>, ps: &mut Parameters) -> Result<(), Error> {
-    if bits.flag()? {
-        ps.iid = mode(bits)?;
-        ps.icc = mode(bits)?;
-        ps.extended = bits.flag()?;
-        ps.active = true;
+impl Parameters {
+    /// Without the references that time deltas need, fall back to a centered
+    /// image, and count from there until one arrives without them.
+    pub fn restart(&mut self) {
+        self.phase = false;
+        self.last = ZERO;
+        self.rows = [ZERO; 5];
+        self.end = [32, 0, 0, 0, 0];
+        self.count = self.active as usize;
     }
-    // 8.6.5.1. Before the first PS header the stereo signal is dual
-    // mono. There is no known grid on which to decode these deltas.
-    if !ps.active { return bits.skip(bits.left()); }
+}
+
+/// The envelopes that follow a header. Sets `past` where references are at fault.
+fn envelopes(bits: &mut BitReader<'_>, ps: &mut Parameters, past: &mut bool) -> Result<(), Error> {
     let variable = bits.flag()?;
     let code = bits.bits(2)? as usize;
     let n = if variable { code + 1 } else { [0usize, 1, 2, 4][code] };
@@ -92,15 +102,16 @@ pub fn parse(bits: &mut BitReader<'_>, ps: &mut Parameters) -> Result<(), Error>
         end = next;
     }
     let mut prev = ps.last;
+    let mut chains = [true; 4];
     if ps.iid < 6 {
         for e in 0..n {
-            prev.iid = row(bits, 0, ps.iid, &prev.iid)?;
+            prev.iid = row(bits, 0, ps.iid, &prev.iid, &mut chains[0], past)?;
             ps.rows[e].iid = prev.iid;
         }
     }
     if ps.icc < 6 {
         for e in 0..n {
-            prev.icc = row(bits, 1, ps.icc, &prev.icc)?;
+            prev.icc = row(bits, 1, ps.icc, &prev.icc, &mut chains[1], past)?;
             ps.rows[e].icc = prev.icc;
         }
     }
@@ -114,8 +125,8 @@ pub fn parse(bits: &mut BitReader<'_>, ps: &mut Parameters) -> Result<(), Error>
             if ps.phase {
                 if ps.iid >= 6 { return Err(Error::Invalid); }
                 for e in 0..n {
-                    prev.ipd = row(&mut ext, 2, ps.iid, &prev.ipd)?;
-                    prev.opd = row(&mut ext, 3, ps.iid, &prev.opd)?;
+                    prev.ipd = row(&mut ext, 2, ps.iid, &prev.ipd, &mut chains[2], past)?;
+                    prev.opd = row(&mut ext, 3, ps.iid, &prev.opd, &mut chains[3], past)?;
                     ps.rows[e].ipd = prev.ipd;
                     ps.rows[e].opd = prev.opd;
                 }
@@ -125,5 +136,29 @@ pub fn parse(bits: &mut BitReader<'_>, ps: &mut Parameters) -> Result<(), Error>
     }
     if n != 0 { ps.last = ps.rows[n - 1]; }
     ps.count = n;
+    Ok(())
+}
+
+/// Only fails for a fault of the payload's own. One that lacks the header or
+/// the references before a gap restarts the parameters instead.
+pub fn parse(bits: &mut BitReader<'_>, ps: &mut Parameters) -> Result<(), Error> {
+    let header = bits.flag()?;
+    if header {
+        ps.iid = mode(bits)?;
+        ps.icc = mode(bits)?;
+        ps.extended = bits.flag()?;
+        ps.active = true;
+    }
+    // 8.6.5.1. Before the first PS header the stereo signal is dual
+    // mono. There is no known grid on which to decode these deltas.
+    if !ps.active { return bits.skip(bits.left()); }
+    let mut past = !header;
+    let mut next = *ps;
+    if let Err(e) = envelopes(bits, &mut next, &mut past) {
+        if !past { return Err(e); }
+        next = *ps;
+        next.restart();
+    }
+    *ps = next;
     Ok(())
 }
