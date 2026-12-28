@@ -1,6 +1,6 @@
 //! A stream that breaks its own `max_num_reorder_frames` is an error, not output out of order.
 
-use kodecs_h264::{Decoder, Error};
+use kodecs_h264::{Decoder, Error, decode};
 
 /// A 64x64 Main stream whose VUI declares `max_num_reorder_frames` 0 and `max_dec_frame_buffering`
 /// 1, with `pic_order_cnt_lsb` 0 (IDR), 130, 4, 6, 8: POC 130 precedes three pictures it follows in
@@ -30,8 +30,8 @@ fn nals(data: &[u8]) -> Vec<&[u8]> {
 	starts.windows(2).map(|w| &data[w[0] + 4..w[1]]).collect()
 }
 
-/// The pictures out before the error, and the error.
-fn decode(data: &[u8]) -> (usize, Result<(), Error>) {
+/// The pictures out before the first error, and the error.
+fn decode(data: &[u8]) -> (usize, Result<(), decode::Error>) {
 	let mut decoder = Decoder::new();
 	let mut pictures = 0;
 	for (tag, nal) in nals(data).into_iter().enumerate() {
@@ -43,18 +43,22 @@ fn decode(data: &[u8]) -> (usize, Result<(), Error>) {
 			return (pictures, result);
 		}
 	}
-	let result = decoder.flush();
+	assert_eq!(decoder.flush(), None);
 	while decoder.next_picture().is_some() {
 		pictures += 1;
 	}
-	(pictures, result)
+	(pictures, Ok(()))
 }
 
 /// With one frame of buffer, picture 4 follows 130 out of order, so decoding fails once 0 and 130
 /// are out rather than outputting 4 after 130.
 #[test]
 fn reorder_limit_broken() {
-	assert_eq!(decode(&stream()), (2, Err(Error::Order)));
+	let late = decode::Error::PictureLoss {
+		tag: 4,
+		error: Error::Order,
+	};
+	assert_eq!(decode(&stream()), (2, Err(late)));
 }
 
 /// A stream that continues past the error finds its numbering unbroken: each later picture that
@@ -69,13 +73,12 @@ fn continues_after_order_error() {
 			errors.push(err);
 		}
 	}
-	if let Err(err) = decoder.flush() {
-		errors.push(err);
-	}
-	assert!(
-		!errors.is_empty() && errors.iter().all(|&e| e == Error::Order),
-		"{errors:?}"
-	);
+	assert_eq!(decoder.flush(), None);
+	let late = |tag| decode::Error::PictureLoss {
+		tag,
+		error: Error::Order,
+	};
+	assert_eq!(errors, [4, 5, 6].map(late));
 	let mut pictures = 0;
 	while decoder.next_picture().is_some() {
 		pictures += 1;

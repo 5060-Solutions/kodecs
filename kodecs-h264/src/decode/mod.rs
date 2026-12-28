@@ -25,6 +25,8 @@ pub(crate) mod deblock;
 #[cfg(not(verus_keep_ghost))]
 mod decoder;
 #[cfg(not(verus_keep_ghost))]
+mod error;
+#[cfg(not(verus_keep_ghost))]
 pub(crate) mod intra;
 #[cfg(not(verus_keep_ghost))]
 mod sei;
@@ -38,7 +40,9 @@ pub(crate) mod transform;
 mod unescape;
 
 #[cfg(not(verus_keep_ghost))]
-pub use decoder::{Config, Decoder, Decoding};
+pub use decoder::{AccessUnit, Config, Decoder, Decoding};
+#[cfg(not(verus_keep_ghost))]
+pub use error::Error;
 #[cfg(all(any(test, fuzzing), not(verus_keep_ghost)))]
 pub use mc::fuzz::{Memory, kernels};
-pub use picture::{Picture, PlaneRef};
+pub use picture::{Picture, PlaneRef, Yuv420};

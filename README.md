@@ -29,24 +29,21 @@ The [Opus example](kodecs-opus/examples/roundtrip.rs) conceals two lost stereo p
 Encode and decode a single gray I420 picture with [kodecs-h264](kodecs-h264/README.md#quick-start).
 
 ```rust
-use kodecs_h264::{Decoder, Encoder, PlaneRef, encode::Config, split_annex_b};
+use kodecs_h264::{Decoder, Encoder, PlaneRef, Yuv420, encode::Config};
 
-fn main() -> Result<(), kodecs_h264::Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut encoder = Encoder::new(Config::new(16, 16, (30, 1)))?;
     let y = PlaneRef { data: &[128; 256], stride: 16, width: 16, height: 16 };
     let c = PlaneRef { data: &[128; 64], stride: 8, width: 8, height: 8 };
     let mut out = Vec::new();
-    encoder.encode([y, c, c], false, &mut out)?;
+    let encoded = encoder.encode(Yuv420 { y, cb: c, cr: c }, false, &mut out)?;
+    assert!(encoded.keyframe);
 
     let mut decoder = Decoder::new();
-    let mut stream = out.as_slice();
-    while let Some(nal) = split_annex_b(&mut stream, out.len())? {
-        decoder.unit(0).finish_with(nal)?;
-    }
-    let flush = decoder.flush();
+    let unit = decoder.decode_access_unit(&out, 0)?;
+    assert_eq!(unit.lost, None);
     let picture = decoder.next_picture().unwrap();
     assert_eq!((picture.width(), picture.height()), (16, 16));
-    flush?;
     Ok(())
 }
 ```

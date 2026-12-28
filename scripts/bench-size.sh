@@ -100,7 +100,7 @@ fn main() {
         tag += 1;
         while decoder.next_picture().is_some() { pictures += 1; }
     }
-    decoder.flush().unwrap();
+    assert_eq!(decoder.flush(), None);
     while decoder.next_picture().is_some() { pictures += 1; }
     std::hint::black_box(pictures);
 }
@@ -110,7 +110,7 @@ probe h264-decode kodecs-h264 '"decode"' "$h264_decode"
 
 h264_roundtrip=$(cat <<'RS'
 fn main() {
-    use kodecs_h264::{Decoder, Encoder, PlaneRef, encode, split_annex_b};
+    use kodecs_h264::{Decoder, Encoder, PlaneRef, Yuv420, encode, split_annex_b};
     const WIDTH: usize = 16;
     const HEIGHT: usize = 16;
     let config = encode::Config::new(WIDTH as u32, HEIGHT as u32, (30, 1));
@@ -118,11 +118,11 @@ fn main() {
     let y = [96u8; WIDTH * HEIGHT];
     let cb = [128u8; WIDTH * HEIGHT / 4];
     let cr = [128u8; WIDTH * HEIGHT / 4];
-    let input = [
-        PlaneRef { data: &y, stride: WIDTH, width: WIDTH, height: HEIGHT },
-        PlaneRef { data: &cb, stride: WIDTH / 2, width: WIDTH / 2, height: HEIGHT / 2 },
-        PlaneRef { data: &cr, stride: WIDTH / 2, width: WIDTH / 2, height: HEIGHT / 2 },
-    ];
+    let input = Yuv420 {
+        y: PlaneRef { data: &y, stride: WIDTH, width: WIDTH, height: HEIGHT },
+        cb: PlaneRef { data: &cb, stride: WIDTH / 2, width: WIDTH / 2, height: HEIGHT / 2 },
+        cr: PlaneRef { data: &cr, stride: WIDTH / 2, width: WIDTH / 2, height: HEIGHT / 2 },
+    };
     let mut stream = Vec::new();
     encoder.encode(input, false, &mut stream).unwrap();
     let mut decoder = Decoder::new();
@@ -133,7 +133,7 @@ fn main() {
         decoder.unit(0).finish_with(nal).unwrap();
         while decoder.next_picture().is_some() { pictures += 1; }
     }
-    decoder.flush().unwrap();
+    assert_eq!(decoder.flush(), None);
     while decoder.next_picture().is_some() { pictures += 1; }
     std::hint::black_box((stream.len(), pictures));
 }

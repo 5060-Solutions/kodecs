@@ -168,12 +168,24 @@ impl Motion {
 	}
 }
 
-/// One plane of a [`Picture`], cropped.
+/// The planes of an 8-bit 4:2:0 frame, such as a [`Picture`]'s or an
+/// [`Encoder`](crate::Encoder)'s input.
+#[derive(Debug, Clone, Copy)]
+pub struct Yuv420<'a> {
+	/// Luma.
+	pub y: PlaneRef<'a>,
+	/// Blue-difference chroma, half as wide and high as luma.
+	pub cb: PlaneRef<'a>,
+	/// Red-difference chroma, the size of `cb`.
+	pub cr: PlaneRef<'a>,
+}
+
+/// One plane of a [`Yuv420`] frame.
 #[derive(Debug, Clone, Copy)]
 pub struct PlaneRef<'a> {
 	/// The rows, `stride` bytes apart, from the first cropped sample; the last row ends after
 	/// its `width` samples. The bytes between one row's last sample and the next row's first
-	/// are unspecified. A plane returned by [`Picture::plane`] has exactly `(height - 1) * stride + width`
+	/// are unspecified. A plane from [`Picture::planes`] has exactly `(height - 1) * stride + width`
 	/// bytes. Encoder input must contain at least that many bytes.
 	pub data: &'a [u8],
 	/// Bytes from one row to the next.
@@ -227,21 +239,25 @@ impl Picture {
 		self.planes[0].height - self.crop[2] - self.crop[3]
 	}
 
-	/// The tag [`Decoder::unit`](super::Decoder::unit) was given with the NAL unit of the
-	/// picture's first slice, or for an [`Encoder`](crate::Encoder)'s reconstruction, the
+	/// The tag [`Decoder::decode_access_unit`](super::Decoder::decode_access_unit) or
+	/// [`Decoder::unit`](super::Decoder::unit) was given with the picture's first slice, or for an [`Encoder`](crate::Encoder)'s reconstruction, the
 	/// frame's index from 0.
 	pub fn tag(&self) -> u64 {
 		self.tag
 	}
 
-	/// Plane `index`: 0 for Y, 1 for Cb, 2 for Cr.
-	///
-	/// # Panics
-	///
-	/// When `index` is over 2.
-	pub fn plane(&self, index: usize) -> PlaneRef<'_> {
-		let plane = &self.planes[index];
-		let shift = usize::from(index > 0);
+	/// Its samples, cropped.
+	pub fn planes(&self) -> Yuv420<'_> {
+		let [y, cb, cr] = &self.planes;
+		Yuv420 {
+			y: self.cropped(y, 0),
+			cb: self.cropped(cb, 1),
+			cr: self.cropped(cr, 1),
+		}
+	}
+
+	/// Crops `plane`, whose sides are the luma's shifted right by `shift`.
+	fn cropped<'a>(&self, plane: &'a Plane, shift: usize) -> PlaneRef<'a> {
 		let (left, top) = (self.crop[0] >> shift, self.crop[2] >> shift);
 		let width = self.width() >> shift;
 		let height = self.height() >> shift;

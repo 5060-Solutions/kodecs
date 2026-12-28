@@ -358,19 +358,15 @@ fn a_frame_num_gap_before_a_non_reference_is_filled_once() {
 	let mut software = kodecs_h264::Decoder::new();
 	let mut lumas = Vec::new();
 	for (unit, _) in &gap_before_a_non_reference() {
-		let mut rest = &unit[..];
-		while let Some(nal) = kodecs_h264::split_annex_b(&mut rest, unit.len()).unwrap() {
-			if !nal.is_empty() {
-				software.unit(0).finish_with(nal).unwrap();
-			}
-		}
+		let decoded = software.decode_access_unit(unit, 0).unwrap();
+		assert_eq!((decoded.lost, decoded.abandoned), (None, None));
 		while let Some(picture) = software.next_picture() {
-			lumas.push(picture.plane(0).data[0]);
+			lumas.push(picture.planes().y.data[0]);
 		}
 	}
-	software.flush().unwrap();
+	assert_eq!(software.flush(), None);
 	while let Some(picture) = software.next_picture() {
-		lumas.push(picture.plane(0).data[0]);
+		lumas.push(picture.planes().y.data[0]);
 	}
 	assert_eq!(lumas, gap_before_a_non_reference().map(|(_, luma)| luma));
 
@@ -388,6 +384,35 @@ fn a_frame_num_gap_keeps_the_references_after_it() {
 		let (pixels, _) = frame.data.split_at((frame.width * frame.height) as usize);
 		assert!(pixels.iter().all(|&pixel| pixel == luma), "picture {}", frame.timestamp);
 	}
+}
+
+/// An SVC or MVC extension's PPS names a subset SPS, which the base layer decodes without.
+#[test]
+fn an_extension_pps_costs_the_base_layer_nothing() {
+	use crate::codec::Codec;
+	use crate::mock::{Mock, State};
+
+	let [(unit, _), ..] = gap_before_a_non_reference();
+	let sps = kodecs_h264::SpsBuilder::new(kodecs_h264::Profile::Main, kodecs_h264::Level::L1)
+		.id(1)
+		.resolution(16, 16)
+		.build()
+		.unwrap();
+	let pps = kodecs_h264::PpsBuilder::new(&sps).id(1).build().unwrap();
+	let mut led = Vec::new();
+	pps.write(3, &mut led).unwrap();
+	led.extend(unit);
+
+	let (display, _mock) = Mock::open(State::default());
+	let mut decoder = super::Decoder::from_display(display, Codec::H264).unwrap();
+	let mut frames = decoder.decode(&led, 0).unwrap();
+	// A P slice at macroblock 0 naming that PPS.
+	let refused = decoder
+		.decode(&[0, 0, 0, 1, 0x01, 0b1001_1001, 0b0100_0000], 1)
+		.unwrap_err();
+	assert_eq!(refused.kind, super::DecodeErrorKind::MissingReference);
+	frames.extend(decoder.flush_frames().unwrap());
+	assert_eq!(frames.len(), 1);
 }
 
 /// Length-prefixed input holds no start code, so each codec refuses it rather than decoding it to
@@ -578,6 +603,7 @@ fn a_short_modified_list_matches_the_software_decoder() {
 		nal,
 		sps,
 		pps,
+		..
 	} = decoder.parser.next(&mut &units[2].0[..]).unwrap().unwrap()
 	else {
 		panic!("expected a P slice");
@@ -598,25 +624,20 @@ fn a_short_modified_list_matches_the_software_decoder() {
 		append(&mut unit, padding, &format!("11{index_bits}1110000100001"));
 		let mut software = kodecs_h264::Decoder::new();
 		for bytes in [&units[0].0, &units[1].0, &unit] {
-			let mut rest = &bytes[..];
-			while let Some(nal) = kodecs_h264::split_annex_b(&mut rest, bytes.len()).unwrap() {
-				let result = software.unit(0).finish_with(nal);
-				if i == 2 && bytes == &unit {
-					assert_eq!(result.unwrap_err(), kodecs_h264::Error::Reference);
-					assert!(list[i].is_none());
-				} else {
-					result.unwrap();
-				}
-			}
+			let decoded = software.decode_access_unit(bytes, 0).unwrap();
+			let refused = i == 2 && bytes == &unit;
+			assert_eq!(decoded.lost, refused.then_some(kodecs_h264::Error::Reference));
 		}
 		if i < 2 {
-			software.flush().unwrap();
+			assert_eq!(software.flush(), None);
 			let mut luma = Vec::new();
 			while let Some(frame) = software.next_picture() {
-				luma.push(frame.plane(0).data[0]);
+				luma.push(frame.planes().y.data[0]);
 			}
 			let held = list[i].unwrap().handle.unwrap();
 			assert_eq!(held.target.timestamp, u64::from(luma[2]));
+		} else {
+			assert!(list[i].is_none());
 		}
 	}
 }

@@ -23,9 +23,9 @@ pub enum Error {
 	Budget,
 	/// The stream needs more than its level allows (Table A-1).
 	Level,
-	/// The stream uses a feature the parser leaves out (slice groups, data partitions B and C, or
-	/// the SVC and MVC extensions), that `Sps::check_decoder_scope` finds outside the decoder's,
-	/// or that `Decoder` does not decode: SP and SI slices and data partition A.
+	/// The stream uses a feature the parser leaves out (slice groups), that
+	/// `Sps::check_decoder_scope` finds outside the decoder's, or that `Decoder` does not decode:
+	/// SP and SI slices and data partitions.
 	Unsupported,
 	/// A parameter set refers to one the parser has not seen.
 	Missing,
@@ -40,6 +40,11 @@ pub enum Error {
 	Order,
 	/// The level of an SPS, or of the one a slice uses, is above the `decode::Config::max_level` the decoder was given.
 	MaxLevel,
+	/// An access unit doesn't open with an Annex B start code: it is empty, or its NAL units are
+	/// length-prefixed, as in MP4.
+	NoStartCode,
+	/// An access unit holds a second coded picture.
+	SecondPicture,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -58,6 +63,8 @@ impl std::fmt::Display for Error {
 			Self::Incomplete => "a picture's slices are missing or out of order",
 			Self::Order => "a picture would be output out of order",
 			Self::MaxLevel => "the stream's level is above the configured maximum",
+			Self::NoStartCode => "the access unit opens with no Annex B start code",
+			Self::SecondPicture => "an access unit holds a second picture",
 		};
 		f.write_str(message)
 	}

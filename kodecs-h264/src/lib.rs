@@ -7,18 +7,19 @@
 //!
 //! Section numbers refer to ITU-T H.264 (08/2024). The parsers take frames and fields (PAFF and
 //! MBAFF), 4:0:0 to 4:4:4, and bit depths up to 14, as timestamp derivation and remuxing need.
-//! They refuse malformed input, frames larger than their level allows, slice groups, data
-//! partitions B and C, and the SVC and MVC extensions with an [`Error`] instead of panicking,
-//! since a bitstream is untrusted.
+//! They refuse malformed input, frames larger than their level allows, and slice groups with an
+//! [`Error`] instead of panicking, since a bitstream is untrusted, and leave data partitions B
+//! and C and the SVC and MVC extensions unread.
 //! [`Sps::check_decoder_scope`] tells a decoder whether a sequence is progressive 8-bit 4:2:0
 //! within its level. [`SpsMetadata`] reads catalog fields from any SPS, keeping them when its
 //! VUI is damaged.
 //!
 //! The [`Decoder`] takes progressive 8-bit 4:2:0 streams up to High profile and returns
 //! [`Picture`]s in output order. It supports CAVLC and CABAC, I, P, and B slices, weighted
-//! prediction, 8x8 transforms and intra prediction, and scaling matrices. It takes NAL
-//! units whole or in pieces as they arrive, decoding every macroblock each piece completes, and
-//! outputs a picture at its last macroblock when the stream needs no reordering. It decodes the
+//! prediction, 8x8 transforms and intra prediction, and scaling matrices. It takes a picture's
+//! access unit at once, or NAL units in pieces as they arrive, decoding every macroblock each
+//! piece completes, and outputs a picture at its last macroblock when the stream needs no
+//! reordering. It decodes the
 //! base layer of an SVC or MVC stream, skipping the extensions' NAL units as the spec has a
 //! decoder without them do.
 //!
@@ -77,7 +78,7 @@ mod syntax;
 
 #[cfg(feature = "decode")]
 #[cfg_attr(docsrs, doc(cfg(feature = "decode")))]
-pub use decode::{Decoder, Decoding, Picture, PlaneRef};
+pub use decode::{Decoder, Decoding, Picture, PlaneRef, Yuv420};
 #[cfg(all(feature = "encode", not(verus_keep_ghost)))]
 #[cfg_attr(docsrs, doc(cfg(feature = "encode")))]
 pub use encode::Encoder;

@@ -3,11 +3,11 @@
 
 use kodecs_h264::{
 	Error, Level, Marking, Mmco, Modification, Nalu, NaluHeader, NaluType, PicOrderCnt, Pps, PpsBuilder, Profile,
-	SliceHeaderBuilder, SliceType, Sps, SpsBuilder, escape, unescape,
+	SliceHeader, SliceHeaderBuilder, SliceType, Sps, SpsBuilder, escape, unescape,
 };
 
 /// The recovery point SEI message: `recovery_frame_cnt` 0, `exact_match_flag` 1.
-const RECOVERY: [u8; 5] = [6, 6, 1, 0xc4, 0x80];
+pub const RECOVERY: [u8; 5] = [6, 6, 1, 0xc4, 0x80];
 
 /// What a picture's macroblock holds.
 #[derive(Clone, Copy)]
@@ -16,6 +16,51 @@ enum Block {
 	Flat(u8),
 	/// A copy of this entry of this list.
 	Copy { list: u8, index: u32 },
+}
+
+/// Appends `value` as ue(v).
+pub fn ue(bits: &mut Vec<bool>, value: u32) {
+	let len = (value + 1).ilog2();
+	bits.extend((0..len).map(|_| false));
+	bits.extend((0..=len).rev().map(|i| (value + 1) >> i & 1 == 1));
+}
+
+/// A slice's NAL unit, its data after the header appended by `data`.
+pub fn slice(
+	header: &SliceHeader,
+	nal: NaluHeader,
+	sps: &Sps,
+	pps: &Pps,
+	data: impl FnOnce(&mut Vec<bool>),
+) -> Vec<u8> {
+	let mut out = Vec::new();
+	let padding = header.write(nal, sps, pps, &mut out).unwrap();
+	let rbsp = unescape(Nalu::new(&out[4..], out.len()).unwrap().payload, out.len()).unwrap();
+	let mut bits: Vec<bool> = rbsp
+		.iter()
+		.flat_map(|b| (0..8).rev().map(move |i| b >> i & 1 == 1))
+		.collect();
+	bits.truncate(bits.len() - usize::from(padding));
+	data(&mut bits);
+	bits.push(true);
+	let rbsp: Vec<u8> = bits
+		.chunks(8)
+		.map(|bits| {
+			bits.iter()
+				.enumerate()
+				.fold(0, |byte, (i, &bit)| byte | u8::from(bit) << (7 - i))
+		})
+		.collect();
+	let mut unit = vec![out[4]];
+	escape(&rbsp, &mut unit);
+	unit
+}
+
+/// Appends an I_PCM macroblock of `value`, whose mb_type an I slice codes as 25 past `offset`.
+pub fn flat(bits: &mut Vec<bool>, offset: u32, value: u8) {
+	ue(bits, offset + 25);
+	bits.resize(bits.len().next_multiple_of(8), false);
+	bits.extend((0..384).flat_map(|_| (0..8).rev().map(move |i| value >> i & 1 == 1)));
 }
 
 struct Stream {
@@ -73,58 +118,34 @@ impl Stream {
 		header.num_ref_idx_l1_active = active(slice_type == SliceType::B);
 		header.modification_l0 = first.map(|m| vec![m]);
 
-		let mut out = Vec::new();
-		let padding = header.write(nal, &self.sps, &self.pps, &mut out).unwrap();
-		let rbsp = unescape(Nalu::new(&out[4..], out.len()).unwrap().payload, out.len()).unwrap();
-		let mut bits: Vec<bool> = rbsp
-			.iter()
-			.flat_map(|b| (0..8).rev().map(move |i| b >> i & 1 == 1))
-			.collect();
-		bits.truncate(bits.len() - usize::from(padding));
-		let ue = |bits: &mut Vec<bool>, value: u32| {
-			let len = (value + 1).ilog2();
-			bits.extend((0..len).map(|_| false));
-			bits.extend((0..=len).rev().map(|i| (value + 1) >> i & 1 == 1));
-		};
-		if slice_type.inter() {
-			ue(&mut bits, 0); // mb_skip_run
-		}
-		match block {
-			Block::Flat(value) => {
-				let intra = match slice_type {
-					SliceType::P => 5,
-					SliceType::B => 23,
-					_ => 0,
-				};
-				ue(&mut bits, intra + 25);
-				bits.resize(bits.len().next_multiple_of(8), false);
-				bits.extend((0..384).flat_map(|_| (0..8).rev().map(move |i| value >> i & 1 == 1)));
+		let unit = slice(&header, nal, &self.sps, &self.pps, |bits| {
+			if slice_type.inter() {
+				ue(bits, 0); // mb_skip_run
 			}
-			Block::Copy { list, index } => {
-				// P_L0_16x16, or B_L0_16x16 or B_L1_16x16; ref_idx; a zero mvd, and no residual.
-				ue(
-					&mut bits,
-					if slice_type == SliceType::B {
-						1 + u32::from(list)
-					} else {
-						0
-					},
-				);
-				ue(&mut bits, index);
-				bits.extend([true; 3]);
+			match block {
+				Block::Flat(value) => {
+					let intra = match slice_type {
+						SliceType::P => 5,
+						SliceType::B => 23,
+						_ => 0,
+					};
+					flat(bits, intra, value);
+				}
+				Block::Copy { list, index } => {
+					// P_L0_16x16, or B_L0_16x16 or B_L1_16x16; ref_idx; a zero mvd, and no residual.
+					ue(
+						bits,
+						if slice_type == SliceType::B {
+							1 + u32::from(list)
+						} else {
+							0
+						},
+					);
+					ue(bits, index);
+					bits.extend([true; 3]);
+				}
 			}
-		}
-		bits.push(true);
-		let rbsp: Vec<u8> = bits
-			.chunks(8)
-			.map(|bits| {
-				bits.iter()
-					.enumerate()
-					.fold(0, |byte, (i, &bit)| byte | u8::from(bit) << (7 - i))
-			})
-			.collect();
-		let mut unit = vec![out[4]];
-		escape(&rbsp, &mut unit);
+		});
 		self.nals.push(unit);
 		self
 	}

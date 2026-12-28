@@ -12,7 +12,7 @@ packaging intact.
 Non-goals are implementing half-pel encoder caching, complexity ME reuse, and a
 64-bit `BitWriter` (landed in [#733](https://github.com/moq-dev/kodecs/pull/733)),
 opt-in Main/CABAC encoding (landed in [#719](https://github.com/moq-dev/kodecs/pull/719)),
-or breaking public API redesign ([API spike](/quest/m2/kodecs-h264-api-spike.md))
+or breaking public API redesign ([#729](https://github.com/moq-dev/kodecs/pull/729))
 from scratch if they have not yet landed — however, if any of those unblocked
 Rust quests land on `main` before the corresponding child ports, migrate and
 preserve them cleanly in the Rattle port rather than regressing them.

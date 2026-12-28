@@ -1,5 +1,76 @@
 # Migrating kodecs-h264
 
+## kodecs-h264 0.6 -> 0.7
+
+### Decode a whole access unit
+
+`Decoder::decode_access_unit(annex_b, tag)` replaces the loop over `split_annex_b` where a
+container or transport hands you a picture's bytes whole:
+
+```rust
+// 0.6
+while let Some(nal) = split_annex_b(&mut stream, au.len())? {
+    decoder.unit(tag).finish_with(nal)?;
+}
+// 0.7
+let unit = decoder.decode_access_unit(&au, tag)?;
+if unit.lost.is_some() || unit.abandoned.is_some() {
+    // Ask the sender for a keyframe. The decoder resumes by itself.
+}
+```
+
+It decodes at most one picture and refuses bytes that don't open with a start code, so an
+empty or length-prefixed buffer is an error. Keep `Decoder::unit` to decode a slice before all
+of it arrives.
+
+### Errors say what they cost
+
+`push`, `finish`, and `finish_with` return `decode::Error`, whose `source` is the `Error` they
+returned before:
+
+- `PictureLoss { tag, error }`: one picture is lost and the stream goes on. Its tag tells an
+  earlier picture, cut off with slices missing, from the unit's own.
+- `Stream(error)`: a parameter set or another unit is damaged.
+- `Unsupported(error)`: the stream is outside the decoder's scope, its own level's limits, or
+  `max_level`. Slices now fail with this too, rather than with the bare `Unsupported`,
+  `MaxLevel`, `Range`, or `Level`.
+
+So replace a match on the errors that damage can cause with one on `PictureLoss`. Print `{:#}`
+to include the cause.
+
+`Decoder::flush` returns the tag of a last picture still missing slices, an `Option<u64>`, in
+place of `Err(Error::Incomplete)`.
+
+### `Config::max_level` is 5.2 by default
+
+It was 6.2, which lets a stream hold 590 MB of pictures; level 5.2 bounds them at 160 MB and
+covers 3840x2160 at 60 frames a second. Set `config.max_level = Level::L6_2` to decode 8K.
+
+### Planes have names
+
+- Replace `picture.plane(0)`, `plane(1)`, and `plane(2)` with the `y`, `cb`, and `cr` of
+  `picture.planes()`, a `Yuv420`. To visit all three, take
+  `let Yuv420 { y, cb, cr } = picture.planes();` and loop over `[y, cb, cr]`.
+- Replace `encoder.encode([y, cb, cr], key, out)` with
+  `encoder.encode(Yuv420 { y, cb, cr }, key, out)`.
+
+`Encoder::encode` returns `Encoded`, whose `keyframe` tells an IDR picture, in place of
+scanning `out` for one.
+
+### Units borrow their bytes
+
+- `Parser::parse` and `next` return `Unit<'a>`, borrowed from the input. Each variant holds the
+  unit's bytes as `raw`, without its start code or padding.
+- `Unit::Sps(sps)` is `Unit::Sps { sps, .. }`, `Unit::Pps(pps)` is `Unit::Pps { pps, .. }`,
+  `Unit::Slice` gains `raw`, and `Unit::Other(type_)` is `Unit::Other { nal, .. }`, whose
+  `nal.type_` it is.
+- Data partitions B and C and the slices of the SVC, MVC, and 3D-AVC extensions are
+  `Unit::Unsupported { nal, raw }`, not `Err(Error::Unsupported)`. Skip the extensions' to read
+  the base layer. To refuse partitions, match `SliceDpb` and `SliceDpc` here and `SliceDpa` in
+  `Unit::Slice`.
+- `Nalu` holds the unit's bytes as `raw` too. Build one with `Nalu::new`, not a literal.
+- `Parser` is `Clone`.
+
 ## kodecs-h264 0.4 -> 0.5
 
 Replace `encoder.encode(frame, out)?` with `encoder.encode(frame, key, out)?`.

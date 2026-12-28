@@ -4,9 +4,11 @@
 //! Run with `just bench -- -p kodecs-h264-harness --bench parser`.
 
 use std::fmt;
+use std::sync::Arc;
 
 use kodecs_h264::{
-	Level, NaluHeader, NaluType, Parser, PpsBuilder, Profile, SliceHeaderBuilder, SliceType, SpsBuilder, Unit, escape,
+	Level, NaluHeader, NaluType, Parser, Pps, PpsBuilder, Profile, SliceHeader, SliceHeaderBuilder, SliceType, Sps,
+	SpsBuilder, Unit, escape,
 };
 use swole::bench;
 
@@ -86,8 +88,11 @@ fn slice(idr: Idr) -> (Parser, Vec<u8>) {
 }
 
 #[bench(args = IDRS, setup = slice, items = |_| 1)]
-fn slice_header((parser, nal): &mut (Parser, Vec<u8>)) -> Unit {
-	parser.parse(nal).expect("the slice header parses")
+fn slice_header((parser, nal): &mut (Parser, Vec<u8>)) -> (SliceHeader, Arc<Sps>, Arc<Pps>) {
+	match parser.parse(nal).expect("the slice header parses") {
+		Unit::Slice { header, sps, pps, .. } => (header, sps, pps),
+		other => panic!("expected a slice, got {other:?}"),
+	}
 }
 
 fn main() {

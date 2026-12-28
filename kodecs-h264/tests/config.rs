@@ -1,7 +1,7 @@
 //! `decode::Config`: the reorder hint applies only to a stream that states no depth, and an SPS
 //! above the maximum level is refused, along with what names it.
 
-use kodecs_h264::decode::Config;
+use kodecs_h264::decode::{self, Config};
 use kodecs_h264::{Decoder, Error, Level, NaluType, Parser, Sps, Unit, split_annex_b};
 
 /// 5 pictures under picture order count type 0, whose VUI states a depth of 0.
@@ -21,7 +21,7 @@ fn stream(name: &str, edit: impl Fn(&mut Sps)) -> Vec<Vec<u8>> {
 			nals.push(nal.to_vec());
 			continue;
 		}
-		let Unit::Sps(sps) = parser.parse(nal).unwrap() else {
+		let Unit::Sps { sps, .. } = parser.parse(nal).unwrap() else {
 			panic!("{name}: an SPS");
 		};
 		let mut sps = Sps::clone(&sps);
@@ -38,7 +38,7 @@ fn unstated(sps: &mut Sps) {
 	sps.vui.as_mut().unwrap().restriction = None;
 }
 
-/// The units each picture came from and was out by, in output order, and the errors.
+/// The units each picture came from and was out by, in output order, and the pictures lost.
 type Decoded = (Vec<(usize, usize)>, Vec<Error>);
 
 fn decode(nals: &[Vec<u8>], reorder: Option<u8>) -> Decoded {
@@ -47,12 +47,16 @@ fn decode(nals: &[Vec<u8>], reorder: Option<u8>) -> Decoded {
 	let mut decoder = Decoder::with_config(config);
 	let (mut pictures, mut errors) = (Vec::new(), Vec::new());
 	for (at, nal) in nals.iter().enumerate() {
-		errors.extend(decoder.unit(at as u64).finish_with(nal).err());
+		match decoder.unit(at as u64).finish_with(nal) {
+			Ok(()) => {}
+			Err(decode::Error::PictureLoss { error, .. }) => errors.push(error),
+			Err(err) => panic!("unit {at}: {err:?}"),
+		}
 		while let Some(picture) = decoder.next_picture() {
 			pictures.push((picture.tag() as usize, at));
 		}
 	}
-	errors.extend(decoder.flush().err());
+	assert_eq!(decoder.flush(), None);
 	while let Some(picture) = decoder.next_picture() {
 		pictures.push((picture.tag() as usize, nals.len()));
 	}
@@ -142,10 +146,11 @@ fn refuses_levels_above_the_maximum() {
 	let (pictures, errors) = run(&allowed);
 	assert!(pictures == 5 && errors.iter().all(Option::is_none), "{errors:?}");
 	let (pictures, errors) = run(&above);
-	assert_eq!((pictures, errors[sps]), (0, Some(Error::MaxLevel)));
+	let refused = Some(decode::Error::Unsupported(Error::MaxLevel));
+	assert_eq!((pictures, errors[sps]), (0, refused));
 	for (nal, err) in above.iter().zip(&errors) {
 		if matches!(NaluType::new(nal[0]), NaluType::Slice | NaluType::SliceIdr) {
-			assert_eq!(*err, Some(Error::MaxLevel));
+			assert_eq!(*err, refused);
 		}
 	}
 	assert_eq!(run(&allowed).0, 5);
@@ -162,7 +167,7 @@ fn orders_levels() {
 		nal[1..4].copy_from_slice(&[profile, flags, level]);
 		match with_max(max).unit(0).finish_with(&nal) {
 			Ok(()) => false,
-			Err(Error::MaxLevel) => true,
+			Err(decode::Error::Unsupported(Error::MaxLevel)) => true,
 			Err(err) => panic!("{err}"),
 		}
 	};

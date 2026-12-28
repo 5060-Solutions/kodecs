@@ -6,8 +6,10 @@
 //! whose leading B pictures refer across it. `closed_gop` starts each at an IDR picture. `built`
 //! covers what x264 doesn't write.
 
-use kodecs_h264::{Decoder, Error, NaluHeader, NaluType, split_annex_b};
+use kodecs_h264::{Decoder, Error, NaluHeader, NaluType, Yuv420, decode, split_annex_b};
 
+#[path = "recovery/access_unit.rs"]
+mod access_unit;
 #[path = "recovery/built.rs"]
 mod built;
 
@@ -53,28 +55,33 @@ fn starts(nals: &[Vec<u8>]) -> Vec<usize> {
 		.collect()
 }
 
-/// The pictures out in order, and each unit's error.
+/// A picture's samples, row by row.
+fn samples(Yuv420 { y, cb, cr }: Yuv420) -> Vec<u8> {
+	let rows = |plane: kodecs_h264::PlaneRef| {
+		let rows = plane.data.chunks(plane.stride);
+		rows.flat_map(|row| row[..plane.width].to_vec()).collect::<Vec<_>>()
+	};
+	[y, cb, cr].map(rows).concat()
+}
+
+/// The pictures out in order, and why each unit lost its own.
 fn decode<'a>(nals: impl Iterator<Item = (usize, &'a [u8])>) -> (Vec<Decoded>, Vec<(usize, Error)>) {
 	let mut decoder = Decoder::new();
 	let (mut pictures, mut errors) = (Vec::new(), Vec::new());
 	let mut drain = |decoder: &mut Decoder| {
 		while let Some(picture) = decoder.next_picture() {
-			let mut samples = Vec::new();
-			for plane in [0, 1, 2].map(|index| picture.plane(index)) {
-				for row in plane.data.chunks(plane.stride) {
-					samples.extend_from_slice(&row[..plane.width]);
-				}
-			}
-			pictures.push((picture.tag(), samples));
+			pictures.push((picture.tag(), samples(picture.planes())));
 		}
 	};
 	for (i, nal) in nals {
-		if let Err(err) = decoder.unit(i as u64).finish_with(nal) {
-			errors.push((i, err));
+		match decoder.unit(i as u64).finish_with(nal) {
+			Ok(()) => {}
+			Err(decode::Error::PictureLoss { tag, error }) if tag == i as u64 => errors.push((i, error)),
+			Err(err) => panic!("unit {i}: {err:?}"),
 		}
 		drain(&mut decoder);
 	}
-	decoder.flush().unwrap();
+	assert_eq!(decoder.flush(), None);
 	drain(&mut decoder);
 	(pictures, errors)
 }
@@ -195,9 +202,13 @@ fn flush_forgets_references_and_order() {
 	for (i, nal) in nals[..=first_reference].iter().enumerate() {
 		decoder.unit(i as u64).finish_with(nal).unwrap();
 	}
-	decoder.flush().unwrap();
+	assert_eq!(decoder.flush(), None);
 	while decoder.next_picture().is_some() {}
 
-	assert_eq!(decoder.unit(0).finish_with(&nals[next_picture]), Err(Error::Reference));
+	let lost = decode::Error::PictureLoss {
+		tag: 7,
+		error: Error::Reference,
+	};
+	assert_eq!(decoder.unit(7).finish_with(&nals[next_picture]), Err(lost));
 	assert!(decoder.unit(1).finish_with(&nals[idr]).is_ok());
 }

@@ -18,7 +18,9 @@ fn sources_repeat_the_edges() {
 			width,
 			height,
 		});
-		let src = Source::new(&frame, (width, height)).unwrap();
+		let [y, cb, cr] = frame;
+		let planes = Yuv420 { y, cb, cr };
+		let src = Source::new(planes, (width, height)).unwrap();
 		for (index, (plane, size)) in frame.iter().zip([16usize, 8, 8]).enumerate() {
 			for y in 0..plane.height.next_multiple_of(size) {
 				for x in 0..plane.width.next_multiple_of(size) {
@@ -30,6 +32,6 @@ fn sources_repeat_the_edges() {
 				}
 			}
 		}
-		assert_eq!(Source::new(&frame, (width + 2, height)).err(), Some(Error::Range));
+		assert_eq!(Source::new(planes, (width + 2, height)).err(), Some(Error::Range));
 	}
 }

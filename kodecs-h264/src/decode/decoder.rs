@@ -10,10 +10,11 @@ use super::state::{Mbs, SliceParams};
 use super::transform::Scaling;
 use super::unescape::Unescaper;
 use super::{deblock, sei, slice};
+use crate::decode;
 use crate::dpb::{self, Dpb, Late, Mark};
 use crate::syntax::{
 	Error, Level, Limits, Marking, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, PictureId, Pps, Profile,
-	SliceHeader, SliceType, Sps, Unit, unescape, unescape_prefix,
+	SliceHeader, SliceType, Sps, Unit, split_annex_b, unescape, unescape_prefix,
 };
 
 /// The fallback NAL unit budget for a configured level that Table A-1 lacks: level 6.2's
@@ -25,7 +26,7 @@ const MAX_NAL_BYTES: usize = 800_000 * 1500 / 8;
 const PPS_ID_BYTES: usize = 48;
 
 /// What a [`Decoder`] assumes of a stream and accepts from it. Start from
-/// [`default`](Self::default), which decodes every level, and set the fields that differ.
+/// [`default`](Self::default), which decodes up to level 5.2, and set the fields that differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Config {
@@ -47,8 +48,9 @@ pub struct Config {
 	/// ```
 	pub reorder: Option<u8>,
 	/// The highest level to decode, which bounds the size and number of pictures the decoder
-	/// holds. It also caps each NAL unit at the level's derived byte budget. An SPS above it fails
-	/// with [`Error::MaxLevel`], and so does each slice using it, while an oversized NAL fails with
+	/// holds: at most 160 MB of them at the default, level 5.2, and 590 MB at level 6.2. It also
+	/// caps each NAL unit at the level's derived byte budget. An SPS above it fails with
+	/// [`Error::MaxLevel`], and so does each slice using it, while an oversized NAL fails with
 	/// [`Error::Budget`].
 	/// Level 1b counts as between 1 and 1.1, and a `level_idc`
 	/// Table A-1 lacks as 6.2.
@@ -56,11 +58,14 @@ pub struct Config {
 }
 
 impl Default for Config {
-	/// No reorder hint, and every level.
+	/// No reorder hint, and levels up to 5.2, which covers 3840x2160 at 60 frames a second.
 	fn default() -> Self {
 		Self {
 			reorder: None,
-			max_level: Level::L6_2,
+			// Level 5.2 allows no larger pictures than 5.1, only more a second (Table A-1), so
+			// stopping there saves nothing. The next, 6, quadruples what a stream can make a
+			// decoder hold.
+			max_level: Level::L5_2,
 		}
 	}
 }
@@ -68,15 +73,19 @@ impl Default for Config {
 /// An H.264 decoder for progressive 8-bit 4:2:0 streams up to High profile. It takes I, P,
 /// and B slices with CAVLC or CABAC, weighted prediction, and scaling matrices.
 ///
-/// Feed it raw NAL units in decoding order, one at a time, without start codes.
-/// Use [`split_annex_b`](crate::split_annex_b)
-/// when reading an Annex B stream. A `00 00 01` prefix is parsed as an unspecified NAL and
-/// discarded. Each unit goes through the [`Decoding`] handle [`unit`](Self::unit) returns: whole
-/// with [`finish_with`](Decoding::finish_with), or in pieces as they arrive with
-/// [`push`](Decoding::push) and then [`finish`](Decoding::finish). After each call take the
-/// pictures ready for output with [`next_picture`](Self::next_picture), on the handle while the
-/// unit is open, until it returns `None`; [`flush`](Self::flush) releases the rest at the end of
-/// the stream.
+/// Feed it a stream in decoding order, either way:
+///
+/// - [`decode_access_unit`](Self::decode_access_unit) takes one picture's Annex B units whole, as a
+///   container or transport delivers them, and says what came of the picture.
+/// - [`unit`](Self::unit) takes raw NAL units one at a time, without start codes, such as those
+///   [`split_annex_b`](crate::split_annex_b) finds in an Annex B stream. A `00 00 01` prefix is
+///   parsed as an unspecified NAL and discarded. Each unit goes through the [`Decoding`] handle:
+///   whole with [`finish_with`](Decoding::finish_with), or in pieces as they arrive with
+///   [`push`](Decoding::push) and then [`finish`](Decoding::finish).
+///
+/// After each call take the pictures ready for output with [`next_picture`](Self::next_picture), on
+/// the handle while a unit is open, until it returns `None`; [`flush`](Self::flush) releases the
+/// rest at the end of the stream.
 ///
 /// ```
 /// use kodecs_h264::{Decoder, split_annex_b};
@@ -92,15 +101,14 @@ impl Default for Config {
 ///         pictures += 1;
 ///     }
 /// }
-/// // Reordered pictures can still be waiting, even on an incomplete last picture.
-/// let result = decoder.flush();
+/// // No picture was still missing slices, but reordered ones can be waiting.
+/// assert_eq!(decoder.flush(), None);
 /// while let Some(picture) = decoder.next_picture() {
 ///     assert_eq!(picture.width(), 64);
 ///     pictures += 1;
 /// }
-/// result?;
 /// assert_eq!(pictures, 30);
-/// # Ok::<(), kodecs_h264::Error>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///
 /// A slice decodes as its bytes arrive: each call decodes every macroblock the bytes so far
@@ -112,9 +120,10 @@ impl Default for Config {
 /// are the same however a unit is split.
 ///
 /// A stream outside that scope, such as interlaced video, fails with
-/// [`Error::Unsupported`], and a damaged one with another [`Error`]: nothing is concealed, except
-/// that a picture goes out at its last macroblock, before the bytes after it are checked, so
-/// damage there is reported after the picture, by the unit's later `push` or `finish`.
+/// [`decode::Error::Unsupported`], and a damaged one with another [`decode::Error`]: nothing is
+/// concealed, except that a picture goes out at its last macroblock, before the bytes after it are
+/// checked. Damage there costs the pictures predicted from it: `unit` reports it by the unit's later
+/// `push` or `finish`, and `decode_access_unit` as each of those is lost.
 ///
 /// Once a reference picture is lost, whether missing or damaged, every P and B picture fails with
 /// [`Error::Reference`] until the next IDR picture or recovery point; I pictures still decode. A
@@ -150,6 +159,12 @@ pub struct Decoder {
 	/// Whether a reference picture was lost, so every P and B picture is refused until an IDR
 	/// picture or a recovery point.
 	lost: bool,
+	/// The tag of a picture cut off while still missing slices, until reported. Only a picture
+	/// that starts cuts another off, and a unit that ends well reports it, so none ever waits here
+	/// while a later one is cut off.
+	cut: Option<u64>,
+	/// The picture of the access unit being decoded, or `None` while units come one at a time.
+	own: Option<Own>,
 	/// Whether an SEI message makes the next picture a recovery point.
 	recovery: bool,
 	/// The `PicOrderCnt` of the recovery point decoding started at, until the buffer holds
@@ -161,11 +176,41 @@ pub struct Decoder {
 	incoming: Incoming,
 }
 
+/// What came of an access unit [`Decoder::decode_access_unit`] took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+#[must_use = "a lost picture is only reported here"]
+pub struct AccessUnit {
+	/// Whether the unit held slices, and so a picture, rather than only parameter sets or the
+	/// like.
+	pub picture: bool,
+	/// Why the unit's picture is lost, if it is: it never comes out.
+	pub lost: Option<Error>,
+	/// The tag of an earlier unit's picture that will never come out, since this unit started
+	/// another while it was still missing slices, or damaged it.
+	pub abandoned: Option<u64>,
+}
+
+/// The state of the one picture an access unit may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Own {
+	/// No slice of it came yet.
+	Awaited,
+	/// It is still missing macroblocks.
+	Open,
+	/// Its last macroblock is decoded.
+	Decoded,
+	/// It is lost, so its other slices are too.
+	Lost,
+}
+
 /// A NAL unit being fed to a [`Decoder`], from [`Decoder::unit`]: its bytes go in with
 /// [`push`](Self::push) as they arrive, and [`finish`](Self::finish) ends it. Dropping the handle
 /// ends the unit too, discarding the error `finish` would return.
 ///
-/// A unit fails at most once: after an error, its remaining bytes are ignored.
+/// A unit fails at most once: after an error, its remaining bytes are ignored. A slice that starts
+/// a picture while the one before it still misses slices decodes, then ends with that one's
+/// [`PictureLoss`](decode::Error::PictureLoss); if the slice fails itself, the next unit does.
 #[must_use = "a unit ends when dropped; `finish` returns its error"]
 pub struct Decoding<'a> {
 	decoder: &'a mut Decoder,
@@ -176,17 +221,17 @@ impl Decoding<'_> {
 	/// Takes the unit's next bytes and decodes every macroblock they complete. Each call retries
 	/// at most one macroblock the bytes before it left incomplete, so feed it pieces as they
 	/// arrive, not a byte at a time.
-	pub fn push(&mut self, bytes: &[u8]) -> Result<(), Error> {
+	pub fn push(&mut self, bytes: &[u8]) -> Result<(), decode::Error> {
 		self.decoder.receive(bytes, self.tag, false)
 	}
 
 	/// Ends the unit, decoding the rest of it and checking its end.
-	pub fn finish(self) -> Result<(), Error> {
+	pub fn finish(self) -> Result<(), decode::Error> {
 		self.finish_with(&[])
 	}
 
 	/// Ends the unit with its last `bytes`: the whole unit, when it arrives at once.
-	pub fn finish_with(self, bytes: &[u8]) -> Result<(), Error> {
+	pub fn finish_with(self, bytes: &[u8]) -> Result<(), decode::Error> {
 		// Dropping `self` afterwards finds the unit ended.
 		self.decoder.end_with(bytes, self.tag)
 	}
@@ -267,9 +312,8 @@ struct Data {
 	cursor: slice::Cursor,
 	/// Whether the last macroblock is decoded, leaving only the trailing bits to check.
 	done: bool,
-	/// Whether the slice started a picture over one still missing macroblocks, which its end
-	/// reports.
-	lost: bool,
+	/// The tag of the slice's picture.
+	tag: u64,
 }
 
 /// A decoded picture, as the buffer holds it.
@@ -429,6 +473,8 @@ impl Decoder {
 			order: Order::default(),
 			poc: crate::syntax::PocTracker::default(),
 			lost: false,
+			cut: None,
+			own: None,
 			recovery: false,
 			joined: None,
 			id: 0,
@@ -445,13 +491,130 @@ impl Decoder {
 		Decoding { decoder: self, tag }
 	}
 
-	/// Ends the stream, releasing every picture held for output. A picture missing macroblocks
-	/// is dropped. Valid pictures queued in the decoded picture buffer remain available through
-	/// [`next_picture`](Self::next_picture), even when this returns [`Error::Incomplete`].
-	pub fn flush(&mut self) -> Result<(), Error> {
+	/// Decodes one access unit: the Annex B NAL units of a single picture, whose
+	/// [`Picture::tag`] is `tag`, with the parameter sets and SEI messages before it.
+	///
+	/// The picture either comes out, now or once the stream's reordering allows, or is reported
+	/// lost here. Two cases take a later call to tell: a picture still missing slices when its unit
+	/// ends, which a later unit's [`abandoned`](AccessUnit::abandoned) or [`flush`](Self::flush)
+	/// reports unless that unit brings the rest, and one [`next_picture`](Self::next_picture) never
+	/// returned that an IDR picture with `no_output_of_prior_pics_flag` discards, as the stream
+	/// asks.
+	///
+	/// A lost picture is no error, as the stream decodes on, and ends at the latest at its next IDR
+	/// picture or recovery point. An error is about more than that picture:
+	/// [`Stream`](decode::Error::Stream) when a parameter set before it is damaged, or the bytes
+	/// aren't one Annex B access unit ([`Error::NoStartCode`], [`Error::SecondPicture`]), and
+	/// [`Unsupported`](decode::Error::Unsupported) when the stream is outside the decoder's scope.
+	/// Either refuses the unit's slices from there on, so at most one picture decodes, and every
+	/// P and B picture until the next IDR picture or recovery point. A picture completed before the
+	/// error still comes out.
+	///
+	/// ```
+	/// use kodecs_h264::{Decoder, Encoder, PlaneRef, Yuv420, encode::Config};
+	///
+	/// let mut encoder = Encoder::new(Config::new(16, 16, (30, 1)))?;
+	/// let y = PlaneRef { data: &[128; 256], stride: 16, width: 16, height: 16 };
+	/// let c = PlaneRef { data: &[128; 64], stride: 8, width: 8, height: 8 };
+	///
+	/// let mut decoder = Decoder::new();
+	/// let mut access_unit = Vec::new();
+	/// for timestamp in [0, 33, 66] {
+	///     access_unit.clear();
+	///     encoder.encode(Yuv420 { y, cb: c, cr: c }, false, &mut access_unit)?;
+	///
+	///     let unit = decoder.decode_access_unit(&access_unit, timestamp)?;
+	///     if unit.lost.is_some() || unit.abandoned.is_some() {
+	///         // Ask the sender for a keyframe.
+	///     }
+	///     while let Some(picture) = decoder.next_picture() {
+	///         assert_eq!(picture.tag(), timestamp);
+	///     }
+	/// }
+	/// # Ok::<(), Box<dyn std::error::Error>>(())
+	/// ```
+	pub fn decode_access_unit(&mut self, annex_b: &[u8], tag: u64) -> Result<AccessUnit, decode::Error> {
 		// As in `unit`, for a leaked handle.
 		let _ = self.end();
-		let incomplete = self.building.is_some();
+		// A start code opens the unit, with any zero bytes before it (B.1.1).
+		if !matches!(annex_b.iter().position(|&b| b != 0), Some(at @ 2..) if annex_b[at] == 1) {
+			self.lost = true;
+			return Err(decode::Error::Stream(Error::NoStartCode));
+		}
+		self.own = Some(Own::Awaited);
+		let mut failed = None;
+		let mut unit = AccessUnit {
+			picture: false,
+			lost: None,
+			abandoned: None,
+		};
+		let mut rest = annex_b;
+		// The caller holds the whole unit already, so only each NAL unit has a budget.
+		while let Ok(Some(nal)) = split_annex_b(&mut rest, annex_b.len()) {
+			let Some(&first) = nal.first() else {
+				continue;
+			};
+			let malformed = first & 0x80 != 0;
+			let type_ = NaluType::new(first);
+			unit.picture |= !malformed && matches!(type_, NaluType::Slice | NaluType::SliceIdr);
+			let earlier = self.building.as_ref().map(|b| b.pic.tag).filter(|&t| t != tag);
+			let result = self.receive(nal, tag, true);
+			self.incoming = Incoming::Idle;
+			let own = self.own.unwrap_or(Own::Lost);
+			match result {
+				Ok(()) => continue,
+				// Damage past a picture's last macroblock costs only those predicted from it.
+				Err(decode::Error::PictureLoss { .. }) if own == Own::Decoded => continue,
+				Err(decode::Error::PictureLoss { error, .. }) => {
+					unit.lost.get_or_insert(error);
+				}
+				Err(err @ decode::Error::Stream(error)) => {
+					// A damaged parameter set breaks the picture after it, and fails any later
+					// one that names it. Other damaged units cost no picture anything, and a PPS
+					// whose SPS is missing, as an extension's is, only the slices naming it.
+					let set = malformed || type_ == NaluType::Sps || type_ == NaluType::Pps && error != Error::Missing;
+					if error != Error::SecondPicture && !(set && own == Own::Awaited) {
+						continue;
+					}
+					failed.get_or_insert(err);
+				}
+				Err(err @ decode::Error::Unsupported(_)) => {
+					failed.get_or_insert(err);
+				}
+			}
+			// No later slice decodes, though later parameter sets still replace those before them.
+			if own == Own::Open {
+				self.abandon();
+			}
+			if own != Own::Decoded {
+				self.own = Some(Own::Lost);
+			}
+			if self.building.is_none() {
+				self.cut = self.cut.or(earlier);
+			}
+		}
+		let own = self.own.take();
+		if let Some(err) = failed {
+			self.lost = true;
+			return Err(err);
+		}
+		// Every slice was redundant, so those they back up are missing.
+		if unit.picture && own == Some(Own::Awaited) {
+			unit.lost = Some(Error::Incomplete);
+			self.lost = true;
+		}
+		unit.abandoned = self.cut.take();
+		Ok(unit)
+	}
+
+	/// Ends the stream, releasing every picture held for output to
+	/// [`next_picture`](Self::next_picture). A picture still missing slices is dropped, and this
+	/// returns its tag.
+	#[must_use = "the stream's last picture may be lost"]
+	pub fn flush(&mut self) -> Option<u64> {
+		// As in `unit`, for a leaked handle.
+		let _ = self.end();
+		let dropped = self.cut.take().or(self.building.as_ref().map(|b| b.pic.tag));
 		self.abandon();
 		let mut out = Vec::new();
 		self.dpb.flush(&mut out);
@@ -462,10 +625,7 @@ impl Decoder {
 		self.joined = None;
 		self.lost = false;
 		self.recovery = false;
-		if incomplete {
-			return Err(Error::Incomplete);
-		}
-		Ok(())
+		dropped
 	}
 
 	/// The next picture in output order, if one is ready, borrowed until the next call.
@@ -488,19 +648,33 @@ impl Decoder {
 		}
 	}
 
-	/// Ends the open NAL unit with its last `bytes`, decoding the rest of it and checking its end.
-	fn end_with(&mut self, bytes: &[u8], tag: u64) -> Result<(), Error> {
-		if bytes.is_empty() && matches!(self.incoming, Incoming::Idle) {
+	/// Ends the open NAL unit with its last `bytes`, decoding the rest of it and checking its end,
+	/// then reports a picture it cut off.
+	fn end_with(&mut self, bytes: &[u8], tag: u64) -> Result<(), decode::Error> {
+		// One already reported its failure, and a unit fails once, so a picture it cut off waits.
+		let failed = matches!(self.incoming, Incoming::Discard);
+		let result = if bytes.is_empty() && matches!(self.incoming, Incoming::Idle) {
 			// A unit holds at least its header byte.
-			return self.whole(bytes);
-		}
-		let result = self.receive(bytes, tag, true);
+			self.whole(bytes)
+		} else {
+			self.receive(bytes, tag, true)
+		};
 		self.incoming = Incoming::Idle;
-		result
+		result?;
+		match self.cut {
+			Some(tag) if !failed => {
+				self.cut = None;
+				Err(decode::Error::PictureLoss {
+					tag,
+					error: Error::Incomplete,
+				})
+			}
+			_ => Ok(()),
+		}
 	}
 
 	/// Ends the open unit, if any.
-	fn end(&mut self) -> Result<(), Error> {
+	fn end(&mut self) -> Result<(), decode::Error> {
 		if matches!(self.incoming, Incoming::Idle) {
 			return Ok(());
 		}
@@ -508,7 +682,7 @@ impl Decoder {
 	}
 
 	/// Takes the next bytes of the unit being received, `complete` once no more follow.
-	fn receive(&mut self, bytes: &[u8], tag: u64, complete: bool) -> Result<(), Error> {
+	fn receive(&mut self, bytes: &[u8], tag: u64, complete: bool) -> Result<(), decode::Error> {
 		let incoming = match std::mem::take(&mut self.incoming) {
 			Incoming::Idle => match bytes.first() {
 				None => return Ok(()),
@@ -546,7 +720,7 @@ impl Decoder {
 					self.parser.max_nal_bytes()
 				};
 				if raw.len() + bytes.len() > limit {
-					(Err(Error::Budget), Incoming::Discard)
+					(Err(decode::Error::Stream(Error::Budget)), Incoming::Discard)
 				} else if complete && raw.is_empty() {
 					(self.whole(bytes), Incoming::Discard)
 				} else if complete {
@@ -567,34 +741,44 @@ impl Decoder {
 	}
 
 	/// Decodes a unit that decodes only whole: anything but a slice of a picture.
-	fn whole(&mut self, nal: &[u8]) -> Result<(), Error> {
+	fn whole(&mut self, nal: &[u8]) -> Result<(), decode::Error> {
+		let refused = |err| match err {
+			// An SPS over its own level's limits is intact, as when `check_scope` finds one.
+			Error::Unsupported | Error::Level => decode::Error::Unsupported(err),
+			err => decode::Error::Stream(err),
+		};
 		// The SVC, MVC, and 3D-AVC units an Annex A decoder ignores to decode the base layer
 		// (7.4.1.2.2). Their layers' levels live in subset SPSes the parser doesn't read, so the
 		// decoder's own bound checks them instead of the base layer's level.
 		if nal.first().is_some_and(|&first| extension(first)) {
 			let budget = self.config_max_nal_bytes();
-			unescape(Nalu::new(nal, budget)?.payload, budget)?;
+			let unit = Nalu::new(nal, budget).map_err(refused)?;
+			unescape(unit.payload, budget).map_err(refused)?;
 			return Ok(());
 		}
 		if nal.first().is_some_and(|&first| NaluType::new(first) == NaluType::Sei) {
 			let budget = self.parser.max_nal_bytes();
-			let rbsp = unescape(Nalu::new(nal, budget)?.payload, budget)?;
+			let unit = Nalu::new(nal, budget).map_err(refused)?;
+			let rbsp = unescape(unit.payload, budget).map_err(refused)?;
 			self.recovery |= sei::recovers(&rbsp);
 			return Ok(());
 		}
-		match self.parser.parse(nal)? {
+		match self.parser.parse(nal).map_err(refused)? {
 			// The parser keeps an SPS refused here, as its NAL budget follows the stream, so each
 			// slice is checked too.
-			Unit::Sps(sps) => check_level(&sps, self.config.max_level),
-			// Only data partition A comes here.
-			Unit::Slice { .. } => Err(Error::Unsupported),
-			// The message's own picture never came.
-			Unit::Other(NaluType::AuDelimiter) => {
-				self.recovery = false;
-				Ok(())
+			Unit::Sps { sps, .. } => {
+				check_level(&sps, self.config.max_level).map_err(decode::Error::Unsupported)?;
 			}
-			_ => Ok(()),
+			// Only data partitions come here: `receive` takes whole slices, and those of the
+			// extensions are skipped above.
+			Unit::Slice { .. } | Unit::Unsupported { .. } => {
+				return Err(decode::Error::Unsupported(Error::Unsupported));
+			}
+			// The message's own picture never came.
+			Unit::Other { nal, .. } if nal.type_ == NaluType::AuDelimiter => self.recovery = false,
+			Unit::Pps { .. } | Unit::Other { .. } => {}
 		}
+		Ok(())
 	}
 
 	fn config_max_nal_bytes(&self) -> usize {
@@ -602,7 +786,7 @@ impl Decoder {
 	}
 
 	/// Takes the next bytes of a slice.
-	fn receive_slice(&mut self, slice: &mut Receiving, mut bytes: &[u8], complete: bool) -> Result<(), Error> {
+	fn receive_slice(&mut self, slice: &mut Receiving, mut bytes: &[u8], complete: bool) -> Result<(), decode::Error> {
 		// Bytes past damage or the size limit are refused only after those before them decode,
 		// so the error is the same however the unit is split.
 		let mut status = Ok(());
@@ -625,20 +809,26 @@ impl Decoder {
 		if slice.skip {
 			// A skipped slice's bytes are still checked, as when it arrives whole.
 			slice.rbsp.clear();
-			return status;
+			return status.map_err(decode::Error::Stream);
 		}
 		let decoded = self.decode_slice(slice, complete && status.is_ok());
 		match (decoded, status) {
 			(Err(err), _) => Err(err),
+			// The header just told it is redundant.
+			(_, Err(err)) if slice.skip => Err(decode::Error::Stream(err)),
 			(_, Err(err)) => {
 				// As for a macroblock that fails, the picture this slice was decoding is lost
 				// with it, not reported again as incomplete by the next.
 				if slice.data.is_some() {
 					self.damaged(slice.nal);
 				} else {
+					self.recovery = false;
 					self.lost |= slice.nal.ref_idc != 0;
 				}
-				Err(err)
+				Err(decode::Error::PictureLoss {
+					tag: slice.data.as_ref().map_or(slice.tag, |data| data.tag),
+					error: err,
+				})
 			}
 			(Ok(()), Ok(())) => Ok(()),
 		}
@@ -655,7 +845,7 @@ impl Decoder {
 	}
 
 	/// Decodes what the slice's RBSP so far allows: its header once whole, then its macroblocks.
-	fn decode_slice(&mut self, slice: &mut Receiving, complete: bool) -> Result<(), Error> {
+	fn decode_slice(&mut self, slice: &mut Receiving, complete: bool) -> Result<(), decode::Error> {
 		if slice.data.is_none() && !slice.skip {
 			// The header so far ends at the RBSP's last set bit, so until a later one arrives it
 			// fails the same; checking only the new bytes keeps a long run of zeros linear.
@@ -680,7 +870,10 @@ impl Decoder {
 				Err(err) => {
 					self.recovery = false;
 					self.lost |= slice.nal.ref_idc != 0;
-					return Err(err);
+					return Err(decode::Error::PictureLoss {
+						tag: slice.tag,
+						error: err,
+					});
 				}
 				Ok(parsed) => parsed,
 			};
@@ -690,21 +883,49 @@ impl Decoder {
 				slice.rbsp.clear();
 				return Ok(());
 			}
+			let recovery = std::mem::take(&mut self.recovery);
 			// A slice of another picture while one still misses macroblocks loses that one, but
 			// starts its own, so a lost slice costs no more than its picture.
 			// A first slice starts a picture even when it repeats the lost one's identity, as an
 			// IDR after a burst of loss can.
-			let lost = self.building.as_ref().is_some_and(|b| {
-				!same_picture(b, slice.nal, &header, &sps) || (header.first_mb_in_slice == 0 && b.next_mb != 0)
-			});
-			if lost {
+			let cut = self
+				.building
+				.as_ref()
+				.filter(|b| {
+					!same_picture(b, slice.nal, &header, &sps) || (header.first_mb_in_slice == 0 && b.next_mb != 0)
+				})
+				.map(|b| b.pic.tag);
+			if cut.is_some() {
 				self.abandon();
+				// An access unit's own picture isn't an earlier one.
+				if self.own != Some(Own::Open) {
+					self.cut = cut;
+				}
 			}
+			// A picture carries its first slice's tag.
+			let tag = self.building.as_ref().map_or(slice.tag, |b| b.pic.tag);
 			// A slice of the last picture, which failed before it, loses nothing more.
 			let counted = header.idr_pic_id.is_none() && header.frame_num == self.order.prev_ref_frame_num;
-			match self.open(slice.nal, header, &sps, pps, slice.tag) {
-				Ok(mut data) => {
-					data.lost = lost;
+			let opened = match self.own {
+				// Nothing follows the picture of an access unit, whether it decoded or not.
+				Some(Own::Decoded) if header.first_mb_in_slice == 0 => Err(decode::Error::Stream(Error::SecondPicture)),
+				Some(own) if matches!(own, Own::Decoded | Own::Lost) || own == Own::Open && cut.is_some() => {
+					Err(decode::Error::PictureLoss {
+						tag,
+						error: Error::Incomplete,
+					})
+				}
+				_ => check_level(&sps, self.config.max_level)
+					.and_then(|()| check_scope(&sps, &header))
+					.map_err(decode::Error::Unsupported)
+					.and_then(|()| {
+						self.open(slice.nal, header, &sps, pps, tag, recovery)
+							.map_err(|error| decode::Error::PictureLoss { tag, error })
+					}),
+			};
+			match opened {
+				Ok(data) => {
+					self.own = self.own.map(|_| Own::Open);
 					slice.data = Some(data);
 				}
 				Err(err) => {
@@ -723,10 +944,10 @@ impl Decoder {
 			if err != Error::Order {
 				self.damaged(slice.nal);
 			}
-			return Err(err);
-		}
-		if data.lost && complete {
-			return Err(Error::Incomplete);
+			return Err(decode::Error::PictureLoss {
+				tag: data.tag,
+				error: err,
+			});
 		}
 		Ok(())
 	}
@@ -760,10 +981,8 @@ impl Decoder {
 		sps: &Arc<Sps>,
 		pps: Arc<Pps>,
 		tag: u64,
+		recovery: bool,
 	) -> Result<Data, Error> {
-		let recovery = std::mem::take(&mut self.recovery);
-		check_level(sps, self.config.max_level)?;
-		check_scope(sps, &header)?;
 		match &self.building {
 			None => {
 				if header.first_mb_in_slice != 0 {
@@ -848,7 +1067,7 @@ impl Decoder {
 			index,
 			cursor,
 			done: false,
-			lost: false,
+			tag,
 		})
 	}
 
@@ -1060,7 +1279,9 @@ impl Decoder {
 		if b.nal.ref_idc != 0 {
 			b.pic.extend();
 		}
-		self.store(b, true)
+		self.store(b, true)?;
+		self.own = self.own.map(|_| Own::Decoded);
+		Ok(())
 	}
 
 	/// Queues what the buffer put out.
@@ -1302,7 +1523,10 @@ mod tests {
 			});
 			let mut nal = vec![0; budget + 1];
 			nal[0] = header;
-			assert_eq!(decoder.unit(0).finish_with(&nal), Err(Error::Budget));
+			assert_eq!(
+				decoder.unit(0).finish_with(&nal),
+				Err(decode::Error::Stream(Error::Budget))
+			);
 		}
 	}
 
@@ -1329,7 +1553,10 @@ mod tests {
 			max_level: Level::L3_1,
 		});
 		let high = sps_nal(Level::L5);
-		assert_eq!(decoder.unit(0).finish_with(&high), Err(Error::MaxLevel));
+		assert_eq!(
+			decoder.unit(0).finish_with(&high),
+			Err(decode::Error::Unsupported(Error::MaxLevel))
+		);
 		assert_eq!(decoder.parser.max_nal_bytes(), max_nal_bytes_for_level(Level::L3_1));
 	}
 
@@ -1368,7 +1595,7 @@ mod tests {
 				unit.finish().unwrap();
 				assert!(decoder.next_picture().is_none(), "{name}: unit {tag} left nothing");
 			}
-			decoder.flush().unwrap();
+			assert_eq!(decoder.flush(), None);
 			assert!(decoder.next_picture().is_none(), "{name}: the flush leaves nothing");
 			assert_eq!(pictures, 5, "{name}");
 		}
@@ -1401,7 +1628,7 @@ mod tests {
 				pictures += 1;
 			}
 		}
-		decoder.flush().unwrap();
+		assert_eq!(decoder.flush(), None);
 		while decoder.next_picture().is_some() {
 			pictures += 1;
 		}

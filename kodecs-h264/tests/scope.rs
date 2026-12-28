@@ -216,7 +216,7 @@ fn chroma_444_scaling_lists() {
 	let mut parser = Parser::new(1 << 20);
 	let mut stream = &data[..];
 	while let Some(unit) = parser.next(&mut stream).unwrap() {
-		if let Unit::Pps(pps) = unit {
+		if let Unit::Pps { pps, .. } = unit {
 			let scaling = pps.scaling.as_ref().unwrap();
 			let lists: Vec<&[u8]> = scaling.lists_8x8.chunks(64).collect();
 			assert_eq!(lists.len(), 6);

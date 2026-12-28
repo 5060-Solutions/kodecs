@@ -1,9 +1,20 @@
 //! The parsers on inputs chosen to hit each budget, scope, and boundary rule.
 
+use kodecs_h264::{NaluHeader, NaluType, Unit};
+
+/// A unit the parser leaves unread, holding `raw`.
+fn other(raw: &[u8]) -> Unit<'_> {
+	let nal = NaluHeader {
+		ref_idc: raw[0] >> 5,
+		type_: NaluType::new(raw[0]),
+	};
+	Unit::Other { nal, raw }
+}
+
 /// A length-prefixed sample can keep padding that the Annex B delimiter would consume.
 #[test]
 fn transport_padding() {
-	use kodecs_h264::{Error, Nalu, NaluType, Parser, Sps, Unit};
+	use kodecs_h264::{Error, Nalu, Parser, Sps};
 
 	let stream = include_bytes!("data/seq_64x64_pattern_5f.h264");
 	let mut remaining = stream.as_slice();
@@ -15,7 +26,11 @@ fn transport_padding() {
 			let plain = Sps::parse(&padded, stream.len()).unwrap();
 			padded.extend_from_slice(&[0; 8]);
 			assert_eq!(Sps::parse(&padded, stream.len()), Ok(plain.clone()));
-			assert_eq!(parser.parse(&padded), Ok(Unit::Sps(plain.clone().into())));
+			let expected = Unit::Sps {
+				sps: plain.clone().into(),
+				raw: &padded[..padded.len() - 8],
+			};
+			assert_eq!(parser.parse(&padded), Ok(expected));
 			assert_eq!(parser.sps(plain.id).map(|s| &**s), Some(&plain));
 			assert_eq!(parser.parse(&[0; 8]), Err(Error::Range));
 			return;
@@ -61,7 +76,7 @@ fn catalog_and_decoder_admission() {
 		})
 	);
 	// The parser takes the field-coded SPS, which the decoder's scope leaves out.
-	let Ok(kodecs_h264::Unit::Sps(sps)) = parser.parse(&field) else {
+	let Ok(kodecs_h264::Unit::Sps { sps, .. }) = parser.parse(&field) else {
 		panic!("the field-coded SPS parses");
 	};
 	assert_eq!(sps.id, meta.id);
@@ -109,9 +124,9 @@ fn catalog_and_decoder_admission() {
 
 #[test]
 fn raw_budget_counts_padding_and_excludes_delimiters() {
-	use kodecs_h264::{Error, Nalu, NaluType, Parser, Sps, SpsMetadata, Unit, unescape};
+	use kodecs_h264::{Error, Nalu, Parser, Sps, SpsMetadata, unescape};
 	let nal = [6, 0x80, 0, 0];
-	assert_eq!(Parser::new(4).parse(&nal), Ok(Unit::Other(NaluType::Sei)));
+	assert_eq!(Parser::new(4).parse(&nal), Ok(other(&[6, 0x80])));
 	assert_eq!(Parser::new(3).parse(&nal), Err(Error::Budget));
 	assert_eq!(Sps::parse(&nal, 3), Err(Error::Budget));
 	assert_eq!(SpsMetadata::parse(&nal, 3), Err(Error::Budget));
@@ -121,8 +136,8 @@ fn raw_budget_counts_padding_and_excludes_delimiters() {
 	let stream = [0, 0, 0, 1, 6, 0x80, 0, 0, 0, 0, 1, 10];
 	let mut remaining = stream.as_slice();
 	let mut parser = Parser::new(5);
-	assert_eq!(parser.next(&mut remaining), Ok(Some(Unit::Other(NaluType::Sei))));
-	assert_eq!(parser.next(&mut remaining), Ok(Some(Unit::Other(NaluType::SeqEnd))));
+	assert_eq!(parser.next(&mut remaining), Ok(Some(other(&[6, 0x80]))));
+	assert_eq!(parser.next(&mut remaining), Ok(Some(other(&[10]))));
 	assert_eq!(parser.next(&mut remaining), Ok(None));
 	for input in [&stream[..], &stream[..8], &[0; 20][..]] {
 		let mut remaining = input;
@@ -133,39 +148,39 @@ fn raw_budget_counts_padding_and_excludes_delimiters() {
 
 #[test]
 fn sps_sets_the_budget_for_both_transports() {
-	use kodecs_h264::{Error, NaluType, Parser, Unit};
+	use kodecs_h264::{Error, Parser};
 	// High profile, level 1: MaxCPB 175 * cpbBrNalFactor 1500 / 8.
 	let sps = [
 		0x67, 0x64, 0x00, 0x0a, 0xac, 0xd9, 0x44, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03,
 		0x00, 0xca, 0x3c, 0x48, 0x96, 0x58,
 	];
 	let mut parser = Parser::new(100_000);
-	assert!(matches!(parser.parse(&sps), Ok(Unit::Sps(set)) if set.id == 0));
+	assert!(matches!(parser.parse(&sps), Ok(Unit::Sps { sps: set, .. }) if set.id == 0));
 	assert_eq!(parser.max_nal_bytes(), 32_812);
 	let mut nal = vec![6];
 	nal.resize(parser.max_nal_bytes(), 0);
-	assert_eq!(parser.parse(&nal), Ok(Unit::Other(NaluType::Sei)));
+	assert_eq!(parser.parse(&nal), Ok(other(&[6])));
 	nal.push(0);
 	assert_eq!(parser.parse(&nal), Err(Error::Budget));
 	let mut stream = vec![0, 0, 1];
 	stream.extend_from_slice(&nal);
 	assert_eq!(parser.next(&mut stream.as_slice()), Err(Error::Budget));
 	let mut small = Parser::new(sps.len());
-	assert!(matches!(small.parse(&sps), Ok(Unit::Sps(set)) if set.id == 0));
+	assert!(matches!(small.parse(&sps), Ok(Unit::Sps { sps: set, .. }) if set.id == 0));
 	assert_eq!(small.max_nal_bytes(), sps.len());
 }
 
 #[test]
 fn referenced_sps_selects_the_nal_limit() {
-	use kodecs_h264::{Error, Parser, Unit};
+	use kodecs_h264::{Error, Parser};
 	let mut parser = Parser::new(200_000);
 	// Two one-macroblock Baseline sequences, with matching SPS and PPS ids.
 	let high = [0x67, 66, 0, 40, 0xda, 0x79];
 	let low = [0x67, 66, 0, 10, 0x56, 0x9e, 0x40];
-	assert!(matches!(parser.parse(&high), Ok(Unit::Sps(set)) if set.id == 0));
-	assert!(matches!(parser.parse(&low), Ok(Unit::Sps(set)) if set.id == 1));
-	assert!(matches!(parser.parse(&[0x68, 0xce, 0x38, 0x80]), Ok(Unit::Pps(set)) if set.id == 0));
-	assert!(matches!(parser.parse(&[0x68, 0x48, 0xe3, 0x88]), Ok(Unit::Pps(set)) if set.id == 1));
+	assert!(matches!(parser.parse(&high), Ok(Unit::Sps { sps: set, .. }) if set.id == 0));
+	assert!(matches!(parser.parse(&low), Ok(Unit::Sps { sps: set, .. }) if set.id == 1));
+	assert!(matches!(parser.parse(&[0x68, 0xce, 0x38, 0x80]), Ok(Unit::Pps { pps: set, .. }) if set.id == 0));
+	assert!(matches!(parser.parse(&[0x68, 0x48, 0xe3, 0x88]), Ok(Unit::Pps { pps: set, .. }) if set.id == 1));
 	for (id, header) in [(0, &[0x65, 0xb8, 0x4e][..]), (1, &[0x65, 0xb4, 0x13, 0x80][..])] {
 		let mut nal = header.to_vec();
 		nal.resize(100_000, 0);
@@ -184,7 +199,7 @@ fn referenced_sps_selects_the_nal_limit() {
 	}
 	let mut replaced = high;
 	replaced[3] = 10;
-	assert!(matches!(parser.parse(&replaced), Ok(Unit::Sps(set)) if set.id == 0));
+	assert!(matches!(parser.parse(&replaced), Ok(Unit::Sps { sps: set, .. }) if set.id == 0));
 	assert_eq!(parser.max_nal_bytes(), 26_250);
 }
 
@@ -253,7 +268,7 @@ fn vui_motion_vector_bounds() {
 /// so `Ok(None)` comes only at the end of the stream.
 #[test]
 fn annex_b_skips_units_without_a_header() {
-	use kodecs_h264::{Error, Nalu, NaluType, Parser, Unit, split_annex_b};
+	use kodecs_h264::{Error, Nalu, NaluType, Parser, split_annex_b};
 	let stream = [
 		0, 0, 1, 0, 0, 0, 1, 0x09, 0x10, // An empty unit, then an access unit delimiter.
 		0, 0, 1, 0x89, 0x10, 0, 0, // A set forbidden_zero_bit, and trailing zeros.
@@ -280,13 +295,10 @@ fn annex_b_skips_units_without_a_header() {
 	// Parser::next skips only the empty units; a refused header is an error, past the unit.
 	let mut remaining = &stream[..];
 	let mut parser = Parser::new(stream.len());
-	assert_eq!(
-		parser.next(&mut remaining),
-		Ok(Some(Unit::Other(NaluType::AuDelimiter)))
-	);
+	assert_eq!(parser.next(&mut remaining), Ok(Some(other(&[0x09, 0x10]))));
 	assert_eq!(parser.next(&mut remaining), Err(Error::Range));
 	assert_eq!(parser.next(&mut remaining), Err(Error::Range));
-	assert_eq!(parser.next(&mut remaining), Ok(Some(Unit::Other(NaluType::SeqEnd))));
+	assert_eq!(parser.next(&mut remaining), Ok(Some(other(&[10]))));
 	assert_eq!(parser.next(&mut remaining), Ok(None));
 }
 
@@ -308,8 +320,8 @@ fn annex_b_reports_a_corrupt_replacement_sps() {
 
 	let mut remaining = stream.as_slice();
 	let mut parser = Parser::new(200_000);
-	assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Sps(set))) if set.id == 0));
-	assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Pps(set))) if set.id == 0));
+	assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Sps { sps: set, .. })) if set.id == 0));
+	assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Pps { pps: set, .. })) if set.id == 0));
 	for _ in 0..2 {
 		assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Slice { header, .. })) if header.pps_id == 0));
 		assert_eq!(parser.next(&mut remaining), Err(Error::Range));

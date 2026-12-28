@@ -4,7 +4,7 @@
 use std::num::NonZeroUsize;
 
 use kodecs_h264::encode::Profile;
-use kodecs_h264::{PlaneRef, split_annex_b};
+use kodecs_h264::{PlaneRef, Yuv420, decode};
 
 use crate::encode::{Chunk, Rate, Settings};
 use crate::{Decoder, Error, Picture, Plane, Result};
@@ -95,7 +95,7 @@ impl Kodecs {
 		}
 
 		let mut first = Ok(());
-		let mut keep = |result: std::result::Result<(), kodecs_h264::Error>| {
+		let mut keep = |result: std::result::Result<(), decode::Error>| {
 			if first.is_ok() {
 				first = result.map_err(fail);
 			}
@@ -155,24 +155,21 @@ impl Kodecs {
 	}
 }
 
-fn fail(err: kodecs_h264::Error) -> Error {
+fn fail(err: decode::Error) -> Error {
 	Error::Decoder(Box::new(err))
 }
 
 /// The harness's view of a kodecs-h264 picture.
 fn picture(picture: &kodecs_h264::Picture) -> Picture<'_> {
-	let plane = |index: usize| {
-		let plane = picture.plane(index);
-		Plane {
-			data: plane.data,
-			stride: plane.stride,
-		}
-	};
+	let Yuv420 { y, cb, cr } = picture.planes();
 	Picture {
 		id: picture.tag(),
 		width: picture.width(),
 		height: picture.height(),
-		planes: [plane(0), plane(1), plane(2)],
+		planes: [y, cb, cr].map(|plane| Plane {
+			data: plane.data,
+			stride: plane.stride,
+		}),
 	}
 }
 
@@ -224,7 +221,7 @@ impl Encoder {
 
 impl crate::Encoder for Encoder {
 	fn send(&mut self, frame: &Picture<'_>, key: bool) -> Result<()> {
-		let planes = std::array::from_fn(|index| {
+		let plane = |index: usize| {
 			let (width, height) = frame.size(index);
 			PlaneRef {
 				data: frame.planes[index].data,
@@ -232,7 +229,12 @@ impl crate::Encoder for Encoder {
 				width,
 				height,
 			}
-		});
+		};
+		let planes = Yuv420 {
+			y: plane(0),
+			cb: plane(1),
+			cr: plane(2),
+		};
 		self.out.clear();
 		self.encoder
 			.encode(planes, self.intra || key, &mut self.out)
@@ -265,24 +267,24 @@ impl Decoder for Kodecs {
 		if let Some(size) = self.packet {
 			return self.feed(au, id, size, None);
 		}
-		let mut rest = au;
-		// The first error, after the rest of the access unit decodes: a slice that reports the
-		// picture before it lost still starts its own.
-		let mut first = Ok(());
-		// No unit outgrows its access unit, so this budget refuses none.
-		while let Some(nal) = split_annex_b(&mut rest, au.len()).map_err(fail)? {
-			if !nal.is_empty() {
-				let result = self.decoder.unit(id).finish_with(nal).map_err(fail);
-				if first.is_ok() {
-					first = result;
-				}
-			}
-		}
-		first
+		let unit = self.decoder.decode_access_unit(au, id).map_err(fail)?;
+		let lost = match (unit.abandoned, unit.lost) {
+			(Some(tag), _) => (tag, kodecs_h264::Error::Incomplete),
+			(None, Some(error)) => (id, error),
+			(None, None) => return Ok(()),
+		};
+		let (tag, error) = lost;
+		Err(fail(decode::Error::PictureLoss { tag, error }))
 	}
 
 	fn flush(&mut self) -> Result<()> {
-		self.decoder.flush().map_err(fail)
+		match self.decoder.flush() {
+			Some(tag) => Err(fail(decode::Error::PictureLoss {
+				tag,
+				error: kodecs_h264::Error::Incomplete,
+			})),
+			None => Ok(()),
+		}
 	}
 
 	fn receive(&mut self) -> Result<Option<Picture<'_>>> {
@@ -331,7 +333,7 @@ mod tests {
 		let mut decoder = kodecs_h264::Decoder::new();
 		let mut parser = kodecs_h264::Parser::new(stream.len());
 		for (_, nal) in nal_units(&stream).take(2) {
-			if let kodecs_h264::Unit::Sps(sps) = parser.parse(nal).unwrap() {
+			if let kodecs_h264::Unit::Sps { sps, .. } = parser.parse(nal).unwrap() {
 				assert!(sps.limits.max_nal_bytes < 1 << 20, "{:?}", sps.level);
 			}
 			decoder.unit(0).finish_with(nal).unwrap();
@@ -348,7 +350,7 @@ mod tests {
 			);
 			assert_eq!(
 				decoder.unit(0).finish_with(&[header | 0x80, 0xc0, 0x80, 0x07, 0x80]),
-				Err(kodecs_h264::Error::Range),
+				Err(decode::Error::Stream(kodecs_h264::Error::Range)),
 				"{header:#x}"
 			);
 			large[0] = header;
@@ -356,7 +358,7 @@ mod tests {
 			oversized[0] = header;
 			assert_eq!(
 				decoder.unit(0).finish_with(&oversized),
-				Err(kodecs_h264::Error::Budget),
+				Err(decode::Error::Stream(kodecs_h264::Error::Budget)),
 				"{header:#x}"
 			);
 		}
@@ -364,7 +366,7 @@ mod tests {
 		for (_, nal) in nal_units(&stream).skip(2) {
 			decoder.unit(0).finish_with(nal).unwrap();
 		}
-		decoder.flush().unwrap();
+		assert_eq!(decoder.flush(), None);
 		assert!(decoder.next_picture().is_some());
 	}
 
@@ -393,8 +395,8 @@ mod tests {
 			match decode(&extended(flags)) {
 				Err(Error::Decoder(err)) => {
 					assert_eq!(
-						err.downcast_ref::<kodecs_h264::Error>(),
-						Some(&kodecs_h264::Error::Unsupported),
+						err.downcast_ref(),
+						Some(&decode::Error::Unsupported(kodecs_h264::Error::Unsupported)),
 						"{flags:#x}"
 					);
 				}

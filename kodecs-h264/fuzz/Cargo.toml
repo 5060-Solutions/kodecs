@@ -27,6 +27,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "access_units"
+path = "fuzz_targets/access_units.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "encode"
 path = "fuzz_targets/encode.rs"
 test = false

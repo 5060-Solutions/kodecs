@@ -1,8 +1,8 @@
 use std::num::NonZeroU32;
 
 use super::*;
-use crate::Decoder;
 use crate::rng::Rng;
+use crate::{Decoder, PlaneRef};
 
 const PROFILES: [Profile; 2] = [Profile::ConstrainedBaseline, Profile::Main];
 
@@ -43,16 +43,18 @@ impl Frame {
 		Self { width, height, planes }
 	}
 
-	fn planes(&self) -> [PlaneRef<'_>; 3] {
-		std::array::from_fn(|index| {
-			let shift = usize::from(index > 0);
-			PlaneRef {
-				data: &self.planes[index],
-				stride: self.width >> shift,
-				width: self.width >> shift,
-				height: self.height >> shift,
-			}
-		})
+	fn planes(&self) -> Yuv420<'_> {
+		let plane = |index: usize, shift| PlaneRef {
+			data: &self.planes[index],
+			stride: self.width >> shift,
+			width: self.width >> shift,
+			height: self.height >> shift,
+		};
+		Yuv420 {
+			y: plane(0, 0),
+			cb: plane(1, 1),
+			cr: plane(2, 1),
+		}
 	}
 }
 
@@ -76,18 +78,18 @@ impl Encoders {
 		})
 	}
 
-	fn encode(&mut self, frame: [PlaneRef<'_>; 3], key: bool, out: &mut Vec<u8>) -> Result<(), Error> {
+	fn encode(&mut self, frame: Yuv420<'_>, key: bool, out: &mut Vec<u8>) -> Result<Encoded, Error> {
 		let start = out.len();
 		let result = self.one.encode(frame, key, out);
 		for encoder in &mut self.more {
 			let mut stream = Vec::new();
 			assert_eq!(encoder.encode(frame, key, &mut stream), result);
-			let size = (frame[0].width, frame[0].height);
+			let size = (frame.y.width, frame.y.height);
 			let threads = encoder.config.threads;
 			assert!(stream == out[start..], "{size:?} on {threads} threads: another stream");
 			let [want, got] = [&self.one, encoder].map(Encoder::reconstruction);
 			assert!(
-				samples(std::array::from_fn(|i| got.plane(i))) == samples(std::array::from_fn(|i| want.plane(i))),
+				samples(got.planes()) == samples(want.planes()),
 				"{size:?} on {threads} threads: another reconstruction"
 			);
 		}
@@ -112,9 +114,9 @@ impl Encoders {
 }
 
 /// Each plane's cropped samples, row by row.
-fn samples(planes: [PlaneRef<'_>; 3]) -> Vec<u8> {
+fn samples(frame: Yuv420<'_>) -> Vec<u8> {
 	let mut out = Vec::new();
-	for plane in planes {
+	for plane in [frame.y, frame.cb, frame.cr] {
 		for row in 0..plane.height {
 			out.extend_from_slice(&plane.data[row * plane.stride..][..plane.width]);
 		}
@@ -149,7 +151,7 @@ fn round_trip(profile: Profile, width: usize, height: usize, qp: u8, frames: usi
 		encoder.encode(frame.planes(), true, &mut stream).unwrap();
 		let recon = encoder.reconstruction();
 		assert_eq!((recon.width(), recon.height(), recon.tag()), (width, height, n as u64));
-		want.push(samples(std::array::from_fn(|i| recon.plane(i))));
+		want.push(samples(recon.planes()));
 		worst = worst.min(psnr(&samples(frame.planes()), want.last().unwrap()));
 	}
 	let mut decoder = Decoder::new();
@@ -161,13 +163,13 @@ fn round_trip(profile: Profile, width: usize, height: usize, qp: u8, frames: usi
 			.finish_with(nal)
 			.unwrap_or_else(|err| panic!("{width}x{height} at QP {qp}: {err}"));
 		while let Some(picture) = decoder.next_picture() {
-			got.push(samples(std::array::from_fn(|i| picture.plane(i))));
+			got.push(samples(picture.planes()));
 		}
 	}
 	// Picture order count type 2 lets the decoder output each picture at its last macroblock,
 	// so none waits for the flush.
 	assert_eq!(got.len(), frames, "{width}x{height} at QP {qp}: pictures held back");
-	decoder.flush().unwrap();
+	assert_eq!(decoder.flush(), None);
 	assert!(decoder.next_picture().is_none());
 	for (n, (want, got)) in want.iter().zip(&got).enumerate() {
 		assert!(
@@ -224,21 +226,16 @@ fn pcm_codes_what_overflows() {
 		config.profile = profile;
 		let mut encoder = Encoders::new(config).unwrap();
 		let mut rng = Rng::new(9);
-		let planes: [Vec<u8>; 3] = std::array::from_fn(|i| {
-			(0..if i == 0 { 1024 } else { 256 })
-				.map(|_| rng.below(256) as u8)
-				.collect()
-		});
-		let frame: [PlaneRef<'_>; 3] = std::array::from_fn(|i| PlaneRef {
-			data: &planes[i],
-			stride: if i == 0 { 32 } else { 16 },
-			width: if i == 0 { 32 } else { 16 },
-			height: if i == 0 { 32 } else { 16 },
-		});
+		let planes = [1024, 256, 256].map(|len| (0..len).map(|_| rng.below(256) as u8).collect());
+		let frame = Frame {
+			width: 32,
+			height: 32,
+			planes,
+		};
 		let mut out = Vec::new();
-		encoder.encode(frame, false, &mut out).unwrap();
+		encoder.encode(frame.planes(), false, &mut out).unwrap();
 		let recon = encoder.reconstruction();
-		assert_eq!(samples(std::array::from_fn(|i| recon.plane(i))), samples(frame));
+		assert_eq!(samples(recon.planes()), samples(frame.planes()));
 	}
 }
 
@@ -257,8 +254,7 @@ fn exact_pass_decodes() {
 		let mut rng = Rng::new(qp.into());
 		for n in 0..4 {
 			let frame = Frame::new(width, height, n, &mut rng);
-			let frame = frame.planes();
-			let src = Source::new(&frame, (width, height)).unwrap();
+			let src = Source::new(frame.planes(), (width, height)).unwrap();
 			let mut au = Vec::new();
 			let coded = encoder.attempt(&src, n == 0, n as u32, qp, true, &|_, _| false, &mut au);
 			assert!(coded.is_ok());
@@ -272,10 +268,7 @@ fn exact_pass_decodes() {
 			}
 			let got = decoder.next_picture().unwrap();
 			let want = encoder.reconstruction();
-			assert!(
-				samples(std::array::from_fn(|i| got.plane(i))) == samples(std::array::from_fn(|i| want.plane(i))),
-				"QP {qp}, frame {n}"
-			);
+			assert!(samples(got.planes()) == samples(want.planes()), "QP {qp}, frame {n}");
 		}
 	}
 }
@@ -297,10 +290,10 @@ fn signals_the_profile() {
 		}
 		let mut parser = Parser::new(usize::MAX);
 		let mut rest = stream.as_slice();
-		let Some(Unit::Sps(sps)) = parser.next(&mut rest).unwrap() else {
+		let Some(Unit::Sps { sps, .. }) = parser.next(&mut rest).unwrap() else {
 			panic!("missing SPS");
 		};
-		let Some(Unit::Pps(pps)) = parser.next(&mut rest).unwrap() else {
+		let Some(Unit::Pps { pps, .. }) = parser.next(&mut rest).unwrap() else {
 			panic!("missing PPS");
 		};
 		let main = profile == Profile::Main;
@@ -352,7 +345,7 @@ fn pcm_after_skips() {
 				decoder.unit(n).finish_with(nal).unwrap();
 			}
 			let got = decoder.next_picture().unwrap();
-			let got = samples(std::array::from_fn(|i| got.plane(i)));
+			let got = samples(got.planes());
 			assert!(got == samples(frame.planes()), "frame {n} is not lossless");
 		}
 	}
@@ -451,7 +444,7 @@ fn refuses_bad_configs() {
 	);
 	let frame = Frame::new(32, 32, 0, &mut Rng::new(1));
 	let mut wide = frame.planes();
-	wide[0].stride = usize::MAX;
+	wide.y.stride = usize::MAX;
 	assert_eq!(encoder.encode(wide, false, &mut Vec::new()), Err(Error::Range));
 }
 
@@ -547,18 +540,19 @@ fn requested_keys_and_predictions() {
 					}
 				}
 				let mut au = Vec::new();
-				encoder.encode(frame.planes(), key, &mut au).unwrap();
+				let encoded = encoder.encode(frame.planes(), key, &mut au).unwrap();
 				let idr = n == 0 || key;
 				let mut rest = au.as_slice();
 				if idr {
 					last_key = n;
-					assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Sps(_))));
-					assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Pps(_))));
+					assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Sps { .. })));
+					assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Pps { .. })));
 				}
 				let Some(Unit::Slice { nal, header, sps, .. }) = parser.next(&mut rest).unwrap() else {
 					panic!("missing slice");
 				};
 				assert!(rest.is_empty());
+				assert_eq!(encoded.keyframe, nal.type_ == NaluType::SliceIdr);
 				assert_eq!(sps.max_num_ref_frames, 1);
 				let restriction = sps.vui.as_ref().unwrap().restriction.unwrap();
 				assert_eq!(restriction.max_dec_frame_buffering, 1);
@@ -575,18 +569,12 @@ fn requested_keys_and_predictions() {
 					assert_eq!(header.marking, Some(Marking::Sliding));
 					assert_eq!(header.num_ref_idx_l0_active, 1);
 				}
-				let mut rest = au.as_slice();
-				while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
-					decoder.unit(n.into()).finish_with(nal).unwrap();
-				}
+				let unit = decoder.decode_access_unit(&au, n.into()).unwrap();
+				assert_eq!((unit.picture, unit.lost, unit.abandoned), (true, None, None));
 				let got = decoder.next_picture().unwrap();
 				let want = encoder.reconstruction();
-				assert_eq!(want.tag(), u64::from(n));
-				assert_eq!(
-					samples(std::array::from_fn(|i| got.plane(i))),
-					samples(std::array::from_fn(|i| want.plane(i))),
-					"seed {seed}, frame {n}"
-				);
+				assert_eq!((got.tag(), want.tag()), (u64::from(n), u64::from(n)));
+				assert_eq!(samples(got.planes()), samples(want.planes()), "seed {seed}, frame {n}");
 				assert!(decoder.next_picture().is_none());
 			}
 		}
@@ -743,7 +731,7 @@ fn rate_control_of(kind: &str, profile: Profile) {
 				let got = decoder.next_picture().unwrap();
 				let want = encoder.reconstruction();
 				assert!(
-					samples(std::array::from_fn(|i| got.plane(i))) == samples(std::array::from_fn(|i| want.plane(i))),
+					samples(got.planes()) == samples(want.planes()),
 					"{kind} at {bitrate}: frame {n} differs from the reconstruction"
 				);
 			}
@@ -769,7 +757,7 @@ enum RateEncoder {
 }
 
 impl RateEncoder {
-	fn encode(&mut self, frame: [PlaneRef<'_>; 3], key: bool, out: &mut Vec<u8>) -> Result<(), Error> {
+	fn encode(&mut self, frame: Yuv420<'_>, key: bool, out: &mut Vec<u8>) -> Result<Encoded, Error> {
 		match self {
 			Self::One(encoder) => encoder.encode(frame, key, out),
 			Self::Many(encoder) => encoder.encode(frame, key, out),
@@ -843,8 +831,8 @@ fn retunes_in_place() {
 				}
 				let mut rest = au.as_slice();
 				if n == 0 {
-					assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Sps(_))));
-					assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Pps(_))));
+					assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Sps { .. })));
+					assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Pps { .. })));
 				}
 				let Some(Unit::Slice { nal, header, .. }) = parser.next(&mut rest).unwrap() else {
 					panic!("expected a slice");
@@ -864,9 +852,7 @@ fn retunes_in_place() {
 				}
 				let got = decoder.next_picture().unwrap();
 				let want = encoder.reconstruction();
-				assert!(
-					samples(std::array::from_fn(|i| got.plane(i))) == samples(std::array::from_fn(|i| want.plane(i)))
-				);
+				assert!(samples(got.planes()) == samples(want.planes()));
 				n += 1;
 			}
 			if let Rate::Variable { bitrate } | Rate::Constant { bitrate } = rate {
@@ -966,7 +952,7 @@ fn motion(profile: Profile, frames: &[Frame], qp: u8) -> (Vec<usize>, Vec<Vector
 		let got = decoder.next_picture().unwrap();
 		let want = encoder.reconstruction();
 		assert!(
-			samples(std::array::from_fn(|i| got.plane(i))) == samples(std::array::from_fn(|i| want.plane(i))),
+			samples(got.planes()) == samples(want.planes()),
 			"frame {n} differs from the reconstruction"
 		);
 	}
@@ -1031,7 +1017,7 @@ fn splits_partitions() {
 #[test]
 fn tells_rendered_frames() {
 	let (width, height) = (320usize, 240usize);
-	let rendered = |frame: &Frame| Source::new(&frame.planes(), (width, height)).unwrap().rendered;
+	let rendered = |frame: &Frame| Source::new(frame.planes(), (width, height)).unwrap().rendered;
 	assert!(rendered(&text(width, height, |_, _| [0, 0])));
 	let mut rng = Rng::new(1);
 	for noise in [4, 16, 256] {

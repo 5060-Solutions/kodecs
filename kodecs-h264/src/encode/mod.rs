@@ -21,7 +21,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::ControlFlow;
 use std::sync::{Mutex, PoisonError};
 
-use crate::PlaneRef;
+use crate::Yuv420;
 use crate::decode::deblock;
 use crate::decode::macroblock::{Context, Mb};
 use crate::decode::mc::{PAD, Plane};
@@ -72,6 +72,15 @@ pub enum Profile {
 	ConstrainedBaseline,
 	/// Main, coding with CABAC, which takes fewer bits for the same quality and more time to decode.
 	Main,
+}
+
+/// What [`Encoder::encode`] appended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Encoded {
+	/// Whether the access unit is an IDR picture behind its own parameter sets, where decoding can
+	/// start: the first frame, and each one a key was requested for.
+	pub keyframe: bool,
 }
 
 /// How an [`Encoder`] codes its frames.
@@ -354,14 +363,17 @@ impl Encoder {
 		Ok(())
 	}
 
-	/// Encodes `frame`'s Y, Cb, and Cr planes, appending its access unit, as Annex B NAL units,
-	/// to `out`. Clear `out` before each frame when it is used as a per-frame buffer.
+	/// Encodes `frame`, appending its access unit, as Annex B NAL units, to `out`. Clear `out`
+	/// before each frame when it is used as a per-frame buffer.
 	/// [`set_rate`](Self::set_rate) remains capped by the initial SPS level's `MaxBR`.
 	/// The first frame is always an IDR picture. Pass `key` to request another.
 	/// Fails with `Range` when the planes are not the configured size.
-	pub fn encode(&mut self, frame: [PlaneRef<'_>; 3], key: bool, out: &mut Vec<u8>) -> Result<(), Error> {
+	///
+	/// For an NV12 frame, lend its luma as `y` and split only its chroma, which is far cheaper
+	/// than the encoding.
+	pub fn encode(&mut self, frame: Yuv420<'_>, key: bool, out: &mut Vec<u8>) -> Result<Encoded, Error> {
 		let (width_mbs, height_mbs) = (self.sps.width_mbs as usize, self.sps.height_mbs as usize);
-		let mut src = Source::new(&frame, (self.config.width as usize, self.config.height as usize))?;
+		let mut src = Source::new(frame, (self.config.width as usize, self.config.height as usize))?;
 		let idr = self.frames == 0 || key;
 		let frame_num = if idr { 0 } else { self.frame_num };
 		if src.rendered && !idr {
@@ -419,7 +431,7 @@ impl Encoder {
 		}
 		self.frame_num = (frame_num + 1) % (1 << LOG2_MAX_FRAME_NUM);
 		self.frames += 1;
-		Ok(())
+		Ok(Encoded { keyframe: idr })
 	}
 
 	/// Codes `src` at `qp` into the picture, appending its access unit to `out`. Stops after the first

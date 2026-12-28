@@ -58,8 +58,8 @@ use crate::{
 };
 use kodecs_h264::dpb::{self, Dpb, Late, Mark};
 use kodecs_h264::{
-	Level, Limits, Marking, Matrix, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, PictureId, PocTracker,
-	PocUpdate, Pps, Profile, SliceHeader, SliceType, Sps, Unit,
+	split_annex_b, Level, Limits, Marking, Matrix, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, PictureId,
+	PocTracker, PocUpdate, Pps, Profile, SliceHeader, SliceType, Sps, Unit,
 };
 
 mod h265;
@@ -925,30 +925,19 @@ impl H264 {
 
 	fn next_slice<'a>(&mut self, stream: &mut &'a [u8]) -> anyhow::Result<Option<Slice<'a>>> {
 		loop {
-			let Some(framed) = next_nalu(stream, self.parser.max_nal_bytes())? else {
+			let Some((nalu, raw_bytes)) = next_nalu(stream, self.parser.max_nal_bytes())? else {
 				return Ok(None);
 			};
-			let nal = framed.nalu.header;
-			match nal.type_ {
-				NaluType::Sps | NaluType::Pps | NaluType::Slice | NaluType::SliceIdr => {}
-				NaluType::SliceDpa => {
-					return Err(anyhow!(DecodeErrorKind::Unsupported)
-						.context("H.264 data partitioning is outside what VA-API decodes"))
-				}
-				// Data partitions B and C, and the SVC and MVC extensions, carry nothing the base
-				// layer decodes.
-				other => {
-					tracing::trace!("ignoring NAL unit of type {other:?}");
-					continue;
-				}
-			}
-
+			let nal = nalu.header;
 			// The parser charges the unit's whole Annex B length, padding and leading zeros
 			// included, against the SPS it refers to. It stores every SPS it reads, in scope or
 			// not, so its budget follows the stream; a malformed SPS or PPS evicts the stored set
 			// of its id, so the slices meant for its replacement fail.
-			let unit = match self.parser.parse_unit(framed.nalu, framed.raw_bytes) {
+			let unit = match self.parser.parse_unit(nalu, raw_bytes) {
 				Ok(unit) => unit,
+				// An extension's PPS names a subset SPS, which the parser doesn't store. No slice of
+				// the base layer names that PPS, and one that does fails.
+				Err(kodecs_h264::Error::Missing) if nal.type_ == NaluType::Pps => continue,
 				Err(e) => {
 					if nal.type_ == NaluType::SliceIdr {
 						self.abandon_idr(None);
@@ -956,9 +945,22 @@ impl H264 {
 					return Err(anyhow!(e).context(format!("parse a {:?} NAL unit", nal.type_)));
 				}
 			};
-			let Unit::Slice { header, sps, pps, .. } = unit else {
-				continue;
+			let (header, sps, pps, raw) = match unit {
+				Unit::Slice {
+					header, sps, pps, raw, ..
+				} => (header, sps, pps, raw),
+				Unit::Sps { .. } | Unit::Pps { .. } => continue,
+				// Data partitions B and C, and the SVC and MVC extensions, carry nothing the base
+				// layer decodes.
+				Unit::Unsupported { .. } | Unit::Other { .. } => {
+					tracing::trace!("ignoring NAL unit of type {:?}", nal.type_);
+					continue;
+				}
 			};
+			if nal.type_ == NaluType::SliceDpa {
+				return Err(anyhow!(DecodeErrorKind::Unsupported)
+					.context("H.264 data partitioning is outside what VA-API decodes"));
+			}
 			if matches!(header.slice_type, SliceType::Sp | SliceType::Si) {
 				if nal.type_ == NaluType::SliceIdr {
 					self.abandon_idr(header.marking.as_ref());
@@ -975,7 +977,7 @@ impl H264 {
 				sps,
 				pps,
 				nal,
-				data: framed.data,
+				data: raw,
 			}));
 		}
 	}
@@ -2237,29 +2239,18 @@ fn build_slice_param(
 	}
 }
 
-/// A NAL unit split off an Annex B stream.
-struct Framed<'a> {
-	nalu: Nalu<'a>,
-	/// The unit from its header byte, before the padding.
-	data: &'a [u8],
-	/// What the unit took in the stream less its start code: leading zeros, `data`, and padding.
-	raw_bytes: usize,
-}
-
-/// Takes the next non-empty Annex B unit. Unlike `Nalu::next`, a header that breaks the spec is
-/// an error rather than skipped, since it may have been a replacement parameter set.
-fn next_nalu<'a>(stream: &mut &'a [u8], max_bytes: usize) -> anyhow::Result<Option<Framed<'a>>> {
+/// Takes the next non-empty Annex B unit, with what it took in the stream less its start code:
+/// leading zeros, the unit, and padding. Unlike `Nalu::next`, a header that breaks the spec is an
+/// error rather than skipped, since it may have been a replacement parameter set.
+fn next_nalu<'a>(stream: &mut &'a [u8], max_bytes: usize) -> anyhow::Result<Option<(Nalu<'a>, usize)>> {
 	loop {
 		let before = stream.len();
-		let Some(data) = kodecs_h264::split_annex_b(stream, max_bytes).context("frame a NAL unit")? else {
+		let Some(raw) = split_annex_b(stream, max_bytes).context("frame a NAL unit")? else {
 			return Ok(None);
 		};
-		if !data.is_empty() {
-			return Ok(Some(Framed {
-				nalu: Nalu::new(data, max_bytes).context("parse a NAL unit header")?,
-				data,
-				raw_bytes: before - stream.len() - 3,
-			}));
+		if !raw.is_empty() {
+			let nalu = Nalu::new(raw, max_bytes).context("parse a NAL unit header")?;
+			return Ok(Some((nalu, before - stream.len() - 3)));
 		}
 	}
 }
@@ -2284,9 +2275,9 @@ mod tests {
 		// nal_ref_idc 0 (7.4.1).
 		let bytes = [0, 0, 1, 0, 0, 0, 1, 0x09, 0x10, 0, 0, 0, 1, 0x07, 0x42, 0x00, 0x1e];
 		let mut stream = &bytes[..];
-		let framed = next_nalu(&mut stream, usize::MAX).unwrap().expect("a unit");
-		assert_eq!(framed.nalu.header.type_, NaluType::AuDelimiter);
-		assert_eq!((framed.data, framed.raw_bytes), (&[0x09, 0x10][..], 3));
+		let (nalu, raw_bytes) = next_nalu(&mut stream, usize::MAX).unwrap().expect("a unit");
+		assert_eq!(nalu.header.type_, NaluType::AuDelimiter);
+		assert_eq!((nalu.raw, raw_bytes), (&[0x09, 0x10][..], 3));
 		assert!(next_nalu(&mut stream, usize::MAX).is_err());
 		assert!(next_nalu(&mut stream, usize::MAX).unwrap().is_none());
 	}
@@ -2516,10 +2507,10 @@ mod tests {
 	#[ignore = "requires a VA-API render node"]
 	fn a_decode_failure_is_not_an_export_failure() {
 		let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
-		// PPS 1 naming SPS 1, which was never sent.
+		// An IDR slice at macroblock 0, of type I, naming PPS 1, which was never sent.
 		let refused = decoder
-			.decode_exported(&[0, 0, 0, 1, 0x68, 0b0100_1010], 0)
-			.expect_err("a PPS naming a missing SPS decodes");
+			.decode_exported(&[0, 0, 0, 1, 0x65, 0b1000_1000, 0b0101_0000], 0)
+			.expect_err("a slice naming a missing PPS decodes");
 		assert!(refused.kind == DecodeErrorKind::MissingReference, "{refused:?}");
 	}
 
@@ -3097,25 +3088,32 @@ mod tests {
 
 	#[test]
 	#[ignore = "requires a VA-API H.264 decoder, and ffmpeg with libx264"]
-	fn a_refused_pps_leaves_the_other_sets_usable() {
+	fn a_pps_without_its_sps_leaves_the_other_sets_usable() {
 		let stream = software_encode(Codec::H264, (320, 240), 4, false).expect("no ffmpeg that encodes H.264");
 		let units = split_access_units(Codec::H264, &stream);
 
 		let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
 		let mut decoded = decoder.decode(&units[0], 0).expect("decode the IDR");
 		// PPS 1 naming SPS 1, which the stream never sent: pic_parameter_set_id and
-		// seq_parameter_set_id are both ue(v) 1 (`010`), then the stop bit.
+		// seq_parameter_set_id are both ue(v) 1 (`010`), then the stop bit. An extension's looks
+		// the same, so it is skipped, and only a slice naming it is refused: here a P slice at
+		// macroblock 0.
+		decoded.extend(
+			decoder
+				.decode(&[0, 0, 0, 1, 0x68, 0b0100_1010], 1)
+				.expect("skip a PPS naming a missing SPS"),
+		);
 		let refused = decoder
-			.decode(&[0, 0, 0, 1, 0x68, 0b0100_1010], 1)
-			.expect_err("a PPS naming a missing SPS decodes");
-		assert!(format!("{refused:#}").contains("Pps"), "{refused:#}");
+			.decode(&[0, 0, 0, 1, 0x01, 0b1001_1001, 0b0100_0000], 1)
+			.expect_err("a slice naming the skipped PPS decodes");
+		assert!(refused.kind == DecodeErrorKind::MissingReference, "{refused:?}");
 
 		// SPS 0 and PPS 0, sent only with the IDR, still decode the rest.
 		for (timestamp, unit) in (2..).zip(&units[1..]) {
 			decoded.extend(
 				decoder
 					.decode(unit, timestamp)
-					.expect("decode a picture after the refused PPS"),
+					.expect("decode a picture after the skipped PPS"),
 			);
 		}
 		decoded.extend(decoder.flush_frames().expect("flush the decoder"));

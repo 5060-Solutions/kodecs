@@ -160,11 +160,8 @@ impl Clock {
 				} else {
 					Failure::Picture
 				};
-				let header = kodecs_h264::Nalu::new(&bytes, usize::MAX)
-					.map_err(|err| failure(err.to_string()))?
-					.header;
 				// Parameter sets are stored, and an updated SPS brings the PPSs naming it up to date.
-				let kodecs_h264::Unit::Slice { header: hdr, sps, .. } = ctx.parse(&bytes).map_err(|err| match err {
+				let kodecs_h264::Unit::Slice { nal, header, sps, .. } = ctx.parse(&bytes).map_err(|err| match err {
 					kodecs_h264::Error::Missing if !matches!(kind, Some(7 | 8)) => {
 						Failure::MissingSets(err.to_string())
 					}
@@ -181,12 +178,12 @@ impl Clock {
 					.and_then(|timing| Rate::new(timing.num_units_in_tick.into(), timing.time_scale));
 				let (output, update) = self
 					.avc
-					.derive(header, &hdr, &sps)
+					.derive(nal, &header, &sps)
 					.map_err(|err| Failure::Picture(err.to_string()))?;
 				return Ok((
 					output.pic_order_cnt,
 					rate,
-					header.type_ == kodecs_h264::NaluType::SliceIdr,
+					nal.type_ == kodecs_h264::NaluType::SliceIdr,
 					output.mmco5,
 					update,
 				));

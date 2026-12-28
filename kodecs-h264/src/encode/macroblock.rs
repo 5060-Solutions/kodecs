@@ -7,7 +7,6 @@ mod inter;
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
-use crate::PlaneRef;
 use crate::decode::intra::{self, Edges};
 use crate::decode::macroblock::{Context, Kind, Mb, raster};
 use crate::decode::mc::{PAD, Plane};
@@ -16,6 +15,7 @@ use crate::decode::state::Mbs;
 use crate::decode::tables::chroma_qp;
 use crate::decode::transform::{self, FLAT_4X4};
 use crate::syntax::Error;
+use crate::{PlaneRef, Yuv420};
 
 use super::bits::{Bits, SCALE};
 use super::cabac::Neighbour;
@@ -106,8 +106,9 @@ const SAMPLED: usize = 17;
 
 impl<'a> Source<'a> {
 	/// The Y, Cb, and Cr planes of a frame of `width` by `height`, or `Range` where they aren't.
-	pub fn new(frame: &[PlaneRef<'a>; 3], (width, height): (usize, usize)) -> Result<Self, Error> {
-		for (index, plane) in frame.iter().enumerate() {
+	pub fn new(frame: Yuv420<'a>, (width, height): (usize, usize)) -> Result<Self, Error> {
+		let Yuv420 { y, cb, cr } = frame;
+		for (index, plane) in [y, cb, cr].into_iter().enumerate() {
 			let shift = usize::from(index > 0);
 			let (width, height) = (width >> shift, height >> shift);
 			let span = (height - 1)
@@ -120,9 +121,8 @@ impl<'a> Source<'a> {
 				return Err(Error::Range);
 			}
 		}
-		let [y, cb, cr] = frame;
 		let mut src = Self {
-			planes: [Padded::new(y, 16), Padded::new(cb, 8), Padded::new(cr, 8)],
+			planes: [Padded::new(&y, 16), Padded::new(&cb, 8), Padded::new(&cr, 8)],
 			rendered: false,
 			motion: Vec::new(),
 		};

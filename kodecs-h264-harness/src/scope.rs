@@ -17,7 +17,7 @@ pub fn in_scope(stream: &[u8]) -> bool {
 	let mut parser = Parser::new(stream.len());
 	nal_units(stream).all(|(_, nal)| match NaluType::new(nal[0] & 0x1f) {
 		NaluType::Sps => match parser.parse(nal) {
-			Ok(Unit::Sps(sps)) => {
+			Ok(Unit::Sps { sps, .. }) => {
 				let profile = match sps.profile {
 					Profile::Baseline | Profile::Main | Profile::High => true,
 					// constraint_set0_flag and constraint_set1_flag: Constrained Baseline.
@@ -123,9 +123,9 @@ mod tests {
 		let mut parser = Parser::new(stream.len());
 		let (nal, mut header, sps, pps) = nal_units(&stream)
 			.find_map(|(_, nal)| match parser.parse(nal).unwrap() {
-				Unit::Slice { nal, header, sps, pps } if header.slice_type == SliceType::P => {
-					Some((nal, header, sps, pps))
-				}
+				Unit::Slice {
+					nal, header, sps, pps, ..
+				} if header.slice_type == SliceType::P => Some((nal, header, sps, pps)),
 				_ => None,
 			})
 			.unwrap();

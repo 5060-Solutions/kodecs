@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use kodecs_h264::{
-	self as avc, PlaneRef,
+	self as avc, PlaneRef, Yuv420,
 	encode::{Config, Rate},
 };
 use kodecs_h265 as hevc;
@@ -11,7 +11,11 @@ use std::num::NonZeroU32;
 use wasm_bindgen::prelude::*;
 
 fn error(e: impl std::fmt::Display) -> JsError {
-	JsError::new(&e.to_string())
+	JsError::new(&format!("{e:#}"))
+}
+
+fn incomplete(tag: u64) -> JsError {
+	error(format!("picture {tag} is incomplete"))
 }
 
 #[wasm_bindgen]
@@ -43,7 +47,7 @@ impl Parser {
 	pub fn avc(&mut self, nal: &[u8]) -> Result<String, JsError> {
 		use avc::Unit;
 		Ok(match self.avc.parse(nal).map_err(error)? {
-			Unit::Sps(s) => {
+			Unit::Sps { sps: s, .. } => {
 				let scope = match s.check_decoder_scope() {
 					Ok(()) => "Supported".to_owned(),
 					Err(e) => e.to_string(),
@@ -60,7 +64,7 @@ impl Parser {
 					s.vui
 				)
 			}
-			Unit::Pps(p) => format!(
+			Unit::Pps { pps: p, .. } => format!(
 				"PPS · {}\nSPS ID  {}\nEntropy  {}\nInitial QP  {}\n8×8 transform  {}",
 				p.id,
 				p.sps_id,
@@ -85,7 +89,7 @@ impl Parser {
 					h.header_bit_size
 				)
 			}
-			Unit::Other(kind) => format!("{kind:?}"),
+			Unit::Unsupported { nal, .. } | Unit::Other { nal, .. } => format!("{:?}", nal.type_),
 		})
 	}
 
@@ -164,13 +168,21 @@ impl Decoder {
 		Self(avc::Decoder::new())
 	}
 
-	// Zero selects whole NALs. Other values return the completed MB count at each push.
+	// Zero selects the whole access unit. Other values return the completed MB count at each push.
 	pub fn decode(&mut self, au: &[u8], tag: u32, chunk: usize) -> Result<Vec<u32>, JsError> {
+		if chunk == 0 {
+			let unit = self.0.decode_access_unit(au, tag.into()).map_err(error)?;
+			return match (unit.abandoned, unit.lost) {
+				(Some(tag), _) => Err(incomplete(tag)),
+				(None, Some(lost)) => Err(error(lost)),
+				(None, None) => Ok(Vec::new()),
+			};
+		}
 		let mut stream = au;
 		let mut counts = Vec::new();
 		while let Some(nal) = avc::split_annex_b(&mut stream, au.len()).map_err(error)? {
 			let mut unit = self.0.unit(tag.into());
-			if chunk == 0 || !matches!(nal.first().map(|b| b & 31), Some(1 | 5)) {
+			if !matches!(nal.first().map(|b| b & 31), Some(1 | 5)) {
 				unit.finish_with(nal).map_err(error)?;
 			} else {
 				for part in nal.chunks(chunk) {
@@ -184,15 +196,15 @@ impl Decoder {
 	}
 
 	pub fn flush(&mut self) -> Result<(), JsError> {
-		self.0.flush().map_err(error)
+		self.0.flush().map_or(Ok(()), |tag| Err(incomplete(tag)))
 	}
 
 	pub fn next(&mut self) -> Option<Frame> {
 		let picture = self.0.next_picture()?;
 		let (width, height) = (picture.width(), picture.height());
 		let mut planes = Vec::with_capacity(width * height * 3 / 2);
-		for i in 0..3 {
-			let p = picture.plane(i);
+		let Yuv420 { y, cb, cr } = picture.planes();
+		for p in [y, cb, cr] {
 			for row in p.data.chunks(p.stride) {
 				planes.extend_from_slice(&row[..p.width]);
 			}
@@ -249,7 +261,11 @@ impl Encoder {
 		let mut out = Vec::new();
 		self.0
 			.encode(
-				[plane(0, w, h), plane(n, w / 2, h / 2), plane(n + n / 4, w / 2, h / 2)],
+				Yuv420 {
+					y: plane(0, w, h),
+					cb: plane(n, w / 2, h / 2),
+					cr: plane(n + n / 4, w / 2, h / 2),
+				},
 				key,
 				&mut out,
 			)

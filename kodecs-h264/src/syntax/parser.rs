@@ -12,7 +12,10 @@ use super::pps::Pps;
 use super::slice::SliceHeader;
 use super::sps::Sps;
 
-/// What a NAL unit held.
+/// What a NAL unit held, borrowing its bytes.
+///
+/// Every variant's `raw` is the unit from its header byte on, without its start code or trailing
+/// zero bytes, to forward or hash without framing the stream again.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 // No proof clones a unit, so its `Clone` needs no spec.
 #[cfg_attr(verus_keep_ghost, verifier::allow(autoderive_clone_without_spec))]
@@ -24,11 +27,21 @@ use super::sps::Sps;
 		reason = "boxing the header would add an allocation per slice on 64-bit targets"
 	)
 )]
-pub enum Unit {
+pub enum Unit<'a> {
 	/// A sequence parameter set, now stored under its id.
-	Sps(Arc<Sps>),
+	Sps {
+		/// The parameter set.
+		sps: Arc<Sps>,
+		/// The unit's bytes.
+		raw: &'a [u8],
+	},
 	/// A picture parameter set, now stored under its id.
-	Pps(Arc<Pps>),
+	Pps {
+		/// The parameter set.
+		pps: Arc<Pps>,
+		/// The unit's bytes.
+		raw: &'a [u8],
+	},
 	/// A slice, with the parameter sets its header parsed against.
 	Slice {
 		/// The NAL unit's header, whose type tells data partition A from a whole slice.
@@ -39,13 +52,36 @@ pub enum Unit {
 		sps: Arc<Sps>,
 		/// The PPS the slice names.
 		pps: Arc<Pps>,
+		/// The unit's bytes.
+		raw: &'a [u8],
 	},
-	/// Another NAL unit type, unparsed.
-	Other(NaluType),
+	/// A slice the parser leaves unread, checked only for escaping: data partition B or C, or a
+	/// slice of an SVC, MVC, or 3D-AVC layer.
+	///
+	/// A base layer decodes without the extensions' slices (7.4.1.2.2), so skip those. A picture
+	/// sent in partitions doesn't decode without B and C, so refuse those, or partition A, which
+	/// parses as a [`Slice`](Self::Slice).
+	Unsupported {
+		/// The NAL unit's header, whose type tells the partitions from the extensions.
+		nal: NaluHeader,
+		/// The unit's bytes.
+		raw: &'a [u8],
+	},
+	/// Another NAL unit type, checked only for escaping.
+	Other {
+		/// The NAL unit's header.
+		nal: NaluHeader,
+		/// The unit's bytes.
+		raw: &'a [u8],
+	},
 }
 
 /// The parameter sets a stream has sent, by id.
+///
+/// A clone shares the sets stored so far, and then follows its own stream.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verifier::allow(autoderive_clone_without_spec))]
+#[derive(Debug, Clone)]
 pub struct Parser {
 	max_bytes: usize,
 	initial_max_bytes: usize,
@@ -57,6 +93,8 @@ pub struct Parser {
 
 /// A PPS as sent, to parse again when the SPS it names changes.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verifier::allow(autoderive_clone_without_spec))]
+#[derive(Debug, Clone)]
 struct StoredPps {
 	rbsp: Vec<u8>,
 	sps_id: u8,
@@ -125,7 +163,7 @@ impl Parser {
 	/// like the unit's other errors, with the stream already past it; a unit over the framing
 	/// budget empties it.
 	#[cfg_attr(verus_keep_ghost, verus_spec(requires old(self).wf(), ensures final(self).wf(),))]
-	pub fn next(&mut self, stream: &mut &[u8]) -> Result<Option<Unit>, Error> {
+	pub fn next<'a>(&mut self, stream: &mut &'a [u8]) -> Result<Option<Unit<'a>>, Error> {
 		#[cfg_attr(verus_keep_ghost, verus_spec(invariant self.wf(), decreases stream.len(),))]
 		loop {
 			let before = stream.len();
@@ -150,7 +188,7 @@ impl Parser {
 		ensures
 			final(self).wf(),
 	))]
-	pub fn parse(&mut self, nal: &[u8]) -> Result<Unit, Error> {
+	pub fn parse<'a>(&mut self, nal: &'a [u8]) -> Result<Unit<'a>, Error> {
 		let unit = Nalu::new(nal, self.max_bytes)?;
 		self.parse_unit(unit, nal.len())
 	}
@@ -161,18 +199,19 @@ impl Parser {
 	/// the budget.
 	///
 	/// A slice is read only as far as its header, so damage in the slice data, including a byte
-	/// sequence 7.4.1 forbids, is left for the decoder to find. The bytes of a [`Unit::Other`]
-	/// aren't checked at all.
+	/// sequence 7.4.1 forbids, is left for the decoder to find. The bytes of a
+	/// [`Unit::Unsupported`] or [`Unit::Other`] aren't checked at all.
 	#[cfg_attr(verus_keep_ghost, verus_spec(requires old(self).wf(), ensures final(self).wf(),))]
-	pub fn parse_unit(&mut self, nal: Nalu, raw_bytes: usize) -> Result<Unit, Error> {
+	pub fn parse_unit<'a>(&mut self, nal: Nalu<'a>, raw_bytes: usize) -> Result<Unit<'a>, Error> {
 		if raw_bytes > self.max_bytes || nal.payload.len() >= self.max_bytes {
 			return Err(Error::Budget);
 		}
+		let raw = nal.raw;
 		match nal.header.type_ {
 			// A parameter set that fails to parse takes out the one of its id, so the units
 			// naming it fail instead of using what the stream replaced.
 			NaluType::Sps => match self.parse_sps(nal.payload) {
-				Ok(sps) => Ok(Unit::Sps(sps)),
+				Ok(sps) => Ok(Unit::Sps { sps, raw }),
 				Err(err) => {
 					// seq_parameter_set_id follows profile_idc, the constraint flags, and level_idc.
 					if let Ok(id) = peek_id(nal.payload, 24, 31) {
@@ -183,7 +222,7 @@ impl Parser {
 				}
 			},
 			NaluType::Pps => match self.parse_pps(nal.payload, raw_bytes) {
-				Ok(pps) => Ok(Unit::Pps(pps)),
+				Ok(pps) => Ok(Unit::Pps { pps, raw }),
 				Err(err) => {
 					if let Ok(id) = peek_id(nal.payload, 0, 255) {
 						self.pps[id as usize] = None;
@@ -192,9 +231,9 @@ impl Parser {
 				}
 			},
 			// Data partitions B and C (Extended profile) and the MVC and SVC extensions, whose
-			// headers start differently: refused before reading a PPS id they don't hold there.
+			// headers start differently: left before reading a PPS id they don't hold there.
 			NaluType::SliceDpb | NaluType::SliceDpc | NaluType::SliceExt | NaluType::SliceDepth => {
-				Err(Error::Unsupported)
+				Ok(Unit::Unsupported { nal: nal.header, raw })
 			}
 			// Partition A starts with the slice header.
 			NaluType::Slice | NaluType::SliceIdr | NaluType::SliceDpa => {
@@ -211,11 +250,12 @@ impl Parser {
 						header: SliceHeader::read(reader, nal.header, sps, pps)?,
 						sps: Arc::clone(sps),
 						pps: Arc::clone(pps),
+						raw,
 					}),
 					None => Err(Error::Missing),
 				}
 			}
-			other => Ok(Unit::Other(other)),
+			_ => Ok(Unit::Other { nal: nal.header, raw }),
 		}
 	}
 
@@ -389,8 +429,8 @@ mod tests {
 	/// The id of the parameter set a unit stored.
 	fn stored(unit: Result<Unit, Error>) -> Option<u8> {
 		match unit {
-			Ok(Unit::Sps(sps)) => Some(sps.id),
-			Ok(Unit::Pps(pps)) => Some(pps.id),
+			Ok(Unit::Sps { sps, .. }) => Some(sps.id),
+			Ok(Unit::Pps { pps, .. }) => Some(pps.id),
 			_ => None,
 		}
 	}
@@ -398,14 +438,18 @@ mod tests {
 	fn active() -> (Parser, Sps, Pps) {
 		let (sps, mut parser) = (sps(), Parser::new(1 << 20));
 		let pps = pps(&sps);
-		assert_eq!(
-			parser.parse(&nal(|out| sps.write(3, out).unwrap())),
-			Ok(Unit::Sps(Arc::new(sps.clone())))
-		);
-		assert_eq!(
-			parser.parse(&nal(|out| pps.write(3, out).unwrap())),
-			Ok(Unit::Pps(Arc::new(pps.clone())))
-		);
+		let raw = nal(|out| sps.write(3, out).unwrap());
+		let expected = Unit::Sps {
+			sps: Arc::new(sps.clone()),
+			raw: &raw,
+		};
+		assert_eq!(parser.parse(&raw), Ok(expected));
+		let raw = nal(|out| pps.write(3, out).unwrap());
+		let expected = Unit::Pps {
+			pps: Arc::new(pps.clone()),
+			raw: &raw,
+		};
+		assert_eq!(parser.parse(&raw), Ok(expected));
 		(parser, sps, pps)
 	}
 
@@ -504,12 +548,15 @@ mod tests {
 		assert_eq!(parser.parse(&sei(32 << 10)), Err(Error::Budget));
 
 		let wide_sps = nal(|out| wide.write(3, out).unwrap());
-		let Ok(Unit::Sps(stored_wide)) = parser.parse(&wide_sps) else {
+		let Ok(Unit::Sps { sps: stored_wide, .. }) = parser.parse(&wide_sps) else {
 			panic!("the 4:2:2 SPS parses");
 		};
 		assert_eq!(parser.sps(0), Some(&stored_wide));
 		assert_eq!(parser.max_nal_bytes(), stored_wide.limits.max_nal_bytes);
-		assert_eq!(parser.parse(&sei(32 << 10)), Ok(Unit::Other(NaluType::Sei)));
+		assert!(matches!(
+			parser.parse(&sei(32 << 10)),
+			Ok(Unit::Other { nal, .. }) if nal.type_ == NaluType::Sei
+		));
 		match parser.parse(&slice(&wide, &pps)) {
 			Ok(Unit::Slice { sps, pps: used, .. }) => {
 				assert!(Arc::ptr_eq(&sps, &stored_wide));
@@ -556,6 +603,76 @@ mod tests {
 		assert!(matches!(parser.parse(&slice(&sps, &pps)), Ok(Unit::Slice { .. })));
 	}
 
+	/// Every unit borrows its own bytes, header byte first, without the start code or padding
+	/// around them, whether the parser framed it or was handed it.
+	#[test]
+	fn units_borrow_their_bytes() {
+		let (_, sps, pps) = active();
+		let units = [
+			nal(|out| sps.write(3, out).unwrap()),
+			nal(|out| pps.write(3, out).unwrap()),
+			slice(&sps, &pps),
+			vec![0x70 | NaluType::SliceExt.value(), 0x12, 0x80],
+			vec![NaluType::SliceDpc.value(), 0x80],
+			vec![NaluType::Sei.value(), 5, 0x80],
+			vec![NaluType::SeqEnd.value()],
+		];
+		let kind = |unit: &Unit| match unit {
+			Unit::Sps { .. } => "sps",
+			Unit::Pps { .. } => "pps",
+			Unit::Slice { .. } => "slice",
+			Unit::Unsupported { .. } => "unsupported",
+			Unit::Other { .. } => "other",
+		};
+		let raw = |unit: &Unit<'_>| match *unit {
+			Unit::Sps { raw, .. }
+			| Unit::Pps { raw, .. }
+			| Unit::Slice { raw, .. }
+			| Unit::Unsupported { raw, .. }
+			| Unit::Other { raw, .. } => raw.as_ptr_range(),
+		};
+		// Transport padding, and a four-byte start code, whose first byte trails the unit before.
+		let stream: Vec<u8> = units
+			.iter()
+			.flat_map(|unit| [&[0, 0, 0, 1][..], unit, &[0, 0, 0]].concat())
+			.collect();
+
+		let mut framing = Parser::new(1 << 20);
+		let mut handed = Parser::new(1 << 20);
+		let (mut rest, mut split) = (&stream[..], &stream[..]);
+		let kinds: Vec<_> = units
+			.iter()
+			.map(|expected| {
+				let unit = framing.next(&mut rest).unwrap().unwrap();
+				let whole = split_annex_b(&mut split, stream.len()).unwrap().unwrap();
+				assert_eq!(whole, expected);
+				assert_eq!(raw(&unit), whole.as_ptr_range());
+				let padded = [expected, &[0, 0][..]].concat();
+				let again = handed.parse(&padded).unwrap();
+				assert_eq!(raw(&again), padded[..expected.len()].as_ptr_range());
+				assert_eq!(kind(&again), kind(&unit));
+				kind(&unit)
+			})
+			.collect();
+		assert_eq!(framing.next(&mut rest), Ok(None));
+		assert_eq!(
+			kinds,
+			["sps", "pps", "slice", "unsupported", "unsupported", "other", "other"]
+		);
+	}
+
+	/// A clone follows its own stream, so a set one of the two replaces leaves the other's alone.
+	#[test]
+	fn a_clone_parses_on_its_own() {
+		let (mut parser, sps, pps) = active();
+		let mut clone = parser.clone();
+		assert!(Arc::ptr_eq(parser.sps(0).unwrap(), clone.sps(0).unwrap()));
+		let written = nal(|out| sps.write(3, out).unwrap());
+		assert!(clone.parse(&written[..6]).is_err());
+		assert_eq!(clone.parse(&slice(&sps, &pps)), Err(Error::Missing));
+		assert!(matches!(parser.parse(&slice(&sps, &pps)), Ok(Unit::Slice { .. })));
+	}
+
 	/// A unit of another type is refused before it can replace a parameter set of its id.
 	#[test]
 	fn a_unit_of_another_type_replaces_nothing() {
@@ -576,7 +693,9 @@ mod tests {
 	fn slice_data_is_left_to_the_decoder() {
 		let (mut parser, sps, pps) = active();
 		let intact = slice(&sps, &pps);
-		let expected = parser.parse(&intact).unwrap();
+		let Ok(Unit::Slice { header: expected, .. }) = parser.parse(&intact) else {
+			panic!("the intact slice parses");
+		};
 		for data in [
 			&[0, 0, 0, 1][..],
 			&[0, 0, 1],
@@ -584,7 +703,11 @@ mod tests {
 			&[0, 0, 3, 4],
 			&[0, 0, 3, 0, 0, 3],
 		] {
-			assert_eq!(parser.parse(&[&intact[..], data].concat()).as_ref(), Ok(&expected));
+			let whole = [&intact[..], data].concat();
+			let Ok(Unit::Slice { header, raw, .. }) = parser.parse(&whole) else {
+				panic!("the slice parses whatever its data");
+			};
+			assert_eq!((header, raw), (expected.clone(), &whole[..]));
 		}
 		for bad in [&[0, 0, 0, 0x80][..], &[0, 0, 1], &[0, 0, 2, 0x80], &[0, 0, 3, 4]] {
 			for at in 1..3 {
@@ -592,12 +715,23 @@ mod tests {
 			}
 		}
 		// Units the parser doesn't read are not checked.
-		for (type_, expected) in [
-			(NaluType::Sei, Ok(Unit::Other(NaluType::Sei))),
-			(NaluType::SliceExt, Err(Error::Unsupported)),
-		] {
-			assert_eq!(parser.parse(&[type_.value(), 0, 0, 2]), expected);
-		}
+		let unit = |type_: NaluType| [type_.value(), 0, 0, 2];
+		let nal = |type_| NaluHeader { ref_idc: 0, type_ };
+		let (sei, extension) = (unit(NaluType::Sei), unit(NaluType::SliceExt));
+		assert_eq!(
+			parser.parse(&sei),
+			Ok(Unit::Other {
+				nal: nal(NaluType::Sei),
+				raw: &sei
+			})
+		);
+		assert_eq!(
+			parser.parse(&extension),
+			Ok(Unit::Unsupported {
+				nal: nal(NaluType::SliceExt),
+				raw: &extension
+			})
+		);
 	}
 
 	/// A unit framed elsewhere is charged for its padding, against the parser's budget and then
@@ -625,10 +759,11 @@ mod tests {
 			assert_eq!(parser.parse_unit(nal, budget + 1), Err(Error::Budget));
 		}
 		// Understating the size doesn't lift the budget.
-		let long = vec![0x80; parser.max_nal_bytes()];
+		let long = vec![0x80; 1 + parser.max_nal_bytes()];
 		let long = Nalu {
 			header: IDR,
-			payload: &long,
+			payload: &long[1..],
+			raw: &long,
 		};
 		assert_eq!(parser.parse_unit(long, 0), Err(Error::Budget));
 	}

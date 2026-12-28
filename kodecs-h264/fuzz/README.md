@@ -13,6 +13,10 @@ pieces split at random (a hash of the stream seeds the splits), and checks both 
 the same pictures, each ready by the end of the same unit, and the same error for
 each unit.
 
+`access_units` decodes an Annex B stream an access unit at a time and checks that each
+yields at most one picture, that none both comes out and is reported lost, and that a
+stream with no loss outputs what it does a NAL unit at a time.
+
 `kernels` runs each luma motion compensation kernel, portable, SSE2 or NEON, AVX2, and assembly,
 against its scalar twin at every block width on buffers exactly as long as the kernels'
 memory contract allows, each flush against an inaccessible guard page at its start and
@@ -25,5 +29,6 @@ Keep fixed inputs under `fuzz/regressions/<target>/` for replay in `just test`.
 nix develop --command just fuzz encode -- -max_total_time=300
 nix develop --command just fuzz stream -- -max_total_time=300
 nix develop --command just fuzz split -- -max_total_time=300
+nix develop --command just fuzz access_units -- -max_total_time=300
 nix develop --command just fuzz kernels -- -max_total_time=300
 ```

@@ -8,11 +8,14 @@ use super::Error;
 /// A borrowed NAL unit without its start code or transport padding.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Nalu<'a> {
 	/// The reference indication and unit type from the first byte.
 	pub header: NaluHeader,
 	/// The escaped payload following the header byte.
 	pub payload: &'a [u8],
+	/// The whole unit: the header byte, then `payload`.
+	pub raw: &'a [u8],
 }
 
 /// `nal_unit_type` (Table 7-1).
@@ -158,6 +161,7 @@ impl<'a> Nalu<'a> {
 		Ok(Self {
 			header: NaluHeader { ref_idc, type_ },
 			payload: &nal[1..end],
+			raw: &nal[..end],
 		})
 	}
 

@@ -120,8 +120,11 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 			NaluType::PrefixUnit | NaluType::SubsetSps | NaluType::DepthSps | NaluType::SliceExt | NaluType::SliceDepth
 		) {
 			Nalu::new(nal, MAX_EXTENSION_BYTES)
-				.and_then(|unit| unescape(unit.payload, MAX_EXTENSION_BYTES))
-				.map(|_| Unit::Other(kind))
+				.and_then(|unit| unescape(unit.payload, MAX_EXTENSION_BYTES).map(|_| unit))
+				.map(|unit| Unit::Other {
+					nal: unit.header,
+					raw: nal,
+				})
 		} else {
 			parser.parse(nal)
 		};
@@ -290,7 +293,9 @@ mod tests {
 		let mut parser = Parser::new(fixture.len());
 		let (nal, header, sps, pps) = nal_units(&fixture)
 			.find_map(|(_, nal)| match parser.parse(nal).unwrap() {
-				Unit::Slice { nal, header, sps, pps } => Some((nal, header, sps, pps)),
+				Unit::Slice {
+					nal, header, sps, pps, ..
+				} => Some((nal, header, sps, pps)),
 				_ => None,
 			})
 			.unwrap();

@@ -66,7 +66,7 @@ impl std::fmt::Display for Error {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
 			Self::Bitstream(error) => write!(f, "bitstream: {error}"),
-			Self::Decoder(error) => write!(f, "decoder: {error}"),
+			Self::Decoder(error) => write!(f, "decoder: {error:#}"),
 			Self::Encoder(error) => write!(f, "encoder: {error}"),
 			Self::Measure(error) => write!(f, "measuring quality: {error}"),
 			Self::Unsupported(error) => write!(f, "unsupported picture: {error}"),
