@@ -1,0 +1,209 @@
+//! Annex B access-unit assembly. The shell searches for the common 00 00 01
+//! suffix, calls each codec's boundary parser, and moves the bytes we select.
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Stamp {
+    pub pts: Option<u64>,
+    pub reorder: Option<u64>,
+}
+
+const EMPTY: Stamp = Stamp { pts: None, reorder: None };
+
+// The delay is modulo the 33-bit field. Keep the existing two-second
+// broadcast reorder window so a discontinuity cannot inflate jitter.
+fn reorder(pts: Option<u64>, dts: Option<u64>) -> Option<u64>
+    ensures { (delay : _) → result ≡ Some delay → (0 < delay) × (delay ≤ 180000) }
+{
+    let delay = crate::clock::forward(dts?, pts?, false);
+    if delay == 0 || delay > 180_000 { None } else { Some(delay) }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Span {
+    len: usize,
+    stamp: Stamp,
+}
+
+#[derive(Drop)]
+pub struct Pictures {
+    hevc: bool,
+    spans: VecDeque<Span>,
+    // None means no opener. Even an unstamped opener owns its picture.
+    stamp: Option<Stamp>,
+    slice: bool,
+    partition_a: bool,
+    acquiring: bool,
+    searched: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum AssemblyError { MissingCode, InvalidCode, Unassigned, MissingSpan, MissingStart }
+
+#[derive(Clone, Copy, Drop)]
+pub enum Header { Wait, Discard(usize), Read(usize) }
+
+#[derive(Clone, Copy, Drop)]
+pub enum Boundary { Emit, Orphan, Scan(usize) }
+
+#[derive(Clone, Copy, Drop)]
+pub enum NalAction { Append, Skip, Emit(bool), Clear(bool) }
+
+// Include an optional zero_byte in the prefix but never in the timestamp decision.
+fn prefix(data: &[u8], core: usize) -> usize
+    ensures { (result ≤ core) × (core ≤ result + 1) }
+{
+    if core > 0 && core <= data.len() && data[core - 1] == 0 { core - 1 } else { core }
+}
+
+impl Pictures {
+    pub fn new(hevc: bool) -> Self {
+        Self { hevc, spans: VecDeque::new(), stamp: None, slice: false,
+               partition_a: false, acquiring: true, searched: 0 }
+    }
+
+    pub fn push(&mut self, len: usize, continuation: bool, pts: Option<u64>, dts: Option<u64>) {
+        if len == 0 { return; }
+        if continuation {
+            if let Some(span) = self.spans.back_mut() {
+                span.len = span.len.saturating_add(len);
+                return;
+            }
+        }
+        let stamp = Stamp { pts, reorder: reorder(pts, dts) };
+        self.spans.push_back(Span { len, stamp });
+    }
+
+    pub fn charges(&self, tail: usize, current: usize) -> (usize, usize) {
+        let units = self.spans.len().saturating_add(if self.stamp.is_some() { 1 } else { 0 });
+        (tail.saturating_add(current), units)
+    }
+
+    fn spend(&mut self, mut len: usize) -> Result<(), AssemblyError> {
+        for _ in 0..self.spans.len() {
+            if len == 0 { return Ok(()); }
+            let Some(span) = self.spans.front_mut() else { break };
+            if len < span.len {
+                span.len -= len;
+                return Ok(());
+            }
+            len -= span.len;
+            self.spans.pop_front();
+        }
+        if len == 0 { Ok(()) } else { Err(AssemblyError::MissingSpan) }
+    }
+
+    pub fn acquiring(&self) -> bool { self.acquiring }
+
+    // A join or loss may land mid-NAL. Until sync, retain only a possible
+    // split prefix. After sync, a malformed prefix is an error.
+    pub fn header(&mut self, data: &[u8], found: Option<usize>, eof: bool) -> Result<Header, AssemblyError> {
+        if self.acquiring {
+            let skip = match found {
+                Some(core) => {
+                    self.acquiring = false;
+                    prefix(data, core)
+                }
+                None => if eof { data.len() } else { data.len().saturating_sub(3) },
+            };
+            if skip != 0 {
+                self.spend(skip)?;
+                return Ok(Header::Discard(skip));
+            }
+            if self.acquiring { return Ok(Header::Wait); }
+        }
+        if data.len() < 3 {
+            return if eof { Err(AssemblyError::MissingCode) } else { Ok(Header::Wait) };
+        }
+        if data[0] != 0 || data[1] != 0 { return Err(AssemblyError::MissingCode); }
+        let start = match data[2] {
+            0 if data.len() < 4 && !eof => return Ok(Header::Wait),
+            0 if data.len() < 4 || data[3] != 1 => return Err(AssemblyError::MissingCode),
+            0 => 4,
+            1 => 3,
+            _ => return Err(AssemblyError::InvalidCode),
+        };
+        let needed = if self.hevc { 3 } else { 2 };
+        if !eof && data.len() < start + needed { return Ok(Header::Wait); }
+        Ok(Header::Read(start))
+    }
+
+    // A first slice can close the preceding AU before the NAL is complete.
+    // An orphan continuation discards even leading NALs, without claiming
+    // the PES stamp for the next intact picture.
+    pub fn begin(&mut self, start: usize, first: bool, slice: bool) -> Result<Boundary, AssemblyError> {
+        if self.slice && first { return Ok(Boundary::Emit); }
+        if !self.slice && slice && !first {
+            self.stamp = None;
+            self.spend(start)?;
+            self.acquiring = true;
+            self.searched = 0;
+            return Ok(Boundary::Orphan);
+        }
+        if first && self.stamp.is_none() {
+            // Only a single optional zero can precede the required prefix.
+            let skip = start.saturating_sub(3);
+            let head = self.spans.front().ok_or(AssemblyError::Unassigned)?;
+            let index = if skip < head.len { 0 } else { 1 };
+            let owner = self.spans.get_mut(index).ok_or(AssemblyError::Unassigned)?;
+            self.stamp = Some(owner.stamp);
+            owner.stamp = EMPTY;
+        }
+        Ok(Boundary::Scan(self.searched.max(start)))
+    }
+
+    pub fn end(&mut self, from: usize, rest: &[u8], found: Option<usize>, eof: bool) -> Option<usize>
+        ensures lower { (at : _) → result ≡ Some at → from ≤ at }
+        ensures upper { (at core : _) → result ≡ Some at → found ≡ Some core → at ≤ from + core }
+    {
+        if let Some(core) = found { return from.checked_add(prefix(rest, core)); }
+        let len = from.checked_add(rest.len())?;
+        if eof { return Some(len); }
+        // Scan each byte once, keeping the possible split prefix. Collapse
+        // spent spans into one range, but the last PES may still continue.
+        self.searched = from.max(len.saturating_sub(3));
+        let mut scanned = 0usize;
+        for _ in 1..self.spans.len() {
+            let Some(span) = self.spans.front() else { break };
+            let next = scanned.saturating_add(span.len);
+            if next > self.searched { break; }
+            scanned = next;
+            self.spans.pop_front();
+        }
+        if scanned > 0 { self.spans.push_front(Span { len: scanned, stamp: EMPTY }); }
+        None
+    }
+
+    pub fn consume(&mut self, nal: &[u8], slice: bool, consumed: usize) -> Result<NalAction, AssemblyError> {
+        self.searched = 0;
+        self.spend(consumed)?;
+        let Some(&first) = nal.first() else { return Err(AssemblyError::MissingStart); };
+        let (end, sequence) = if self.hevc {
+            let end = matches!((first >> 1) & 63, 36 | 37);
+            // Only the base layer's EOS/EOB ends the coded sequence.
+            let base = first & 1 == 0 && nal.get(1).is_some_and(|b| *b >> 3 == 0);
+            (end, end && base)
+        } else {
+            let kind = first & 31;
+            if kind == 2 { self.partition_a = true; }
+            if matches!(kind, 3 | 4) && !self.partition_a { return Ok(NalAction::Skip); }
+            let end = matches!(kind, 10 | 11);
+            (end, end)
+        };
+        self.slice |= slice;
+        if end {
+            if self.slice { return Ok(NalAction::Emit(sequence)); }
+            self.stamp = None;
+            return Ok(NalAction::Clear(sequence));
+        }
+        if self.stamp.is_some() { Ok(NalAction::Append) } else { Ok(NalAction::Skip) }
+    }
+
+    pub fn take(&mut self) -> Result<Option<Stamp>, AssemblyError> {
+        if !self.slice { return Ok(None); }
+        let stamp = self.stamp.take().ok_or(AssemblyError::MissingStart)?;
+        self.slice = false;
+        self.partition_a = false;
+        Ok(Some(stamp))
+    }
+}

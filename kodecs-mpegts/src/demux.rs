@@ -14,9 +14,11 @@ use rustc_hash::FxHashMap;
 use super::health::{At, Continuation, Errors, Lookahead, Multiplex};
 use super::psi::{PatUpdate, Pmt};
 use crate::clock::{Pcr, ProgramClock};
+use crate::engine::{self, Input, Reader};
 use crate::mux_rate::{Meter, Verdict};
-use crate::packet::{Framer, PatReader, PmtReader, SectionReassembler};
+use crate::packet::{PatReader, PmtReader, SectionReassembler};
 use crate::si::SI_PIDS;
+use crate::work::work;
 use programs::Programs;
 
 /// Receive and optional sender wall time of a chunk of transport bytes.
@@ -49,13 +51,7 @@ impl From<std::time::Instant> for Arrival {
 pub struct Demux {
 	/// Whole-packet accumulator; a trailing partial packet waits for the next call.
 	scratch: Vec<u8>,
-	/// The first byte of `scratch` not yet framed.
-	off: usize,
-	framer: Framer,
-	/// The input offset of the first byte in `scratch`.
-	position: u64,
-	/// Packets framed so far, every PID and null stuffing included.
-	packets: u64,
+	input: Input,
 	/// When each pushed input chunk not yet wholly framed arrived, and when the transport says it
 	/// was sent, oldest first, with the input offset it ends at. A packet is stamped with the chunk
 	/// that completed it, so input held back for a later call keeps its own arrival.
@@ -112,7 +108,7 @@ impl<'a> Packet<'a> {
 pub(crate) struct Cursor {
 	/// The input offset of the next byte to read.
 	pub at: u64,
-	framer: Framer,
+	synced: bool,
 	continuity: Lookahead,
 }
 
@@ -132,11 +128,12 @@ pub(crate) struct Ahead<'a> {
 	pub continuation: Continuation,
 }
 
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "chunk ends partition the scratch buffer and all positions are offsets within one u64 byte stream"
-)]
+impl Default for Input {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
 impl Demux {
 	/// A parser that reassembles the standalone SI PIDs when `si` is set.
 	pub fn new(si: bool) -> Self {
@@ -163,7 +160,7 @@ impl Demux {
 	pub fn push(&mut self, data: &[u8], time: Arrival) {
 		self.scratch.extend_from_slice(data);
 		if !data.is_empty() {
-			let end = self.position + self.scratch.len() as u64;
+			let end = self.input.end(self.scratch.len());
 			self.arrivals.push_back((end, time));
 		}
 	}
@@ -176,32 +173,32 @@ impl Demux {
 	)]
 	pub fn next(&mut self) -> Option<Packet<'_>> {
 		self.programs.accept(self.health.errors_mut());
-		let at = self.framer.next(&self.scratch, &mut self.off)?;
+		let (scan, count) = self.input.route(&self.scratch);
+		work(scan.work);
+		let engine::Position { index: at, offset } = scan.packet?;
 		self.health.routed(&self.scratch, at);
-		self.packets += 1;
-		let offset = self.position + at as u64;
 		let pkt: &[u8; crate::packet::PACKET_SIZE] = self.scratch.get(at..)?.first_chunk()?;
 		let pid = Pid::of(pkt);
 		let continuation = self.health.packet(pkt);
 
 		// Chunks that ended before this packet did are framed already: forget them.
-		let end = offset + crate::packet::PACKET_SIZE as u64;
-		while self.arrivals.len() > 1 && self.arrivals.front().is_some_and(|(pos, _)| *pos < end) {
+		while self
+			.arrivals
+			.front()
+			.is_some_and(|(end, _)| self.input.spent(*end, false))
+		{
 			self.arrivals.pop_front();
 		}
 		let &(_, Arrival { arrival, sent }) = self.arrivals.front()?;
 
 		let errors = self.health.errors_mut();
-		self.programs.advance(At {
-			count: self.packets,
-			arrival,
-		});
+		self.programs.advance(At { count, arrival });
 		let pcr = self.programs.pcr(
 			pkt,
 			continuation,
 			|| Pcr {
 				sent,
-				..Pcr::new(0, offset, self.packets, arrival)
+				..Pcr::new(0, offset, count, arrival)
 			},
 			errors,
 		);
@@ -209,16 +206,23 @@ impl Demux {
 		let mut pat = None;
 		self.sections.clear();
 		self.pmts.clear();
-		if pid == Pid::PAT {
-			pat = self.programs.pat(&mut self.pat, pkt, continuation, errors);
-		} else if self.programs.table(pid) {
-			self.pmts = self.programs.pmts(pkt, continuation, errors);
-		} else if let Some(si) = &mut self.si
-			&& SI_PIDS.contains(&pid)
-		{
-			let mut sections = Vec::new();
-			si.entry(pid).or_default().push(pkt, continuation, &mut sections);
-			self.sections.extend(sections.into_iter().map(Bytes::from));
+		match engine::reader(
+			pid.as_u16(),
+			self.programs.table(pid),
+			self.si.is_some() && SI_PIDS.contains(&pid),
+		) {
+			Reader::Pat => pat = self.programs.pat(&mut self.pat, pkt, continuation, errors),
+			Reader::Pmt => self.pmts = self.programs.pmts(pkt, continuation, errors),
+			Reader::Si => {
+				let mut sections = Vec::new();
+				self.si
+					.as_mut()?
+					.entry(pid)
+					.or_default()
+					.push(pkt, continuation, &mut sections);
+				self.sections.extend(sections.into_iter().map(Bytes::from));
+			}
+			Reader::None => {}
 		}
 
 		Some(Packet {
@@ -227,7 +231,7 @@ impl Demux {
 			sent,
 			pid,
 			offset,
-			count: self.packets,
+			count,
 			continuation,
 			pcr,
 			pat,
@@ -253,11 +257,11 @@ impl Demux {
 	/// The packet [`next`](Self::next) returns next, not yet routed, and a cursor to read ahead
 	/// from it, itself first.
 	pub(crate) fn front(&self) -> Option<(Ahead<'_>, Cursor)> {
-		let (mut at, mut framer) = (self.position + self.off as u64, self.framer);
-		let (offset, pkt) = self.frame(&mut at, &mut framer)?;
+		let (mut at, mut synced) = self.input.cursor();
+		let (offset, pkt) = self.frame(&mut at, &mut synced)?;
 		let cursor = Cursor {
 			at: offset,
-			framer,
+			synced,
 			continuity: Lookahead::default(),
 		};
 		let continuation = self.health.peek(pkt);
@@ -275,7 +279,7 @@ impl Demux {
 	/// with the cursor left where more input resumes. Nothing may route meanwhile: the chains the
 	/// cursor has yet to read are the ones as routed.
 	pub(crate) fn peek(&self, cursor: &mut Cursor) -> Option<Ahead<'_>> {
-		let (offset, pkt) = self.frame(&mut cursor.at, &mut cursor.framer)?;
+		let (offset, pkt) = self.frame(&mut cursor.at, &mut cursor.synced)?;
 		Some(Ahead {
 			pkt,
 			offset,
@@ -283,18 +287,14 @@ impl Demux {
 		})
 	}
 
-	/// Frame the next whole packet at or after input offset `*at`, advancing `*at` and `framer`
-	/// as [`next`](Self::next) would.
-	fn frame(&self, at: &mut u64, framer: &mut Framer) -> Option<(u64, &[u8; crate::packet::PACKET_SIZE])> {
-		let mut off = usize::try_from(at.checked_sub(self.position)?).ok()?;
-		if off > self.scratch.len() {
-			return None;
-		}
-		let found = framer.next(&self.scratch, &mut off);
-		*at = self.position + off as u64;
-		let found = found?;
-		let pkt = self.scratch.get(found..)?.first_chunk()?;
-		Some((self.position + found as u64, pkt))
+	/// Advance the lookahead cursor on the same grid as routing.
+	fn frame(&self, at: &mut u64, synced: &mut bool) -> Option<(u64, &[u8; crate::packet::PACKET_SIZE])> {
+		let scan = self.input.peek(&self.scratch, *at, *synced);
+		work(scan.work);
+		*at = scan.next;
+		*synced = scan.synced;
+		let packet = scan.packet?;
+		Some((packet.offset, self.scratch.get(packet.index..)?.first_chunk()?))
 	}
 
 	/// Continue reading the PAT from the routing cursor without consuming input or copying the
@@ -318,15 +318,18 @@ impl Demux {
 
 	/// The input pushed but not yet framed, what [`next`](Self::next) would read on, split where
 	/// the chunks it was pushed in meet, each with both timestamps.
+	#[expect(
+		clippy::indexing_slicing,
+		reason = "each chunk end was recorded at the end of scratch"
+	)]
 	pub fn remainder(&self) -> Vec<(Bytes, Arrival)> {
-		let mut at = self.off;
+		let mut previous = 0;
 		let mut chunks = Vec::new();
 		for &(end, time) in &self.arrivals {
-			let end = (end - self.position) as usize;
-			if end > at {
-				chunks.push((Bytes::copy_from_slice(&self.scratch[at..end]), time));
-				at = end;
+			if let Some((start, stop)) = self.input.remainder(previous, end) {
+				chunks.push((Bytes::copy_from_slice(&self.scratch[start..stop]), time));
 			}
+			previous = end;
 		}
 		chunks
 	}
@@ -337,12 +340,15 @@ impl Demux {
 		if self.front().is_none() {
 			self.programs.settle();
 		}
-		self.health.drained(&self.scratch, self.off);
-		self.scratch.drain(..self.off);
-		self.position += self.off as u64;
-		self.off = 0;
+		let off = self.input.drain();
+		self.health.drained(&self.scratch, off);
+		self.scratch.drain(..off);
 		// Input a resync skipped frames no packet, so its chunks would otherwise linger.
-		while self.arrivals.front().is_some_and(|&(end, ..)| end <= self.position) {
+		while self
+			.arrivals
+			.front()
+			.is_some_and(|&(end, ..)| self.input.spent(end, true))
+		{
 			self.arrivals.pop_front();
 		}
 	}
@@ -355,7 +361,7 @@ impl Demux {
 			self.programs.settle();
 			self.health.drained(&self.scratch, self.scratch.len());
 		}
-		self.off = 0;
+		self.input.finish();
 		self.scratch = Vec::new();
 		self.arrivals = VecDeque::new();
 	}

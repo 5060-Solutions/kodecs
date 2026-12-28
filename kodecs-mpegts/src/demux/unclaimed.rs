@@ -22,19 +22,20 @@ impl Unclaimed {
 	/// Whether `pid` is claimed whatever the PMTs say: the null PID, the PAT, and, when `si` is
 	/// captured, the standalone SI PIDs.
 	pub fn fixed(pid: Pid, si: bool) -> bool {
-		pid == Pid::NULL || pid == Pid::PAT || (si && SI_PIDS.contains(&pid))
+		crate::engine::fixed(pid.as_u16(), si, SI_PIDS.contains(&pid))
 	}
 
 	/// Count a packet dropped on `pid`, warning on its first.
 	pub fn packet(&mut self, pid: Pid) {
 		let dropped = self.dropped.entry(pid).or_default();
-		if *dropped == 0 {
+		let (next, warn) = crate::engine::dropped(*dropped);
+		*dropped = next;
+		if warn {
 			tracing::warn!(
 				pid = pid.as_u16(),
 				"dropping a PID no imported table claims; carry the multiplex whole to keep it"
 			);
 		}
-		*dropped = dropped.saturating_add(1);
 	}
 
 	/// Packets dropped per PID, including PIDs subsequently claimed.

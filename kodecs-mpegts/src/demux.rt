@@ -1,0 +1,98 @@
+//! Packet positions in a chunked byte stream. Routing and lookahead advance
+//! on the same sync grid. Only routing advances the shared packet count.
+use crate::packet;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Position {
+    pub index: usize,
+    pub offset: u64,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Scan {
+    pub next: u64,
+    pub synced: bool,
+    pub work: usize,
+    pub packet: Option<Position>,
+}
+
+#[derive(Drop)]
+pub struct Input {
+    // Absolute offset of scratch byte zero, and the next byte to frame.
+    base: u64,
+    off: usize,
+    synced: bool,
+    count: u64,
+}
+
+impl Input {
+    pub fn new() -> Self { Self { base: 0, off: 0, synced: false, count: 0 } }
+
+    pub fn end(&self, len: usize) -> u64
+        ensures { self.now.base + len < 2 ^ 64 → result ≡ self.now.base + len }
+    { self.base.saturating_add(len as u64) }
+
+    pub fn cursor(&self) -> (u64, bool) { (self.end(self.off), self.synced) }
+
+    #[inline(always)]
+    pub fn peek(&self, data: &[u8], at: u64, synced: bool) -> Scan {
+        if at < self.base || at - self.base > data.len() as u64 {
+            return Scan { next: at, synced, work: 0, packet: None };
+        }
+        self.scan(data, (at - self.base) as usize, synced).0
+    }
+
+    #[inline(always)]
+    fn scan(&self, data: &[u8], off: usize, synced: bool) -> (Scan, usize) {
+        let (next, lock, found) = packet::frame(data, off, synced);
+        let skipped = found.unwrap_or(next).saturating_sub(off);
+        let work = if found.is_some() { skipped.saturating_add(1) } else { skipped };
+        let packet = found.map(|index| Position { index, offset: self.end(index) });
+        (Scan { next: self.end(next), synced: lock, work, packet }, next)
+    }
+
+    #[inline(always)]
+    pub fn route(&mut self, data: &[u8]) -> (Scan, u64) {
+        let (scan, next) = self.scan(data, self.off, self.synced);
+        self.synced = scan.synced;
+        self.off = next;
+        if scan.packet.is_some() { self.count = self.count.saturating_add(1); }
+        (scan, self.count)
+    }
+
+    // A chunk ending exactly at the packet end owns its arrival. At drain,
+    // all chunks through the cursor (even skipped junk) can go.
+    pub fn spent(&self, end: u64, draining: bool) -> bool
+        ensures { end ≡ self.now.base + self.now.off → result ≡ draining }
+    {
+        let at = self.end(self.off);
+        end < at || (draining && end == at)
+    }
+
+    pub fn remainder(&self, previous: u64, end: u64) -> Option<(usize, usize)> {
+        let start = previous.max(self.end(self.off)).max(self.base);
+        if start >= end { return None; }
+        Some((usize::try_from(start - self.base).ok()?, usize::try_from(end - self.base).ok()?))
+    }
+
+    pub fn drain(&mut self) -> usize
+        ensures { (result ≡ self.old.off) × (self.new.off ≡ 0) × (self.new.count ≡ self.old.count) }
+    {
+        let bytes = self.off;
+        self.base = self.end(bytes);
+        self.off = 0;
+        bytes
+    }
+
+    pub fn finish(&mut self) { self.off = 0; }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Reader { Pat, Pmt, Si, None }
+
+pub fn reader(pid: u16, table: bool, si: bool) -> Reader {
+    if pid == 0 { Reader::Pat }
+    else if table { Reader::Pmt }
+    else if si { Reader::Si }
+    else { Reader::None }
+}

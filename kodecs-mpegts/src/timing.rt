@@ -1,0 +1,137 @@
+//! Presentation times are inferred only from a declared proportional clock.
+//! Keep the explicit timestamp in its original scale, including after MMCO 5.
+
+#[derive(Clone, Copy, Drop)]
+pub enum Moment { Ticks(u64), Micros(u64) }
+
+#[derive(Clone, Copy, Drop)]
+pub struct Rate {
+    numerator: u64,
+    denominator: u32,
+}
+
+impl Rate {
+    pub fn new(numerator: u64, denominator: u32) -> Option<Self> {
+        if numerator == 0 || denominator == 0 { None }
+        else { Some(Self { numerator, denominator }) }
+    }
+}
+
+pub fn avc_rate(proportional: bool, fixed: bool, units: u32, scale: u32) -> Option<Rate> {
+    if proportional && fixed { Rate::new(units as u64, scale) } else { None }
+}
+
+pub fn hevc_rate(vui: bool, timing: bool, proportional: bool, units: u32,
+                 extra: u32, scale: u32) -> Option<Rate> {
+    if !vui || !timing || !proportional { return None; }
+    Rate::new(units as u64 * (extra as u64 + 1), scale)
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Anchor {
+    poc: i64,
+    pts: Moment,
+    rate: Rate,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum TimeError { MissingAnchor, OutsideClock }
+
+// Combine the fractions before rounding, always relative to the explicit
+// anchor. A negative sub-microsecond result must not truncate to zero.
+fn infer(anchor: Anchor, poc: i64, rate: Rate) -> Option<Moment> {
+    let (value, scale) = match anchor.pts {
+        Moment::Ticks(n) => (n, 90_000i128),
+        Moment::Micros(n) => (n, 1_000_000i128),
+    };
+    let denominator = scale * rate.denominator as i128;
+    let distance = poc as i128 - anchor.poc as i128;
+    let delta = distance.checked_mul(rate.numerator as i128)?.checked_mul(scale)?;
+    let base = value as i128 * rate.denominator as i128;
+    let time = base.checked_add(delta)?.checked_mul(1_000_000)?;
+    if time < 0 || denominator == 0 { return None; }
+    let micros = time / denominator;
+    if micros > u64::MAX as i128 { return None; }
+    Some(Moment::Micros(micros as u64))
+}
+
+#[derive(Drop)]
+pub struct Timeline {
+    anchor: Option<Anchor>,
+    revision: Option<u64>,
+}
+
+impl Timeline {
+    pub fn new() -> Self { Self { anchor: None, revision: None } }
+
+    pub fn reset(&mut self) { self.anchor = None; }
+
+    pub fn stamp(&mut self, explicit: Option<Moment>, poc: i64,
+                 rate: Option<Rate>, reset: bool, mmco5: bool) -> Result<Moment, TimeError>
+        ensures explicit_pts { (t : _) → explicit ≡ Some t → result ≡ Ok t }
+    {
+        if reset { self.anchor = None; }
+        let Some(rate) = rate else {
+            self.anchor = None;
+            return explicit.ok_or(TimeError::MissingAnchor);
+        };
+        let pts = if let Some(pts) = explicit {
+            pts
+        } else {
+            let Some(last) = self.anchor else { return Err(TimeError::MissingAnchor); };
+            if last.rate.numerator != rate.numerator || last.rate.denominator != rate.denominator {
+                return Err(TimeError::MissingAnchor);
+            }
+            infer(last, poc, rate).ok_or(TimeError::OutsideClock)?
+        };
+        // MMCO 5 renumbers this picture for subsequent POC derivation only.
+        if explicit.is_some() || mmco5 {
+            self.anchor = Some(Anchor { poc: if mmco5 { 0 } else { poc }, pts, rate });
+        }
+        Ok(pts)
+    }
+
+    pub fn bootstrap(&mut self, primed: bool, revision: u64) -> bool {
+        if primed || self.revision == Some(revision) { return false; }
+        self.revision = Some(revision);
+        true
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum TimingNal { Ignore, Picture, Sets }
+
+// Classify before validating a header. A broken set must invalidate stale
+// sets, while a damaged SEI or metadata NAL cannot cost the picture its clock.
+pub fn timing_nal(hevc: bool, bytes: &[u8]) -> TimingNal {
+    if hevc {
+        match bytes.first().copied().unwrap_or(0) >> 1 & 63 {
+            0..=31 => TimingNal::Picture,
+            33 | 34 => TimingNal::Sets,
+            _ => TimingNal::Ignore,
+        }
+    } else {
+        match bytes.first().copied().unwrap_or(0) & 31 {
+            1 | 2 | 5 => TimingNal::Picture,
+            7 | 8 => TimingNal::Sets,
+            _ => TimingNal::Ignore,
+        }
+    }
+}
+
+// AVC_timing_and_HRD_descriptor (ISO/IEC 13818-1). The flags following
+// the optional clock must declare both fixed rate and temporal POC.
+#[derive(Clone, Copy, Drop)]
+pub enum DescriptorError { Truncated, Length }
+
+pub fn temporal_poc(data: &[u8]) -> Result<bool, DescriptorError> {
+    let Some(&first) = data.first() else { return Err(DescriptorError::Truncated); };
+    let len = if first & 1 == 0 {
+        2
+    } else {
+        if data.len() < 2 { return Err(DescriptorError::Truncated); }
+        if data[1] & 128 != 0 { 7 } else { 15 }
+    };
+    if data.len() != len { return Err(DescriptorError::Length); }
+    Ok(data[len - 1] & 0xc0 == 0xc0)
+}

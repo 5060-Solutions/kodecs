@@ -683,3 +683,23 @@ proptest! {
 		}
 	}
 }
+
+#[test]
+fn a_shared_table_becoming_sole_restarts_program_number_matching() {
+	let mut feed = Feed::new();
+	let other = Pid(0x1fe);
+	feed.pat(&[(1, PMT)]);
+	feed.pmt(PMT, 1, CLOCK, &[VIDEO]);
+	feed.pat(&[(1, PMT), (2, PMT)]);
+	feed.pmt(PMT, 3, other, &[]);
+	assert!(
+		feed.demux.clock(other).is_none(),
+		"a shared PID requires an exact match"
+	);
+	feed.pat(&[(1, PMT)]);
+	feed.pmt(PMT, 3, other, &[]);
+	assert!(
+		feed.demux.clock(other).is_some(),
+		"a sole program again accepts a different number"
+	);
+}

@@ -9,9 +9,9 @@ use bytes::Bytes;
 fn inferred_clock_refuses_a_negative_time() {
 	let mut clock = Clock::default();
 	let rate = Rate::new(1, 1_000_000_000);
-	clock.stamp(Some(Timestamp::Ticks(0)), 1, rate, true).unwrap();
-	assert!(clock.stamp(None, 0, rate, false).is_err());
-	assert_eq!(clock.stamp(None, 2, rate, false).unwrap().micros(), 0);
+	clock.stamp(Some(Timestamp::Ticks(0)), 1, rate, true, false).unwrap();
+	assert!(clock.stamp(None, 0, rate, false, false).is_err());
+	assert_eq!(clock.stamp(None, 2, rate, false, false).unwrap().micros(), 0);
 }
 
 /// The VUI requires both terms positive, so a zero signals no clock rather than dividing by it.
@@ -27,18 +27,18 @@ fn inferred_clock_rounds_only_after_combining_anchor_and_signed_poc_distance() {
 	let mut clock = Clock::default();
 	let rate = Rate::new(1001, 60_000);
 	let anchor = Timestamp::Ticks(123_123);
-	clock.stamp(Some(anchor), 6, rate, true).unwrap();
+	clock.stamp(Some(anchor), 6, rate, true, false).unwrap();
 	for poc in [2, 7, 12, 60_006] {
-		let got = clock.stamp(None, poc, rate, false).unwrap();
+		let got = clock.stamp(None, poc, rate, false, false).unwrap();
 		let expected = (123_123i128 * 2 + (i128::from(poc) - 6) * 3003) * 1_000_000 / 180_000;
 		assert_eq!(got.micros(), expected as u128);
 	}
 	assert!(matches!(
-		clock.stamp(None, 0, rate, true),
+		clock.stamp(None, 0, rate, true, false),
 		Err(Error::MissingTimestampAnchor)
 	));
 	assert!(matches!(
-		clock.stamp(None, 1, None, false),
+		clock.stamp(None, 1, None, false, false),
 		Err(Error::MissingTimestampAnchor)
 	));
 }
@@ -189,4 +189,73 @@ fn hevc_times_only_a_first_slice_segment() {
 	let mut clock = Clock::default();
 	clock.hevc(&unit, std::iter::empty()).unwrap();
 	assert!(clock.hevc.is_some());
+}
+
+#[test]
+fn mmco5_reanchors_the_next_picture_at_zero_in_microseconds() {
+	let mut clock = Clock::default();
+	let rate = Rate::new(1, 50);
+	clock
+		.stamp(Some(Timestamp::Ticks(90_000)), 8, rate, true, false)
+		.unwrap();
+	assert_eq!(
+		clock.stamp(None, 10, rate, false, true).unwrap(),
+		Timestamp::Micros(1_040_000)
+	);
+	assert_eq!(
+		clock.stamp(None, -1, rate, false, false).unwrap(),
+		Timestamp::Micros(1_020_000)
+	);
+	assert!(matches!(
+		clock.stamp(None, 1, Rate::new(1, 25), false, false),
+		Err(Error::MissingTimestampAnchor)
+	));
+}
+
+proptest::proptest! {
+	// Cross-check both anchor scales in a common time base of 9 MHz.
+	// The 32-bit VUI fields and POC range keep the oracle within i128.
+	#[test]
+	fn picture_time_matches_the_rational_clock(
+		ticks in proptest::bool::ANY,
+		value in 0..=u64::MAX,
+		poc in i32::MIN..=i32::MAX,
+		step in 1..=u32::MAX,
+		hz in 1..=u32::MAX,
+	) {
+		let mut clock = Clock::default();
+		let rate = Rate::new(u64::from(step), hz);
+		let pts = if ticks { Timestamp::Ticks(value) } else { Timestamp::Micros(value) };
+		let base = i128::from(value) * if ticks { 100 } else { 9 };
+		let time = (base * i128::from(hz) + i128::from(poc) * i128::from(step) * 9_000_000)
+			.div_euclid(9 * i128::from(hz));
+		proptest::prop_assert_eq!(clock.stamp(Some(pts), 0, rate, true, false).unwrap(), pts);
+		let result = clock.stamp(None, i64::from(poc), rate, false, false);
+		match u64::try_from(time) {
+			Ok(micros) => proptest::prop_assert_eq!(result.unwrap(), Timestamp::Micros(micros)),
+			Err(_) => proptest::prop_assert!(matches!(result, Err(Error::Malformed(_)))),
+		}
+	}
+}
+
+#[test]
+fn hevc_timing_failures_keep_their_public_kind_and_an_explicit_pts_wins() {
+	for (nal, expected) in [
+		(&[0x46, 1, 0x50][..], VideoTimingKind::MissingPicture),
+		(&[0x26, 9, 0x80], VideoTimingKind::UnsupportedMultilayer),
+		(&[0x26, 0, 0x80], VideoTimingKind::SliceHeader),
+		(&[0x42, 0, 0x80], VideoTimingKind::ParameterSet),
+	] {
+		let mut clock = Clock::default();
+		let mut picture = unit(&[nal]);
+		let time = clock.hevc(&picture, std::iter::empty()).unwrap();
+		assert_eq!(Some(time), picture.pts);
+		clock.commit();
+		picture.pts = None;
+		let error = clock.hevc(&picture, std::iter::empty()).unwrap_err();
+		assert!(
+			matches!(error, Error::VideoTiming { kind, .. } if kind == expected),
+			"{error:?}"
+		);
+	}
 }

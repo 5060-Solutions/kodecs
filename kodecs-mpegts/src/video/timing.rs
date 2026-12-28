@@ -3,7 +3,11 @@
 //! kodecs-h264 owns AVC syntax and kodecs-h265 HEVC syntax. Only owned POC state
 //! survives between calls.
 
+use super::Unit;
+use crate::engine::{self, Moment, Rate, TimeError, Timeline, TimingNal};
+use crate::error::{Error, Result, VideoTimingKind, malformed};
 use bytes::Bytes;
+
 /// Keep explicit PTS in the source scale and inferred POC times in microseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Timestamp {
@@ -13,42 +17,20 @@ pub enum Timestamp {
 	Micros(u64),
 }
 impl Timestamp {
-	fn parts(self) -> (u64, u64) {
+	fn moment(self) -> Moment {
 		match self {
-			Self::Ticks(n) => (n, 90_000),
-			Self::Micros(n) => (n, 1_000_000),
+			Self::Ticks(n) => Moment::Ticks(n),
+			Self::Micros(n) => Moment::Micros(n),
 		}
 	}
 	/// Presentation time in whole microseconds, rounded down.
 	#[cfg(test)]
 	pub(crate) fn micros(self) -> u128 {
-		let (value, scale) = self.parts();
-		u128::from(value) * 1_000_000 / u128::from(scale)
+		match self {
+			Self::Ticks(n) => u128::from(n) * 1_000_000 / 90_000,
+			Self::Micros(n) => u128::from(n),
+		}
 	}
-}
-
-use super::Unit;
-use crate::error::{Error, Result, VideoTimingKind, malformed};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Rate {
-	numerator: u64,
-	denominator: u32,
-}
-
-impl Rate {
-	/// A clock of `numerator / denominator` seconds per POC step; `None` unless both are
-	/// positive, as the VUI requires (E.2.1), so a malformed one signals no clock.
-	fn new(numerator: u64, denominator: u32) -> Option<Self> {
-		(numerator > 0 && denominator > 0).then_some(Self { numerator, denominator })
-	}
-}
-
-#[derive(Clone, Copy)]
-struct Anchor {
-	poc: i64,
-	pts: Timestamp,
-	rate: Rate,
 }
 
 #[derive(Default)]
@@ -58,26 +40,30 @@ pub struct Clock {
 	pub temporal_poc: bool,
 	avc: kodecs_h264::PocTracker,
 	hevc: Option<kodecs_h265::PocTracker>,
-	anchor: Option<Anchor>,
+	timeline: Timeline,
 	/// Updated in place as each access unit parses, since kodecs-h264's parser has no `Clone` to
 	/// stage an update with, and dropped when a parameter set fails.
 	avc_ctx: Option<kodecs_h264::Parser>,
 	hevc_ctx: Option<kodecs_h265::Parser>,
 	hevc_update: Option<Option<kodecs_h265::Parser>>,
-	/// The retained parameter-set revision last offered by [`bootstrap`](Self::bootstrap).
-	bootstrapped: Option<u64>,
 }
 
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "POC differences are widened to i128 and rates are nonzero, with checked scaling"
-)]
+// Both the timeline and the graduated HEVC parser use UnsafeCell for
+// owned state. Only exclusive access to Clock can change either one.
+impl std::panic::RefUnwindSafe for Clock {}
+
+impl Default for Timeline {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
 impl Clock {
 	/// Reset picture order and anchors while retaining known parameter sets.
 	pub fn reset(&mut self) {
 		self.avc.reset();
 		self.hevc = None;
-		self.anchor = None;
+		self.timeline.reset();
 		self.hevc_update = None;
 	}
 
@@ -87,7 +73,7 @@ impl Clock {
 	/// arrive. Sets carried inline in an access unit are always parsed.
 	pub fn bootstrap(&mut self, revision: u64) -> bool {
 		let primed = self.avc_ctx.is_some() || self.hevc_ctx.is_some();
-		!primed && self.bootstrapped.replace(revision) != Some(revision)
+		self.timeline.bootstrap(primed, revision)
 	}
 
 	/// Commit staged HEVC parameter sets after the caller accepts this access unit.
@@ -97,41 +83,23 @@ impl Clock {
 		}
 	}
 
-	fn stamp(&mut self, explicit: Option<Timestamp>, poc: i64, rate: Option<Rate>, reset: bool) -> Result<Timestamp> {
-		if reset {
-			self.anchor = None;
+	fn stamp(
+		&mut self,
+		explicit: Option<Timestamp>,
+		poc: i64,
+		rate: Option<Rate>,
+		reset: bool,
+		mmco5: bool,
+	) -> Result<Timestamp> {
+		match self
+			.timeline
+			.stamp(explicit.map(Timestamp::moment), poc, rate, reset, mmco5)
+		{
+			Ok(Moment::Ticks(n)) => Ok(Timestamp::Ticks(n)),
+			Ok(Moment::Micros(n)) => Ok(Timestamp::Micros(n)),
+			Err(TimeError::MissingAnchor) => Err(Error::MissingTimestampAnchor),
+			Err(TimeError::OutsideClock) => Err(malformed!("TS video timestamp outside the media clock")),
 		}
-		let Some(rate) = rate else {
-			self.anchor = None;
-			return explicit.ok_or(Error::MissingTimestampAnchor);
-		};
-		if let Some(pts) = explicit {
-			self.anchor = Some(Anchor { poc, pts, rate });
-			return Ok(pts);
-		}
-		let anchor = self
-			.anchor
-			.filter(|anchor| anchor.rate == rate)
-			.ok_or(Error::MissingTimestampAnchor)?;
-		// Always measure from the explicit anchor, retaining fractional ticks rather
-		// than accumulating the rounding error of a frame-by-frame increment.
-		let (value, scale) = anchor.pts.parts();
-		let scale = i128::from(scale);
-		let denominator = scale
-			.checked_mul(rate.denominator.into())
-			.ok_or_else(|| malformed!("TS video timestamp overflow"))?;
-		let delta = (i128::from(poc) - i128::from(anchor.poc))
-			.checked_mul(i128::from(rate.numerator))
-			.and_then(|n| n.checked_mul(scale));
-		let micros = i128::from(value)
-			.checked_mul(rate.denominator.into())
-			.and_then(|n| n.checked_add(delta?))
-			.and_then(|n| n.checked_mul(1_000_000))
-			// Division truncates toward zero, so a negative time under a microsecond would read as 0.
-			.filter(|n| *n >= 0)
-			.and_then(|n| u64::try_from(n / denominator).ok())
-			.ok_or_else(|| malformed!("TS video timestamp outside the media clock"))?;
-		Ok(Timestamp::Micros(micros))
 	}
 
 	/// Time one AVC access unit, supplying retained parameter sets when bootstrap requests them.
@@ -147,20 +115,15 @@ impl Clock {
 			.unwrap_or_else(|| kodecs_h264::Parser::new(usize::MAX));
 		let parsed = (|| {
 			for bytes in bootstrap.into_iter().chain(nals(&unit.data).map_err(Failure::Picture)?) {
-				// Only parameter sets and slice headers (whole slices or data partition A) bear on
-				// timing; a damaged SEI or extension unit must not cost the access unit its clock.
-				let kind = bytes.first().map(|byte| byte & 0x1f);
-				if !matches!(kind, Some(1 | 2 | 5 | 7 | 8)) {
-					continue;
-				}
-				let failure = if matches!(kind, Some(7 | 8)) {
-					Failure::Sets
-				} else {
-					Failure::Picture
+				let kind = engine::timing_nal(false, &bytes);
+				let failure = match kind {
+					TimingNal::Ignore => continue,
+					TimingNal::Sets => Failure::Sets,
+					TimingNal::Picture => Failure::Picture,
 				};
 				// Parameter sets are stored, and an updated SPS brings the PPSs naming it up to date.
 				let kodecs_h264::Unit::Slice { nal, header, sps, .. } = ctx.parse(&bytes).map_err(|err| match err {
-					kodecs_h264::Error::Missing if !matches!(kind, Some(7 | 8)) => {
+					kodecs_h264::Error::Missing if matches!(kind, TimingNal::Picture) => {
 						Failure::MissingSets(err.to_string())
 					}
 					_ => failure(err.to_string()),
@@ -168,12 +131,14 @@ impl Clock {
 				else {
 					continue;
 				};
-				let rate = sps
-					.vui
-					.as_ref()
-					.and_then(|vui| vui.timing)
-					.filter(|timing| self.temporal_poc && timing.fixed_frame_rate)
-					.and_then(|timing| Rate::new(timing.num_units_in_tick.into(), timing.time_scale));
+				let rate = sps.vui.as_ref().and_then(|vui| vui.timing).and_then(|timing| {
+					engine::avc_rate(
+						self.temporal_poc,
+						timing.fixed_frame_rate,
+						timing.num_units_in_tick,
+						timing.time_scale,
+					)
+				});
 				let (output, update) = self
 					.avc
 					.derive(nal, &header, &sps)
@@ -201,13 +166,8 @@ impl Clock {
 				return unit.pts.ok_or_else(|| failure.into_error());
 			}
 		};
-		let pts = self.stamp(unit.pts, poc, rate, reset)?;
+		let pts = self.stamp(unit.pts, poc, rate, reset, mmco5)?;
 		self.avc.commit(update);
-		// MMCO 5 renumbers the current picture to zero for subsequent POC
-		// derivation. Its presentation time is still the one just calculated.
-		if mmco5 {
-			self.anchor = rate.map(|rate| Anchor { poc: 0, pts, rate });
-		}
 		Ok(pts)
 	}
 
@@ -226,14 +186,11 @@ impl Clock {
 				Vec::new()
 			};
 			for bytes in bootstrap.into_iter().chain(nals(&unit.data).map_err(Failure::Picture)?) {
-				// Only parameter sets and slices bear on timing; a damaged SEI or metadata unit must
-				// not cost the access unit its clock.
-				// Table 7-1. Classify before validating the header so a broken set still clears the clock.
-				let kind = bytes.first().map_or(0, |byte| byte >> 1 & 0x3f);
-				if !matches!(kind, 0..=31 | 33 | 34) {
-					continue;
-				}
-				let failure = if kind < 32 { Failure::Picture } else { Failure::Sets };
+				let failure = match engine::timing_nal(true, &bytes) {
+					TimingNal::Ignore => continue,
+					TimingNal::Sets => Failure::Sets,
+					TimingNal::Picture => Failure::Picture,
+				};
 				let nal = kodecs_h265::Nalu::new(&bytes, usize::MAX).map_err(|err| failure(err.to_string()))?;
 				match nal.kind() {
 					// Only the base layer's parameter sets time pictures.
@@ -266,7 +223,7 @@ impl Clock {
 		match parsed {
 			Ok((poc, rate, reset, mut tracker, update)) => {
 				self.hevc_update = Some(Some(ctx));
-				let pts = self.stamp(unit.pts, poc, rate, reset)?;
+				let pts = self.stamp(unit.pts, poc, rate, reset, false)?;
 				tracker.commit(update);
 				self.hevc = Some(tracker);
 				Ok(pts)
@@ -318,10 +275,6 @@ impl Failure {
 
 /// The first slice header, the width of its POC LSB less 4, and any proportional clock of the picture whose first slice
 /// segment `nal` is. A slice brings the PPS it names up to date with a changed SPS.
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "the VUI clock fields are widened before forming the period"
-)]
 fn hevc_picture(
 	ctx: &mut kodecs_h265::Parser,
 	nal: &kodecs_h265::Nalu<'_>,
@@ -344,14 +297,14 @@ fn hevc_picture(
 		.sps(pps.seq_parameter_set_id)
 		.ok_or_else(|| Failure::MissingSets("missing HEVC SPS".to_owned()))?;
 	let vui = &sps.vui_parameters;
-	let rate = (sps.vui_parameters_present_flag && vui.timing_info_present_flag && vui.poc_proportional_to_timing_flag)
-		.then(|| {
-			Rate::new(
-				u64::from(vui.num_units_in_tick) * (u64::from(vui.num_ticks_poc_diff_one_minus1) + 1),
-				vui.time_scale,
-			)
-		})
-		.flatten();
+	let rate = engine::hevc_rate(
+		sps.vui_parameters_present_flag,
+		vui.timing_info_present_flag,
+		vui.poc_proportional_to_timing_flag,
+		vui.num_units_in_tick,
+		vui.num_ticks_poc_diff_one_minus1,
+		vui.time_scale,
+	);
 	Ok((hdr, sps.log2_max_pic_order_cnt_lsb_minus4, rate))
 }
 

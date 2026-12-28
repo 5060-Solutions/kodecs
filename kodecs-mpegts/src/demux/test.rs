@@ -1,4 +1,13 @@
 use crate::packet::Pid;
+
+#[test]
+fn stream_state_keeps_its_auto_traits() {
+	fn check<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	check::<super::Demux>();
+	check::<crate::video::Clock>();
+	check::<crate::video::Assembly>();
+}
+
 /// Input that never frames a packet keeps no arrival record once drained.
 #[test]
 fn junk_keeps_no_arrival_history() {
@@ -206,5 +215,52 @@ fn a_restart_drops_the_section_begun() {
 		};
 		let spliced = if pid == Pid::PAT { (0, 1) } else { (1, 0) };
 		assert_eq!((read(false), read(true)), (spliced, (0, 0)), "PID {pid}");
+	}
+}
+
+#[test]
+fn fixed_claims_follow_si_capture_and_only_the_first_drop_warns() {
+	use super::Unclaimed;
+	let pid = Pid(0x0100);
+	for si in [false, true] {
+		assert!(Unclaimed::fixed(Pid::PAT, si));
+		assert!(Unclaimed::fixed(Pid::NULL, si));
+		assert!(!Unclaimed::fixed(pid, si));
+		for &service in crate::si::SI_PIDS {
+			assert_eq!(Unclaimed::fixed(service, si), si);
+		}
+	}
+	let mut unclaimed = Unclaimed::default();
+	let lines = crate::fixture::warnings(|| {
+		unclaimed.packet(pid);
+		unclaimed.packet(pid);
+	});
+	assert_eq!(lines.len(), 1);
+	assert_eq!(unclaimed.dropped().get(&pid), Some(&2));
+}
+
+#[test]
+fn a_drain_preserves_each_unread_chunk_and_the_next_complete_packet_offset() {
+	use super::{Arrival, Demux};
+	use crate::write::NULL_PACKET;
+	use std::time::{Duration, Instant};
+	let now = Instant::now();
+	let times = [0, 1, 2].map(|ms| Arrival::from(now + Duration::from_millis(ms)));
+	for cut in 1..NULL_PACKET.len() {
+		let mut demux = Demux::default();
+		demux.push(&[0; 5], times[0]);
+		demux.push(&NULL_PACKET, times[0]);
+		demux.push(&NULL_PACKET[..cut], times[1]);
+		let first = demux.next().unwrap();
+		assert_eq!((first.offset, first.count, first.arrival), (5, 1, times[0].arrival));
+		demux.drain();
+		demux.push(&NULL_PACKET[cut..], times[2]);
+		let chunks = demux.remainder();
+		assert_eq!(chunks.len(), 2);
+		assert_eq!((chunks[0].0.as_ref(), chunks[0].1), (&NULL_PACKET[..cut], times[1]));
+		assert_eq!((chunks[1].0.as_ref(), chunks[1].1), (&NULL_PACKET[cut..], times[2]));
+		let next = demux.next().unwrap();
+		assert_eq!((next.offset, next.count, next.arrival), (193, 2, times[2].arrival));
+		assert!(demux.remainder().is_empty());
 	}
 }

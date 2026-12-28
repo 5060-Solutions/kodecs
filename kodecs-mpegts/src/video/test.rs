@@ -425,3 +425,32 @@ fn avc_orphan_filler_and_leading_delimiter_stay_with_the_lost_picture() {
 		assert!(assembly.next(true).unwrap().is_none());
 	}
 }
+
+#[test]
+fn after_loss_a_fragmented_orphan_spends_neither_pts_nor_wrapped_dts() {
+	let orphan = [0, 0, 1, 0x41, 0x40, 0xab];
+	let intact = [0, 0, 1, 0x65, 0x80, 0xcd];
+	let bytes = [orphan, intact, intact].concat();
+	for cut in 1..bytes.len() {
+		let staging = Arc::default();
+		let mut assembly = Assembly::new(Codec::Avc);
+		assembly.push(pending(&staging, &intact, Some(99))).unwrap();
+		assert!(assembly.next(false).unwrap().is_none());
+		assembly.reset();
+
+		let mut pes = pending(&staging, &bytes[..cut], Some(900));
+		pes.dts = Some((1 << 33) - 900);
+		assembly.push(pes.split().unwrap()).unwrap();
+		let mut units = Vec::new();
+		drain(&mut assembly, false, &mut units);
+		pes.push(&bytes[cut..]).unwrap();
+		assembly.push(pes).unwrap();
+		drain(&mut assembly, true, &mut units);
+		assert_eq!(units.len(), 2, "cut {cut}");
+		assert_eq!(
+			(units[0].pts, units[0].reorder),
+			(Some(Timestamp::Ticks(900)), Some(1800))
+		);
+		assert_eq!((units[1].pts, units[1].reorder), (None, None));
+	}
+}

@@ -6,13 +6,20 @@ sections and PES, recovers PCR timing and schedules output on a T-STD grid.
 
 ## Safety and verification
 
-The pure-integer framing, clock, health, rate and scheduling cores are native
-Rattle with `#![total]` and `#![never_panics]`. Rattle proves the 64-bit
-`core` and `alloc` MIR. The generated `mir2rs` runtime contains isolated
-`unsafe` code. Each handwritten shell forbids `unsafe` and retains the Rust
-`bytes::Bytes` and `std::time::Instant` interfaces. The translation, `rustc`,
-shells and their integration are verified by Rust tests, property tests,
-conformance and fuzz replay rather than by the MIR proof.
+The pure-integer cores for framing, demux, video timing, clocks, health,
+rate and scheduling use native Rattle with `#![total]` and `#![never_panics]`.
+Rattle proves termination and panic freedom on the 64-bit `core` and `alloc`
+MIR. This includes the packet cursor, PAT and PMT routing, access-unit
+boundaries and PES timestamp ownership, and conversion from picture order
+counts to presentation time.
+
+The Rust shells forbid `unsafe`. They retain the `bytes::Bytes` buffers,
+`std::time::Instant` arrivals and public APIs, search for Annex B start codes,
+and call `kodecs-h264` and `kodecs-h265` for NAL classification, parameter
+sets and picture order. The generated `mir2rs` runtime contains isolated
+`unsafe` code. Rust tests, property tests, conformance checks and fuzz replay
+cover the translation, `rustc`, shells and codec integration outside the
+MIR proof.
 
 ## Reading a stream
 

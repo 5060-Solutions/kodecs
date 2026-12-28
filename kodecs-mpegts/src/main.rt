@@ -1,4 +1,4 @@
-//! Proven pure-integer MPEG-TS framing, PSI/PES, clock, and scheduling cores.
+//! Proven MPEG-TS framing, PSI/PES, demux, video timing, clock and scheduling cores.
 #![total]
 #![never_panics]
 pub mod packet;
@@ -13,5 +13,10 @@ pub mod damage;
 pub mod mux_rate;
 pub mod schedule;
 pub mod step;
+pub mod timing;
+pub mod video;
+pub mod programs;
+pub mod demux;
+pub mod unclaimed;
 pub mod cases;
 fn main() -> u8 { 0 }

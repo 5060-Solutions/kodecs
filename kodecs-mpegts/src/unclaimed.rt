@@ -1,0 +1,15 @@
+//! Fixed claims do not depend on the current set of programs. The shell
+//! supplies membership in the public SI PID list and stores the public map.
+pub fn fixed(pid: u16, si: bool, service: bool) -> bool
+    ensures { pid ≡ 8191 → result ≡ true }
+    ensures pat { pid ≡ 0 → result ≡ true }
+{
+    pid == 0x1fff || pid == 0 || (si && service)
+}
+
+pub fn dropped(previous: u64) -> (u64, bool)
+    ensures { previous ≤ result.0 }
+    ensures first { previous ≡ 0 → result.1 ≡ true }
+{
+    (previous.saturating_add(1), previous == 0)
+}
