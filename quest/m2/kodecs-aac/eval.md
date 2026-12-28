@@ -80,4 +80,3 @@ maintainer keep verdict.
 ## Related
 
 - [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352) - spike whose `aac_bits_spike` and `aac_dsp_spike` are retired once this lands
-- [Extract sans-IO kodecs-flv](/quest/m2/kodecs-flv.md) - sibling crate using the same pre-publish `moq` evaluation gate

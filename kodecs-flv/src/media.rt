@@ -1,0 +1,242 @@
+//! Enhanced RTMP v2 AudioTagHeader, VideoTagHeader and AvMultitrackType.
+use crate::file::{Error, triple, word};
+
+/// Video carries the three FrameType bits. Keyframes have value 1, inter frames 2.
+/// Receivers ignore them for `Packet::Metadata`, where FFmpeg writes 5. A
+/// multitrack sender must not use 5.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Media {
+    Audio,
+    Video(u8),
+}
+
+/// Legacy audio preserves the nominal SoundRate, SoundSize and SoundType bits.
+/// Legacy AVC uses zero here. Single has no track id, OneTrack has an explicit id.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Legacy(u8),
+    Single,
+    OneTrack,
+    ManyTracks,
+    ManyCodecs,
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Packet {
+    SequenceStart,
+    CodedFrames,
+    SequenceEnd,
+    CodedFramesX,
+    Metadata,
+    MultichannelConfig,
+    Mpeg2TsSequenceStart,
+}
+
+/// The common part of a tag. Even legacy codecs are named by their FourCC.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct MediaHeader {
+    pub media: Media,
+    pub layout: Layout,
+    pub packet: Packet,
+    pub codec: [u8; 4],
+}
+
+const AVC: [u8; 4] = [97, 118, 99, 49];
+const HEVC: [u8; 4] = [104, 118, 99, 49];
+const VVC: [u8; 4] = [118, 118, 99, 49];
+const AAC: [u8; 4] = [109, 112, 52, 97];
+const MP3: [u8; 4] = [46, 109, 112, 51];
+
+fn packet(video: bool, code: u8) -> Result<Packet, Error> {
+    match code {
+        0 => Ok(Packet::SequenceStart),
+        1 => Ok(Packet::CodedFrames),
+        2 => Ok(Packet::SequenceEnd),
+        3 if video => Ok(Packet::CodedFramesX),
+        4 => if video { Ok(Packet::Metadata) } else { Ok(Packet::MultichannelConfig) },
+        5 if video => Ok(Packet::Mpeg2TsSequenceStart),
+        _ => Err(Error::Packet),
+    }
+}
+
+fn number(p: Packet) -> u8 {
+    match p {
+        Packet::SequenceStart => 0,
+        Packet::CodedFrames => 1,
+        Packet::SequenceEnd => 2,
+        Packet::CodedFramesX => 3,
+        Packet::Metadata | Packet::MultichannelConfig => 4,
+        Packet::Mpeg2TsSequenceStart => 5,
+    }
+}
+
+fn outer(video: bool) -> u8 {
+    if video { 6 } else { 5 }
+}
+
+fn validate(h: MediaHeader) -> Result<(), Error> {
+    let video = match h.media {
+        Media::Audio => false,
+        Media::Video(frame) => {
+            // E-RTMP v2 ignores FrameType for Metadata. Otherwise 5 carries a
+            // command byte instead of coded media and 0, 6 and 7 are reserved.
+            if frame > 7 || (h.packet != Packet::Metadata && (frame == 0 || frame >= 5)) { return Err(Error::Packet); }
+            true
+        }
+    };
+    if packet(video, number(h.packet))? != h.packet { return Err(Error::Packet); }
+    if let Layout::Legacy(flags) = h.layout {
+        let code = number(h.packet);
+        let valid = if video {
+            flags == 0 && h.codec == AVC && code <= 2
+        } else {
+            flags <= 15 && ((h.codec == AAC && code <= 1) || (h.codec == MP3 && code == 1))
+        };
+        if !valid { return Err(Error::Packet); }
+    }
+    Ok(())
+}
+
+/// Parse a complete bare media tag's shared prefix, returning the first record offset.
+pub fn media_header(video: bool, data: &[u8]) -> Result<(MediaHeader, usize), Error> {
+    if data.len() > 0xffffff { return Err(Error::TooLarge); }
+    if data.is_empty() { return Err(Error::Short); }
+    let first = data[0];
+    let media = if video { Media::Video(first / 16 % 8) } else { Media::Audio };
+    let (layout, code, codec, start) = if video && first < 128 {
+        if first % 16 != 7 { return Err(Error::UnsupportedCodec); }
+        if data.len() < 2 { return Err(Error::Short); }
+        (Layout::Legacy(0), data[1], AVC, 2)
+    } else if !video && first / 16 != 9 {
+        let layout = Layout::Legacy(first % 16);
+        match first / 16 {
+            2 => (layout, 1, MP3, 1),
+            10 => {
+                if data.len() < 2 { return Err(Error::Short); }
+                (layout, data[1], AAC, 2)
+            }
+            _ => return Err(Error::UnsupportedCodec),
+        }
+    } else if first % 16 == outer(video) {
+        if data.len() < 6 { return Err(Error::Short); }
+        let layout = match data[1] / 16 {
+            0 => Layout::OneTrack,
+            1 => Layout::ManyTracks,
+            2 => Layout::ManyCodecs,
+            _ => return Err(Error::Packet),
+        };
+        let start = if layout == Layout::ManyCodecs { 2 } else { 6 };
+        (layout, data[1] % 16, [data[2], data[3], data[4], data[5]], start)
+    } else {
+        if data.len() < 5 { return Err(Error::Short); }
+        (Layout::Single, first % 16, [data[1], data[2], data[3], data[4]], 5)
+    };
+    let h = MediaHeader { media, layout, packet: packet(video, code)?, codec };
+    validate(h)?;
+    Ok((h, start))
+}
+
+fn has_cts(h: MediaHeader, codec: [u8; 4]) -> bool {
+    match h.media {
+        Media::Audio => false,
+        Media::Video(_) => match h.layout {
+            Layout::Legacy(_) => true,
+            _ => h.packet == Packet::CodedFrames && (codec == AVC || codec == HEVC || codec == VVC),
+        }
+    }
+}
+
+/// One record, with byte offsets relative to the remaining input.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub id: u8,
+    pub codec: [u8; 4],
+    pub composition_time: i32,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Split a record from the remaining bare tag bytes. The length includes any composition time.
+pub fn read_track(h: MediaHeader, data: &[u8]) -> Result<Record, Error> {
+    if data.len() > 0xffffff { return Err(Error::TooLarge); }
+    let (codec, at) = if h.layout == Layout::ManyCodecs {
+        (word(data)?.to_be_bytes(), 4)
+    } else { (h.codec, 0) };
+    let (id, mut start, end) = match h.layout {
+        Layout::Single | Layout::Legacy(_) => (0, 0, data.len()),
+        Layout::OneTrack => {
+            if data.is_empty() { return Err(Error::Short); }
+            (data[0], 1, data.len())
+        }
+        Layout::ManyTracks | Layout::ManyCodecs => {
+            if data.len() < at + 4 { return Err(Error::Short); }
+            let size = triple(data.split_at(at + 1).1)?;
+            if size > 0xffffff { return Err(Error::TooLarge); }
+            let end = at + 4 + size as usize;
+            if end > data.len() { return Err(Error::Short); }
+            (data[at], at + 4, end)
+        }
+    };
+    let mut composition_time = 0;
+    if has_cts(h, codec) {
+        if start + 3 > end || end > data.len() { return Err(Error::Short); }
+        let sign = if data[start] >= 128 { 255 } else { 0 };
+        composition_time = i32::from_be_bytes([sign, data[start], data[start + 1], data[start + 2]]);
+        if h.packet != Packet::CodedFrames && composition_time != 0 { return Err(Error::CompositionTime); }
+        start += 3;
+    }
+    Ok(Record { id, codec, composition_time, start, end })
+}
+
+/// Encode the prefix before a track payload, including the tag's shared prefix on the first call.
+pub fn write_track(h: MediaHeader, first: bool, id: u8, codec: [u8; 4], cts: i32, size: usize) -> Result<Vec<u8>, Error> {
+    validate(h)?;
+    if size > 0xffffff { return Err(Error::TooLarge); }
+    if (first || h.layout != Layout::ManyCodecs) && codec != h.codec { return Err(Error::Packet); }
+    let with_cts = has_cts(h, codec);
+    if ((!with_cts || h.packet != Packet::CodedFrames) && cts != 0) || cts < -8388608 || cts > 8388607 { return Err(Error::CompositionTime); }
+    let mut out = Vec::new();
+    let code = number(h.packet);
+    let video = h.media != Media::Audio;
+    let frame = match h.media { Media::Audio => 0, Media::Video(f) => f };
+    if frame > 7 { return Err(Error::Packet); }
+    let high = if video { 128 + frame * 16 } else { 144 };
+    let many = h.layout == Layout::ManyTracks || h.layout == Layout::ManyCodecs;
+    if !first && !many { return Err(Error::Packet); }
+    match h.layout {
+        Layout::Legacy(flags) => {
+            if id != 0 || flags > 15 { return Err(Error::Packet); }
+            if video {
+                out.push(frame * 16 + 7);
+                out.push(code);
+            } else if codec == MP3 { out.push(32 + flags); }
+            else { out.push(160 + flags); out.push(code); }
+        }
+        Layout::Single => {
+            if id != 0 { return Err(Error::Packet); }
+            out.push(high | code);
+            out.extend_from_slice(&codec);
+        }
+        _ => {
+            if first {
+                out.push(high | outer(video));
+                let mode = if h.layout == Layout::OneTrack { 0 } else if h.layout == Layout::ManyTracks { 16 } else { 32 };
+                out.push(mode | code);
+            }
+            if first || h.layout == Layout::ManyCodecs { out.extend_from_slice(&codec); }
+            out.push(id);
+            if many {
+                let n = size + if with_cts { 3 } else { 0 };
+                if n > 0xffffff { return Err(Error::TooLarge); }
+                let bytes = (n as u32).to_be_bytes();
+                out.extend_from_slice(&[bytes[1], bytes[2], bytes[3]]);
+            }
+        }
+    }
+    if with_cts {
+        let bytes = cts.to_be_bytes();
+        out.extend_from_slice(&[bytes[1], bytes[2], bytes[3]]);
+    }
+    if out.len() > 0xffffff - size { return Err(Error::TooLarge); }
+    Ok(out)
+}

@@ -31,7 +31,3 @@ belongs to the native Rattle wire layer.
 ## Hosts
 
 - linux - run sessions, models, interop, and Rattle proof checks here.
-
-## Related
-
-- [Extract sans-IO kodecs-flv](/quest/m2/kodecs-flv.md)

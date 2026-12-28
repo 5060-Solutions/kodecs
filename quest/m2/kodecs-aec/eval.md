@@ -88,5 +88,4 @@ maintainer keep verdict.
 
 ## Related
 
-- [Extract sans-IO kodecs-flv](/quest/m2/kodecs-flv.md) - sibling crate using the same pre-publish `moq` evaluation gate
 - [#556](https://github.com/moq-dev/kodecs/issues/556) - sibling native-Rattle `kodecs-aac` audio codec

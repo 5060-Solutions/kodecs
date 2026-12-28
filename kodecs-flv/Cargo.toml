@@ -1,0 +1,15 @@
+[package]
+name = "kodecs-flv"
+version = "0.1.0"
+description = "Sans-IO FLV and enhanced RTMP tag parsing and writing"
+readme = "README.md"
+license.workspace = true
+include = ["/build.rs", "/src/**", "/mir/**", "/snek.toml", "/README.md", "/LICENSE*"]
+keywords = ["flv", "rtmp", "demux", "mux"]
+categories = ["multimedia::video", "parser-implementations"]
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

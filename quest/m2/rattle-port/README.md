@@ -15,7 +15,7 @@ Non-goals: rewriting the five Linux `dlopen`/ioctl FFI driver crates
 which stay thin Rust FFI wrappers (extracting pure parser/DPB state cores to
 Rattle only where clearly worthwhile); porting new containers
 ([kodecs-mp4](/quest/m2/kodecs-mp4/README.md),
-[kodecs-flv](/quest/m2/kodecs-flv.md)) or `kodecs-aac`
+kodecs-flv) or `kodecs-aac`
 ([#556](https://github.com/moq-dev/kodecs/issues/556) /
 [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352)), which
 are written in native Rattle from the start.
@@ -130,5 +130,4 @@ Shared rules for every child quest in this epic:
 - [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - graduates the first codec consumers on top of the shared pipeline
 - [Port kodecs-h264 CABAC and motion compensation to native Rattle](/quest/m2/kodecs-h264-cabac-mc-rattle.md) - first `kodecs-h264` Rattle graduation ([#568](https://github.com/moq-dev/kodecs/issues/568)) ahead of the rest of `kodecs-h264`
 - [kodecs-mp4](/quest/m2/kodecs-mp4/README.md) - new container crate written in native Rattle
-- [Extract sans-IO kodecs-flv](/quest/m2/kodecs-flv.md) - new container crate written in native Rattle
 - [#556](https://github.com/moq-dev/kodecs/issues/556) - `kodecs-aac` Rattle-first codec (float-DSP spike [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352) completed in `bbcd7c6a1`)

@@ -24,6 +24,7 @@
 ## Sans-IO
 
 - [kodecs-mpegts](kodecs-mpegts/README.md) — supply a monotonic `std::time::Instant` for arrival, read complete packets after each push, then call `Demux::drain()` to release consumed bytes.
+- [kodecs-flv](kodecs-flv/README.md) — incremental FLV framing, raw tag bodies, and Enhanced RTMP FourCC classification.
 - [kodecs-srt](kodecs-srt/README.md) — live mode. Use `Instant::from_elapsed` from one monotonic origin and drive the connection through `close(now)` and shutdown.
 - [kodecs-rtmp](kodecs-rtmp/README.md) — server/client, publish/play. Audio and video carry raw FLV tag bodies.
 - [kodecs-rtsp](kodecs-rtsp/README.md) — bounded sans-I/O RTSP 1.0 session, SDP, Basic/Digest authentication, and TCP-interleaved framing.

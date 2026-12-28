@@ -66,5 +66,4 @@ Shared rules for both quests:
 
 - [moq-dev/moq#14059](https://github.com/moq-dev/moq/issues/14059) - replaces `retina` in `moq-rtsp` once this publishes
 - [moq-dev/moq#10200](https://github.com/moq-dev/moq/issues/10200) - Opus ingest from RTSP cameras
-- [Extract sans-IO kodecs-flv](/quest/m2/kodecs-flv.md) - sibling native Rattle crate with the same pre-publish evaluation
 - [kodecs-mp4](/quest/m2/kodecs-mp4/README.md) - sibling native Rattle crate with the same pre-publish evaluation

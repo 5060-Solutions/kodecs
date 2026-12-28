@@ -88,5 +88,4 @@ Shared rules for every quest in this epic:
 
 - [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352) - completed AAC bitstream and `f32` FFT IMDCT/MDCT/QMF feasibility spike (`bbcd7c6a1`)
 - [Port kodecs-opus range coder, SILK, and CELT to native Rattle](/quest/m2/rattle-port/kodecs-opus/README.md) - sibling native-Rattle audio codec targeting native and `wasm32 +simd128`
-- [Extract sans-IO kodecs-flv](/quest/m2/kodecs-flv.md) - sibling native-Rattle crate with the same pre-publish `moq` evaluation gate
 - [kodecs-mp4](/quest/m2/kodecs-mp4/README.md) - sibling native-Rattle crate extracting raw `AudioSpecificConfig` bytes for `kodecs-aac`

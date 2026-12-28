@@ -1,0 +1,105 @@
+//! FLV ScriptData. Return the AMF0 event name separately from its encoded argument.
+use crate::file::Error;
+
+/// First byte of the encoded argument after the AMF0 String.
+pub fn script_header(data: &[u8]) -> Result<usize, Error> {
+    if data.len() > 0xffffff { return Err(Error::TooLarge); }
+    if data.len() < 3 { return Err(Error::Short); }
+    if data[0] != 2 { return Err(Error::Script); }
+    let end = 3 + u16::from_be_bytes([data[1], data[2]]) as usize;
+    if end >= data.len() { return Err(Error::Short); }
+    Ok(end)
+}
+
+/// Encode the AMF0 String marker and length before the event name and argument.
+pub fn write_script_header(name_size: usize, argument_size: usize) -> Result<[u8; 3], Error> {
+    if name_size > 65535 || argument_size > 0xffffff - 3 - name_size { return Err(Error::TooLarge); }
+    if argument_size == 0 { return Err(Error::Short); }
+    let n = (name_size as u16).to_be_bytes();
+    Ok([2, n[0], n[1]])
+}
+
+// An object ends with an empty key and marker 9. Strict arrays carry an
+// exact count. Counted arrays cannot have more elements than the FLV body
+// has bytes, so this sentinel cannot collide with a valid count.
+const OBJECT: u32 = 0x1000000;
+
+fn short(data: &[u8]) -> Result<usize, Error> {
+    if data.len() < 2 { return Err(Error::Short); }
+    Ok(2 + u16::from_be_bytes([data[0], data[1]]) as usize)
+}
+
+fn value(data: &[u8]) -> Result<(usize, u32), Error> {
+    if data.is_empty() { return Err(Error::Short); }
+    let tail = data.split_at(1).1;
+    match data[0] {
+        0 => Ok((9, 0)),
+        1 => Ok((2, 0)),
+        2 => {
+            let len = short(tail)?;
+            if len > tail.len() { return Err(Error::Short); }
+            Ok((1 + len, 0))
+        }
+        3 => Ok((1, OBJECT)),
+        5 | 6 => Ok((1, 0)),
+        7 => Ok((3, 0)),
+        // An ECMA array's count is advisory.
+        8 => Ok((5, OBJECT)),
+        10 => {
+            let count = crate::file::word(tail)?;
+            if count >= OBJECT { return Err(Error::Short); }
+            Ok((5, count))
+        }
+        11 => Ok((11, 0)),
+        12 => {
+            let len = crate::file::word(tail)?;
+            if len >= OBJECT { return Err(Error::Short); }
+            Ok((5 + len as usize, 0))
+        }
+        _ => Err(Error::Script),
+    }
+}
+
+/// Check one AMF0 argument without recursion. Match the importer limit of
+/// sixteen nested containers. Each step consumes a marker or pops a level.
+pub fn check_argument(data: &[u8]) -> Result<(), Error> {
+    if data.len() > 0xffffff { return Err(Error::TooLarge); }
+    let mut stack = [0u32; 17];
+    stack[0] = 1;
+    let mut depth: usize = 0;
+    let mut rest = data;
+    'tokens: for _ in 0..(2 * data.len() + 1) {
+        if depth > 16 { return Err(Error::Script); }
+        let left = stack[depth];
+        if left == 0 {
+            if depth == 0 {
+                if !rest.is_empty() { return Err(Error::Script); }
+                return Ok(());
+            }
+            depth -= 1;
+            continue;
+        }
+        if left == OBJECT {
+            let n = short(rest)?;
+            if n >= rest.len() { return Err(Error::Short); }
+            if n == 2 && rest[n] == 9 {
+                if depth == 0 || rest.len() < 3 { return Err(Error::Script); }
+                rest = rest.split_at(3).1;
+                depth -= 1;
+                continue;
+            }
+            rest = rest.split_at(n).1;
+        } else {
+            stack[depth] = left - 1;
+        }
+        let (len, children) = value(rest)?;
+        if len > rest.len() { return Err(Error::Short); }
+        rest = rest.split_at(len).1;
+        if children != 0 {
+            if depth >= 16 { return Err(Error::Script); }
+            depth += 1;
+            stack[depth] = children;
+        }
+    }
+    Err(Error::Short)
+}

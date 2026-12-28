@@ -1,0 +1,6 @@
+#![total]
+#![never_panics]
+pub mod file;
+pub mod media;
+pub mod script;
+fn main() -> u8 { 0 }

@@ -1,0 +1,71 @@
+//! FLV specification, Annex E. Each read consumes its trailing PreviousTagSize.
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Error {
+    Short,
+    Header,
+    Tag,
+    PreviousSize,
+    TooLarge,
+    Packet,
+    CompositionTime,
+    Script,
+    UnsupportedCodec,
+}
+
+pub fn word(data: &[u8]) -> Result<u32, Error> {
+    if data.len() < 4 { return Err(Error::Short); }
+    Ok(u32::from_be_bytes([data[0], data[1], data[2], data[3]]))
+}
+
+pub fn triple(data: &[u8]) -> Result<u32, Error> {
+    if data.len() < 3 { return Err(Error::Short); }
+    Ok(u32::from_be_bytes([0, data[0], data[1], data[2]]))
+}
+
+pub fn header(data: &[u8]) -> Result<(bool, bool, usize), Error> {
+    if data.len() < 9 { return Err(Error::Short); }
+    if data[0] != 70 || data[1] != 76 || data[2] != 86 || data[3] != 1 || data[4] & 250 != 0 {
+        return Err(Error::Header);
+    }
+    let offset = word(data.split_at(5).1)?;
+    // Same maximum extended header as moq-mux's incremental reader.
+    if offset < 9 || offset > 65536 { return Err(Error::Header); }
+    let end = offset as usize;
+    if end > data.len() { return Err(Error::Short); }
+    if word(data.split_at(end).1)? != 0 { return Err(Error::PreviousSize); }
+    Ok((data[4] & 4 != 0, data[4] & 1 != 0, end + 4))
+}
+
+fn kind(id: u8) -> bool {
+    id == 8 || id == 9 || id == 18
+}
+
+pub fn tag(data: &[u8]) -> Result<(u8, u32, usize), Error> {
+    if data.len() < 11 { return Err(Error::Short); }
+    if !kind(data[0]) || data[8] != 0 || data[9] != 0 || data[10] != 0 {
+        return Err(Error::Tag);
+    }
+    let size = triple(data.split_at(1).1)?;
+    let stamp = u32::from_be_bytes([data[7], data[4], data[5], data[6]]);
+    if size > 0xffffff { return Err(Error::TooLarge); }
+    let end = 11 + size as usize;
+    if end > data.len() { return Err(Error::Short); }
+    if word(data.split_at(end).1)? != 11 + size { return Err(Error::PreviousSize); }
+    Ok((data[0], stamp, end + 4))
+}
+
+pub fn write_header(audio: bool, video: bool, ext: usize) -> Result<[u8; 9], Error> {
+    if ext > 65536 - 9 { return Err(Error::Header); }
+    let n = (9 + ext as u32).to_be_bytes();
+    let flags = (if audio { 4 } else { 0 }) | (if video { 1 } else { 0 });
+    Ok([70, 76, 86, 1, flags, n[0], n[1], n[2], n[3]])
+}
+
+pub fn write_tag(id: u8, timestamp: u32, size: usize) -> Result<([u8; 11], [u8; 4]), Error> {
+    if !kind(id) { return Err(Error::Tag); }
+    if size > 0xffffff { return Err(Error::TooLarge); }
+    let n = (size as u32).to_be_bytes();
+    let t = timestamp.to_be_bytes();
+    Ok(([id, n[1], n[2], n[3], t[1], t[2], t[3], t[0], 0, 0, 0], (11 + size as u32).to_be_bytes()))
+}

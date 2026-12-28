@@ -50,7 +50,7 @@ versions, and release gating.
   - The unpacked `.crate` builds and passes tests offline with plain `cargo`
     and no `snek`, and `nix develop --command just ci` passes.
 - **Evaluation before publishing** (as in
-  [kodecs-flv](/quest/m2/kodecs-flv.md),
+  kodecs-flv,
   [kodecs-mp4](/quest/m2/kodecs-mp4/README.md), and
   [#550](https://github.com/moq-dev/kodecs/pull/550)): from the draft PR, run
   the checklist in `moq-dev/moq`'s `quest/0.24/kodecs-rtsp.md` with `rs/moq-rtsp`

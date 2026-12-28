@@ -1,0 +1,37 @@
+[package]
+name = "kodecs-flv-fuzz"
+version = "0.0.0"
+license = "MIT OR Apache-2.0"
+publish = false
+edition = "2024"
+autobins = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[[bin]]
+name = "flv_demux"
+path = "fuzz_targets/flv_demux.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "flv_media"
+path = "fuzz_targets/flv_media.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "flv_script"
+path = "fuzz_targets/flv_script.rs"
+test = false
+doc = false
+bench = false
+
+[dependencies]
+kodecs-flv = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[workspace]
