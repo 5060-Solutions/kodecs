@@ -9,6 +9,10 @@ pub mod metadata;
 pub mod edit;
 pub mod sample;
 pub mod index;
+pub mod stream;
+pub mod mux;
+pub mod text;
+pub mod init;
 
 fn main() -> u8 {
     match wire::header(b"\0\0\0\x08free") {

@@ -171,6 +171,7 @@ pub struct Defaults {
     pub flags: Option<u32>,
     pub base: Option<u64>,
     pub moof_relative: bool,
+    pub empty: bool,
 }
 
 pub fn defaults(kind: u32, data: &[u8]) -> Result<Defaults, Fault> {
@@ -185,7 +186,7 @@ pub fn defaults(kind: u32, data: &[u8]) -> Result<Defaults, Fault> {
     let size = r.optional(kind == TREX || bits & 16 != 0)?;
     let flags = r.optional(kind == TREX || bits & 32 != 0)?;
     if id == 0 || !r.rest.is_empty() { return Err(Fault::Invalid(kind)); }
-    Ok(Defaults { id, description, duration, size, flags, base, moof_relative: bits & 0x020000 != 0 })
+    Ok(Defaults { id, description, duration, size, flags, base, moof_relative: bits & 0x020000 != 0, empty: bits & 0x010000 != 0 })
 }
 
 pub fn sequence(data: &[u8]) -> Result<u32, Fault> {

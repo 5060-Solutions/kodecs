@@ -1,0 +1,329 @@
+//! Independent wire fixtures for the streaming API. The sample cases follow
+//! moq-mux's fmp4/sample.rs, including fieldless runs and conflicting ranges.
+#![forbid(unsafe_code)]
+#[expect(dead_code, reason = "shared file builders also serve the index tests")]
+mod common;
+use common::{Rng, Track, boxed, moov, words};
+use kodecs_mp4::{
+	Error, FourCC, Fragment, Result,
+	fmp4::{Demux, Event, Input, Limits, Mux, Run, Sample},
+};
+
+fn decode(data: &[u8], width: usize) -> Result<Vec<(Sample, Vec<u8>)>> {
+	let mut reader = Demux::new();
+	let mut samples = Vec::new();
+	let mut current = None;
+	let mut payload = Vec::new();
+	for chunk in data.chunks(width) {
+		reader.push(chunk, |event| match event {
+			Event::Start(sample) => assert!(current.replace(sample).is_none()),
+			Event::Data(bytes) => {
+				assert!(current.is_some() && !bytes.is_empty());
+				assert!(chunk.as_ptr_range().contains(&bytes.as_ptr()));
+				payload.extend(bytes);
+			}
+			Event::End => {
+				let sample = current.take().unwrap();
+				assert_eq!(payload.len(), sample.size as usize);
+				samples.push((sample, std::mem::take(&mut payload)));
+			}
+			_ => {}
+		})?;
+	}
+	reader.finish()?;
+	assert!(current.is_none());
+	Ok(samples)
+}
+
+// Physical order alternates tracks, whereas the moof lists audio first.
+// Video has two runs and a first-sample override. Its size, duration and
+// remaining flags all come from trex. Audio overrides the same three in tfhd.
+fn interleaved(offsets: [i32; 3]) -> Vec<u8> {
+	let audio = Track {
+		id: 2,
+		..Track::audio(0)
+	};
+	let mut out = moov(
+		1000,
+		&[Track::video(0), audio],
+		&[[1, 1, 10, 2, 0x01010000], [2, 1, 10, 2, 30]],
+	);
+	let make = |base: i32| {
+		let [first, middle, last] = offsets.map(|offset| base.wrapping_add(offset).cast_unsigned());
+		let time = boxed(b"tfdt", &words(&[0, 100]));
+		let audio = [
+			boxed(b"tfhd", &words(&[0x20038, 2, 11, 3, 31])),
+			time.clone(),
+			boxed(b"trun", &words(&[1, 1, middle])),
+		]
+		.concat();
+		let video = [
+			boxed(b"tfhd", &words(&[0x20000, 1])),
+			time,
+			boxed(b"trun", &words(&[5, 2, first, 0x02000000])),
+			boxed(b"trun", &words(&[1, 1, last])),
+		]
+		.concat();
+		boxed(
+			b"moof",
+			&[
+				boxed(b"mfhd", &words(&[0, 7])),
+				boxed(b"traf", &audio),
+				boxed(b"traf", &video),
+			]
+			.concat(),
+		)
+	};
+	out.extend(make(i32::try_from(make(0).len() + 8).unwrap()));
+	out.extend(boxed(b"mdat", b"abcd123ef"));
+	out
+}
+
+#[test]
+fn disjoint_runs_in_wire_order() {
+	let data = interleaved([0, 4, 7]);
+	for width in [1, 7, 16, 97, data.len()] {
+		let samples = decode(&data, width).unwrap();
+		let got: Vec<_> = samples
+			.iter()
+			.map(|(s, p)| (s.id, s.dts, s.duration, s.flags, s.sync, p.as_slice()))
+			.collect();
+		assert_eq!(
+			got,
+			[
+				(1, 100, Some(10), 0x02000000, true, b"ab".as_slice()),
+				(1, 110, Some(10), 0x01010000, false, b"cd"),
+				(2, 100, Some(11), 31, true, b"123"),
+				(1, 120, Some(10), 0x01010000, false, b"ef")
+			]
+		);
+	}
+	for offsets in [
+		[0, 3, 7],
+		[0, 5, 7],
+		[0, 4, 2],
+		[0, 4, 8],
+		[-1, 4, 7],
+		[0, i32::MAX, 7],
+		[0, i32::MIN, 7],
+	] {
+		let mut reader = Demux::new();
+		let mut started = false;
+		assert!(
+			reader
+				.push(&interleaved(offsets), |event| started |=
+					matches!(event, Event::Start(_)))
+				.is_err(),
+			"{offsets:?}"
+		);
+		assert!(!started);
+	}
+	let mut limited = Demux::with_limits(Limits {
+		metadata: data.len(),
+		samples: 3,
+		media: 9,
+	});
+	assert_eq!(limited.push(&data, |_| {}), Err(Error::TooLarge(FourCC::new(*b"trun"))));
+}
+
+#[test]
+fn all_optionals_have_uniform_presence_and_only_the_last_duration_can_be_unknown() {
+	let mux = Mux::new(Limits {
+		metadata: 1024,
+		samples: 2,
+		media: 2,
+	});
+	let row = Input::new(b"x", 1, 0, 0).unwrap();
+	let mut run = Run::new(1, 2, 3);
+	run.defaults.size = Some(1);
+	run.defaults.duration = Some(2);
+	for bad in [
+		Input { duration: None, ..row },
+		Input { size: None, ..row },
+		Input { flags: None, ..row },
+		Input {
+			composition: None,
+			..row
+		},
+		Input { size: Some(2), ..row },
+		Input {
+			composition: Some(-4),
+			..row
+		},
+		Input {
+			duration: Some(0),
+			..row
+		},
+	] {
+		assert!(mux.fragment(run, &[bad, row], |_| panic!("partial output")).is_err());
+	}
+	let mut bytes = Vec::new();
+	let next = mux
+		.fragment(
+			run,
+			&[
+				row,
+				Input {
+					duration: Some(0),
+					..row
+				},
+			],
+			|part| bytes.extend(part),
+		)
+		.unwrap();
+	assert_eq!(next, 4);
+	let rows = decode(&bytes, 1).unwrap();
+	assert_eq!((rows[0].0.duration, rows[1].0.duration), (Some(1), None));
+	for end in 1..bytes.len() {
+		assert!(decode(&bytes[..end], usize::MAX).is_err(), "{end}");
+	}
+	let at = bytes.windows(4).position(|w| w == b"mdat").unwrap() - 4;
+	bytes[at..at + 4].fill(0);
+	assert_eq!(decode(&bytes, 3).unwrap(), rows);
+	assert!(decode(&bytes[..bytes.len() - 1], 1).is_err());
+}
+
+#[test]
+fn seeded_fragment_roundtrips_match_decode_and_presentation_clocks() {
+	for seed in 1..=256 {
+		let mut rng = Rng(seed);
+		let count = rng.below(31) + 1;
+		let mut dts = (1u64 << 32) + u64::from(rng.below(1000));
+		let mut run = Run::new(7, seed as u32, dts);
+		let inherited_flags = rng.one_in(2);
+		run.defaults.flags = Some(0x01000000);
+		run.first_flags = inherited_flags.then_some(0x02000000);
+		let payloads: Vec<_> = (0..count).map(|i| vec![i as u8; 1 + rng.below(40) as usize]).collect();
+		let mut rows = Vec::new();
+		let mut expected = Vec::new();
+		for (i, payload) in payloads.iter().enumerate() {
+			let duration = rng.below(90_000) + 1;
+			let flags = if inherited_flags {
+				if i == 0 { 0x02000000 } else { 0x01000000 }
+			} else {
+				rng.below(u32::MAX)
+			};
+			let offset = i64::from(rng.below(90_000)) - 45_000;
+			let mut row = Input::new(payload, duration, flags, offset).unwrap();
+			if inherited_flags {
+				row.flags = None;
+			}
+			rows.push(row);
+			expected.push((dts, dts.checked_add_signed(offset).unwrap(), duration, flags, payload));
+			dts += u64::from(duration);
+		}
+		let mut out = Vec::new();
+		let mux = Mux::new(Limits {
+			metadata: 1024,
+			samples: count.into(),
+			media: payloads.iter().map(|p| p.len() as u64).sum(),
+		});
+		let mut slices = 0;
+		let end = mux
+			.fragment(run, &rows, |part| {
+				if slices > 0 {
+					assert!(std::ptr::eq(part, payloads[slices - 1].as_slice()));
+				}
+				slices += 1;
+				out.extend(part);
+			})
+			.unwrap();
+		assert_eq!(slices, rows.len() + 1);
+		assert_eq!(end, dts);
+		assert_eq!(Fragment::parse(&out).unwrap().sequence, run.sequence);
+		let got = decode(&out, 1 + rng.below(100) as usize).unwrap();
+		assert_eq!(got.len(), expected.len());
+		for ((s, p), (dts, pts, ticks, flags, data)) in got.iter().zip(expected) {
+			assert_eq!(
+				(s.id, s.dts, s.pts, s.duration, s.flags, p),
+				(7, dts, pts, Some(ticks), flags, data)
+			);
+			assert_eq!(s.sync, flags & 0x01010000 == 0);
+		}
+	}
+}
+
+#[test]
+fn cmaf_packager_initializations() {
+	// Distinct synthetic initialization segments from parity/mux/inits.
+	let cases: &[(&str, &[u8])] = &[
+		("bento-aac", include_bytes!("data/cmaf/bento-aac.mp4")),
+		("bento-ac3", include_bytes!("data/cmaf/bento-ac3.mp4")),
+		("bento-av1", include_bytes!("data/cmaf/bento-av1.mp4")),
+		("bento-eac3", include_bytes!("data/cmaf/bento-eac3.mp4")),
+		("bento-flac", include_bytes!("data/cmaf/bento-flac.mp4")),
+		("bento-h264", include_bytes!("data/cmaf/bento-h264.mp4")),
+		("bento-hevc", include_bytes!("data/cmaf/bento-hevc.mp4")),
+		("bento-opus", include_bytes!("data/cmaf/bento-opus.mp4")),
+		("bento-vp9", include_bytes!("data/cmaf/bento-vp9.mp4")),
+		("ffmpeg-aac", include_bytes!("data/cmaf/ffmpeg-aac.mp4")),
+		("ffmpeg-ac3", include_bytes!("data/cmaf/ffmpeg-ac3.mp4")),
+		("ffmpeg-av1", include_bytes!("data/cmaf/ffmpeg-av1.mp4")),
+		("ffmpeg-dash", include_bytes!("data/cmaf/ffmpeg-dash.mp4")),
+		("ffmpeg-eac3", include_bytes!("data/cmaf/ffmpeg-eac3.mp4")),
+		("ffmpeg-flac", include_bytes!("data/cmaf/ffmpeg-flac.mp4")),
+		("ffmpeg-h264", include_bytes!("data/cmaf/ffmpeg-h264.mp4")),
+		("ffmpeg-hevc", include_bytes!("data/cmaf/ffmpeg-hevc.mp4")),
+		("ffmpeg-opus", include_bytes!("data/cmaf/ffmpeg-opus.mp4")),
+		("ffmpeg-vp9", include_bytes!("data/cmaf/ffmpeg-vp9.mp4")),
+		("gpac-aac", include_bytes!("data/cmaf/gpac-aac.mp4")),
+		("gpac-ac3", include_bytes!("data/cmaf/gpac-ac3.mp4")),
+		("gpac-av1", include_bytes!("data/cmaf/gpac-av1.mp4")),
+		("gpac-both", include_bytes!("data/cmaf/gpac-both.mp4")),
+		("gpac-eac3", include_bytes!("data/cmaf/gpac-eac3.mp4")),
+		("gpac-flac", include_bytes!("data/cmaf/gpac-flac.mp4")),
+		("gpac-h264", include_bytes!("data/cmaf/gpac-h264.mp4")),
+		("gpac-hevc", include_bytes!("data/cmaf/gpac-hevc.mp4")),
+		("gpac-opus", include_bytes!("data/cmaf/gpac-opus.mp4")),
+		("gpac-vp9", include_bytes!("data/cmaf/gpac-vp9.mp4")),
+		("shaka-aac", include_bytes!("data/cmaf/shaka-aac.mp4")),
+		("shaka-ac3", include_bytes!("data/cmaf/shaka-ac3.mp4")),
+		("shaka-av1", include_bytes!("data/cmaf/shaka-av1.mp4")),
+		("shaka-eac3", include_bytes!("data/cmaf/shaka-eac3.mp4")),
+		("shaka-flac", include_bytes!("data/cmaf/shaka-flac.mp4")),
+		("shaka-h264", include_bytes!("data/cmaf/shaka-h264.mp4")),
+		("shaka-hevc", include_bytes!("data/cmaf/shaka-hevc.mp4")),
+		("shaka-opus", include_bytes!("data/cmaf/shaka-opus.mp4")),
+		("shaka-vp9", include_bytes!("data/cmaf/shaka-vp9.mp4")),
+	];
+	for &(name, init) in cases {
+		let mut tracks = Vec::new();
+		let mut reader = Demux::new();
+		for part in init.chunks(13) {
+			reader
+				.push(part, |event| {
+					if let Event::Init(movie) = event {
+						for track in movie.tracks() {
+							let track = track.unwrap();
+							let entry = track.entries().next().unwrap().unwrap();
+							tracks.push((track.id, track.timescale, entry.kind));
+						}
+					}
+				})
+				.unwrap_or_else(|err| panic!("{name}: {err}"));
+		}
+		assert_eq!(tracks.len(), if name == "gpac-both" { 2 } else { 1 }, "{name}");
+		for (id, scale, kind) in tracks {
+			let mut media = Vec::new();
+			Mux::new(Limits {
+				metadata: 128,
+				samples: 1,
+				media: 1,
+			})
+			.fragment(Run::new(id, 1, 0), &[Input::new(b"x", 1, 0, 0).unwrap()], |part| {
+				media.extend(part)
+			})
+			.unwrap();
+			let mut seen = None;
+			reader
+				.push(&media, |event| {
+					if let Event::Start(sample) = event {
+						seen = Some((sample.id, sample.timescale))
+					}
+				})
+				.unwrap();
+			assert_eq!(seen, Some((id, Some(scale))), "{name} {kind}");
+		}
+		reader.finish().unwrap();
+	}
+}

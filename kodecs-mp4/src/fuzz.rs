@@ -95,3 +95,138 @@ fn probe(data: &[u8]) -> Result<()> {
 	check!(CttsView, SttsView, StscView, StcoView, Co64View, StssView, ElstView);
 	Ok(())
 }
+
+/// Exercise the streaming fMP4 event path at arbitrary input boundaries.
+pub fn fmp4(data: &[u8]) {
+	let mut demux = crate::fmp4::Demux::with_limits(crate::fmp4::Limits {
+		metadata: 2 * 1024 * 1024,
+		samples: 131_072,
+		media: 64 * 1024 * 1024,
+	});
+	for chunk in data.chunks(97) {
+		if demux.push(chunk, |_| {}).is_err() {
+			return;
+		}
+	}
+	let _ = demux.finish();
+}
+
+/// Build one bounded fragment, then feed it back through the streaming reader.
+pub fn fmp4_roundtrip(data: &[u8]) {
+	if data.is_empty() {
+		return;
+	}
+	let data = data.get(..data.len().min(1024 * 1024)).unwrap_or(data);
+	let width = (data.len() / 4).max(1);
+	let mut original = Vec::new();
+	for (index, bytes) in data.chunks(width).take(4).enumerate() {
+		let duration = u32::from(data.get(index).copied().unwrap_or(1)).max(1);
+		let flags = u32::from(index.checked_add(4).and_then(|at| data.get(at)).copied().unwrap_or(0));
+		let composition = i64::from(i8::from_ne_bytes([index
+			.checked_add(8)
+			.and_then(|at| data.get(at))
+			.copied()
+			.unwrap_or(0)]));
+		let Ok(sample) = crate::fmp4::Input::new(bytes, duration, flags, composition) else {
+			return;
+		};
+		original.push(sample);
+	}
+	let mut encoded = Vec::new();
+	if crate::fmp4::Mux::new(crate::fmp4::Limits {
+		metadata: 2 * 1024 * 1024,
+		samples: 4,
+		media: 1024 * 1024,
+	})
+	.fragment(crate::fmp4::Run::new(1, 1, 0), &original, |chunk| {
+		encoded.extend_from_slice(chunk)
+	})
+	.is_err()
+	{
+		return;
+	}
+	let first = read_fragment(&encoded);
+	assert!(first.is_ok(), "Mux output failed to demux: {first:?}");
+	let Ok(first) = first else { return };
+	assert_eq!(first.len(), original.len());
+	for (sample, input) in first.iter().zip(original.iter()) {
+		assert_eq!(sample.0.size as usize, input.data.len());
+		assert_eq!(sample.0.duration, input.duration);
+		assert_eq!(sample.0.flags, input.flags.unwrap_or(0));
+		assert_eq!(sample.0.composition, input.composition.unwrap_or(0));
+		assert_eq!(sample.1.as_slice(), input.data);
+	}
+	let inputs = first
+		.iter()
+		.map(|(sample, bytes)| crate::fmp4::Input {
+			data: bytes.as_slice(),
+			size: Some(sample.size),
+			duration: sample.duration,
+			flags: Some(sample.flags),
+			composition: Some(sample.composition),
+		})
+		.collect::<Vec<_>>();
+	let mut second = Vec::new();
+	if crate::fmp4::Mux::new(crate::fmp4::Limits {
+		metadata: 2 * 1024 * 1024,
+		samples: 4,
+		media: 1024 * 1024,
+	})
+	.fragment(
+		crate::fmp4::Run {
+			defaults: crate::Defaults {
+				id: first.first().map(|sample| sample.0.id).unwrap_or(1),
+				description: first.first().map(|sample| Some(sample.0.description)).unwrap_or(None),
+				duration: None,
+				size: None,
+				flags: None,
+			},
+			sequence: 1,
+			decode_time: first.first().map(|sample| sample.0.dts).unwrap_or(0),
+			first_flags: None,
+		},
+		&inputs,
+		|chunk| second.extend_from_slice(chunk),
+	)
+	.is_err()
+	{
+		return;
+	}
+	let again = read_fragment(&second);
+	assert!(again.is_ok(), "re-encoded output failed to demux: {again:?}");
+	let Ok(again) = again else { return };
+	assert_eq!(again, first);
+}
+
+fn read_fragment(data: &[u8]) -> crate::Result<Vec<(crate::fmp4::Sample, Vec<u8>)>> {
+	let mut demux = crate::fmp4::Demux::with_limits(crate::fmp4::Limits {
+		metadata: 2 * 1024 * 1024,
+		samples: 4,
+		media: 1024 * 1024,
+	});
+	let mut sample = None;
+	let mut payload = Vec::new();
+	let mut samples = Vec::new();
+	let mut result = Ok(());
+	for chunk in data.chunks(97) {
+		if result.is_err() {
+			break;
+		}
+		result = demux.push(chunk, |event| match event {
+			crate::fmp4::Event::Start(value) => {
+				sample = Some(value);
+				payload.clear();
+			}
+			crate::fmp4::Event::Data(bytes) => payload.extend_from_slice(bytes),
+			crate::fmp4::Event::End => {
+				if let Some(sample) = sample.take() {
+					samples.push((sample, core::mem::take(&mut payload)));
+				}
+			}
+			crate::fmp4::Event::Init(_) | crate::fmp4::Event::Fragment(_) => {}
+		});
+	}
+	result?;
+	demux.finish()?;
+	Ok(samples)
+}

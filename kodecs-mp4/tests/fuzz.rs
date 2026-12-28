@@ -4,7 +4,7 @@
 mod common;
 
 use common::{Rng, random_file};
-use kodecs_mp4::fuzz::{index, metadata, tables};
+use kodecs_mp4::fuzz::{fmp4, fmp4_roundtrip, index, metadata, tables};
 
 #[test]
 fn corpus() {
@@ -26,12 +26,16 @@ fn corpus() {
 		metadata(data);
 		tables(data);
 		index(data);
+		fmp4(data);
+		fmp4_roundtrip(data);
 	}
 	let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("fuzz/regressions");
 	for (name, target) in [
 		("mp4_metadata", metadata as fn(&[u8])),
 		("mp4_tables", tables),
 		("mp4_index", index),
+		("fmp4_demux", fmp4),
+		("fmp4_roundtrip", fmp4_roundtrip),
 	] {
 		let dir = root.join(name);
 		if dir.try_exists().unwrap() {

@@ -5,10 +5,15 @@
 	clippy::allow_attributes_without_reason,
 	reason = "mir2rs emits its own lint attributes"
 )]
+#![allow(
+	unnameable_types,
+	reason = "mir2rs keeps internal signal payloads public inside its generated module"
+)]
 include!(concat!(env!("OUT_DIR"), "/private.rs"));
 
 mod boxes;
 mod error;
+pub mod fmp4;
 #[doc(hidden)]
 pub mod fuzz;
 mod inspect;

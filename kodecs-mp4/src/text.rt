@@ -1,0 +1,116 @@
+//! Bounded timed-text sample framing. WebVTT cues are nested boxes, while
+//! TTML samples are UTF-8 payloads validated without interpretation.
+use crate::wire::{Fault, write_header};
+
+const WVTT: u32 = 0x77767474;
+const VTT_CUE: u32 = 0x76747463;
+const IDEN: u32 = 0x6964656e;
+const CTIM: u32 = 0x6374696d;
+const SETTINGS: u32 = 0x73747467;
+const PAYLOAD: u32 = 0x7061796c;
+const VTTE: u32 = 0x76747465;
+const VTTA: u32 = 0x76747461;
+const STPP: u32 = 0x73747070;
+
+fn add(out: &mut Vec<u8>, kind: u32, body: &[u8]) -> Result<(), Fault> {
+    let header = write_header(kind, body.len() as u64)?;
+    out.extend_from_slice(header.as_slice());
+    out.extend_from_slice(body);
+    Ok(())
+}
+
+pub fn wvtt(out: &mut Vec<u8>, id: &[u8], settings: &[u8], origin: &[u8], text: &[u8]) -> Result<(), Fault> {
+    for byte in id.iter() {
+        if *byte == 0 { return Err(Fault::Invalid(WVTT)); }
+    }
+    for byte in settings.iter() {
+        if *byte == 0 { return Err(Fault::Invalid(WVTT)); }
+    }
+    for byte in origin.iter() {
+        if *byte == 0 { return Err(Fault::Invalid(WVTT)); }
+    }
+    for byte in text.iter() {
+        if *byte == 0 { return Err(Fault::Invalid(WVTT)); }
+    }
+    let mut cue = Vec::new();
+    if !id.is_empty() { add(&mut cue, IDEN, id)?; }
+    if !origin.is_empty() { add(&mut cue, CTIM, origin)?; }
+    if !settings.is_empty() { add(&mut cue, SETTINGS, settings)?; }
+    add(&mut cue, PAYLOAD, text)?;
+    add(out, VTT_CUE, cue.as_slice())
+}
+
+pub fn empty_wvtt(out: &mut Vec<u8>) -> Result<(), Fault> {
+    add(out, VTTE, &[])
+}
+
+fn text_box(kind: u32) -> bool {
+    matches!(kind, IDEN | CTIM | SETTINGS | PAYLOAD)
+}
+
+fn check_cue(data: &[u8]) -> Result<(), Fault> {
+    let mut rest = data;
+    let mut id = false;
+    let mut origin = false;
+    let mut settings = false;
+    let mut payload = false;
+    for _ in data {
+        let Some(child) = crate::wire::next_box(rest, Some(VTT_CUE))? else { break };
+        rest = child.rest;
+        if !text_box(child.kind) {
+            return Err(Fault::Invalid(VTT_CUE));
+        }
+        for byte in child.body.iter() {
+            if *byte == 0 { return Err(Fault::Invalid(WVTT)); }
+        }
+        let seen = match child.kind {
+            IDEN => &mut id,
+            CTIM => &mut origin,
+            SETTINGS => &mut settings,
+            PAYLOAD => &mut payload,
+            _ => return Err(Fault::Invalid(VTT_CUE)),
+        };
+        if *seen { return Err(Fault::Invalid(VTT_CUE)); }
+        *seen = true;
+    }
+    if !payload { return Err(Fault::Invalid(VTT_CUE)); }
+    Ok(())
+}
+
+pub fn check_wvtt(data: &[u8]) -> Result<(), Fault> {
+    let mut rest = data;
+    let mut cues = 0u32;
+    let mut empty = false;
+    let mut comments = false;
+    for _ in data {
+        let Some(boxed) = crate::wire::next_box(rest, None)? else { break };
+        rest = boxed.rest;
+        match boxed.kind {
+            VTT_CUE => {
+                if empty { return Err(Fault::Invalid(WVTT)); }
+                check_cue(boxed.body)?;
+                cues = cues.checked_add(1).ok_or(Fault::TooLarge(WVTT))?;
+            }
+            VTTE => {
+                if empty || cues != 0 || !boxed.body.is_empty() { return Err(Fault::Invalid(WVTT)); }
+                empty = true;
+            }
+            VTTA => {
+                comments = true;
+                for byte in boxed.body.iter() {
+                    if *byte == 0 { return Err(Fault::Invalid(WVTT)); }
+                }
+            }
+            _ => return Err(Fault::Invalid(WVTT)),
+        }
+    }
+    if cues == 0 && !empty && !comments { return Err(Fault::Invalid(WVTT)); }
+    Ok(())
+}
+
+pub fn stpp(data: &[u8]) -> Result<(), Fault> {
+    for byte in data.iter() {
+        if *byte == 0 { return Err(Fault::Invalid(STPP)); }
+    }
+    Ok(())
+}

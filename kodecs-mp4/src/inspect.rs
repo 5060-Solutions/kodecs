@@ -32,7 +32,10 @@ impl<'a> Init<'a> {
 	/// Find one movie and validate its header and child framing.
 	/// Tracks and codec fields are checked lazily by their iterators.
 	pub fn parse(data: &'a [u8]) -> Result<Self> {
-		let moov = required(data, None, b"moov")?;
+		Self::from_body(required(data, None, b"moov")?)
+	}
+
+	pub(crate) fn from_body(moov: &'a [u8]) -> Result<Self> {
 		let parent = Some(id(b"moov"));
 		let header = api::timing(id(b"mvhd"), required(moov, parent, b"mvhd")?).map_err(Error::fault)?;
 		let mvex = api::unique(moov, parent, id(b"mvex"))
@@ -275,6 +278,8 @@ pub struct FragmentTrack {
 	pub base_offset: Option<u64>,
 	/// The default base is the start of this movie fragment.
 	pub default_base_is_moof: bool,
+	/// The track fragment contains no media (tfhd duration-is-empty).
+	pub duration_is_empty: bool,
 	/// Total declared sample count across runs.
 	pub sample_count: u64,
 }
@@ -283,9 +288,26 @@ impl<'a> Fragment<'a> {
 	/// Inspect a complete movie fragment box, optionally alongside other boxes.
 	pub fn parse(data: &'a [u8]) -> Result<Self> {
 		let moof = required(data, None, b"moof")?;
+		Self::from_body(moof)
+	}
+
+	pub(crate) fn from_body(moof: &'a [u8]) -> Result<Self> {
 		let sequence = api::sequence(required(moof, Some(id(b"moof")), b"mfhd")?).map_err(Error::fault)?;
 		Ok(Self { sequence, moof })
 	}
+	/// Inspect every moof in a complete segment, including multi-chunk CMAF.
+	/// An error ends iteration. As with parse, the track fields are lazy.
+	pub fn iter(mut data: &'a [u8]) -> impl Iterator<Item = Result<Self>> + 'a {
+		core::iter::from_fn(move || {
+			let rest = core::mem::take(&mut data);
+			match api::find(rest, None, id(b"moof")) {
+				Ok(Some(item)) => Some(Self::from_body(item.body).inspect(|_| data = item.rest)),
+				Ok(None) => None,
+				Err(error) => Some(Err(Error::fault(error))),
+			}
+		})
+	}
+
 	/// Check each track fragment and its run extents without expanding runs.
 	pub fn tracks(self) -> impl Iterator<Item = Result<FragmentTrack>> + 'a {
 		siblings(self.moof, id(b"moof"), Some(id(b"traf"))).map(|child| {
@@ -303,6 +325,7 @@ impl<'a> Fragment<'a> {
 				decode_time,
 				base_offset: d.base,
 				default_base_is_moof: d.moof_relative,
+				duration_is_empty: d.empty,
 				sample_count,
 			})
 		})

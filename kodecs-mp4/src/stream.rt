@@ -1,0 +1,502 @@
+//! Forward-only fragmented media. A run occupies one interval. Even a fieldless
+//! run of 2^32 - 1 samples takes constant work to measure and one cursor to read.
+use crate::metadata::Defaults;
+use crate::table::{TRUN, Table, Sample, sample};
+use crate::wire::{BoxHeader, Fault, Reader, header, next_box, required, unique, find};
+use crate::metadata::{defaults, fragment_track, sequence, track, timing, MVHD};
+use crate::table::{table, edit, ELST};
+use std::collections::BTreeMap;
+
+pub const MOOF: u32 = 0x6d6f6f66;
+pub const MDAT: u32 = 0x6d646174;
+pub const TFHD: u32 = 0x74666864;
+pub const TFDT: u32 = 0x74666474;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Limits {
+    pub metadata: u64,
+    pub samples: u64,
+    pub media: u64,
+}
+
+// Bytes from moof start to this box, including skipped intervening boxes.
+#[derive(Clone, Copy, Drop)]
+pub struct Body {
+    pub size: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+pub fn begin(h: BoxHeader, span: u64, limits: Limits) -> Result<Body, Fault> {
+    let start = span.checked_add(h.header_len as u64).ok_or(Fault::TooLarge(h.kind))?;
+    let size = match h.size {
+        Some(n) if h.kind == MDAT => {
+            if n > limits.media { return Err(Fault::TooLarge(h.kind)); }
+            n
+        }
+        Some(n) if h.kind == MOOV || h.kind == MOOF => {
+            if n > limits.metadata { return Err(Fault::TooLarge(h.kind)); }
+            n
+        }
+        Some(n) => n,
+        None if h.kind == MDAT => limits.media.min(u64::MAX.saturating_sub(start)),
+        None if h.kind == MOOV || h.kind == MOOF => return Err(Fault::Invalid(h.kind)),
+        None => u64::MAX.saturating_sub(start),
+    };
+    Ok(Body { size, start, end: start.checked_add(size).ok_or(Fault::TooLarge(h.kind))? })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Values {
+    pub duration: u32,
+    pub size: u32,
+    pub flags: u32,
+    pub description: u32,
+}
+
+pub fn inherit(d: Defaults, base: Values) -> Result<Values, Fault> {
+    if d.base.is_some() { return Err(Fault::Invalid(TFHD)); }
+    Ok(Values {
+        duration: d.duration.unwrap_or(base.duration),
+        size: d.size.unwrap_or(base.size),
+        flags: d.flags.unwrap_or(base.flags),
+        description: d.description.unwrap_or(base.description),
+    })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Resolved {
+    pub size: u32,
+    pub duration: u32,
+    pub flags: u32,
+    pub composition: i64,
+    pub pts: u64,
+    pub end: u64,
+    pub sync: bool,
+}
+
+pub fn resolve(row: Sample, defaults: Values, dts: u64, last: bool) -> Result<Resolved, Fault> {
+    let duration = row.duration.unwrap_or(defaults.duration);
+    let size = row.size.unwrap_or(defaults.size);
+    let flags = row.flags.unwrap_or(defaults.flags);
+    let composition = row.composition.unwrap_or(0);
+    if size == 0 || (!last && duration == 0) { return Err(Fault::Invalid(TRUN)); }
+    let pts = dts.checked_add_signed(composition).ok_or(Fault::TooLarge(TRUN))?;
+    let end = dts.checked_add(duration as u64).ok_or(Fault::TooLarge(TFDT))?;
+    Ok(Resolved { size, duration, flags, composition, pts, end, sync: flags & 0x01010000 == 0 })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Extent {
+    pub start: u64,
+    pub end: u64,
+    pub next_dts: u64,
+    pub remaining: u64,
+}
+
+// 'floor' includes the end of this track's previous run. The planner merges
+// tracks in physical order, then applies the same lower bound across tracks.
+pub fn extent(t: Table<'_>, defaults: Values, dts: u64, last: bool,
+              floor: u64, media_end: u64, remaining: u64) -> Result<Extent, Fault> {
+    let remaining = remaining.checked_sub(t.count as u64).ok_or(Fault::TooLarge(TRUN))?;
+    let start = match t.data_offset {
+        Some(n) => u64::try_from(n).map_err(|_| Fault::Invalid(TRUN))?,
+        None => floor,
+    };
+    if start < floor || start > media_end { return Err(Fault::Invalid(MDAT)); }
+    let mut end = start;
+    let mut next_dts = dts;
+    if t.width == 0 {
+        if defaults.size == 0 || (defaults.duration == 0 && (!last || t.count > 1)) {
+            return Err(Fault::Invalid(TRUN));
+        }
+        let bytes = (t.count as u64) * (defaults.size as u64);
+        let ticks = (t.count as u64) * (defaults.duration as u64);
+        end = end.checked_add(bytes).ok_or(Fault::TooLarge(MDAT))?;
+        next_dts = next_dts.checked_add(ticks).ok_or(Fault::TooLarge(TFDT))?;
+    } else {
+        // Nonzero stride means the validated table has at least four bytes per row.
+        if t.count as u64 > t.rows.len() as u64 / 4 { return Err(Fault::Invalid(TRUN)); }
+        for i in 0..t.count {
+            let row = resolve(sample(t, i)?, defaults, next_dts, last && i == t.count.saturating_sub(1))?;
+            end = end.checked_add(row.size as u64).ok_or(Fault::TooLarge(MDAT))?;
+            next_dts = row.end;
+        }
+    }
+    if end > media_end { return Err(Fault::Invalid(MDAT)); }
+    Ok(Extent { start, end, next_dts, remaining })
+}
+
+/// One step consumes only the gap or sample bytes actually available.
+/// A sample cannot start before the previous sample has ended.
+#[derive(Clone, Copy, Drop)]
+pub struct Chunk {
+    pub skip: usize,
+    pub take: usize,
+    pub position: u64,
+    pub left: u32,
+}
+
+pub fn chunk(position: u64, start: u64, left: u32, available: usize) -> Result<Chunk, Fault> {
+    let gap = start.checked_sub(position).ok_or(Fault::Invalid(MDAT))?;
+    let skip = gap.min(available as u64) as usize;
+    let take = (left as usize).min(available.checked_sub(skip).ok_or(Fault::Invalid(MDAT))?);
+    let position = position.checked_add(skip as u64).ok_or(Fault::TooLarge(MDAT))?;
+    let position = position.checked_add(take as u64).ok_or(Fault::TooLarge(MDAT))?;
+    let left = left.checked_sub(u32::try_from(take).map_err(|_| Fault::Invalid(MDAT))?).ok_or(Fault::Invalid(MDAT))?;
+    Ok(Chunk { skip, take, position, left })
+}
+
+const MOOV: u32 = 0x6d6f6f76;
+const MVEX: u32 = 0x6d766578;
+const MFHD: u32 = 0x6d666864;
+const TREX: u32 = 0x74726578;
+const TRAK: u32 = 0x7472616b;
+const TRAF: u32 = 0x74726166;
+const STSD: u32 = 0x73747364;
+
+fn text_handler(handler: u32) -> bool {
+    matches!(handler, 0x74657874 | 0x73756274 | 0x7362746c)
+}
+
+#[derive(Clone, Copy, Drop)]
+struct MovieTrack {
+    values: Values,
+    scale: u32,
+    descriptions: u32,
+    start: u64,
+    delay: u64,
+}
+
+const BARE: MovieTrack = MovieTrack {
+    values: Values { duration: 0, size: 0, flags: 0, description: 1 },
+    scale: 0, descriptions: 0xffffffff, start: 0, delay: 0,
+};
+
+// Live streams have no fixed end. Keep the original timestamps too, so
+// pre-roll and reordered reference pictures remain available to decoders.
+fn shift(data: &[u8], scale: u32, movie: u32) -> Result<(u64, u64), Fault> {
+    let t = table(ELST, data)?;
+    if t.flags != 0 { return Err(Fault::Invalid(ELST)); }
+    let mut delay = 0u64;
+    for i in 0..t.count {
+        let (duration, at, rate, fraction) = edit(t, i)?;
+        if at == -1 {
+            delay = delay.checked_add(duration).ok_or(Fault::TooLarge(ELST))?;
+        } else {
+            if i != t.count.saturating_sub(1) || rate != 1 || fraction != 0 || at < 0 {
+                return Err(Fault::Invalid(ELST));
+            }
+            let ticks = ((delay as u128) * (scale as u128)).checked_div(movie as u128).ok_or(Fault::Invalid(MVHD))?;
+            return Ok((at as u64, u64::try_from(ticks).map_err(|_| Fault::TooLarge(ELST))?));
+        }
+    }
+    if t.count != 0 { return Err(Fault::Invalid(ELST)); }
+    Ok((0, 0))
+}
+
+fn movie(data: &[u8]) -> Result<BTreeMap<u32, MovieTrack>, Fault> {
+    let scale = timing(MVHD, required(data, Some(MOOV), MVHD)?)?.value;
+    let mut tracks = BTreeMap::new();
+    let mut rest = data;
+    for _ in data {
+        let Some(child) = find(rest, Some(MOOV), TRAK)? else { break };
+        rest = child.rest;
+        let t = track(child.body)?;
+        let text = text_handler(t.handler);
+        if t.handler != 0x76696465 && t.handler != 0x736f756e && !text { continue; }
+        let (start, delay) = match t.edits {
+            Some(bytes) => match shift(bytes, t.media.value, scale) {
+                Ok(value) => value,
+                Err(error) if text => continue,
+                Err(error) => return Err(error),
+            },
+            None => (0, 0),
+        };
+        let mut descriptions = 0u32;
+        let mut entries = t.entries;
+        for _ in t.entries {
+            let Some(entry) = next_box(entries, Some(STSD))? else { break };
+            entries = entry.rest;
+            let mut r = Reader { rest: entry.body };
+            r.take(6)?;
+            if r.short()? != 1 { return Err(Fault::Invalid(STSD)); }
+            if let Err(error) = crate::entry::describe(entry.kind, entry.body, t.version) {
+                if text { descriptions = 0; break; }
+                return Err(error);
+            }
+            descriptions = descriptions.checked_add(1).ok_or(Fault::TooLarge(STSD))?;
+        }
+        if descriptions == 0 {
+            if text { continue; }
+            return Err(Fault::Invalid(STSD));
+        }
+        let value = MovieTrack { values: BARE.values, scale: t.media.value, descriptions, start, delay };
+        if tracks.insert(t.id, value).is_some() { return Err(Fault::Invalid(TRAK)); }
+    }
+    if tracks.is_empty() { return Err(Fault::Invalid(TRAK)); }
+    if let Some(children) = unique(data, Some(MOOV), MVEX)? {
+        let mut seen = BTreeMap::new();
+        let mut rest = children;
+        for _ in children {
+            let Some(child) = find(rest, Some(MVEX), TREX)? else { break };
+            rest = child.rest;
+            let d = defaults(TREX, child.body)?;
+            if seen.insert(d.id, true).is_some() { return Err(Fault::Invalid(TREX)); }
+            let Some(t) = tracks.get_mut(&d.id) else { continue; };
+            t.values = inherit(d, BARE.values)?;
+            if t.values.description > t.descriptions { return Err(Fault::Invalid(TREX)); }
+        }
+    }
+    Ok(tracks)
+}
+
+// Keep byte ranges into the one owned moof, never self-referential slices.
+#[derive(Clone, Copy, Drop)]
+struct Cursor {
+    id: u32,
+    track: MovieTrack,
+    offset: usize,
+    len: usize,
+    index: u32,
+    dts: u64,
+    start: u64,
+    end: u64,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Stamp {
+    pub id: u32,
+    pub description: u32,
+    pub timescale: u32,
+    pub dts: u64,
+    pub value: Resolved,
+    pub presentation: Option<u64>,
+}
+
+fn stamp(id: u32, t: MovieTrack, dts: u64, value: Resolved) -> Result<Stamp, Fault> {
+    let presentation = match value.pts.checked_sub(t.start) {
+        Some(v) => Some(v.checked_add(t.delay).ok_or(Fault::TooLarge(ELST))?),
+        None => None,
+    };
+    Ok(Stamp { id, description: t.values.description, timescale: t.scale, dts, value, presentation })
+}
+
+#[derive(Drop)]
+struct Plan {
+    runs: Vec<Cursor>,
+    remaining: u64,
+    tracks: BTreeMap<u32, u64>,
+    seen: bool,
+}
+
+impl Plan {
+    fn add(&mut self, data: &[u8], end: usize, media: Body,
+           movie: &BTreeMap<u32, MovieTrack>) -> Result<(), Fault> {
+        self.seen = true;
+        let (d, time) = fragment_track(data)?;
+        let mut t = if movie.is_empty() {
+            BARE
+        } else {
+            let Some(track) = movie.get(&d.id) else { return Ok(()); };
+            *track
+        };
+        t.values = inherit(d, t.values)?;
+        if t.values.description > t.descriptions { return Err(Fault::Invalid(STSD)); }
+        let mut dts = time.unwrap_or(0);
+        let mut floor = self.tracks.get(&d.id).copied().unwrap_or(media.start);
+        let mut rest = data;
+        let mut count = 0u64;
+        for _ in data {
+            let Some(run) = find(rest, Some(TRAF), TRUN)? else { break };
+            rest = run.rest;
+            let view = table(TRUN, run.body)?;
+            count = count.checked_add(view.count as u64).ok_or(Fault::TooLarge(TRUN))?;
+        }
+        if d.empty != (count == 0) { return Err(Fault::Invalid(TRAF)); }
+        if count > 0 && time.is_none() { return Err(Fault::Invalid(TFDT)); }
+        if count > self.remaining { return Err(Fault::TooLarge(TRUN)); }
+        rest = data;
+        for _ in data {
+            let Some(run) = find(rest, Some(TRAF), TRUN)? else { break };
+            rest = run.rest;
+            let view = table(TRUN, run.body)?;
+            if view.count == 0 { continue; }
+            count = count.checked_sub(view.count as u64).ok_or(Fault::Invalid(TRUN))?;
+            let range = extent(view, t.values, dts, count == 0, floor, media.end, self.remaining)?;
+            let offset = end.checked_sub(rest.len()).and_then(|n| n.checked_sub(run.body.len())).ok_or(Fault::Invalid(TRUN))?;
+            self.runs.push(Cursor {
+                id: d.id, track: t, offset, len: run.body.len(), index: 0, dts,
+                start: range.start, end: range.end,
+            });
+            self.remaining = range.remaining;
+            floor = range.end;
+            dts = range.next_dts;
+        }
+        self.tracks.insert(d.id, floor);
+        Ok(())
+    }
+}
+
+fn plan(data: &[u8], media: Body, remaining: u64, movie: &BTreeMap<u32, MovieTrack>) -> Result<Vec<Cursor>, Fault> {
+    let mut p = Plan { runs: Vec::new(), remaining, tracks: BTreeMap::new(), seen: false };
+    let mut rest = data;
+    for _ in data {
+        let Some(child) = find(rest, Some(MOOF), TRAF)? else { break };
+        rest = child.rest;
+        let end = data.len().checked_sub(rest.len()).ok_or(Fault::Invalid(TRAF))?;
+        p.add(child.body, end, media, movie)?;
+    }
+    if !p.seen { return Err(Fault::Invalid(TRAF)); }
+    // Pop from the back. Reject overlaps across tracks before emitting anything.
+    // Sorting in descending order makes the lowest physical offset pop first
+    // while keeping the planner's work bounded.
+    p.runs.sort_by_key(|run| u64::MAX - run.start);
+    let mut ceiling = media.end;
+    for run in p.runs.iter() {
+        if run.end > ceiling { return Err(Fault::Invalid(MDAT)); }
+        ceiling = run.start;
+    }
+    Ok(p.runs)
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Signal {
+    More,
+    Init,
+    Fragment,
+    Data(Option<Stamp>, bool),
+}
+
+#[derive(Drop)]
+pub struct Stream {
+    limits: Limits,
+    movie: BTreeMap<u32, MovieTrack>,
+    head: Vec<u8>,
+    buffer: Vec<u8>,
+    kind: u32,
+    remaining: u64,
+    span: u64,
+    eof: bool,
+    runs: Vec<Cursor>,
+    position: u64,
+    left: u32,
+}
+
+impl Stream {
+    pub fn new(limits: Limits) -> Self {
+        Stream {
+            limits, movie: BTreeMap::new(), head: Vec::new(), buffer: Vec::new(),
+            kind: 0, remaining: 0, span: 0, eof: false, runs: Vec::new(), position: 0, left: 0,
+        }
+    }
+
+    pub fn metadata(&self) -> &[u8] { self.buffer.as_slice() }
+
+    // An entire sample, or just the currently available prefix, without copying.
+    fn media(&mut self, n: usize) -> Result<(usize, Signal), Fault> {
+        let Some(cursor) = self.runs.last_mut() else { return Ok((n, Signal::More)) };
+        if self.position < cursor.start {
+            let gap = chunk(self.position, cursor.start, 0, n)?;
+            self.position = gap.position;
+            return Ok((gap.skip, Signal::More));
+        }
+        let mut first = None;
+        if self.left == 0 {
+            let mut r = Reader { rest: self.buffer.as_slice() };
+            r.take(cursor.offset)?;
+            let view = table(TRUN, r.take(cursor.len)?)?;
+            let row = sample(view, cursor.index)?;
+            let value = resolve(row, cursor.track.values, cursor.dts, true)?;
+            first = Some(stamp(cursor.id, cursor.track, cursor.dts, value)?);
+            self.left = value.size;
+            cursor.dts = value.end;
+            cursor.index = cursor.index.checked_add(1).ok_or(Fault::Invalid(TRUN))?;
+        }
+        let part = chunk(self.position, self.position, self.left, n)?;
+        if part.position > cursor.end { return Err(Fault::Invalid(MDAT)); }
+        self.position = part.position;
+        self.left = part.left;
+        if self.position == cursor.end {
+            if self.left != 0 { return Err(Fault::Invalid(MDAT)); }
+            self.runs.pop();
+        }
+        Ok((part.take, Signal::Data(first, self.left == 0)))
+    }
+
+    fn open(&mut self, h: BoxHeader) -> Result<(), Fault> {
+        let body = begin(h, self.span, self.limits)?;
+        self.kind = h.kind;
+        self.remaining = body.size;
+        self.eof = h.size.is_none();
+        if h.kind == MDAT {
+            if self.span == 0 { return Err(Fault::Invalid(MOOF)); }
+            self.runs = plan(self.buffer.as_slice(), body, self.limits.samples, &self.movie)?;
+            self.position = body.start;
+            self.span = 0;
+        } else if h.kind == MOOV || h.kind == MOOF {
+            if self.span != 0 { return Err(Fault::Invalid(MDAT)); }
+            self.buffer = Vec::new();
+            if h.kind == MOOF { self.span = body.end; }
+        } else if self.span != 0 {
+            self.span = body.end;
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self) -> Result<Signal, Fault> {
+        match self.kind {
+            MOOV => {
+                self.movie = movie(self.buffer.as_slice())?;
+                Ok(Signal::Init)
+            }
+            MOOF => {
+                sequence(required(self.buffer.as_slice(), Some(MOOF), MFHD)?)?;
+                Ok(Signal::Fragment)
+            }
+            MDAT if !self.runs.is_empty() => Err(Fault::ShortBody(MDAT)),
+            _ => Ok(Signal::More),
+        }
+    }
+
+    // Each call on nonempty input either consumes at least one byte or fails.
+    pub fn step(&mut self, input: &[u8]) -> Result<(usize, Signal), Fault> {
+        if input.is_empty() { return Err(Fault::Truncated); }
+        if self.remaining == 0 {
+            if self.eof { return Err(Fault::TooLarge(MDAT)); }
+            let target = if self.head.len() < 8 { 8usize } else { 16usize };
+            let n = target.checked_sub(self.head.len()).ok_or(Fault::Truncated)?.min(input.len());
+            self.head.extend_from_slice(Reader { rest: input }.take(n)?);
+            match header(self.head.as_slice()) {
+                Err(Fault::Truncated) if self.head.len() < 16 => return Ok((n, Signal::More)),
+                Err(e) => return Err(e),
+                Ok(h) => self.open(h)?,
+            }
+            self.head = Vec::new();
+            if self.remaining == 0 { return Ok((n, self.complete()?)); }
+            return Ok((n, Signal::More));
+        }
+        let n = self.remaining.min(input.len() as u64) as usize;
+        let (used, signal) = if self.kind == MDAT {
+            self.media(n)?
+        } else {
+            if self.kind == MOOF || self.kind == MOOV {
+                self.buffer.extend_from_slice(Reader { rest: input }.take(n)?);
+            }
+            (n, Signal::More)
+        };
+        self.remaining = self.remaining.checked_sub(used as u64).ok_or(Fault::Invalid(self.kind))?;
+        if self.remaining == 0 {
+            let done = self.complete()?;
+            if self.kind != MDAT { return Ok((used, done)); }
+        }
+        Ok((used, signal))
+    }
+
+    pub fn finish(&self) -> Result<(), Fault> {
+        if !self.head.is_empty() { return Err(Fault::Truncated); }
+        if self.span != 0 || !self.runs.is_empty() { return Err(Fault::ShortBody(MDAT)); }
+        if !self.eof && self.remaining != 0 { return Err(Fault::ShortBody(self.kind)); }
+        Ok(())
+    }
+}

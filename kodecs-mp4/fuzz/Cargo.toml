@@ -35,3 +35,17 @@ path = "fuzz_targets/mp4_tables.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fmp4_demux"
+path = "fuzz_targets/fmp4_demux.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fmp4_roundtrip"
+path = "fuzz_targets/fmp4_roundtrip.rs"
+test = false
+doc = false
+bench = false

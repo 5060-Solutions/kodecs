@@ -1,0 +1,144 @@
+//! ISO/IEC 14496-12 §8.8.8. Sizes and field presence are settled before emitting
+//! the first byte. Only headers and sample metadata cross the generated ABI.
+use crate::stream::{MDAT, MOOF, TFHD, TFDT, Values, Limits, resolve};
+use crate::metadata::Defaults;
+use crate::table::{Sample, TRUN};
+use crate::wire::{Fault, encoded_size, write_header};
+
+pub fn put(out: &mut Vec<u8>, n: u32) {
+    out.extend_from_slice(&n.to_be_bytes());
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Row {
+    pub fields: Sample,
+    pub bytes: u32,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Run {
+    pub id: u32,
+    pub sequence: u32,
+    pub base: u64,
+    pub defaults: Defaults,
+    pub first_flags: Option<u32>,
+}
+
+fn shape(s: Sample) -> u32 {
+    let mut flags = 1u32; // data_offset
+    if s.duration.is_some() { flags |= 0x100; }
+    if s.size.is_some() { flags |= 0x200; }
+    if s.flags.is_some() { flags |= 0x400; }
+    if s.composition.is_some() { flags |= 0x800; }
+    flags
+}
+
+fn optional(out: &mut Vec<u8>, field: Option<u32>) {
+    if let Some(value) = field { put(out, value); }
+}
+
+#[derive(Drop)]
+pub struct Written {
+    pub header: Vec<u8>,
+    pub next_dts: u64,
+}
+
+pub fn fragment(info: Run, rows: Vec<Row>, limits: Limits) -> Result<Written, Fault> {
+    if info.id == 0 { return Err(Fault::Invalid(TFHD)); }
+    let count = u32::try_from(rows.len()).map_err(|_| Fault::TooLarge(TRUN))?;
+    if count as u64 > limits.samples { return Err(Fault::TooLarge(TRUN)); }
+    let mut flags = 1u32;
+    if !rows.is_empty() { flags = shape(rows[0].fields); }
+    if info.first_flags.is_some() && (flags & 0x400 != 0 || count == 0) { return Err(Fault::Invalid(TRUN)); }
+    let defaults = Values {
+        duration: info.defaults.duration.unwrap_or(0),
+        size: info.defaults.size.unwrap_or(0),
+        flags: info.defaults.flags.unwrap_or(0),
+        description: info.defaults.description.unwrap_or(1),
+    };
+    let mut payload = 0u64;
+    let mut next_dts = info.base;
+    let mut negative = false;
+    let mut wide = false;
+    let mut n = count;
+    for row in rows.iter() {
+        let s = row.fields;
+        if shape(s) != flags { return Err(Fault::Invalid(TRUN)); }
+        n = n.checked_sub(1).ok_or(Fault::Invalid(TRUN))?;
+        if s.size.is_none() && info.defaults.size.is_none() { return Err(Fault::Invalid(TRUN)); }
+        if s.duration.is_none() && info.defaults.duration.is_none() && n != 0 { return Err(Fault::Invalid(TRUN)); }
+        let value = resolve(s, defaults, next_dts, n == 0)?;
+        if value.size != row.bytes { return Err(Fault::Invalid(MDAT)); }
+        payload = payload.checked_add(row.bytes as u64).ok_or(Fault::TooLarge(MDAT))?;
+        if payload > limits.media { return Err(Fault::TooLarge(MDAT)); }
+        next_dts = value.end;
+        if value.composition < 0 { negative = true; }
+        if value.composition > 0x7fffffff { wide = true; }
+    }
+    if negative && wide { return Err(Fault::Invalid(TRUN)); }
+    if negative { flags |= 0x01000000; }
+    if info.first_flags.is_some() { flags |= 4; }
+    let mut width = 0u64;
+    for mask in [0x100, 0x200, 0x400, 0x800] {
+        if flags & mask != 0 { width = width.checked_add(4).ok_or(Fault::TooLarge(TRUN))?; }
+    }
+    let prefix = if info.first_flags.is_some() { 16u64 } else { 12u64 };
+    let body = width.checked_mul(count as u64).and_then(|n| n.checked_add(prefix)).ok_or(Fault::TooLarge(TRUN))?;
+    let mut tfhd_flags = 0x020000u32;
+    let mut tfhd_body = 8u64;
+    for (value, bit) in [(info.defaults.description, 2u32), (info.defaults.duration, 8), (info.defaults.size, 16), (info.defaults.flags, 32)] {
+        if value.is_some() {
+            tfhd_flags |= bit;
+            tfhd_body = tfhd_body.checked_add(4).ok_or(Fault::TooLarge(TFHD))?;
+        }
+    }
+    if count == 0 { tfhd_flags |= 0x010000; }
+    // mfhd = 16, tfdt = 20, and tfhd is sized from the fields it carries.
+    let traf = encoded_size(TRUN, body)?
+        .checked_add(encoded_size(TFHD, tfhd_body)?)
+        .and_then(|n| n.checked_add(20))
+        .ok_or(Fault::TooLarge(MOOF))?;
+    let moof = encoded_size(0x74726166, traf)?.checked_add(16).ok_or(Fault::TooLarge(MOOF))?;
+    if moof > limits.metadata { return Err(Fault::TooLarge(MOOF)); }
+    let media = write_header(MDAT, payload)?;
+    let offset = encoded_size(MOOF, moof)?.checked_add(media.len() as u64).ok_or(Fault::TooLarge(MOOF))?;
+    let offset = i32::try_from(offset).map_err(|_| Fault::TooLarge(MOOF))?;
+    let mut out = write_header(MOOF, moof)?;
+    put(&mut out, 16);
+    put(&mut out, 0x6d666864);
+    put(&mut out, 0);
+    put(&mut out, info.sequence);
+    out.extend_from_slice(&write_header(0x74726166, traf)?);
+    put(&mut out, u32::try_from(tfhd_body.checked_add(8).ok_or(Fault::TooLarge(TFHD))?).map_err(|_| Fault::TooLarge(TFHD))?);
+    put(&mut out, TFHD);
+    put(&mut out, tfhd_flags);
+    put(&mut out, info.defaults.id);
+    optional(&mut out, info.defaults.description);
+    optional(&mut out, info.defaults.duration);
+    optional(&mut out, info.defaults.size);
+    optional(&mut out, info.defaults.flags);
+    put(&mut out, 20);
+    put(&mut out, TFDT);
+    put(&mut out, 0x01000000);
+    out.extend_from_slice(&info.base.to_be_bytes());
+    out.extend_from_slice(&write_header(TRUN, body)?);
+    put(&mut out, flags);
+    put(&mut out, count);
+    out.extend_from_slice(&offset.to_be_bytes());
+    optional(&mut out, info.first_flags);
+    for row in rows.iter() {
+        let s = row.fields;
+        optional(&mut out, s.duration);
+        optional(&mut out, s.size);
+        optional(&mut out, s.flags);
+        if let Some(cts) = s.composition {
+            if negative {
+                out.extend_from_slice(&i32::try_from(cts).map_err(|_| Fault::Invalid(TRUN))?.to_be_bytes());
+            } else {
+                put(&mut out, u32::try_from(cts).map_err(|_| Fault::Invalid(TRUN))?);
+            }
+        }
+    }
+    out.extend_from_slice(&media);
+    Ok(Written { header: out, next_dts })
+}

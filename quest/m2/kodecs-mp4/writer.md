@@ -117,10 +117,6 @@ Implementation and evaluation:
 
 - linux - `just ci` and Rattle proof checks run on Linux
 
-## Required
-
-- [Extract streaming sans-IO fMP4/CMAF Demux and Mux](/quest/m2/kodecs-mp4/fmp4.md) - completes the `fmp4` engine required before running `moq-dev/moq`'s full evaluation
-
 ## Closes
 
 - [#540](https://github.com/moq-dev/kodecs/issues/540)
