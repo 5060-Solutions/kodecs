@@ -1,0 +1,100 @@
+//! One second of a render channel's low band, and the spectra of the part that capture now hears.
+//! Positions count samples and wrap. They compare by their difference.
+
+use crate::fft::{SILENT, Spectrum, forward};
+use crate::lanes::{VECTORS, load, splat, store};
+use std::simd::{num::*, prelude::*};
+
+/// Spectra kept, in blocks. The filters take fewer, but one more than their partitions.
+pub const HISTORY: usize = 32;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Render {
+    ring: [f32; 16384],
+    /// One past the last sample that came in.
+    written: u32,
+    /// One past the last sample in the newest spectrum.
+    end: u32,
+    /// Whether samples in the spectra had yet to come, and how many had come by then.
+    early: bool,
+    seen: u32,
+    newest: usize,
+    spectra: [Spectrum; HISTORY],
+    powers: [[f32; 88]; HISTORY],
+    /// The loudest of the last half second in each bin, slowly forgotten.
+    recent: [f32; 88],
+}
+
+impl Render {
+    /// Start with silence.
+    pub fn new() -> Render {
+        Render {
+            ring: [0.0; 16384], written: 0, end: 0, early: false, seen: 0, newest: 0,
+            spectra: [SILENT; HISTORY], powers: [[0.0; 88]; HISTORY], recent: [0.0; 88],
+        }
+    }
+
+    #[inline(always)]
+    pub fn written(&self) -> u32 { self.written }
+
+    /// Silence outside of the last second, including what has yet to come.
+    #[inline(always)]
+    pub fn at(&self, position: u32) -> f32 {
+        let age = self.written.wrapping_sub(position).wrapping_sub(1);
+        if age < 16384 { self.ring[(position & 16383) as usize] } else { 0.0 }
+    }
+
+    /// The spectrum of a block and the one before it, `back` blocks before the newest.
+    #[inline(always)]
+    pub fn spectrum(&self, back: usize) -> (&Spectrum, &[f32; 88])
+        requires { back < 32 }
+    {
+        let slot = (self.newest & 31) + 32 - back & 31;
+        (&self.spectra[slot], &self.powers[slot])
+    }
+
+    pub fn recent(&self) -> &[f32; 88] { &self.recent }
+
+    fn turn(&mut self, end: u32) {
+        let mut samples = [0.0; 160];
+        for i in 0..160_usize {
+            samples[i] = self.at(end.wrapping_sub(160).wrapping_add(i as u32));
+        }
+        let spectrum = forward(&samples);
+        let slot = (self.newest & 31) + 1 & 31;
+        for i in 0..VECTORS {
+            let (re, im) = (load(&spectrum.re, 8 * i), load(&spectrum.im, 8 * i));
+            let power = re * re + im * im;
+            store(&mut self.powers[slot], 8 * i, power);
+            let recent = power.simd_max(load(&self.recent, 8 * i) * splat(0.97) + splat(1e-20));
+            store(&mut self.recent, 8 * i, recent);
+        }
+        self.spectra[slot] = spectrum;
+        self.newest = slot;
+    }
+
+    /// Move the spectra on to the frame before `end`. Usually that is the next one.
+    pub fn view(&mut self, end: u32) {
+        if end == self.end.wrapping_add(160) && !(self.early && self.seen != self.written) {
+            self.turn(end.wrapping_sub(80));
+            self.turn(end);
+        } else {
+            for back in 0..HISTORY {
+                self.turn(end.wrapping_sub(80 * (31 - back as u32)));
+            }
+        }
+        self.end = end;
+        self.early = self.written.wrapping_sub(end).cast_signed() < 0;
+        self.seen = self.written;
+    }
+
+    /// Append ten milliseconds.
+    pub fn push(&mut self, low: &[f32]) -> bool {
+        if low.len() != 160 { return false; }
+        for i in 0..160_usize {
+            self.ring[(self.written.wrapping_add(i as u32) & 16383) as usize] = low[i];
+        }
+        self.written = self.written.wrapping_add(160);
+        true
+    }
+}

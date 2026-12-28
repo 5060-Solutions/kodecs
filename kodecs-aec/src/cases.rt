@@ -1,8 +1,11 @@
 //! Hash each sample's bits for differential execution of the translated code.
-//! Each byte is a frame. Its remainder by three picks the rate, and from 128 up
-//! its impulse is faint enough for the DC blockers to settle to zero.
+use crate::adapt::Path;
+use crate::align::Aligner;
 use crate::bank::{analyze, synthesize};
+use crate::echo::{Canceller, clips};
 use crate::limiter::limit;
+use crate::lanes::{real, sample};
+use crate::render::Render;
 use crate::resample::resample;
 
 fn mix(hash: u64, samples: &[f32]) -> u64 {
@@ -13,6 +16,8 @@ fn mix(hash: u64, samples: &[f32]) -> u64 {
     hash
 }
 
+/// Each byte is a frame. Its remainder by three picks the rate, and from 128 up
+/// its impulse is faint enough for the DC blockers to settle to zero.
 pub fn quantum(bytes: &[u8]) -> u64 {
     let mut input = [0.0_f32; 480];
     let mut bands = [0.0_f32; 480];
@@ -44,6 +49,49 @@ pub fn quantum(bytes: &[u8]) -> u64 {
         if !limit(&mut input[..m], &mut bands[..m], &mut delay) { return 0; }
         limit(&mut input[..m], &mut bands[..m], &mut delay);
         hash = mix(mix(mix(hash, &input), &bands), &state);
+    }
+    hash
+}
+
+/// Each byte is a frame of stereo render, and of a capture channel that hears both three blocks later.
+/// Its two low bits pick the number of bands. The others leave out render (4), let capture clip (8), make
+/// the frame as loud as the canceller takes (16) or as good as silent (32), move the filters by two blocks
+/// (64), or start over (128).
+pub fn echo(bytes: &[u8]) -> u64 {
+    let mut renders = [Render::new(); 2];
+    let mut paths = [Path::new(); 2];
+    let mut aligner = Aligner::new();
+    let mut canceller = Canceller::new();
+    let mut past = [0.0_f32; 480];
+    let mut seed = 1_u32;
+    let mut hash = 7_u64;
+    for &byte in bytes {
+        let n = match byte & 3 { 0 => 160, 1 => 320, _ => 480 };
+        let size = if byte & 16 != 0 { 65536.0_f32 } else if byte & 32 != 0 { 1e-19 } else { 0.25 };
+        let mut lows = [[0.0_f32; 160]; 2];
+        for low in lows.iter_mut() {
+            for x in low.iter_mut() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *x = sample((real(f32::from_bits(seed >> 9 | 0x4000_0000)) - 3.0) * real(size));
+            }
+        }
+        past.copy_within(160.., 0);
+        for i in 0..160_usize { past[320 + i] = sample(real(lows[0][i]) * 0.5 - real(lows[1][i]) * 0.25); }
+        if byte & 4 == 0 {
+            if !renders[0].push(&lows[0]) || !renders[1].push(&lows[1]) { return 0; }
+        }
+        let mut bands = [0.0_f32; 480];
+        bands[..240].copy_from_slice(&past[80..320]);
+        let alignment = aligner.align(&renders, &bands, 480, canceller.healthy());
+        hash = (hash ^ aligner.lag() as u64).wrapping_mul(0x100000001b3);
+        for render in renders.iter_mut() { render.view(alignment.end); }
+        if alignment.reset || byte & 128 != 0 { canceller.restart(&mut paths); }
+        if byte & 64 != 0 || alignment.shift != 0 {
+            for path in paths.iter_mut() { path.shift(alignment.shift.saturating_add(2)); }
+        }
+        if !canceller.cancel(&mut paths, &renders, &mut bands[..n], byte & 8 != 0 || clips(&lows[0])) { return 0; }
+        let levels = canceller.levels();
+        hash = mix(mix(hash, &bands), &[levels.capture, levels.residual, levels.echo, levels.render]);
     }
     hash
 }

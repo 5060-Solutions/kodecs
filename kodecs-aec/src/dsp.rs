@@ -1,7 +1,7 @@
 //! The shell validates every plane before the first update to stream state.
 #![forbid(unsafe_code)]
 
-use crate::api;
+use crate::api::{self, Aligner, Canceller, Path, Render};
 
 #[cfg(test)]
 mod test;
@@ -93,7 +93,7 @@ impl Resampler {
 
 	/// Convert one ten-millisecond plane. At 16 kHz this is an identity operation.
 	pub fn process(&mut self, input: &[f32], output: &mut [f32]) -> Result<(), Error> {
-		validate(input, self.input.frame_samples(), true)?;
+		validate(input, self.input.frame_samples(), FILTER_LIMIT)?;
 		length(output, self.output.frame_samples())?;
 		let n = if self.output == FrameRate::Khz16 { 193 } else { 189 };
 		assert!(api::resample(input, output, &mut self.history[..n]));
@@ -108,16 +108,20 @@ fn length(frame: &[f32], n: usize) -> Result<(), Error> {
 	Ok(())
 }
 
-fn validate(frame: &[f32], n: usize, filtering: bool) -> Result<(), Error> {
+/// Each DC blocker's absolute impulse sum is <2, each analysis row's <4 and
+/// the summed synthesis rows' <3*3*4. Leave another bit for rounding.
+const FILTER_LIMIT: f32 = f32::MAX / 2048.0;
+/// The echo canceller multiplies energies. Even 16-bit samples that nobody scaled
+/// to one fit, and the square of what 65536 gives a spectrum is far from overflow.
+const ECHO_LIMIT: f32 = 65536.0;
+
+fn validate(frame: &[f32], n: usize, limit: f32) -> Result<(), Error> {
 	length(frame, n)?;
 	for sample in frame {
 		if !sample.is_finite() {
 			return Err(Error::NonFinite);
 		}
-		// Each DC blocker's absolute impulse sum is <2, each analysis
-		// row's <4 and the summed synthesis rows' <3*3*4. Leave another
-		// bit for rounding. The standalone limiter accepts all finite f32.
-		if filtering && sample.abs() > f32::MAX / 2048.0 {
+		if sample.abs() > limit {
 			return Err(Error::OutOfRange);
 		}
 	}
@@ -154,7 +158,7 @@ impl BandSplitter {
 	pub fn split(&mut self, input: &[f32], bands: &mut [f32]) -> Result<(), Error> {
 		let n = self.rate.frame_samples();
 		length(bands, n)?;
-		validate(input, n, true)?;
+		validate(input, n, FILTER_LIMIT)?;
 		assert!(api::analyze(input, bands, &mut self.analysis, false));
 		Ok(())
 	}
@@ -163,7 +167,7 @@ impl BandSplitter {
 	pub fn synthesize(&mut self, bands: &[f32], output: &mut [f32]) -> Result<(), Error> {
 		let n = self.rate.frame_samples();
 		length(output, n)?;
-		validate(bands, n, true)?;
+		validate(bands, n, FILTER_LIMIT)?;
 		assert!(api::synthesize(bands, output, &mut self.synthesis));
 		Ok(())
 	}
@@ -187,12 +191,12 @@ impl Limiter {
 		Ok(Self { rate, channels, state })
 	}
 
-	fn validate(&self, planes: &[&mut [f32]], filtering: bool) -> Result<(), Error> {
+	fn validate(&self, planes: &[&mut [f32]], limit: f32) -> Result<(), Error> {
 		if planes.len() != self.channels {
 			return Err(Error::InvalidChannels);
 		}
 		for plane in planes {
-			validate(plane, self.rate.frame_samples(), filtering)?;
+			validate(plane, self.rate.frame_samples(), limit)?;
 		}
 		Ok(())
 	}
@@ -200,7 +204,7 @@ impl Limiter {
 	/// Limit one frame in place. Reports whether this input crossed the knee
 	/// on either channel, independently of gain recovery from earlier frames.
 	pub fn process(&mut self, planes: &mut [&mut [f32]]) -> Result<bool, Error> {
-		self.validate(planes, false)?;
+		self.validate(planes, f32::MAX)?;
 		Ok(self.apply(planes))
 	}
 
@@ -217,18 +221,24 @@ impl Limiter {
 	}
 }
 
-/// Live capture measurements. Echo metrics remain zero until AEC3 is enabled.
+/// Live capture measurements. Echo metrics are zero until an echo is found and once it is
+/// lost, and hold their last value while render is silent or the microphone is muted.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Telemetry {
-	/// Echo return loss enhancement in decibels.
+	/// Echo return loss enhancement in decibels, of the linear filter alone.
+	/// Residual suppression doesn't count, so that muting everything can't look good.
 	pub erle_db: f32,
-	/// Estimated render-to-capture delay in milliseconds.
+	/// Estimated render-to-capture delay in milliseconds, counted from the
+	/// `process_render` call to the `process_capture` call.
 	pub delay_ms: f32,
-	/// Echo return loss in decibels.
+	/// Echo return loss in decibels, from render to its echo in capture.
 	pub echo_return_loss_db: f32,
 	/// Either channel crossed the limiter knee in the last capture frame.
 	pub saturated: bool,
+	/// Capture clipped within the last 100 ms while render was playing, so its
+	/// echo is distorted and is suppressed harder.
+	pub echo_saturated: bool,
 }
 
 /// Format of one direction of an [`AudioProcessor`].
@@ -248,63 +258,122 @@ impl Stream {
 	}
 }
 
-/// Independent render and capture histories for caller-owned planar audio.
+/// Cancels the echo of render in capture, for caller-owned planar audio.
 /// The two directions share neither a rate nor a channel layout.
 #[derive(Clone)]
 pub struct AudioProcessor {
 	render: Stream,
 	render_banks: [BandSplitter; 2],
 	capture_banks: [BandSplitter; 2],
+	renders: Vec<Render>,
+	aligner: Box<Aligner>,
+	/// One for each capture channel, and for each of those one path from each render channel.
+	cancellers: Vec<Canceller>,
+	paths: Vec<Path>,
 	limiter: Limiter,
 	telemetry: Telemetry,
 }
 
 impl AudioProcessor {
 	/// Configure each direction for one or two planes at its own rate.
+	/// This allocates all that the processor will ever need.
 	pub fn new(render: Stream, capture: Stream) -> Result<Self, Error> {
 		count(render.channels)?;
+		let limiter = Limiter::new(capture.rate, capture.channels)?;
 		Ok(Self {
 			render,
 			render_banks: std::array::from_fn(|_| BandSplitter::new(render.rate)),
 			capture_banks: std::array::from_fn(|_| BandSplitter::new(capture.rate)),
-			limiter: Limiter::new(capture.rate, capture.channels)?,
+			renders: vec![Render::new(); render.channels],
+			aligner: Box::new(Aligner::new()),
+			cancellers: vec![Canceller::new(); capture.channels],
+			paths: vec![Path::new(); render.channels * capture.channels],
+			limiter,
 			telemetry: Telemetry::default(),
 		})
 	}
 
-	/// Split each unfiltered render reference into contiguous 16 kHz bands.
-	/// Every plane holds ten milliseconds at the render rate, and each output
-	/// plane has the same length as its input.
+	/// Take ten milliseconds that are about to play, and split each plane into
+	/// contiguous 16 kHz bands. Every plane is at the render rate, unfiltered, and
+	/// each output plane has the same length as its input. Call this before the
+	/// `process_capture` that may hear it. A few calls may come late or in a burst.
 	pub fn process_render(&mut self, input: &[&[f32]], bands: &mut [&mut [f32]]) -> Result<(), Error> {
 		if input.len() != self.render.channels || bands.len() != input.len() {
 			return Err(Error::InvalidChannels);
 		}
 		let n = self.render.rate.frame_samples();
 		for (plane, dest) in input.iter().zip(bands.iter()) {
-			validate(plane, n, true)?;
+			validate(plane, n, ECHO_LIMIT)?;
 			length(dest, n)?;
 		}
-		for ((plane, dest), bank) in input.iter().zip(bands).zip(&mut self.render_banks) {
+		let banks = self.render_banks.iter_mut().zip(&mut self.renders);
+		for ((plane, dest), (bank, render)) in input.iter().zip(bands).zip(banks) {
 			assert!(api::analyze(plane, dest, &mut bank.analysis, false));
+			assert!(render.push(&dest[..160]));
 		}
 		Ok(())
 	}
 
-	/// Remove DC before band analysis, resynthesize and limit in place.
+	/// Remove DC and echo, and limit in place.
 	pub fn process_capture(&mut self, planes: &mut [&mut [f32]]) -> Result<Telemetry, Error> {
-		self.limiter.validate(planes, true)?;
-		let mut scratch = [0.0; 480];
-		for (plane, bank) in planes.iter_mut().zip(&mut self.capture_banks) {
-			let bands = &mut scratch[..plane.len()];
-			assert!(api::analyze(plane, bands, &mut bank.analysis, true));
-			assert!(api::synthesize(bands, plane, &mut bank.synthesis));
+		self.limiter.validate(planes, ECHO_LIMIT)?;
+		let n = self.limiter.rate.frame_samples();
+		let mut scratch = [0.0; 960];
+		let bands = &mut scratch[..n * planes.len()];
+		let mut clipped = [false; 2];
+		for (i, plane) in planes.iter().enumerate() {
+			clipped[i] = api::clips(plane);
+			let dest = &mut bands[n * i..][..n];
+			assert!(api::analyze(plane, dest, &mut self.capture_banks[i].analysis, true));
 		}
+		let healthy = self.cancellers.iter().any(Canceller::healthy);
+		let alignment = self.aligner.align(&self.renders, bands, n, healthy);
+		for render in &mut self.renders {
+			render.view(alignment.end);
+		}
+		if alignment.shift != 0 {
+			for path in &mut self.paths {
+				path.shift(alignment.shift);
+			}
+		}
+		let paths = self.paths.chunks_exact_mut(self.render.channels);
+		for (i, (canceller, paths)) in self.cancellers.iter_mut().zip(paths).enumerate() {
+			if alignment.reset {
+				canceller.restart(paths);
+			}
+			let bands = &mut bands[n * i..][..n];
+			assert!(canceller.cancel(paths, &self.renders, bands, clipped[i]));
+			assert!(api::synthesize(bands, planes[i], &mut self.capture_banks[i].synthesis));
+		}
+		self.measure();
 		self.telemetry.saturated = self.limiter.apply(planes);
 		Ok(self.telemetry)
+	}
+
+	fn measure(&mut self) {
+		let (mut capture, mut residual, mut echo, mut render) = (0.0, 0.0, 0.0, 0.0);
+		self.telemetry.echo_saturated = false;
+		for canceller in &self.cancellers {
+			let levels = canceller.levels();
+			capture += levels.capture;
+			residual += levels.residual;
+			echo += levels.echo;
+			render += levels.render;
+			self.telemetry.echo_saturated |= levels.saturated;
+		}
+		let found = echo > 0.0;
+		self.telemetry.erle_db = if found { decibels(capture, residual) } else { 0.0 };
+		self.telemetry.echo_return_loss_db = if found { decibels(render, echo) } else { 0.0 };
+		self.telemetry.delay_ms = self.aligner.lag() as f32 / 16.0;
 	}
 
 	/// Last successful capture measurements.
 	pub const fn telemetry(&self) -> Telemetry {
 		self.telemetry
 	}
+}
+
+/// The ratio of two energies. The floor keeps it finite.
+fn decibels(above: f32, below: f32) -> f32 {
+	10.0 * ((above + 1e-20) / (below + 1e-20)).log10()
 }

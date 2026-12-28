@@ -95,6 +95,8 @@ fn capture_blocks_dc_and_rumble_but_render_preserves_dc() {
 		}
 		assert!(reference[..160].iter().all(|x| (*x - 0.5).abs() < 0.001));
 		assert!(mic.iter().all(|x| x.abs() < 1.0 / 32768.0));
+		// Without render, so that nothing is suppressed.
+		let mut dsp = AudioProcessor::new(Stream::new(rate, 1), Stream::new(rate, 1)).unwrap();
 		for hz in [10, 1000] {
 			let mut out = Vec::new();
 			for frame in 0..20 {
@@ -198,9 +200,11 @@ fn directions_keep_their_own_rate_and_layout() {
 	for render in RATES {
 		for capture in RATES {
 			let mut dsp = AudioProcessor::new(Stream::new(render, 2), Stream::new(capture, 1)).unwrap();
-			// What each direction gives when it runs alone at its own rate.
+			// What the banks give alone. The canceller only hears the low bands, so it does the same with
+			// render that is at 16 kHz to begin with.
 			let mut banks = [BandSplitter::new(render), BandSplitter::new(render)];
-			let mut alone = AudioProcessor::new(Stream::new(capture, 1), Stream::new(capture, 1)).unwrap();
+			let low = Stream::new(FrameRate::Khz16, 2);
+			let mut alone = AudioProcessor::new(low, Stream::new(capture, 1)).unwrap();
 			let (n, m) = (render.frame_samples(), capture.frame_samples());
 			let left = tone(n, 1000, 0.5);
 			let right = tone(n, 3000, 0.25);
@@ -212,6 +216,9 @@ fn directions_keep_their_own_rate_and_layout() {
 					bank.split(input, &mut expected).unwrap();
 					assert_eq!(*bands, expected, "render {render:?} capture {capture:?}");
 				}
+				alone
+					.process_render(&[&a[..160], &b[..160]], &mut [&mut [0.0; 160], &mut [0.0; 160]])
+					.unwrap();
 				let mut mic = tone(m, 2000, 0.5);
 				let mut expected = mic.clone();
 				let telemetry = dsp.process_capture(&mut [&mut mic]).unwrap();
@@ -239,9 +246,9 @@ fn directions_keep_their_own_rate_and_layout() {
 }
 
 #[test]
-fn capture_latency_is_the_bank_and_the_lookahead() {
-	// Samples at each rate, so 1 ms at 16 kHz and 4.94 ms at 32 and 48 kHz.
-	for (rate, expected) in RATES.into_iter().zip([16, 158, 237]) {
+fn capture_latency_is_the_bank_the_canceller_and_the_lookahead() {
+	// Samples at each rate, so 6 ms at 16 kHz and 9.94 ms at 32 and 48 kHz.
+	for (rate, expected) in RATES.into_iter().zip([96, 318, 477]) {
 		let n = rate.frame_samples();
 		let stream = Stream::new(rate, 1);
 		let mut dsp = AudioProcessor::new(stream, stream).unwrap();
@@ -250,7 +257,7 @@ fn capture_latency_is_the_bank_and_the_lookahead() {
 		dsp.process_capture(&mut [&mut mic]).unwrap();
 		let peak = (0..n).max_by(|&a, &b| mic[a].abs().total_cmp(&mic[b].abs())).unwrap();
 		assert_eq!(peak, expected, "{rate:?}");
-		assert_eq!(rate.bank_delay() + n / 10, expected);
+		assert_eq!(rate.bank_delay() + n / 2 + n / 10, expected);
 	}
 }
 

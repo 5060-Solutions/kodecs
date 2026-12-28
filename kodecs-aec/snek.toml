@@ -6,6 +6,21 @@ exports = [
   "kodecs_aec::bank::synthesize",
   "kodecs_aec::resample::resample",
   "kodecs_aec::cases::quantum",
+  "kodecs_aec::cases::echo",
   "kodecs_aec::limiter::limit",
+  "kodecs_aec::render::impl-Render::new",
+  "kodecs_aec::render::impl-Render::push",
+  "kodecs_aec::render::impl-Render::view",
+  "kodecs_aec::align::impl-Aligner::new",
+  "kodecs_aec::align::impl-Aligner::align",
+  "kodecs_aec::align::impl-Aligner::lag",
+  "kodecs_aec::adapt::impl-Path::new",
+  "kodecs_aec::adapt::impl-Path::shift",
+  "kodecs_aec::echo::clips",
+  "kodecs_aec::echo::impl-Canceller::new",
+  "kodecs_aec::echo::impl-Canceller::cancel",
+  "kodecs_aec::echo::impl-Canceller::healthy",
+  "kodecs_aec::echo::impl-Canceller::levels",
+  "kodecs_aec::echo::impl-Canceller::restart",
 ]
-interpreted = ["kodecs_aec::cases::quantum"]
+interpreted = ["kodecs_aec::cases::quantum", "kodecs_aec::cases::echo"]

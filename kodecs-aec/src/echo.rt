@@ -1,0 +1,316 @@
+//! Cancels the echo of one or two render channels in one capture channel, a block of five milliseconds at a time.
+
+use crate::adapt::{Load, PARTITIONS, Path};
+use crate::fft::{SILENT, Spectrum, forward, inverse};
+use crate::lanes::{F, VECTORS, energy, load, real, sample, splat, store, total};
+use crate::render::Render;
+use crate::suppress::{Echo, Suppressor};
+use std::simd::{num::*, prelude::*};
+
+/// The part of the echo estimate that has to be in capture.
+const MOVED: f32 = 0.5;
+
+/// Below about -90 dBFS a block of capture comes from a microphone that is muted.
+const MUTED: f32 = 1e-7;
+/// Blocks of loud render after which an echo that wasn't found isn't there.
+const ENOUGH: u32 = 200;
+
+/// Smoothed energies of a block, for telemetry.
+#[derive(Clone, Copy)]
+pub struct Levels {
+    pub capture: f32,
+    /// Capture less the linear echo estimate, before suppression.
+    pub residual: f32,
+    pub echo: f32,
+    pub render: f32,
+    /// Capture clipped lately while there may have been echo.
+    pub saturated: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Canceller {
+    suppressor: Suppressor,
+    /// The residual's power in each bin, smoothed.
+    noise: [f32; 88],
+    /// Smoothed energies of capture and of both filters' errors.
+    capture: f32,
+    main: f32,
+    shadow: f32,
+    /// Blocks for which one filter was much better than the other, or main worse than none.
+    ahead: u32,
+    behind: u32,
+    lost: u32,
+    /// The error that went out: main, shadow or capture itself.
+    choice: u8,
+    turn: usize,
+    /// Blocks since capture clipped.
+    unclipped: u32,
+    found: bool,
+    /// Blocks of loud render since the filters started.
+    tried: u32,
+    /// Smoothed products of the echo estimate with capture and with itself. They agree for as long as the
+    /// echo path holds, whatever else capture has, as that doesn't correlate.
+    agreed: f32,
+    estimated: f32,
+    levels: Levels,
+    /// What the room does after the filters end: the power it returns there, and how much of
+    /// that is left a block later.
+    end: [f32; 88],
+    decay: f32,
+    /// The echo's power from after the filters end.
+    late: [f32; 88],
+}
+
+fn difference(capture: &[f32; 80], echo: &Spectrum) -> [f32; 80] {
+    let samples = inverse(echo);
+    let mut error = [0.0; 80];
+    for i in 0..10_usize { store(&mut error, 8 * i, load(capture, 8 * i) - load(&samples, 80 + 8 * i)); }
+    error
+}
+
+/// The spectrum of an error, whose first half would only be known with the next one.
+fn padded(error: &[f32; 80]) -> Spectrum {
+    let mut samples = [0.0; 160];
+    samples[80..].copy_from_slice(error);
+    forward(&samples)
+}
+
+/// Of 0 to 1.
+fn cube_root(x: F) -> F {
+    if !(x > real(1e-9)) { return real(0.0); }
+    let mut root = real(f32::from_bits(x.to_bits() / 3 + 0x2a55_5555));
+    for _i in 0..3_usize { root = (root * 2.0 + x / (root * root)) / 3.0; }
+    root
+}
+
+fn smoothed(old: f32, new: f32, keep: f32) -> f32 {
+    sample(real(old) * real(keep) + real(new) * (real(1.0) - real(keep)) + 1e-20)
+}
+
+const UNHEARD: Levels = Levels { capture: 0.0, residual: 0.0, echo: 0.0, render: 0.0, saturated: false };
+
+impl Canceller {
+    pub fn new() -> Canceller {
+        Canceller {
+            suppressor: Suppressor::new(), noise: [0.0; 88], capture: 0.0, main: 0.0, shadow: 0.0, ahead: 0, behind: 0,
+            lost: 0, choice: 0, turn: 0, unclipped: 1000, found: false, agreed: 0.0, estimated: 0.0,
+            levels: UNHEARD, tried: 0,
+            end: [0.0; 88], decay: 0.5, late: [0.0; 88],
+        }
+    }
+
+    pub fn levels(&self) -> Levels { self.levels }
+
+    /// Whether the filters cancel well now.
+    pub fn healthy(&self) -> bool { self.found && real(self.main) * 4.0 < real(self.capture) }
+
+    /// Forget the echo path, for another delay.
+    pub fn restart(&mut self, paths: &mut [Path]) {
+        for path in paths { path.reset(true); }
+        (self.found, self.tried, self.levels) = (false, 0, UNHEARD);
+    }
+
+    /// Cancel ten milliseconds in place, contiguous bands of 160 samples, low first. The output is 80 samples
+    /// of each band late. It fails, and changes nothing, if a slice has another length.
+    pub fn cancel(&mut self, paths: &mut [Path], renders: &[Render], bands: &mut [f32], clipped: bool) -> bool {
+        let n = bands.len();
+        if (n != 160 && n != 320 && n != 480) || paths.len() != renders.len() { return false; }
+        if clipped { self.unclipped = 0; }
+        for b in 0..2_usize {
+            let mut block = [0.0; 80];
+            block.copy_from_slice(&bands[80 * b..80 * b + 80]);
+            let active = self.block(paths, renders, 1 - b, &mut block);
+            bands[80 * b..80 * b + 80].copy_from_slice(&block);
+            for k in 1..n / 160 {
+                let at = 160 * k + 80 * b;
+                block.copy_from_slice(&bands[at..at + 80]);
+                self.suppressor.high(k - 1, active, &mut block);
+                bands[at..at + 80].copy_from_slice(&block);
+            }
+            self.suppressor.settle();
+        }
+        true
+    }
+
+    fn block(&mut self, paths: &mut [Path], renders: &[Render], back: usize, block: &mut [f32; 80]) -> bool
+        requires { (back < 2) × (length paths.old ≡ length renders.now) }
+        ensures { length paths.new ≡ length paths.old }
+    {
+        let capture = *block;
+        let (mut main, mut shadow) = (SILENT, SILENT);
+        let mut seen = Load { plain: [0.0; 88], doubted: [0.0; 88] };
+        let mut recent = [0.0; 88];
+        for r in 0..renders.len() {
+            paths[r].predict(&renders[r], back, &mut main, &mut shadow, &mut seen);
+            for i in 0..VECTORS {
+                let sum = load(&recent, 8 * i) + load(renders[r].recent(), 8 * i);
+                store(&mut recent, 8 * i, sum);
+            }
+        }
+        let muted = real(energy(&capture)) < real(MUTED);
+        if muted { return self.mute(&capture, block); }
+        let (by_main, by_shadow) = (difference(&capture, &main), difference(&capture, &shadow));
+        let (heard, left, other) = (energy(&capture), energy(&by_main), energy(&by_shadow));
+        // A sum that overflowed anywhere ends up here, also as a NaN.
+        if !(left < 1e15 && other < 1e15) {
+            self.restart(paths);
+            self.noise = [0.0; 88];
+            (self.main, self.shadow, self.capture) = (0.0, 0.0, 0.0);
+            self.suppressor = Suppressor::new();
+            *block = capture;
+            return false;
+        }
+        self.capture = smoothed(self.capture, heard, 0.95);
+        self.main = smoothed(self.main, left, 0.95);
+        self.shadow = smoothed(self.shadow, other, 0.95);
+
+        let mut loud = splat(0.0);
+        for i in 0..VECTORS { loud = loud + load(&seen.plain, 8 * i); }
+        let loud = real(total(loud));
+        self.unclipped = self.unclipped.saturating_add(1);
+        // The filter bank spreads a clipped sample over two more blocks.
+        if loud > real(1e-2) && self.unclipped > 4 {
+            let (main_error, shadow_error) = (padded(&by_main), padded(&by_shadow));
+            for i in 0..VECTORS {
+                let (re, im) = (load(&main_error.re, 8 * i), load(&main_error.im, 8 * i));
+                let now = re * re + im * im;
+                let mean = load(&self.noise, 8 * i) * splat(0.8) + now * splat(0.2) + splat(1e-9);
+                store(&mut self.noise, 8 * i, mean);
+            }
+            self.tried = self.tried.saturating_add(1);
+            self.turn = if self.turn < PARTITIONS - 1 { self.turn + 1 } else { 0 };
+            for r in 0..renders.len() {
+                paths[r].adapt(&renders[r], back, &main_error, &self.noise, &seen);
+                paths[r].follow(&renders[r], back, &shadow_error, &seen, self.turn);
+            }
+            self.judge(paths);
+        }
+        let error = self.pick(&capture, &by_main, &by_shadow);
+
+        let left = energy(&error);
+        let best = if self.choice == 1 { &by_shadow } else { &by_main };
+        let mut linear = [0.0; 80];
+        for i in 0..10_usize { store(&mut linear, 8 * i, load(&capture, 8 * i) - load(best, 8 * i)); }
+        let echo = energy(&linear);
+        let mut product = splat(0.0);
+        for i in 0..10_usize { product = product + load(&linear, 8 * i) * load(&capture, 8 * i); }
+        self.agreed = smoothed(self.agreed, total(product), 0.9);
+        self.estimated = smoothed(self.estimated, echo, 0.9);
+        // The echo moved, and until the filters follow, all that may be echo has to go.
+        let moved = real(self.estimated) > real(1e-6) && real(self.agreed) < real(self.estimated) * real(MOVED);
+        // Half of the bins, for 24 windows of two blocks.
+        let render = sample(loud / 3840.0);
+        // Skip near-end speech, by the echo that there was so far, so that a filter that fails still counts.
+        let expected = real(self.levels.echo) / (real(self.levels.render) + 1e-20) * real(render);
+        if self.found && loud > real(1e-2) && real(echo).max(expected) > real(heard) * 0.5 {
+            self.levels = Levels {
+                capture: smoothed(self.levels.capture, heard, 0.98),
+                residual: smoothed(self.levels.residual, left, 0.98),
+                echo: smoothed(self.levels.echo, echo, 0.98),
+                render: smoothed(self.levels.render, render, 0.98),
+                saturated: false,
+            };
+        }
+        self.reverberate(paths, renders, back);
+        let clipped = self.unclipped <= 4;
+        let echo = Echo { render: recent, late: self.late, linear, doubted: seen.doubted, found: self.found && !moved, absent: !self.found && self.tried >= ENOUGH, clipped, muted: false };
+        let active = self.suppressor.process(&capture, &error, &echo, block);
+        self.levels.saturated = active && self.unclipped <= 20;
+        active
+    }
+
+    /// Pass silence, and learn nothing from it.
+    fn mute(&mut self, capture: &[f32; 80], block: &mut [f32; 80]) -> bool {
+        let echo = Echo {
+            render: [0.0; 88], late: [0.0; 88], linear: [0.0; 80], doubted: [0.0; 88], found: self.found, absent: false,
+            clipped: false, muted: true,
+        };
+        self.levels.saturated = false;
+        self.suppressor.process(capture, capture, &echo, block)
+    }
+
+    /// Follow the reverberation that outlasts the filters. In a room it falls by the same factor each block.
+    fn reverberate(&mut self, paths: &[Path], renders: &[Render], back: usize)
+        requires { (back < 2) × (length paths.now ≡ length renders.now) }
+    {
+        if self.turn == 0 {
+            self.end = [0.0; 88];
+            let (mut early, mut late) = (real(1e-20), real(0.0));
+            for path in paths {
+                let (a, b) = path.end(&mut self.end);
+                early += real(a);
+                late += real(b);
+            }
+            // The twelfth root, as the halves are twelve blocks apart.
+            let ratio = (late / early).sqrt().sqrt();
+            self.decay = sample(cube_root(ratio)).clamp(0.3, 0.95);
+        }
+        let decay = splat(self.decay);
+        for i in 0..VECTORS {
+            let mut power = splat(0.0);
+            for render in renders { power = power + load(render.spectrum(PARTITIONS + back).1, 8 * i); }
+            // Capture has the energy of half as many samples in its window.
+            let next = (load(&self.late, 8 * i) + power * load(&self.end, 8 * i) * splat(0.5)) * decay + splat(1e-20);
+            store(&mut self.late, 8 * i, next);
+        }
+    }
+
+    /// Let the better filter teach the other, and give up on both if they add echo.
+    fn judge(&mut self, paths: &mut [Path])
+        ensures { length paths.new ≡ length paths.old }
+    {
+        let (capture, main, shadow) = (real(self.capture), real(self.main), real(self.shadow));
+        self.ahead = if shadow < main * 0.5 { self.ahead.saturating_add(1) } else { 0 };
+        self.behind = if main < shadow * 0.7 { self.behind.saturating_add(1) } else { 0 };
+        self.lost = if main > capture * 1.5 && shadow > capture * 1.5 { self.lost.saturating_add(1) } else { 0 };
+        if self.ahead >= 5 {
+            for i in 0..paths.len() { paths[i].take_shadow(); }
+            self.main = self.shadow;
+            self.ahead = 0;
+            self.suppressor.doubt();
+        } else if self.behind >= 20 {
+            for i in 0..paths.len() { paths[i].take_main(); }
+            self.shadow = self.main;
+            self.behind = 0;
+        }
+        if self.lost >= 10 {
+            // Where there was no echo, it was near-end speech that led the filters astray.
+            let likely = self.found || self.tried < ENOUGH;
+            for i in 0..paths.len() { paths[i].reset(likely); }
+            if self.found { self.tried = 0; }
+            self.main = self.capture;
+            self.shadow = self.capture;
+            self.lost = 0;
+            (self.found, self.levels) = (false, UNHEARD);
+        }
+        if real(self.main) < capture * 0.5 { self.found = true; }
+    }
+
+    /// The error with the least energy lately, faded over a block when that changes.
+    fn pick(&mut self, capture: &[f32; 80], main: &[f32; 80], shadow: &[f32; 80]) -> [f32; 80] {
+        let old = self.choice;
+        let mut best = real(self.main);
+        self.choice = 0;
+        if real(self.shadow) < best * 0.7 {
+            best = real(self.shadow);
+            self.choice = 1;
+        }
+        if real(self.capture) < best * 0.9 { self.choice = 2; }
+        let from = match old { 0 => main, 1 => shadow, _ => capture };
+        let to = match self.choice { 0 => main, 1 => shadow, _ => capture };
+        let mut error = [0.0; 80];
+        for i in 0..80_usize {
+            let part = real((i as u8 + 1) as f32) * 0.0125;
+            error[i] = sample(real(from[i]) + (real(to[i]) - real(from[i])) * part);
+        }
+        error
+    }
+}
+
+/// Whether any sample is at full scale, or nearly.
+pub fn clips(plane: &[f32]) -> bool {
+    for x in plane {
+        if x.abs() >= 0.99 { return true; }
+    }
+    false
+}

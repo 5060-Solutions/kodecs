@@ -25,4 +25,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "aec_cancel"
+path = "fuzz_targets/aec_cancel.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

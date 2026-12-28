@@ -1,23 +1,62 @@
 # kodecs-aec
 
-Allocation-free audio front-end DSP for ten-millisecond planar `f32` frames.
+Acoustic echo cancellation for ten-millisecond planar `f32` frames, without allocations
+after construction.
 
-`kodecs-aec` supports 16, 32, and 48 kHz planes, one or two channels, DC blocking,
+Give `AudioProcessor::process_render` what is about to play and
+`AudioProcessor::process_capture` what the microphone heard, and capture comes back
+without the echo. The crate also supports 16, 32, and 48 kHz planes, one or two channels, DC blocking,
 near-perfect two- and three-band splitting and synthesis, 16/32/48 kHz frame
 resampling, and a continuous soft-knee limiter with bounded look-ahead. Render and
 capture each have their own rate and channel count. Every processing method uses
 caller-owned buffers and rejects non-finite input before committing state.
 
+## Echo cancellation
+
+The canceller works on the 0 to 8 kHz band in blocks of 5 ms:
+
+1. **Delay.** A matched filter in the frequency domain finds the echo between 0 and
+   500 ms after render, and follows it when it jumps. Render calls may come late or in
+   bursts of a few frames, and either stream may pause or lose some.
+2. **Linear filters.** For each pair of a render and a capture channel, a partitioned
+   filter of 120 ms models the echo path. The main filter is a frequency-domain
+   Kalman filter, which slows down by itself under double talk. A faster shadow filter
+   relearns when the path changes, and both start over once both add echo.
+3. **Residual suppression.** A Wiener gain in each 100 Hz bin takes what the filters
+   leave: late reverberation, distortion of the loudspeaker, and an echo path that
+   moved. Bands above 8 kHz follow the gain from 4 to 8 kHz. Comfort noise fills in for
+   the room's own noise.
+
+There is no resampler for clocks that drift. The filters follow the drift and step by
+whole blocks when it adds up. In synthetic rooms, echo stays 30 dB or more down at
+100 ppm, and 20 dB or more at 200 ppm.
+
+In rooms that reverberate for much longer than the filters, near-end speech that is
+quieter than the echo loses some of its weaker parts. Until the filters find the echo,
+or a second or two of render went by without any, as on a headset, everything that may
+be echo is suppressed. Near-end speech in that time is ducked while render plays.
+
+`Telemetry` has the linear filter's echo return loss enhancement, the delay, the echo
+return loss, and whether the limiter or the microphone saturated.
+
+The algorithms come from the literature, and no code from another canceller:
+Enzner and Vary, "Frequency-domain adaptive Kalman filter for acoustic echo control in
+hands-free telephones" (2006), Valin, "On adjusting the learning rate in frequency
+domain echo cancellation with double-talk" (2007), Ephraim and Malah, "Speech
+enhancement using a minimum mean-square error short-time spectral amplitude estimator"
+(1984) for the decision-directed gain, and Martin, "Noise power spectral density
+estimation based on optimal smoothing and minimum statistics" (2001).
+
 ## Latency and response
 
-`AudioProcessor::process_capture` delays its input by the filter bank and the
-limiter's one-millisecond look-ahead:
+`AudioProcessor::process_capture` delays its input by the filter bank, the
+canceller's overlapping windows, and the limiter's one-millisecond look-ahead:
 
-| Capture rate | Filter bank | Limiter | Total |
-| --- | --- | --- | --- |
-| 16 kHz | none | 1 ms | 1 ms |
-| 32 kHz | 3.94 ms (126 samples) | 1 ms | 4.94 ms |
-| 48 kHz | 3.94 ms (189 samples) | 1 ms | 4.94 ms |
+| Capture rate | Filter bank | Canceller | Limiter | Total |
+| --- | --- | --- | --- | --- |
+| 16 kHz | none | 5 ms | 1 ms | 6 ms |
+| 32 kHz | 3.94 ms (126 samples) | 5 ms | 1 ms | 9.94 ms |
+| 48 kHz | 3.94 ms (189 samples) | 5 ms | 1 ms | 9.94 ms |
 
 Splitting then synthesizing reproduces a full-scale signal, delayed, to within one
 16-bit PCM step rather than exactly. The DC blocker is two 60 Hz one-pole high-pass
@@ -29,15 +68,22 @@ and rolls off until about 9 kHz. What a downsampler passes between 8 and 9 kHz f
 into 7 to 8 kHz. The bank cancels that alias when it synthesizes all bands, but a
 resampler alone can't, so it is not transparent in the top 1 kHz of a 16 kHz stream.
 
-Capture and render reject samples above `f32::MAX / 2048` with `Error::OutOfRange`,
-which leaves the filters room to sum without overflow.
+`AudioProcessor` rejects samples above 65536 with `Error::OutOfRange`, as the canceller
+multiplies energies. `BandSplitter` and `Resampler` reject samples above
+`f32::MAX / 2048`, which leaves their filters room to sum without overflow.
 
 ## Verification
 
-The numerical kernels in `src/*.rt` are translated by `snek`. Rattle proves
-bounds, integer arithmetic, and termination for those kernels. The Rust shell
-checks the public frame contract, finite inputs, and state transactional behavior.
-Numerical response and reconstruction properties are checked by the harness.
+The numerical kernels in `src/*.rt`, the echo canceller among them, are translated by
+`snek`. Rattle proves that they never panic, so that every index and integer operation
+is in range, and that they terminate. It proves nothing about how well they cancel, nor
+that a float is finite. The Rust shell has no `unsafe` code. It checks the frame
+contract and finite inputs, and changes nothing on an error.
 
-This crate is unreleased while the AEC3, NS, AGC2, and evaluation quests land.
+What the canceller achieves is tested instead, in synthetic rooms: convergence, double
+talk, stereo, distortion and clipping, delays that jump, and clocks that drift. Fuzzing
+looks for calls that make the output or the telemetry not finite. A test counts
+allocations.
+
+This crate is unreleased while the NS, AGC2, and evaluation quests land.
 It is BSD-3-Clause licensed. See `LICENSE`.

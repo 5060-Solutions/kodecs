@@ -15,10 +15,10 @@ include = [
 edition.workspace = true
 license = "BSD-3-Clause"
 rust-version.workspace = true
-description = "Allocation-free audio front-end DSP with proven resampling and limiting"
+description = "Acoustic echo cancellation without allocations, in kernels proven not to panic"
 repository.workspace = true
 readme = "README.md"
-keywords = ["audio", "aec", "dsp", "resampler"]
+keywords = ["audio", "aec", "echo", "dsp", "resampler"]
 categories = ["multimedia::audio"]
 
 [lints]

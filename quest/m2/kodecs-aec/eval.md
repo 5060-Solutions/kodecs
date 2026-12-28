@@ -83,7 +83,6 @@ maintainer keep verdict.
 
 ## Required
 
-- [Implement native Rattle AEC3 PBFDAF, shadow filter, RES, and delay alignment](/quest/m2/kodecs-aec/aec3-and-delay.md) - provides echo cancellation and delay alignment
 - [Implement native Rattle noise suppression (NS) and AGC2 in kodecs-aec](/quest/m2/kodecs-aec/ns-and-agc2.md) - provides noise suppression and adaptive gain control
 
 ## Closes

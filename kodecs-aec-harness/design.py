@@ -1,18 +1,19 @@
-"""Design the FIR filter bank in kodecs-aec/src/taps.rt.
+"""Design the FIR filter bank in kodecs-aec/src/taps.rt, and the FFT's tables in turns.rt.
 
 Clean room: the prototype comes from the textbook conditions for a pseudo-QMF
 cosine-modulated bank (Vaidyanathan, "Multirate Systems and Filter Banks",
 section 8), not from another implementation's coefficients.
 
 Run it from the workspace root with Python 3 and numpy. The default checks the
-committed table bit for bit, and `--write` replaces it:
+committed tables bit for bit, and `--write` replaces them:
 
     nix-shell -p 'python3.withPackages (p: [ p.numpy ])' \
         --run 'python kodecs-aec-harness/design.py'
 
-The committed bits need an OpenBLAS kernel with FMA, as any CPU since Haswell
+The committed taps need an OpenBLAS kernel with FMA, as any CPU since Haswell
 picks (checked with OPENBLAS_CORETYPE=Haswell, Zen and SkylakeX). Without FMA
-the solver rounds differently, which moves some taps by up to 2.4e-10.
+the solver rounds differently, which moves some taps by up to 2.4e-10. ARM's
+kernels do too. The FFT's tables are the same everywhere.
 """
 
 import os
@@ -24,6 +25,7 @@ os.environ["OPENBLAS_NUM_THREADS"] = "1"
 import numpy as np
 
 TAPS = "kodecs-aec/src/taps.rt"
+TURNS = "kodecs-aec/src/turns.rt"
 BANDS = {2: ["LOW32", "HIGH32"], 3: ["LOW48", "MID48", "HIGH48"]}
 HALF_LENGTH = 32  # The prototype has 2 * HALF_LENGTH taps per band.
 KAISER_BETA = 8
@@ -97,12 +99,44 @@ def render():
     return "\n".join(lines)
 
 
+def turns():
+    """The tables of the 160-point real FFT, and its analysis and synthesis window."""
+
+    def table(name, values):
+        rows = [", ".join(str(x) for x in row) for row in values.reshape(-1, 8)]
+        return [f"pub static {name}: [f32; {values.size}] = [", *(f"    {row}," for row in rows), "];", ""]
+
+    # cos and -sin rather than a complex exp, whose rounding depends on the CPU's vectors.
+    def turn(n, steps):
+        angle = 2 * np.pi * steps / n
+        zero = np.abs(np.cos(angle)) < 1e-15
+        return np.where(zero, 0, np.cos(angle)), np.where(steps % (n // 2) == 0, 0, -np.sin(angle))
+
+    lines = ["//! Twiddle factors and the window, from kodecs-aec-harness/design.py.", ""]
+    # A radix-4 pass turns its last three results by one, two and three steps.
+    for n in (80, 20):
+        lines.append(f"pub static TURNS_{n}: [[f32; 6]; {n // 4}] = [")
+        for j in range(n // 4):
+            re, im = turn(n, j * np.array([1, 2, 3]))
+            row = np.stack([re, im], axis=1).ravel().astype(np.float32)
+            lines.append("    [" + ", ".join(str(x) for x in row) + "],")
+        lines += ["];", ""]
+    re, im = turn(160, np.arange(80))
+    lines += table("REAL_COS", re.astype(np.float32)) + table("REAL_SIN", im.astype(np.float32))
+    # The square root of a Hann window. Its squares half a window apart add up to one.
+    lines += table("WINDOW", np.sin(np.pi * (np.arange(160) + 0.5) / 160).astype(np.float32))
+    return "\n".join(lines)
+
+
 if __name__ == "__main__":
-    table = render()
+    tables = {TAPS: render(), TURNS: turns()}
     if sys.argv[1:] == ["--write"]:
-        with open(TAPS, "w", encoding="utf-8", newline="\n") as f:
-            f.write(table)
+        for path, table in tables.items():
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(table)
     elif sys.argv[1:]:
         sys.exit(__doc__)
-    elif open(TAPS, encoding="utf-8").read() != table:
-        sys.exit(f"{TAPS} differs from the design")
+    else:
+        different = [path for path, table in tables.items() if open(path, encoding="utf-8").read() != table]
+        if different:
+            sys.exit(f"{' and '.join(different)} differ from the design")

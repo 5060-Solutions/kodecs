@@ -8,9 +8,8 @@ buffers alongside the soft-knee limiter, verified for steady-state noise
 suppression, speech preservation, gain leveling, and non-finite input safety on
 native and `wasm32 +simd128`.
 
-Non-goals: AEC3 adaptive echo cancellation (`aec3-and-delay.md`); full-pipeline
-AECMOS-48k scoring, `moq-dev/moq` evaluation, or crates.io publishing
-(`eval.md`).
+Non-goals: full-pipeline AECMOS-48k scoring, `moq-dev/moq` evaluation, or
+crates.io publishing (`eval.md`).
 
 ## Plan
 
@@ -54,4 +53,3 @@ MIR proof boundaries, `mir2rs` targets, and zero per-quantum heap allocations.
 ## Related
 
 - [#582](https://github.com/moq-dev/kodecs/issues/582) - part 3 of 4 (closes in `eval.md`)
-- [Implement native Rattle AEC3 PBFDAF, shadow filter, RES, and delay alignment](/quest/m2/kodecs-aec/aec3-and-delay.md) - parallel sibling quest building on the core front end

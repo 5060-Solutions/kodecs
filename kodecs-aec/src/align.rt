@@ -1,0 +1,322 @@
+//! Finds the delay from render to capture by a matched filter in the frequency domain. For each lag in
+//! blocks of five milliseconds it averages the cross-spectrum of the two streams, and the squared
+//! coherence picks the lag. The phase across the bins then gives the lag to the sample.
+//!
+//! It also paces the two streams. Capture's calls are the clock. Those of render may come late, in bursts, or
+//! by a clock that drifts, and either stream may lose a few frames.
+
+use crate::fft::{SILENT, forward, inverse};
+use crate::lanes::{F, energy, load, real, sample, splat, store, total};
+use crate::render::Render;
+use std::simd::{num::*, prelude::*};
+
+/// Lags in blocks, for half a second.
+const LAGS: usize = 100;
+/// Forty bins from 200 Hz up carry most of speech.
+const LOWEST: usize = 2;
+/// The second channel's part in a mix of two.
+const OTHER: f32 = 0.7;
+/// How far before the echo the filters start, for the sound that comes before its peak.
+const LEAD: u32 = 120;
+/// The filters stay where they are while the echo's peak is in this part of them.
+const NEAR: u32 = 16;
+const FAR: u32 = 800;
+/// Render that is this late or more when it comes again was paused.
+const PAUSE: i32 = 1600;
+/// More render than this ahead of capture means that capture paused.
+const AHEAD: i32 = 4800;
+/// Render that is ahead or late for this many capture frames, and not once on time, stays so.
+const PATIENCE: u32 = 25;
+
+#[derive(Clone, Copy, Drop)]
+struct Band {
+    re: [f32; 40],
+    im: [f32; 40],
+}
+
+const NONE: Band = Band { re: [0.0; 40], im: [0.0; 40] };
+
+/// Where the filters are to read render from.
+#[derive(Clone, Copy)]
+pub struct Alignment {
+    /// One past the last render sample of this frame.
+    pub end: u32,
+    /// The filters now start this many blocks later in the same echo path.
+    pub shift: i32,
+    /// The filters adapted to another delay before the first estimate.
+    pub reset: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Aligner {
+    /// One past the render sample that goes with this capture frame at no delay. It may have yet to come.
+    now: u32,
+    written: u32,
+    /// The newest blocks in `render` that still had samples to come.
+    late: usize,
+    /// The least and the most that render was ahead since `frames` was zero.
+    least: i32,
+    most: i32,
+    frames: u32,
+    /// How late render always is, as far as `now` could not make up for it.
+    behind: u32,
+    /// Where the filters start.
+    delay: u32,
+    /// The echo's peak, once known.
+    lag: u32,
+    known: bool,
+    candidate: u32,
+    streak: u32,
+    newest: usize,
+    render: [Band; 128],
+    loud: [f32; 128],
+    cross: [Band; LAGS],
+    power: [[f32; 40]; LAGS],
+    capture: [f32; 40],
+}
+
+impl Aligner {
+    pub fn new() -> Aligner {
+        Aligner {
+            now: 0, written: 0, late: 0, least: AHEAD, most: -PAUSE, frames: 0, behind: 0, delay: 0, lag: 0, known: false, candidate: 0, streak: 0,
+            newest: 0, render: [NONE; 128], loud: [0.0; 128], cross: [NONE; LAGS], power: [[0.0; 40]; LAGS],
+            capture: [0.0; 40],
+        }
+    }
+
+    /// The echo's delay in samples, or zero before one is found.
+    pub fn lag(&self) -> u32 {
+        if self.known { self.lag.saturating_sub(self.behind) } else { 0 }
+    }
+
+    /// Forget the averages, as every lag changed.
+    fn forget(&mut self) {
+        self.cross = [NONE; LAGS];
+        self.power = [[0.0; 40]; LAGS];
+        self.capture = [0.0; 40];
+        self.streak = 0;
+    }
+
+    /// Take the spectrum of the block of render that ends here.
+    fn hear(&mut self, renders: &[Render], slot: usize, end: u32)
+        requires { slot < 128 }
+    {
+        let mut samples = [0.0; 160];
+        // Not the plain sum, as channels in opposite phase would cancel.
+        let mut part = real(1.0);
+        for render in renders {
+            for i in 0..160_usize {
+                samples[i] = sample(real(samples[i]) + part * real(render.at(end.wrapping_sub(160).wrapping_add(i as u32))));
+            }
+            part = real(OTHER);
+        }
+        let spectrum = forward(&samples);
+        let mut loud = splat(0.0);
+        for i in 0..5_usize {
+            let (re, im) = (load(&spectrum.re, 8 * i + LOWEST), load(&spectrum.im, 8 * i + LOWEST));
+            store(&mut self.render[slot].re, 8 * i, re);
+            store(&mut self.render[slot].im, 8 * i, im);
+            loud = loud + (re * re + im * im);
+        }
+        self.loud[slot] = total(loud);
+    }
+
+    /// Hear the newest blocks before this frame again.
+    fn replay(&mut self, renders: &[Render], blocks: usize) {
+        for back in 0..128_usize {
+            if back < blocks {
+                let slot = (self.newest & 127) + 128 - back & 127;
+                self.hear(renders, slot, self.now.wrapping_sub(160 + 80 * (back as u32)));
+            }
+        }
+    }
+
+    /// Go on to the next frame.
+    fn pace(&mut self, renders: &[Render], healthy: bool) {
+        let written = if renders.is_empty() { 0 } else { renders[0].written() };
+        let came = written != self.written;
+        self.written = written;
+        self.now = self.now.wrapping_add(160);
+        let ahead = written.wrapping_sub(self.now).cast_signed();
+        if (came && ahead <= -PAUSE) || ahead > AHEAD {
+            // A stream stopped and started. Its own buffers are likely as before, and so is the delay.
+            self.now = written;
+            self.replay(renders, 128);
+            self.late = 0;
+            self.settle();
+            return;
+        }
+        if came { self.replay(renders, self.late); }
+        if ahead < -AHEAD {
+            // It doesn't matter how long the pause is.
+            self.now = written.wrapping_add(4800);
+        }
+        self.late = if ahead < 0 { (ahead.unsigned_abs() / 80 + 1) as usize } else { 0 };
+        if ahead <= -PAUSE {
+            self.settle();
+            return;
+        }
+        self.least = self.least.min(ahead);
+        self.most = self.most.max(ahead);
+        self.frames = self.frames.wrapping_add(1);
+        if self.frames < PATIENCE { return; }
+        let (least, most) = (self.least, self.most);
+        self.settle();
+        self.behind = 0;
+        if least >= 160 {
+            // Render has more in store than before, or capture lost some. Only then the filters are off.
+            let step = least.unsigned_abs();
+            self.now = self.now.wrapping_add(step);
+            // One frame is what clocks drift by, whether or not there is echo now to tell.
+            if healthy || step < 320 {
+                self.delay = self.delay.saturating_add(step).min(8000);
+                self.lag = self.lag.saturating_add(step).min(8000);
+                self.forget();
+            }
+            self.replay(renders, 128);
+        } else if most <= -160 {
+            let step = most.unsigned_abs().min(self.delay);
+            self.behind = most.unsigned_abs() - step;
+            if step > 0 {
+                self.now = self.now.wrapping_sub(step);
+                self.delay -= step;
+                self.lag = self.lag.saturating_sub(step);
+                self.forget();
+                self.replay(renders, 128);
+            }
+        }
+    }
+
+    /// Watch the pace anew.
+    fn settle(&mut self) {
+        (self.least, self.most, self.frames) = (AHEAD, -PAUSE, 0);
+    }
+
+    /// Average the cross-spectra with one more block of capture.
+    fn correlate(&mut self, renders: &[Render], block: &[f32; 80], end: u32) {
+        let slot = (self.newest & 127) + 1 & 127;
+        self.newest = slot;
+        self.hear(renders, slot, end);
+        let mut activity = real(0.0);
+        for value in &self.loud { activity += real(*value); }
+        // Below about -75 dBFS there is no echo to find, nor in a muted microphone, and noise would wash out what was found.
+        if !(activity > real(0.01)) || real(energy(block)) < real(1e-7) { return; }
+
+        let mut samples = [0.0; 160];
+        samples[80..].copy_from_slice(block);
+        let own = forward(&samples);
+        // The least of floors, as decaying to subnormals would take long to compute.
+        let (keep, take, floor) = (splat(0.99), splat(0.01), splat(1e-30));
+        for i in 0..5_usize {
+            let (re, im) = (load(&own.re, 8 * i + LOWEST), load(&own.im, 8 * i + LOWEST));
+            let sum = load(&self.capture, 8 * i) * keep + (re * re + im * im) * take + floor;
+            store(&mut self.capture, 8 * i, sum);
+        }
+        for k in 0..LAGS {
+            let past = &self.render[slot + 128 - k & 127];
+            let (cross, power) = (&mut self.cross[k], &mut self.power[k]);
+            for i in 0..5_usize {
+                let (re, im) = (load(&own.re, 8 * i + LOWEST), load(&own.im, 8 * i + LOWEST));
+                let (x, y) = (load(&past.re, 8 * i), load(&past.im, 8 * i));
+                let sum = load(&cross.re, 8 * i) * keep + (re * x + im * y) * take + floor;
+                store(&mut cross.re, 8 * i, sum);
+                let sum = load(&cross.im, 8 * i) * keep + (im * x - re * y) * take + floor;
+                store(&mut cross.im, 8 * i, sum);
+                let sum = load(power, 8 * i) * keep + (x * x + y * y) * take + floor;
+                store(power, 8 * i, sum);
+            }
+        }
+    }
+
+    /// The mean squared coherence at a lag.
+    fn score(&self, k: usize) -> F
+        requires { k < 100 }
+    {
+        let mut sum = splat(0.0);
+        for i in 0..5_usize {
+            let (re, im) = (load(&self.cross[k].re, 8 * i), load(&self.cross[k].im, 8 * i));
+            let floor = splat(1e-12);
+            sum = sum + (re * re + im * im) / (load(&self.power[k], 8 * i) * load(&self.capture, 8 * i) + floor);
+        }
+        real(total(sum)) * 0.025
+    }
+
+    /// The lag with the most coherence, if it stands out.
+    fn search(&self) -> Option<u32> {
+        let (mut best, mut top, mut sum) = (0_usize, real(0.0), real(0.0));
+        for k in 0..LAGS {
+            let score = self.score(k);
+            sum += score;
+            if score > top {
+                top = score;
+                best = k;
+            }
+        }
+        if !(top > real(0.04)) || !(top > sum * 0.03) || best >= LAGS { return None; }
+        // Every bin counts the same, for the sharpest peak.
+        let mut flat = SILENT;
+        for i in 0..5_usize {
+            let (re, im) = (load(&self.cross[best].re, 8 * i), load(&self.cross[best].im, 8 * i));
+            let size = (re * re + im * im + splat(1e-20)).sqrt();
+            store(&mut flat.re, 8 * i + LOWEST, re / size);
+            store(&mut flat.im, 8 * i + LOWEST, im / size);
+        }
+        let peaks = inverse(&flat);
+        let (mut at, mut top) = (0_u32, real(0.0));
+        for i in 0..80_usize {
+            let size = real(peaks[i]).abs();
+            if size > top {
+                top = size;
+                at = i as u32;
+            }
+        }
+        Some(80 * (best as u32) + at.min(79))
+    }
+
+    /// Track the delay with one frame of capture, and say where the filters are to read. `healthy` tells
+    /// that they cancel well where they are now.
+    pub fn align(&mut self, renders: &[Render], capture: &[f32], stride: usize, healthy: bool) -> Alignment {
+        self.pace(renders, healthy);
+        let now = self.now;
+        for b in 0..2_usize {
+            let mut block = [0.0; 80];
+            let mut from = 0_usize;
+            let mut part = real(1.0);
+            for _c in 0..2_usize {
+                if stride >= 160 && from <= capture.len() && capture.len() - from >= 160 {
+                    for i in 0..80_usize {
+                        block[i] = sample(real(block[i]) + part * real(capture[from + 80 * b + i]));
+                    }
+                    from = from.saturating_add(stride);
+                    part = real(OTHER);
+                }
+            }
+            self.correlate(renders, &block, now.wrapping_sub(80 * (1 - b as u32)));
+        }
+        let mut alignment = Alignment { end: 0, shift: 0, reset: false };
+        if let Some(lag) = self.search() {
+            self.streak = if lag.abs_diff(self.candidate) <= 32 { self.streak.saturating_add(1) } else { 0 };
+            self.candidate = lag;
+            if self.streak >= 12 {
+                self.lag = lag;
+                let (near, far) = (self.delay.saturating_add(NEAR), self.delay.saturating_add(FAR));
+                let target = lag.saturating_sub(LEAD);
+                if (lag < near && self.delay != 0) || lag > far {
+                    if healthy {
+                        // The clocks drifted, and the filters have the echo. Keep them on the same samples.
+                        let (old, new) = (self.delay / 80, target / 80);
+                        alignment.shift = new.min(200).cast_signed() - old.min(200).cast_signed();
+                        self.delay = self.delay % 80 + 80 * new.min(200);
+                    } else {
+                        // The delay jumped. The room is as before, so the filters may still fit.
+                        self.delay = target;
+                        alignment.reset = !self.known;
+                    }
+                }
+                self.known = true;
+            }
+        }
+        alignment.end = now.wrapping_sub(self.delay);
+        alignment
+    }
+}

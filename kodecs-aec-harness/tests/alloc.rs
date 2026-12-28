@@ -1,0 +1,53 @@
+//! Processing allocates nothing after construction, in any state of the canceller. Only this binary
+//! installs the counter.
+use kodecs_aec::{AudioProcessor, FrameRate, Stream};
+use kodecs_aec_harness::scene::{convolve, room, speech};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+thread_local! {
+	static COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Counting;
+
+// SAFETY: Forward each request unchanged. The const TLS cell does not allocate.
+unsafe impl GlobalAlloc for Counting {
+	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+		let _ = COUNT.try_with(|count| count.set(count.get() + 1));
+		// SAFETY: the caller supplies a valid layout.
+		unsafe { System.alloc(layout) }
+	}
+	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+		// SAFETY: this is the pointer and layout allocated through System above.
+		unsafe { System.dealloc(ptr, layout) }
+	}
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+#[test]
+fn no_quantum_allocates() {
+	let far = speech(1, 48000, 2 * 48000, 0.1);
+	// The delay jumps after a second, and the canceller realigns.
+	let (near, late) = (room(4, 48000, 960, 0.02, 0.5), room(4, 48000, 9600, 0.02, 0.5));
+	let (near, late) = (convolve(&far, &near), convolve(&far, &late));
+	let stream = Stream::new(FrameRate::Khz48, 2);
+	let mut dsp = AudioProcessor::new(stream, stream).unwrap();
+	let mut bands = [[0.0; 480]; 2];
+	let before = COUNT.get();
+	let mut delays = [0.0; 2];
+	for (i, x) in far.as_chunks::<480>().0.iter().enumerate() {
+		let echo = if i < 100 { &near } else { &late };
+		let mut left = [0.0; 480];
+		left.copy_from_slice(&echo[480 * i..][..480]);
+		let mut right = left;
+		let [a, b] = &mut bands;
+		dsp.process_render(&[x, x], &mut [a, b]).unwrap();
+		left[0] += f32::from(u8::from(i % 50 == 0));
+		delays[i / 100] = dsp.process_capture(&mut [&mut left, &mut right]).unwrap().delay_ms;
+	}
+	assert_eq!(COUNT.get(), before);
+	assert!(delays[0] < 30.0 && delays[1] > 190.0, "{delays:?}");
+}

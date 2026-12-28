@@ -79,6 +79,8 @@ unnameable_types = "warn"
 # and read whole programs, over ten times faster optimized.
 [profile.dev.package]
 klaw.opt-level = 3
+kodecs-aec-harness.opt-level = 3
+kodecs-aec.opt-level = 3
 kodecs-aac.opt-level = 3
 kodecs-aac-harness.opt-level = 3
 kodecs-h264-harness.opt-level = 3

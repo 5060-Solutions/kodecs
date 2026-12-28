@@ -1,0 +1,193 @@
+//! Partitioned block frequency-domain adaptive filters, one from each render channel to each capture channel.
+//!
+//! The main filter is a Kalman filter with a diagonal covariance (Enzner and Vary, "Frequency-domain
+//! adaptive Kalman filter for acoustic echo control in hands-free telephones", 2006). Its step shrinks
+//! where near-end speech drowns the echo. The shadow filter takes fixed normalized steps, so it is worse
+//! once both have converged, and better right after the echo path changed. Then the main filter takes it over.
+
+use crate::fft::{SILENT, Spectrum, forward, inverse};
+use crate::lanes::{VECTORS, load, splat, store, total};
+use crate::render::Render;
+use std::simd::{num::*, prelude::*};
+
+/// Blocks of five milliseconds that an echo path lasts.
+pub const PARTITIONS: usize = 24;
+
+/// The covariance to start with. An echo is at most about as loud as render.
+const UNKNOWN: f32 = 1.0;
+/// How much of a filter's energy may change in a block.
+const DRIFT: f32 = 0.0005;
+/// The doubt in a filter that was just taken over, or in there being no echo.
+const RETRY: f32 = 0.01;
+/// The shadow filter's normalized step.
+const PACE: f32 = 0.7;
+/// Render below about -80 dBFS moves no filter.
+const QUIET: f32 = 1e-4;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Path {
+    main: [Spectrum; PARTITIONS],
+    /// How wrong the main filter may be, as the variance of each bin.
+    doubt: [[f32; 88]; PARTITIONS],
+    shadow: [Spectrum; PARTITIONS],
+}
+
+/// The energy of the render that the filters see, in each bin.
+#[derive(Clone, Copy, Drop)]
+pub struct Load {
+    pub plain: [f32; 88],
+    /// Weighed by the main filter's doubt.
+    pub doubted: [f32; 88],
+}
+
+#[inline(always)]
+fn accumulate(sum: &mut Spectrum, h: &Spectrum, x: &Spectrum) {
+    for i in 0..VECTORS {
+        let (a, b, c, d) = (load(&h.re, 8 * i), load(&h.im, 8 * i), load(&x.re, 8 * i), load(&x.im, 8 * i));
+        let re = load(&sum.re, 8 * i) + (a * c - b * d);
+        let im = load(&sum.im, 8 * i) + (a * d + b * c);
+        store(&mut sum.re, 8 * i, re);
+        store(&mut sum.im, 8 * i, im);
+    }
+}
+
+/// Keep only the first half of a filter's impulse response, so that it convolves and doesn't wrap around.
+fn constrained(step: &Spectrum) -> Spectrum {
+    let mut samples = inverse(step);
+    for i in 80..160_usize { samples[i] = 0.0; }
+    forward(&samples)
+}
+
+/// The step from an error, before its size: the correlation of render with it.
+#[inline(always)]
+fn correlation(x: &Spectrum, e: &Spectrum, i: usize) -> (f32x8, f32x8)
+    requires { i < 11 }
+{
+    let (a, b, c, d) = (load(&x.re, 8 * i), load(&x.im, 8 * i), load(&e.re, 8 * i), load(&e.im, 8 * i));
+    (a * c + b * d, a * d - b * c)
+}
+
+impl Path {
+    /// Start with no echo.
+    pub fn new() -> Path {
+        Path { main: [SILENT; PARTITIONS], doubt: [[UNKNOWN; 88]; PARTITIONS], shadow: [SILENT; PARTITIONS] }
+    }
+
+    /// Add this path's echo, by the main and by the shadow filter, and its render's energy.
+    pub fn predict(&self, render: &Render, back: usize, main: &mut Spectrum, shadow: &mut Spectrum, seen: &mut Load)
+        requires { back < 2 }
+    {
+        for k in 0..PARTITIONS {
+            let (x, power) = render.spectrum(k + back);
+            accumulate(main, &self.main[k], x);
+            accumulate(shadow, &self.shadow[k], x);
+            for i in 0..VECTORS {
+                let power = load(power, 8 * i);
+                let sum = load(&seen.plain, 8 * i) + power;
+                store(&mut seen.plain, 8 * i, sum);
+                let sum = load(&seen.doubted, 8 * i) + power * load(&self.doubt[k], 8 * i);
+                store(&mut seen.doubted, 8 * i, sum);
+            }
+        }
+    }
+
+    /// Step the main filter toward less error, given how much of that isn't echo.
+    pub fn adapt(&mut self, render: &Render, back: usize, error: &Spectrum, noise: &[f32; 88], seen: &Load)
+        requires { back < 2 }
+    {
+        for k in 0..PARTITIONS {
+            let (x, power) = render.spectrum(k + back);
+            let mut step = SILENT;
+            let (main, doubt) = (&mut self.main[k], &mut self.doubt[k]);
+            for i in 0..VECTORS {
+                let p = load(doubt, 8 * i);
+                let rate = p / (load(&seen.doubted, 8 * i) * splat(0.5) + load(noise, 8 * i));
+                let (re, im) = correlation(x, error, i);
+                store(&mut step.re, 8 * i, rate * re);
+                store(&mut step.im, 8 * i, rate * im);
+                let (a, b) = (load(&main.re, 8 * i), load(&main.im, 8 * i));
+                // What was learned lowers the doubt. The room may change, which raises it.
+                let left = p * (splat(1.0) - (rate * load(power, 8 * i) * splat(0.5)).simd_min(splat(1.0)));
+                let next = left + (a * a + b * b) * splat(DRIFT) + splat(1e-9);
+                store(doubt, 8 * i, next.simd_min(splat(UNKNOWN)));
+            }
+            let step = constrained(&step);
+            for i in 0..VECTORS {
+                let (re, im) = (load(&main.re, 8 * i) + load(&step.re, 8 * i), load(&main.im, 8 * i) + load(&step.im, 8 * i));
+                store(&mut main.re, 8 * i, re);
+                store(&mut main.im, 8 * i, im);
+            }
+        }
+    }
+
+    /// Step the shadow filter. Constraining one partition at a time is enough for it.
+    pub fn follow(&mut self, render: &Render, back: usize, error: &Spectrum, seen: &Load, turn: usize)
+        requires { back < 2 }
+    {
+        for k in 0..PARTITIONS {
+            let (x, _) = render.spectrum(k + back);
+            let shadow = &mut self.shadow[k];
+            for i in 0..VECTORS {
+                let rate = splat(PACE) / (load(&seen.plain, 8 * i) + splat(QUIET));
+                let (re, im) = correlation(x, error, i);
+                let (re, im) = (load(&shadow.re, 8 * i) + rate * re, load(&shadow.im, 8 * i) + rate * im);
+                store(&mut shadow.re, 8 * i, re);
+                store(&mut shadow.im, 8 * i, im);
+            }
+        }
+        if turn < PARTITIONS { self.shadow[turn] = constrained(&self.shadow[turn]); }
+    }
+
+    /// The energy in each bin of the last partitions, and in all bins of either half.
+    pub fn end(&self, last: &mut [f32; 88]) -> (f32, f32) {
+        let (mut early, mut late) = (splat(0.0), splat(0.0));
+        for k in 0..PARTITIONS {
+            for i in 0..VECTORS {
+                let (re, im) = (load(&self.main[k].re, 8 * i), load(&self.main[k].im, 8 * i));
+                let power = re * re + im * im;
+                if k < PARTITIONS / 2 { early = early + power; } else { late = late + power; }
+                if k >= PARTITIONS - 4 {
+                    let sum = load(last, 8 * i) + power * splat(0.25);
+                    store(last, 8 * i, sum);
+                }
+            }
+        }
+        (total(early), total(late))
+    }
+
+    /// The shadow filter is right.
+    pub fn take_shadow(&mut self) {
+        self.main = self.shadow;
+        self.doubt = [[RETRY; 88]; PARTITIONS];
+    }
+
+    /// The main filter is right.
+    pub fn take_main(&mut self) {
+        self.shadow = self.main;
+    }
+
+    /// Start over with no echo. It is `likely` that there is some, or else enough render went by without any.
+    pub fn reset(&mut self, likely: bool) {
+        self.main = [SILENT; PARTITIONS];
+        self.shadow = [SILENT; PARTITIONS];
+        self.doubt = [[if likely { UNKNOWN } else { RETRY }; 88]; PARTITIONS];
+    }
+
+    /// Start later in the same echo path by some blocks, or earlier.
+    pub fn shift(&mut self, blocks: i32) {
+        let old = *self;
+        for k in 0..PARTITIONS {
+            let from = (k as i32).saturating_add(blocks);
+            if from >= 0 && from < 24 {
+                let from = from as usize;
+                self.main[k] = old.main[from];
+                self.shadow[k] = old.shadow[from];
+                self.doubt[k] = old.doubt[from];
+            } else {
+                self.main[k] = SILENT;
+                self.shadow[k] = SILENT;
+                self.doubt[k] = [RETRY; 88];
+            }
+        }
+    }
+}

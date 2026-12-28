@@ -1,0 +1,350 @@
+//! Removes the echo that a linear filter leaves, by a gain for each bin of 100 Hz.
+//!
+//! The residual echo is the filter's echo estimate, spread over higher bins as a distorting speaker does,
+//! times a leakage. That is the slope of the residual's power over the echo's (Valin, "On adjusting the
+//! learning rate in frequency domain echo cancellation with double-talk", 2007). Near-end speech raises
+//! the residual at other times than the echo, so it hardly moves the slope.
+
+use crate::fft::{SILENT, Spectrum, forward, inverse};
+use crate::lanes::{VECTORS, energy, load, real, sample, splat, store, total};
+use crate::turns::WINDOW;
+use std::simd::{num::*, prelude::*};
+
+/// The gain doesn't go below -54 dB.
+const LEAST: f32 = 0.002;
+/// How much the last output counts for what is not echo, in a block of five milliseconds.
+const MEMORY: f32 = 0.9;
+/// How much of the echo to take away: more when there is likely nothing else.
+const GENTLE: f32 = 1.5;
+const HARSH: f32 = 8.0;
+/// The echo is on its own while the residual is below this over `HARSH` times its estimate.
+const ALONE: f32 = 12.0;
+/// The leakage's limits, and how much a block counts for it. A residual that is `NEAR` times louder than
+/// the estimate is mostly near-end speech, and counts less.
+const TIGHT: f32 = 0.0003;
+const LOOSE: f32 = 4.0;
+const NEAR: f32 = 5.0;
+const FAST: f32 = 0.01;
+const SLOW: f32 = 0.0005;
+/// How much of the energy that the filter doubts is echo.
+const DOUBT: f32 = 0.3;
+/// The part of the echo estimate that is in capture while the filter fits, but for what near-end speech
+/// blurs. A phase that is off takes some away, and leaves about twice that part of the echo.
+const FITS: f32 = 0.8;
+const TWICE: f32 = 2.5;
+/// A distorting speaker puts this share of the echo into every bin alike.
+const BEND: f32 = 0.03;
+/// How much of the echo lingers for another block.
+const HOLD: f32 = 0.8;
+/// Minimum statistics are lower than the mean of the noise.
+const BIAS: f32 = 1.5;
+/// Blocks without echo from one minimum to the next, and before the first.
+const LISTEN: u32 = 200;
+const FIRST: u32 = 40;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Suppressor {
+    /// The last block of capture, of the residual, and of the output.
+    capture: [f32; 80],
+    residual: [f32; 80],
+    linear: [f32; 80],
+    tail: [f32; 80],
+    /// The echo that lingers, in each bin.
+    echo: [f32; 88],
+    /// Means of the echo and the residual, and their variance and covariance.
+    echo_mean: [f32; 88],
+    residual_mean: [f32; 88],
+    spread: [f32; 88],
+    joint: [f32; 88],
+    /// The echo estimate's products with capture and with itself, over 800 Hz each. The clocks may drift
+    /// while render has nothing in a band, and then the filter is wrong there as soon as it does.
+    agreed: [f32; 11],
+    estimated: [f32; 11],
+    /// The power of the last output.
+    output: [f32; 88],
+    /// The residual, smoothed, and its least in this second and the one before.
+    smooth: [f32; 88],
+    least: [f32; 88],
+    before: [f32; 88],
+    quiet: u32,
+    muted: bool,
+    /// Blocks before the smoothed powers have settled, and can be a minimum.
+    ramp: u32,
+    /// The high bands: the last block, its gain, and the noise in each.
+    high: [[f32; 80]; 2],
+    gain: f32,
+    target: f32,
+    high_smooth: [f32; 2],
+    high_least: [f32; 2],
+    high_before: [f32; 2],
+    seed: u32,
+}
+
+/// What the suppressor knows about a block.
+#[derive(Clone, Copy, Drop)]
+pub struct Echo {
+    /// The render that may be echo, for as long as the filter can't tell.
+    pub render: [f32; 88],
+    /// Reverberation from after the filters end.
+    pub late: [f32; 88],
+    /// The filter's estimate of the echo in this block.
+    pub linear: [f32; 80],
+    /// The echo that the filter may have wrong, by its own account.
+    pub doubted: [f32; 88],
+    /// Whether the filter found the echo.
+    pub found: bool,
+    /// Whether the filter saw enough render to know that there is no more echo than it doubts.
+    pub absent: bool,
+    pub clipped: bool,
+    /// Capture is silence, without even the noise of the room.
+    pub muted: bool,
+}
+
+fn windowed(before: &[f32; 80], now: &[f32; 80]) -> Spectrum {
+    let mut samples = [0.0; 160];
+    for i in 0..10_usize {
+        store(&mut samples, 8 * i, load(before, 8 * i) * load(&WINDOW, 8 * i));
+        store(&mut samples, 80 + 8 * i, load(now, 8 * i) * load(&WINDOW, 80 + 8 * i));
+    }
+    forward(&samples)
+}
+
+/// From -1 to 1.
+#[inline(always)]
+fn random(seed: &mut u32) -> f32 {
+    *seed = (*seed).wrapping_mul(1664525).wrapping_add(1013904223);
+    sample(real(f32::from_bits(*seed >> 9 | 0x4000_0000)) - 3.0)
+}
+
+impl Suppressor {
+    pub fn new() -> Suppressor {
+        Suppressor {
+            capture: [0.0; 80], residual: [0.0; 80], linear: [0.0; 80], tail: [0.0; 80], echo: [0.0; 88], echo_mean: [0.0; 88],
+            residual_mean: [0.0; 88], spread: [1e-12; 88], joint: [1e-12; 88],
+            agreed: [0.0; 11], estimated: [0.0; 11], output: [0.0; 88],
+            smooth: [0.0; 88], least: [1e9; 88], before: [0.0; 88], quiet: LISTEN - FIRST, muted: false, ramp: 40, high: [[0.0; 80]; 2], gain: 1.0, target: 1.0,
+            high_smooth: [0.0; 2], high_least: [1e9; 2], high_before: [0.0; 2], seed: 1,
+        }
+    }
+
+    /// The echo's power in each bin, with what a distorting speaker adds and what lingers in the room.
+    fn estimate(&mut self, linear: &[f32; 88], echo: &Echo) -> [f32; 88] {
+        let mut sum = splat(0.0);
+        for i in 0..VECTORS { sum = sum + load(linear, 8 * i); }
+        let spread = splat(total(sum)) * splat(BEND / 81.0);
+        for i in 0..VECTORS {
+            let unknown = load(&echo.render, 8 * i);
+            let unknown = if echo.absent { unknown.simd_min(load(&echo.doubted, 8 * i) * splat(DOUBT)) } else { unknown };
+            let now = load(linear, 8 * i) + if echo.found { spread } else { unknown };
+            let next = now.simd_max(load(&self.echo, 8 * i) * splat(HOLD)) + splat(1e-20);
+            store(&mut self.echo, 8 * i, next);
+        }
+        self.echo
+    }
+
+    /// The share of the echo that is in the residual, by bin.
+    #[inline(always)]
+    fn share(&self, i: usize) -> f32x8
+        requires { i < 11 }
+    {
+        (load(&self.joint, 8 * i) / load(&self.spread, 8 * i)).simd_max(splat(TIGHT)).simd_min(splat(LOOSE))
+    }
+
+    /// The share of the echo in the residual that a wrong phase leaves, over eight bins.
+    fn astray(&mut self, i: usize, product: f32, own: f32) -> f32
+        requires { i < 11 }
+    {
+        let agreed = real(self.agreed[i]) * 0.9 + real(product) * 0.1;
+        let estimated = real(self.estimated[i]) * 0.9 + real(own) * 0.1 + 1e-20;
+        self.agreed[i] = sample(agreed);
+        self.estimated[i] = sample(estimated);
+        let part = agreed / estimated;
+        // More than all of the estimate in capture means that the echo is louder than that.
+        let missing = (part - 1.3).max(real(0.0));
+        sample((missing * missing * 4.0).max((real(FITS) - part) * real(TWICE))).clamp(0.0, 16.0)
+    }
+
+    /// Follow the leakage with one more block, which counts this much.
+    fn learn(&mut self, echo: &[f32; 88], residual: &[f32; 88], part: f32) {
+        let (keep, take) = (splat(1.0) - splat(part), splat(part));
+        for i in 0..VECTORS {
+            let (x, y) = (load(echo, 8 * i), load(residual, 8 * i));
+            let x_mean = load(&self.echo_mean, 8 * i) * keep + x * take;
+            let y_mean = load(&self.residual_mean, 8 * i) * keep + y * take;
+            store(&mut self.echo_mean, 8 * i, x_mean);
+            store(&mut self.residual_mean, 8 * i, y_mean);
+            let (x, y) = (x - x_mean, y - y_mean);
+            let spread = load(&self.spread, 8 * i) * keep + x * x * take + splat(1e-24);
+            let joint = load(&self.joint, 8 * i) * keep + x * y * take;
+            store(&mut self.spread, 8 * i, spread);
+            store(&mut self.joint, 8 * i, joint);
+        }
+    }
+
+    /// Track the least of each bin over one to two seconds without echo.
+    fn listen(&mut self, residual: &[f32; 88], quiet: bool) {
+        for i in 0..VECTORS {
+            let smooth = load(&self.smooth, 8 * i) * splat(0.9) + load(residual, 8 * i) * splat(0.1) + splat(1e-20);
+            store(&mut self.smooth, 8 * i, smooth);
+            if self.ramp == 0 {
+                let least = load(&self.least, 8 * i).simd_min(smooth);
+                store(&mut self.least, 8 * i, least);
+            }
+        }
+        if self.ramp > 0 {
+            self.ramp -= 1;
+            return;
+        }
+        if quiet {
+            self.quiet = self.quiet.saturating_add(1);
+            if self.quiet >= LISTEN {
+                self.quiet = 0;
+                self.before = self.least;
+                self.least = self.smooth;
+                self.high_before = self.high_least;
+                self.high_least = self.high_smooth;
+            }
+        }
+    }
+
+    /// The filter changed, so what it leaves did too. Expect more until it shows.
+    pub fn doubt(&mut self) {
+        for i in 0..VECTORS {
+            let joint = load(&self.joint, 8 * i).simd_max(load(&self.spread, 8 * i) * splat(0.1));
+            store(&mut self.joint, 8 * i, joint);
+        }
+    }
+
+    /// Take a block of capture, what went on of it, and the filter's estimate of the echo. The output is the block before.
+    /// Returns whether there may be echo.
+    pub fn process(&mut self, capture: &[f32; 80], residual: &[f32; 80], echo: &Echo, output: &mut [f32; 80]) -> bool {
+        let y = windowed(&self.capture, capture);
+        let e = windowed(&self.residual, residual);
+        let s = windowed(&self.linear, &echo.linear);
+        self.linear = echo.linear;
+        self.capture = *capture;
+        self.residual = *residual;
+        let (mut linear, mut left, mut whole, mut astray) = ([0.0; 88], [0.0; 88], [0.0; 88], [0.0; 11]);
+        for i in 0..VECTORS {
+            let (a, b) = (load(&y.re, 8 * i), load(&y.im, 8 * i));
+            let (c, d) = (load(&e.re, 8 * i), load(&e.im, 8 * i));
+            store(&mut whole, 8 * i, a * a + b * b);
+            store(&mut left, 8 * i, c * c + d * d);
+            let (c, d) = (load(&s.re, 8 * i), load(&s.im, 8 * i));
+            store(&mut linear, 8 * i, c * c + d * d);
+            astray[i] = self.astray(i, total(a * c + b * d), total(c * c + d * d));
+        }
+        let estimate = self.estimate(&linear, echo);
+        let mut sum = splat(0.0);
+        for i in 0..VECTORS { sum = sum + load(&estimate, 8 * i); }
+        let active = real(total(sum)) > real(1e-5);
+        let mut power = [0.0; 88];
+        let (mut echoes, mut all) = (splat(1e-20), splat(1e-20));
+        for i in 0..VECTORS {
+            let sum = if echo.found {
+                let sum = load(&estimate, 8 * i) * self.share(i).simd_max(splat(astray[i])) + load(&echo.late, 8 * i);
+                sum.simd_max(load(&echo.doubted, 8 * i) * splat(DOUBT))
+            } else {
+                load(&estimate, 8 * i)
+            };
+            store(&mut power, 8 * i, sum);
+            echoes = echoes + sum;
+            all = all + load(&left, 8 * i);
+        }
+        // Near-end speech is louder than the echo over all bins, and then the gain is gentle. Without any,
+        // each bin still fluctuates around its estimate, and more has to go. Clipped capture isn't a sum
+        // any more, so its estimate says little.
+        let over = (real(total(echoes)) / real(total(all)) * real(ALONE)).max(real(GENTLE)).min(real(HARSH));
+        let over = splat(if echo.clipped { HARSH } else { sample(over) });
+        for i in 0..VECTORS {
+            let sum = load(&power, 8 * i) * over;
+            store(&mut power, 8 * i, sum);
+        }
+        if echo.found && active && !echo.clipped && !echo.muted {
+            // Most of a loud residual is near-end speech, which only blurs the slope.
+            let near = real(total(all)) > real(total(echoes)) * real(NEAR);
+            self.learn(&estimate, &left, if near { SLOW } else { FAST });
+        }
+        self.muted = echo.muted;
+        if !echo.muted { self.listen(&left, real(total(echoes)) <= real(total(all)) * 0.05); }
+
+        let mut gains = [0.0; 88];
+        for i in 0..VECTORS {
+            let e = load(&left, 8 * i) + splat(1e-20);
+            let r = load(&power, 8 * i) + splat(1e-20);
+            // What is not echo, over the echo. The last output says more of that than one block's surplus.
+            let excess = (e / r - splat(1.0)).simd_max(splat(0.0));
+            let ratio = load(&self.output, 8 * i) / r * splat(MEMORY) + excess * splat(1.0 - MEMORY);
+            let gain = ratio / (ratio + splat(1.0));
+            // The noise of the room hides the echo, and it should stay.
+            let noise = load(&self.least, 8 * i).simd_min(load(&self.before, 8 * i)) * splat(BIAS);
+            let floor = (noise / e).sqrt().simd_min(splat(1.0));
+            let gain = gain.simd_max(floor).simd_max(splat(LEAST)).simd_min(splat(1.0));
+            store(&mut gains, 8 * i, gain);
+            store(&mut self.output, 8 * i, gain * gain * e);
+        }
+        // The high bands have no filter. They follow what is left from 4 kHz up.
+        let (mut kept, mut heard) = (splat(1e-20), splat(1e-20));
+        for i in 5..VECTORS {
+            kept = kept + load(&self.output, 8 * i);
+            heard = heard + load(&whole, 8 * i);
+        }
+        let target = (real(total(kept)) / real(total(heard))).sqrt();
+        self.target = if active && target < real(1.0) { sample(target) } else { 1.0 };
+
+        let mut spectrum = SILENT;
+        for i in 0..VECTORS {
+            let gain = load(&gains, 8 * i);
+            store(&mut spectrum.re, 8 * i, load(&e.re, 8 * i) * gain);
+            store(&mut spectrum.im, 8 * i, load(&e.im, 8 * i) * gain);
+        }
+        let active = active && !echo.muted;
+        if active {
+            for i in 0..81_usize {
+                let noise = real(self.least[i].min(self.before[i])) * real(BIAS);
+                let missing = noise - real(self.output[i]);
+                if missing > real(0.0) {
+                    // Two uniform numbers have a mean square of a third each.
+                    let size = (missing * 1.5).sqrt();
+                    spectrum.re[i] = sample(real(spectrum.re[i]) + size * real(random(&mut self.seed)));
+                    spectrum.im[i] = sample(real(spectrum.im[i]) + size * real(random(&mut self.seed)));
+                }
+            }
+        }
+        let samples = inverse(&spectrum);
+        for i in 0..10_usize {
+            store(output, 8 * i, load(&self.tail, 8 * i) + load(&samples, 8 * i) * load(&WINDOW, 8 * i));
+            store(&mut self.tail, 8 * i, load(&samples, 80 + 8 * i) * load(&WINDOW, 80 + 8 * i));
+        }
+        active
+    }
+}
+
+impl Suppressor {
+    /// Delay a block of high band `k` like the low band, and apply the last gain, with a ramp from the one before.
+    pub fn high(&mut self, k: usize, active: bool, block: &mut [f32; 80])
+        requires { k < 2 }
+    {
+        let now = *block;
+        let step = (real(self.target) - real(self.gain)) * 0.0125;
+        let power = real(energy(&self.high[k])) * 0.0125;
+        let smooth = real(self.high_smooth[k]) * 0.9 + power * 0.1 + 1e-20;
+        if !self.muted {
+            self.high_smooth[k] = sample(smooth);
+            if self.ramp == 0 { self.high_least[k] = self.high_least[k].min(sample(smooth)); }
+        }
+        let noise = real(self.high_least[k].min(self.high_before[k])) * real(BIAS);
+        let size = if active { (noise * (real(1.0) - real(self.target) * real(self.target)) * 3.0).sqrt() } else { real(0.0) };
+        let mut gain = real(self.gain);
+        for i in 0..80_usize {
+            gain += step;
+            let mut value = real(self.high[k][i]) * gain;
+            if active { value += size * real(random(&mut self.seed)); }
+            block[i] = sample(value);
+        }
+        self.high[k] = now;
+    }
+
+    /// Both high bands had the ramp.
+    pub fn settle(&mut self) { self.gain = self.target; }
+}

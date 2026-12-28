@@ -1,7 +1,9 @@
-//! Inputs shared by the stable regression replay and libFuzzer.
+//! Synthetic calls for the tests, and inputs shared by the stable regression replay and libFuzzer.
 #![forbid(unsafe_code)]
 
-use kodecs_aec::{BandSplitter, Error, FrameRate, Limiter, Resampler};
+pub mod scene;
+
+use kodecs_aec::{AudioProcessor, BandSplitter, Error, FrameRate, Limiter, Resampler, Stream};
 
 fn samples(data: &[u8]) -> (FrameRate, [f32; 480]) {
 	let rate = match data.first().copied().unwrap_or(0) % 3 {
@@ -76,4 +78,67 @@ pub fn aec_limiter(data: &[u8]) {
 	right.fill(0.0);
 	assert_eq!(limiter.process(&mut [left, right]), Ok(false));
 	assert!(left.iter().chain(right.iter()).all(|x| x.abs() < 1.0));
+}
+
+/// Run a short call. The first two bytes pick both formats, and then each frame takes one byte for
+/// how its calls come and what is in them, with raw samples from the bytes after it.
+pub fn aec_cancel(data: &[u8]) {
+	let [formats, layout, frames @ ..] = data else { return };
+	let rates = [FrameRate::Khz16, FrameRate::Khz32, FrameRate::Khz48];
+	let render = Stream::new(rates[usize::from(formats % 3)], 1 + usize::from(layout & 1));
+	let capture = Stream::new(rates[usize::from(formats / 3 % 3)], 1 + usize::from(layout >> 1 & 1));
+	let mut dsp = AudioProcessor::new(render, capture).unwrap();
+	let mut seed = 1_u32;
+	// Long enough for a delay to be found, and bounded by the input.
+	for (at, &byte) in frames.iter().enumerate().take(200) {
+		let raw = &frames[at..];
+		let mut plane = |stream: Stream, echo: f32| -> Vec<f32> {
+			(0..stream.rate.frame_samples())
+				.map(|i| {
+					seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+					let noise = echo * (seed as i32 as f32 / i32::MAX as f32);
+					match byte >> 3 & 7 {
+						0 => raw
+							.get(4 * i..4 * i + 4)
+							.map_or(0.0, |x| f32::from_le_bytes(x.try_into().unwrap())),
+						1 => 0.0,
+						2 => 65536.0 * noise.signum(),
+						3 => 1e-30 * noise,
+						4 => 1.5 * noise,
+						_ => 0.1 * noise,
+					}
+				})
+				.collect()
+		};
+		let valid = |planes: &[Vec<f32>]| planes.iter().flatten().all(|x| x.abs() <= 65536.0);
+		// None, one, or a burst of up to six.
+		for _ in 0..byte & 7 {
+			let input: Vec<_> = (0..render.channels).map(|_| plane(render, 1.0)).collect();
+			let mut bands = vec![vec![0.0; render.rate.frame_samples()]; render.channels];
+			let planes: Vec<&[f32]> = input.iter().map(Vec::as_slice).collect();
+			let mut dest: Vec<&mut [f32]> = bands.iter_mut().map(Vec::as_mut_slice).collect();
+			assert_eq!(dsp.process_render(&planes, &mut dest).is_ok(), valid(&input));
+			if byte & 7 == 7 {
+				break;
+			}
+		}
+		let mut output: Vec<_> = (0..capture.channels).map(|_| plane(capture, 0.5)).collect();
+		let before = output.clone();
+		let last = dsp.telemetry();
+		let result = dsp.process_capture(&mut output.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>());
+		if let Ok(telemetry) = result {
+			assert!(valid(&before));
+			assert!(output.iter().flatten().all(|x| x.abs() < 1.0));
+			for number in [telemetry.erle_db, telemetry.delay_ms, telemetry.echo_return_loss_db] {
+				assert!(number.is_finite(), "{telemetry:?}");
+			}
+			assert!((0.0..=500.0).contains(&telemetry.delay_ms), "{telemetry:?}");
+		} else {
+			assert!(!valid(&before));
+			assert_eq!(dsp.telemetry(), last);
+			for (a, b) in output.iter().flatten().zip(before.iter().flatten()) {
+				assert_eq!(a.to_bits(), b.to_bits());
+			}
+		}
+	}
 }
