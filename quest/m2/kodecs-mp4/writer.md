@@ -48,7 +48,8 @@ Implementation and evaluation:
   ~2,980 non-test LOC minus MoQ adapters, into `kodecs-mp4::mp4::Writer`).
   Exercise `box-core`'s >4 GiB extended-size box headers and streaming `mdat`
   layout so large recordings never buffer whole files or overflow 32-bit box
-  sizes.
+  sizes. The internal `timing` constructor zeroes every `tkhd` volume and
+  dimension, so pass them in and store volume `0x0100` for audio tracks.
 - **Writer verification**: prove the `.rt` modules via `snek` on x86-64 or ARM64 Linux,
   add unit and property tests covering both chapter representations (`chpl` and
   `tref`/`chap` text track), unfinished-recording repair, `co64` chunk offsets,
@@ -67,7 +68,8 @@ Implementation and evaluation:
     quick-start snippets (`fmp4::Demux`, `fmp4::Mux`, `mp4::Index`,
     `mp4::Writer`), and cold-start invariants/traps (streaming `mdat` event
     lifecycle, `trun` flag exclusivity, >4 GiB `Writer` flow, `esds` raw
-    `AudioSpecificConfig` bytes), and compile/run every README snippet via
+    DecoderSpecificInfo bytes, an `AudioSpecificConfig` only for object type
+    `0x40`), and compile/run every README snippet via
     `#[cfg(doctest)] #[doc = include_str!("../README.md")] struct ReadmeDoctests;`
     in `src/lib.rs`.
   - Add a self-contained runnable example under `kodecs-mp4/examples/`
@@ -105,11 +107,11 @@ Implementation and evaluation:
   maintainer manually publish `kodecs-mp4` from the landed tree with a
   short-lived token, tag that commit `kodecs-mp4-v<version>`, configure
   crates.io Trusted Publishing (`moq-dev/kodecs`, workflow `release.yml`,
-  environment `publish`), and then remove the `release = false` entry from
-  `.release-plz.toml`, add `kodecs-mp4` to root `README.md` and root `llms.txt`
-  (keeping `just lint`'s `llms.txt` check green), and add `kodecs-mp4` to `just clippy`'s
-  `wasm32-unknown-unknown` check. On a drop verdict, stop before publishing and
-  report findings.
+  environment `publish`), then remove the `release = false` entry from
+  `.release-plz.toml`, and add `kodecs-mp4` to root `README.md` and root `llms.txt`
+  (keeping `just lint`'s `llms.txt` check green). Mark the public structs and `Error`
+  `#[non_exhaustive]` where later fields or variants are likely, and print the
+  space in types such as `raw ` from `FourCC`'s `Display`, before that first publish. On a drop verdict, stop before publishing and report findings.
 
 ## Hosts
 

@@ -271,6 +271,9 @@ clippy *crates:
 		if selected kodecs-h265; then
 			RUSTFLAGS="-D warnings" cargo check -p kodecs-h265 --target wasm32-unknown-unknown --locked
 		fi
+		if selected kodecs-mp4; then
+			RUSTFLAGS="-D warnings" cargo check -p kodecs-mp4 --target wasm32-unknown-unknown --locked
+		fi
 	fi
 	RUSTDOCFLAGS="-D warnings" cargo doc "${packages[@]}" --no-deps --all-features --locked
 

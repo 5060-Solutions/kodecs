@@ -1,0 +1,192 @@
+//! Movie, track and fragment fields. Only fixed paths of the grammar are followed.
+//! In particular neither a track reference nor an unknown box causes descent.
+
+use crate::wire::{Fault, Reader, required, unique};
+use crate::entry::{STSD, descriptions};
+
+pub const MVHD: u32 = 0x6d766864;
+pub const TKHD: u32 = 0x746b6864;
+pub const MDHD: u32 = 0x6d646864;
+const HDLR: u32 = 0x68646c72;
+const TRAK: u32 = 0x7472616b;
+const MDIA: u32 = 0x6d646961;
+const MINF: u32 = 0x6d696e66;
+const STBL: u32 = 0x7374626c;
+const TREX: u32 = 0x74726578;
+const MFHD: u32 = 0x6d666864;
+const TRAF: u32 = 0x74726166;
+const TFHD: u32 = 0x74666864;
+const TFDT: u32 = 0x74666474;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Timing {
+    // The track ID in tkhd, timescale in mvhd and mdhd.
+    pub value: u32,
+    pub duration: Option<u64>,
+    pub language: u16,
+}
+
+fn letter(n: u16) -> Result<u16, Fault> {
+    if n == 0 || n > 26 { return Err(Fault::Invalid(MDHD)); }
+    Ok(n)
+}
+
+pub fn language(code: &[u8]) -> Result<u16, Fault> {
+    let mut r = Reader { rest: code };
+    let mut packed = 0u16;
+    for _ in 0..3 {
+        let c = r.byte()?.checked_sub(96).ok_or(Fault::Invalid(MDHD))?;
+        packed = (packed << 5) | letter(c as u16)?;
+    }
+    if !r.rest.is_empty() { return Err(Fault::Invalid(MDHD)); }
+    Ok(packed)
+}
+
+pub fn timing(kind: u32, data: &[u8]) -> Result<Timing, Fault> {
+    let mut r = Reader { rest: data };
+    let (version, _) = r.full(kind, 1, if kind == TKHD { 15 } else { 0 })?;
+    r.time(version)?;
+    r.time(version)?;
+    let value = r.word()?;
+    if value == 0 { return Err(Fault::Invalid(kind)); }
+    if kind == TKHD { r.word()?; }
+    let ticks = r.time(version)?;
+    let unknown = if version == 0 { 0xffffffff } else { 0xffffffffffffffff };
+    let duration = if ticks == unknown { None } else { Some(ticks) };
+    let mut language = 0u16;
+    match kind {
+        MVHD => { r.take(80)?; }
+        TKHD => { r.take(60)?; }
+        MDHD => {
+            // QuickTime also stores Macintosh language IDs and 0x7fff here.
+            // Keep the wire word. Only new ISO language tags use packed letters.
+            language = r.short()?;
+            r.short()?;
+        }
+        _ => return Err(Fault::Invalid(kind)),
+    }
+    if !r.rest.is_empty() { return Err(Fault::Invalid(kind)); }
+    Ok(Timing { value, duration, language })
+}
+
+/// Construct version 1 headers so even 0xffffffff remains a known duration.
+/// ISO/IEC 14496-12 §§8.2–8.4: unity rate, volume and transformation matrix.
+pub fn write_timing(kind: u32, value: u32, duration: Option<u64>, code: &[u8]) -> Result<Vec<u8>, Fault> {
+    if value == 0 || duration == Some(0xffffffffffffffff) { return Err(Fault::Invalid(kind)); }
+    let mut out = Vec::new();
+    let flags = if kind == TKHD { 0x01000003u32 } else { 0x01000000u32 };
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&value.to_be_bytes());
+    if kind == TKHD { out.extend_from_slice(&[0u8; 4]); }
+    out.extend_from_slice(&duration.unwrap_or(0xffffffffffffffff).to_be_bytes());
+    match kind {
+        MDHD => {
+            out.extend_from_slice(&language(code)?.to_be_bytes());
+            out.extend_from_slice(&[0u8; 2]);
+            return Ok(out);
+        }
+        TKHD => { out.extend_from_slice(&[0u8; 16]); }
+        MVHD => {
+            out.extend_from_slice(&0x00010000u32.to_be_bytes());
+            out.extend_from_slice(&0x0100u16.to_be_bytes());
+            out.extend_from_slice(&[0u8; 10]);
+        }
+        _ => return Err(Fault::Invalid(kind)),
+    }
+    for element in [65536u32, 0, 0, 0, 65536, 0, 0, 0, 0x40000000] {
+        out.extend_from_slice(&element.to_be_bytes());
+    }
+    if kind == MVHD {
+        out.extend_from_slice(&[0u8; 24]);
+        out.extend_from_slice(&0xffffffffu32.to_be_bytes());
+    } else {
+        out.extend_from_slice(&[0u8; 8]);
+    }
+    Ok(out)
+}
+
+pub fn check_text(data: &[u8]) -> Result<(), Fault> {
+    for b in data {
+        if *b == 0 { return Err(Fault::Invalid(HDLR)); }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Track<'a> {
+    pub id: u32,
+    pub media: Timing,
+    pub handler: u32,
+    pub entries: &'a [u8],
+    pub stbl: &'a [u8],
+    pub edits: Option<&'a [u8]>,
+    pub chapters: Option<&'a [u8]>,
+}
+
+pub fn track(data: &[u8]) -> Result<Track<'_>, Fault> {
+    let id = timing(TKHD, required(data, Some(TRAK), TKHD)?)?.value;
+    let mdia = required(data, Some(TRAK), MDIA)?;
+    let media = timing(MDHD, required(mdia, Some(MDIA), MDHD)?)?;
+    let mut h = Reader { rest: required(mdia, Some(MDIA), HDLR)? };
+    h.full(HDLR, 0, 0)?;
+    h.word()?;
+    let handler = h.word()?;
+    // The name is not read. ISO ends it with a NUL, but QuickTime counts its bytes instead.
+    h.take(12)?;
+    let minf = required(mdia, Some(MDIA), MINF)?;
+    let stbl = required(minf, Some(MINF), STBL)?;
+    let entries = descriptions(required(stbl, Some(STBL), STSD)?)?;
+    let edits = if let Some(edts) = unique(data, Some(TRAK), 0x65647473)? {
+        unique(edts, Some(0x65647473), 0x656c7374)?
+    } else { None };
+    let chapters = if let Some(tref) = unique(data, Some(TRAK), 0x74726566)? {
+        unique(tref, Some(0x74726566), 0x63686170)?
+    } else { None };
+    Ok(Track { id, media, handler, entries, stbl, edits, chapters })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Defaults {
+    pub id: u32,
+    pub description: Option<u32>,
+    pub duration: Option<u32>,
+    pub size: Option<u32>,
+    pub flags: Option<u32>,
+    pub base: Option<u64>,
+    pub moof_relative: bool,
+}
+
+pub fn defaults(kind: u32, data: &[u8]) -> Result<Defaults, Fault> {
+    if kind != TREX && kind != TFHD { return Err(Fault::Invalid(kind)); }
+    let mut r = Reader { rest: data };
+    let (_, bits) = r.full(kind, 0, if kind == TFHD { 0x03003b } else { 0 })?;
+    let id = r.word()?;
+    let base = if bits & 1 != 0 { Some(r.long()?) } else { None };
+    let description = r.optional(kind == TREX || bits & 2 != 0)?;
+    let duration = r.optional(kind == TREX || bits & 8 != 0)?;
+    let size = r.optional(kind == TREX || bits & 16 != 0)?;
+    let flags = r.optional(kind == TREX || bits & 32 != 0)?;
+    if id == 0 || description == Some(0) || !r.rest.is_empty() { return Err(Fault::Invalid(kind)); }
+    Ok(Defaults { id, description, duration, size, flags, base, moof_relative: bits & 0x020000 != 0 })
+}
+
+pub fn sequence(data: &[u8]) -> Result<u32, Fault> {
+    let mut r = Reader { rest: data };
+    r.full(MFHD, 0, 0)?;
+    let number = r.word()?;
+    if !r.rest.is_empty() { return Err(Fault::Invalid(MFHD)); }
+    Ok(number)
+}
+
+pub fn fragment_track(data: &[u8]) -> Result<(Defaults, Option<u64>), Fault> {
+    let header = defaults(TFHD, required(data, Some(TRAF), TFHD)?)?;
+    let mut time = None;
+    if let Some(bytes) = unique(data, Some(TRAF), TFDT)? {
+        let mut r = Reader { rest: bytes };
+        let (version, _) = r.full(TFDT, 1, 0)?;
+        time = Some(r.time(version)?);
+        if !r.rest.is_empty() { return Err(Fault::Invalid(TFDT)); }
+    }
+    Ok((header, time))
+}

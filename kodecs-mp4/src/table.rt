@@ -1,0 +1,114 @@
+//! ISO/IEC 14496-12 §§8.6, 8.7, 8.8. Validate one extent even for runs
+//! without per-sample fields. A row lookup never walks the preceding rows.
+
+use crate::wire::{Fault, Reader};
+
+pub const STTS: u32 = 0x73747473;
+pub const CTTS: u32 = 0x63747473;
+pub const STSC: u32 = 0x73747363;
+pub const STSZ: u32 = 0x7374737a;
+pub const STSS: u32 = 0x73747373;
+pub const STCO: u32 = 0x7374636f;
+pub const CO64: u32 = 0x636f3634;
+pub const TRUN: u32 = 0x7472756e;
+pub const ELST: u32 = 0x656c7374;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Table<'a> {
+    pub kind: u32,
+    pub count: u32,
+    pub width: u32,
+    pub version: u8,
+    pub flags: u32,
+    pub constant: u32,
+    pub data_offset: Option<i32>,
+    pub first_flags: Option<u32>,
+    pub rows: &'a [u8],
+}
+
+pub fn table(kind: u32, data: &[u8]) -> Result<Table<'_>, Fault> {
+    let mut r = Reader { rest: data };
+    let max = if matches!(kind, CTTS | ELST | TRUN) { 1 } else { 0 };
+    let (version, flags) = r.full(kind, max, if kind == TRUN { 0xf05 } else if kind == ELST { 1 } else { 0 })?;
+    let constant = if kind == STSZ { r.word()? } else { 0 };
+    let count = r.word()?;
+    let mut data_offset = None;
+    let mut first_flags = None;
+    let width = match kind {
+        STTS | CTTS | CO64 => 8,
+        STSC => 12,
+        STSS | STCO => 4,
+        STSZ => if constant == 0 { 4 } else { 0 },
+        ELST => if version == 0 { 12 } else { 20 },
+        TRUN => {
+            if flags & 0x404 == 0x404 { return Err(Fault::Invalid(kind)); }
+            if flags & 1 != 0 { data_offset = Some(i32::from_be_bytes(r.word()?.to_be_bytes())); }
+            first_flags = r.optional(flags & 4 != 0)?;
+            let mut stride = 0u32;
+            for mask in [0x100, 0x200, 0x400, 0x800] {
+                if flags & mask != 0 { stride = stride.checked_add(4).ok_or(Fault::Invalid(kind))?; }
+            }
+            stride
+        }
+        _ => return Err(Fault::Invalid(kind)),
+    };
+    if (width as u64) * (count as u64) != r.rest.len() as u64 { return Err(Fault::Invalid(kind)); }
+    Ok(Table { kind, count, width, version, flags, constant, data_offset, first_flags, rows: r.rest })
+}
+
+fn row<'a>(t: Table<'a>, index: u32) -> Result<Reader<'a>, Fault> {
+    if index >= t.count { return Err(Fault::Invalid(t.kind)); }
+    let at = (index as u64) * (t.width as u64);
+    if at > t.rows.len() as u64 { return Err(Fault::Truncated); }
+    Ok(Reader { rest: t.rows.split_at(at as usize).1 })
+}
+
+fn composition(version: u8, word: u32) -> i64 {
+    if version == 0 { word as i64 } else { i32::from_be_bytes(word.to_be_bytes()) as i64 }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Sample {
+    pub duration: Option<u32>,
+    pub size: Option<u32>,
+    pub flags: Option<u32>,
+    pub composition: Option<i64>,
+}
+
+pub fn sample(t: Table<'_>, index: u32) -> Result<Sample, Fault> {
+    let mut r = row(t, index)?;
+    let duration = r.optional(t.flags & 0x100 != 0)?;
+    let size = r.optional(t.flags & 0x200 != 0)?;
+    let flags = if index == 0 && t.first_flags.is_some() { t.first_flags } else { r.optional(t.flags & 0x400 != 0)? };
+    let composition = if t.flags & 0x800 != 0 { Some(composition(t.version, r.word()?)) } else { None };
+    Ok(Sample { duration, size, flags, composition })
+}
+
+pub fn edit(t: Table<'_>, index: u32) -> Result<(u64, i64, i16, i16), Fault> {
+    let mut r = row(t, index)?;
+    let duration = r.time(t.version)?;
+    let media_time = if t.version == 1 { i64::from_be_bytes(r.long()?.to_be_bytes()) } else { i32::from_be_bytes(r.word()?.to_be_bytes()) as i64 };
+    Ok((duration, media_time, i16::from_be_bytes(r.short()?.to_be_bytes()), i16::from_be_bytes(r.short()?.to_be_bytes())))
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Fields {
+    Time(u32, u32),
+    Composition(u32, i64),
+    Chunk(u32, u32, u32),
+    Number(u32),
+    Offset(u64),
+}
+
+pub fn fields(t: Table<'_>, index: u32) -> Result<Fields, Fault> {
+    let mut r = row(t, index)?;
+    match t.kind {
+        STTS => Ok(Fields::Time(r.word()?, r.word()?)),
+        CTTS => Ok(Fields::Composition(r.word()?, composition(t.version, r.word()?))),
+        STSC => Ok(Fields::Chunk(r.word()?, r.word()?, r.word()?)),
+        STSZ if t.constant != 0 => Ok(Fields::Number(t.constant)),
+        STSS | STSZ | STCO => Ok(Fields::Number(r.word()?)),
+        CO64 => Ok(Fields::Offset(r.long()?)),
+        _ => Err(Fault::Invalid(t.kind)),
+    }
+}

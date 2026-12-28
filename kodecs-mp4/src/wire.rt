@@ -1,0 +1,159 @@
+//! ISO/IEC 14496-12 §4.2. Size excludes the header internally, including for largesize.
+
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Fault {
+    Truncated,
+    ShortBody(u32),
+    Invalid(u32),
+    TooLarge(u32),
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Reader<'a> {
+    pub rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8], Fault> {
+        if self.rest.len() < n { return Err(Fault::Truncated); }
+        let (field, rest) = self.rest.split_at(n);
+        self.rest = rest;
+        Ok(field)
+    }
+
+    pub fn byte(&mut self) -> Result<u8, Fault> {
+        let &[b, ref rest @ ..] = self.rest else { return Err(Fault::Truncated) };
+        self.rest = rest;
+        Ok(b)
+    }
+
+    pub fn short(&mut self) -> Result<u16, Fault> {
+        let &[a, b, ref rest @ ..] = self.rest else { return Err(Fault::Truncated) };
+        self.rest = rest;
+        Ok(u16::from_be_bytes([a, b]))
+    }
+
+    pub fn word(&mut self) -> Result<u32, Fault> {
+        let &[a, b, c, d, ref rest @ ..] = self.rest else { return Err(Fault::Truncated) };
+        self.rest = rest;
+        Ok(u32::from_be_bytes([a, b, c, d]))
+    }
+
+    pub fn long(&mut self) -> Result<u64, Fault> {
+        let &[a, b, c, d, e, f, g, h, ref rest @ ..] = self.rest else { return Err(Fault::Truncated) };
+        self.rest = rest;
+        Ok(u64::from_be_bytes([a, b, c, d, e, f, g, h]))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub struct BoxHeader {
+    pub kind: u32,
+    pub size: Option<u64>,
+    pub header_len: u8,
+}
+
+pub fn header(data: &[u8]) -> Result<BoxHeader, Fault> {
+    let mut r = Reader { rest: data };
+    let size = r.word()?;
+    let kind = r.word()?;
+    match size {
+        0 => Ok(BoxHeader { kind, size: None, header_len: 8 }),
+        1 => Ok(BoxHeader { kind, size: Some(r.long()?.checked_sub(16).ok_or(Fault::Invalid(kind))?), header_len: 16 }),
+        _ => Ok(BoxHeader { kind, size: Some(size.checked_sub(8).ok_or(Fault::Invalid(kind))? as u64), header_len: 8 }),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub struct BoxRef<'a> {
+    pub kind: u32,
+    pub encoded: &'a [u8],
+    pub body: &'a [u8],
+    pub rest: &'a [u8],
+}
+
+/// A zero size extends to EOF, so only a top-level box may have one.
+pub fn next_box(data: &[u8], parent: Option<u32>) -> Result<Option<BoxRef<'_>>, Fault> {
+    if data.is_empty() { return Ok(None); }
+    if let Some(kind) = parent {
+        if data.len() < 8 {
+            for b in data {
+                if *b != 0 { return Err(Fault::Invalid(kind)); }
+            }
+            return Ok(None);
+        }
+    }
+    let h = header(data)?;
+    let mut r = Reader { rest: data };
+    r.take(h.header_len as usize)?;
+    let n = match h.size {
+        None if parent.is_none() => r.rest.len(),
+        None => return Err(Fault::Invalid(h.kind)),
+        Some(size) if size <= r.rest.len() as u64 => size as usize,
+        _ => return Err(Fault::ShortBody(h.kind)),
+    };
+    let body = r.take(n)?;
+    let consumed = data.len().checked_sub(r.rest.len()).ok_or(Fault::Invalid(h.kind))?;
+    let encoded = Reader { rest: data }.take(consumed)?;
+    Ok(Some(BoxRef { kind: h.kind, encoded, body, rest: r.rest }))
+}
+
+pub fn encoded_size(kind: u32, body: u64) -> Result<u64, Fault> {
+    let len = if body <= 0xfffffff7 { 8 } else { 16 };
+    body.checked_add(len).ok_or(Fault::TooLarge(kind))
+}
+
+pub fn write_header(kind: u32, body: u64) -> Result<Vec<u8>, Fault> {
+    let size = encoded_size(kind, body)?;
+    let mut out = Vec::new();
+    if let Ok(small) = u32::try_from(size) {
+        out.extend_from_slice(&small.to_be_bytes());
+        out.extend_from_slice(&kind.to_be_bytes());
+    } else {
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&kind.to_be_bytes());
+        out.extend_from_slice(&size.to_be_bytes());
+    }
+    Ok(out)
+}
+
+impl<'a> Reader<'a> {
+    pub fn full(&mut self, kind: u32, max: u8, allowed: u32) -> Result<(u8, u32), Fault> {
+        let bits = self.word()?;
+        let version = (bits >> 24) as u8;
+        let flags = bits & 0xffffff;
+        if version > max || flags & !allowed != 0 { return Err(Fault::Invalid(kind)); }
+        Ok((version, flags))
+    }
+
+    pub fn optional(&mut self, present: bool) -> Result<Option<u32>, Fault> {
+        if present { Ok(Some(self.word()?)) } else { Ok(None) }
+    }
+
+    pub fn time(&mut self, version: u8) -> Result<u64, Fault> {
+        if version == 1 { self.long() } else { Ok(self.word()? as u64) }
+    }
+}
+
+/// Scan to a matching sibling. Each iteration consumes at least one header.
+pub fn find(data: &[u8], parent: Option<u32>, kind: u32) -> Result<Option<BoxRef<'_>>, Fault> {
+    let mut rest = data;
+    for _ in data {
+        let Some(child) = next_box(rest, parent)? else { return Ok(None) };
+        if child.kind == kind { return Ok(Some(child)); }
+        rest = child.rest;
+        if rest.is_empty() { break; }
+    }
+    Ok(None)
+}
+
+/// Validate the whole extent, including trailing siblings after a match.
+pub fn unique(data: &[u8], parent: Option<u32>, kind: u32) -> Result<Option<&[u8]>, Fault> {
+    let Some(child) = find(data, parent, kind)? else { return Ok(None) };
+    if find(child.rest, parent, kind)?.is_some() { return Err(Fault::Invalid(kind)); }
+    Ok(Some(child.body))
+}
+
+pub fn required(data: &[u8], parent: Option<u32>, kind: u32) -> Result<&[u8], Fault> {
+    unique(data, parent, kind)?.ok_or(Fault::Invalid(kind))
+}

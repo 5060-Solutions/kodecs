@@ -1,0 +1,15 @@
+//! ISOBMFF box framing, independent of the input and output transports.
+#![total]
+#![never_panics]
+
+pub mod table;
+pub mod wire;
+pub mod entry;
+pub mod metadata;
+
+fn main() -> u8 {
+    match wire::header(b"\0\0\0\x08free") {
+        Ok(it) if it.size == Some(0) => 0,
+        _ => 1,
+    }
+}

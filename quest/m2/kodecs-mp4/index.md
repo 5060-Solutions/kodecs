@@ -31,7 +31,12 @@ LOC), `rs/moq-mux/src/container/fmp4/edit.rs` (~156 non-test LOC), and
 - **Hostile-input bounds**: preserve linear-in-file sample allowance
   (`TooManyFileSamples`), `mdat`-bounds validation (`SampleOutsideMedia`), and
   external-data refusal so malformed or adversarial `moov` tables fail loud
-  within linear memory bounds.
+  within linear memory bounds. Reject a track sized by `stz2`, which `Init`
+  skips as an unknown box, by name rather than as a missing `stsz`.
+- **Inherited reader gaps**: decide whether version 0 `ctts` words above
+  `i32::MAX` are signed, as QuickTime defines them, or an error (`CttsView`
+  reads them unsigned), and whether `Init` accepts `stsd` version 1 with
+  `AudioSampleEntryV1` or keeps rejecting it.
 - **Edit-list semantics**: preserve leading empty edits, pre-start keyframe
   lead-in cap, and B-frame tail preservation across `mp4::Index` and the shared
   `fmp4` edit/sample helpers.
@@ -47,10 +52,6 @@ LOC), `rs/moq-mux/src/container/fmp4/edit.rs` (~156 non-test LOC), and
 ## Hosts
 
 - linux - `just ci` and Rattle proof checks run on Linux
-
-## Required
-
-- [Build zero-copy ISOBMFF box cursor, lazy table views, and >4 GiB writer](/quest/m2/kodecs-mp4/box-core.md) - provides the borrowed box cursor, 64-bit `BoxHeader`, and lazy table views (`SttsView`, `StscView`, `StszView`, `StssView`, `StcoView`, `Co64View`, `CttsView`, `ElstView`, `TrunView`)
 
 ## Related
 

@@ -53,6 +53,10 @@ broadcast/catalog/producer/consumer adapters) into `kodecs-mp4::fmp4::{Demux, Mu
     silently zero-backfilling omitted fields, and enforce ISO/IEC 14496-12
     §8.8.8.3 (`first_sample_flags` mutually exclusive with per-sample
     `sample_flags`).
+- **Empty track fragments**: expose `tfhd`'s `duration-is-empty` flag
+  (`0x010000`), which `FragmentTrack` accepts but does not report.
+- **Several fragments per buffer**: `Fragment::parse` rejects input holding more
+  than one `moof`, such as a multi-chunk CMAF segment. Iterate every fragment.
 - **Codec parser boundary & inspection accessors**: keep sample-entry codec
   configuration as raw bytes (using `box-core`'s bounded `esds`/`wave`
   `AudioSpecificConfig` extraction and existing `kodecs-h264`, `kodecs-h265`,
@@ -70,10 +74,6 @@ broadcast/catalog/producer/consumer adapters) into `kodecs-mp4::fmp4::{Demux, Mu
 ## Hosts
 
 - linux - `just ci` and Rattle proof checks run on Linux
-
-## Required
-
-- [Build zero-copy ISOBMFF box cursor, lazy table views, and >4 GiB writer](/quest/m2/kodecs-mp4/box-core.md) - provides the zero-copy box cursor, `TrunView`, and streaming `mdat` box writer
 
 ## Related
 

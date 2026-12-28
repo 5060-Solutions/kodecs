@@ -1,0 +1,232 @@
+//! ISO/IEC 14496-1 descriptor framing and QuickTime sound descriptions.
+//! Codec configuration records always remain borrowed and opaque.
+
+use crate::wire::{Fault, Reader, find, next_box, unique};
+
+const ESDS: u32 = 0x65736473;
+const WAVE: u32 = 0x77617665;
+const MP4A: u32 = 0x6d703461;
+pub const STSD: u32 = 0x73747364;
+
+fn descriptor<'a>(r: &mut Reader<'a>) -> Result<(u8, &'a [u8]), Fault> {
+    let tag = r.byte()?;
+    let mut size = 0u32;
+    for _ in 0..4 {
+        let b = r.byte()?;
+        size = (size << 7) | ((b & 127) as u32);
+        if b & 128 == 0 { return Ok((tag, r.take(size as usize)?)); }
+    }
+    Err(Fault::Invalid(ESDS))
+}
+
+/// Find the only `want` descriptor among its siblings. Tags this parser does not
+/// know are skipped by length, never entered. A repeated or misplaced ES,
+/// decoder config, decoder specific or sync layer descriptor is an error, as
+/// are the forbidden tags 0 and 255. Only an ES holds a sync layer descriptor.
+fn only<'a>(data: &'a [u8], want: u8) -> Result<Option<&'a [u8]>, Fault> {
+    let mut r = Reader { rest: data };
+    let mut found = None;
+    let mut sync = false;
+    for _ in data {
+        if r.rest.is_empty() { break; }
+        let (tag, body) = descriptor(&mut r)?;
+        if tag == want && found.is_none() {
+            found = Some(body);
+        } else if tag == 6 && want == 4 && !sync {
+            sync = true;
+        } else if tag == 0 || tag == 255 || (tag >= 3 && tag <= 6) {
+            return Err(Fault::Invalid(ESDS));
+        }
+    }
+    Ok(found)
+}
+
+/// The decoder config descriptor (ISO/IEC 14496-1 §7.2.6.6).
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Esds<'a> {
+    pub object_type: u8,
+    pub max_bitrate: u32,
+    pub avg_bitrate: u32,
+    pub config: Option<&'a [u8]>,
+}
+
+pub fn esds(data: &[u8]) -> Result<Esds<'_>, Fault> {
+    let mut root = Reader { rest: data };
+    root.full(ESDS, 0, 0)?;
+    let mut r = Reader { rest: only(root.rest, 3)?.ok_or(Fault::Invalid(ESDS))? };
+    r.short()?;
+    let flags = r.byte()?;
+    if flags & 128 != 0 { r.short()?; }
+    if flags & 64 != 0 {
+        let len = r.byte()?;
+        r.take(len as usize)?;
+    }
+    if flags & 32 != 0 { r.short()?; }
+    let mut decoder = Reader { rest: only(r.rest, 4)?.ok_or(Fault::Invalid(ESDS))? };
+    let object_type = decoder.byte()?;
+    decoder.take(4)?; // stream type and decoding buffer size
+    let max_bitrate = decoder.word()?;
+    let avg_bitrate = decoder.word()?;
+    let config = only(decoder.rest, 5)?;
+    if let Some(bytes) = config {
+        if bytes.is_empty() { return Err(Fault::Invalid(ESDS)); }
+    }
+    Ok(Esds { object_type, max_bitrate, avg_bitrate, config })
+}
+
+/// The `esds` of an MPEG-4 sound description, directly or inside QuickTime's `wave`.
+pub fn audio_esds(children: &[u8]) -> Result<Option<Esds<'_>>, Fault> {
+    let direct = unique(children, Some(MP4A), ESDS)?;
+    let nested = if let Some(wave) = unique(children, Some(MP4A), WAVE)? {
+        if unique(wave, Some(WAVE), WAVE)?.is_some() { return Err(Fault::Invalid(WAVE)); }
+        unique(wave, Some(WAVE), ESDS)?
+    } else { None };
+    match (direct, nested) {
+        (Some(data), None) | (None, Some(data)) => Ok(Some(esds(data)?)),
+        (None, None) => Ok(None),
+        _ => Err(Fault::Invalid(ESDS)),
+    }
+}
+
+pub fn descriptions(data: &[u8]) -> Result<&[u8], Fault> {
+    let mut r = Reader { rest: data };
+    r.full(STSD, 0, 0)?;
+    let mut count = r.word()?;
+    let entries = r.rest;
+    for _ in entries {
+        let Some(entry) = next_box(r.rest, Some(STSD))? else { break };
+        count = count.checked_sub(1).ok_or(Fault::Invalid(STSD))?;
+        r.rest = entry.rest;
+        if r.rest.is_empty() { break; }
+    }
+    if count != 0 { return Err(Fault::Invalid(STSD)); }
+    Ok(entries)
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Audio {
+    pub channels: u32,
+    pub fixed_rate: u32,
+    pub double_bits: Option<u64>,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Visual<'a> {
+    pub width: u16,
+    pub height: u16,
+    pub colr: Option<&'a [u8]>,
+    pub full_range: Option<bool>,
+    pub pasp: Option<(u32, u32)>,
+    pub st3d: Option<&'a [u8]>,
+    pub sv3d: Option<&'a [u8]>,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Description<'a> {
+    pub audio: Option<Audio>,
+    pub esds: Option<Esds<'a>>,
+    pub visual: Option<Visual<'a>>,
+    pub config: Option<&'a [u8]>,
+}
+
+const COLR: u32 = 0x636f6c72;
+const PASP: u32 = 0x70617370;
+const OPUS: u32 = 0x4f707573;
+const FLAC: u32 = 0x664c6143;
+
+fn audio<'a>(kind: u32, mut r: Reader<'a>) -> Result<Description<'a>, Fault> {
+    let version = r.short()?;
+    r.take(6)?;
+    let mut channels = r.short()? as u32;
+    r.take(6)?;
+    let fixed_rate = r.word()?;
+    let mut double_bits = None;
+    match version {
+        0 => {}
+        1 => { r.take(16)?; }
+        2 => {
+            if r.word()? != 72 { return Err(Fault::Invalid(kind)); }
+            let rate = r.long()?;
+            // IEEE 754 positive finite double, including fractional rates.
+            if rate == 0 || rate >= 0x7ff0000000000000 { return Err(Fault::Invalid(kind)); }
+            double_bits = Some(rate);
+            channels = r.word()?;
+            r.take(20)?;
+        }
+        _ => return Err(Fault::Invalid(kind)),
+    }
+    let mut esds = None;
+    let config = match kind {
+        OPUS => unique(r.rest, Some(kind), 0x644f7073)?, // dOps
+        FLAC => unique(r.rest, Some(kind), 0x64664c61)?, // dfLa
+        _ => {
+            esds = audio_esds(r.rest)?;
+            match esds { Some(it) => it.config, None => None }
+        }
+    };
+    Ok(Description { audio: Some(Audio { channels, fixed_rate, double_bits }), esds, visual: None, config })
+}
+
+fn visual<'a>(kind: u32, mut r: Reader<'a>, codec: u32) -> Result<Description<'a>, Fault> {
+    r.take(16)?;
+    let width = r.short()?;
+    let height = r.short()?;
+    r.take(50)?;
+    let config = unique(r.rest, Some(kind), codec)?;
+    // ICC and nclx can coexist. Prefer the first nclx for inspection,
+    // otherwise return the first color record. Keep all of them on re-encode.
+    let mut colr = None;
+    let mut full_range = None;
+    let mut rest = r.rest;
+    for _ in r.rest {
+        let Some(child) = find(rest, Some(kind), COLR)? else { break };
+        rest = child.rest;
+        let bytes = child.body;
+        if colr.is_none() { colr = Some(bytes); }
+        let mut c = Reader { rest: bytes };
+        if c.word()? == 0x6e636c78 { // nclx
+            c.take(6)?;
+            let flag = c.byte()? & 128 != 0;
+            if full_range.is_none() {
+                full_range = Some(flag);
+                colr = Some(bytes);
+            }
+            if !c.rest.is_empty() { return Err(Fault::Invalid(COLR)); }
+        }
+    }
+    let mut pasp = None;
+    if let Some(bytes) = unique(r.rest, Some(kind), PASP)? {
+        let mut p = Reader { rest: bytes };
+        let h = p.word()?;
+        let v = p.word()?;
+        if h == 0 || v == 0 || !p.rest.is_empty() { return Err(Fault::Invalid(PASP)); }
+        pasp = Some((h, v));
+    }
+    let st3d = unique(r.rest, Some(kind), 0x73743364)?;
+    let sv3d = unique(r.rest, Some(kind), 0x73763364)?;
+    let video = Visual { width, height, colr, full_range, pasp, st3d, sv3d };
+    Ok(Description { audio: None, esds: None, visual: Some(video), config })
+}
+
+/// Branch on the entry header before reading any of the sample-entry prefix.
+/// Unknown entries (including private layouts) are opaque even when short.
+pub fn describe(kind: u32, data: &[u8]) -> Result<Description<'_>, Fault> {
+    let opaque = Description { audio: None, esds: None, visual: None, config: None };
+    let codec = match kind {
+        0x61766331 | 0x61766333 => 0x61766343, // avc1, avc3 -> avcC
+        0x68657631 | 0x68766331 => 0x68766343, // hev1, hvc1 -> hvcC
+        0x61763031 => 0x61763143, // av01 -> av1C
+        0x76703038 | 0x76703039 => 0x76706343, // vp08, vp09 -> vpcC
+        MP4A | OPUS | FLAC => 0,
+        0x77767474 | 0x74783367 | 0x6d657478 | 0x73747070 => 1, // wvtt, tx3g, metx, stpp
+        _ => return Ok(opaque),
+    };
+    let mut r = Reader { rest: data };
+    r.take(6)?;
+    if r.short()? == 0 { return Err(Fault::Invalid(kind)); }
+    match codec {
+        0 => audio(kind, r),
+        1 => Ok(Description { config: Some(r.rest), ..opaque }),
+        _ => visual(kind, r, codec),
+    }
+}

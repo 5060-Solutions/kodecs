@@ -1,0 +1,25 @@
+[rs]
+targets = ["host", "asan", "wasm32", "armv7"]
+exports = [
+    "kodecs_mp4::table::table",
+    "kodecs_mp4::table::sample",
+    "kodecs_mp4::table::edit",
+    "kodecs_mp4::table::fields",
+    "kodecs_mp4::wire::header",
+    "kodecs_mp4::wire::next_box",
+    "kodecs_mp4::wire::write_header",
+    "kodecs_mp4::wire::encoded_size",
+    "kodecs_mp4::wire::find",
+    "kodecs_mp4::wire::unique",
+    "kodecs_mp4::metadata::timing",
+    "kodecs_mp4::metadata::write_timing",
+    "kodecs_mp4::metadata::check_text",
+    "kodecs_mp4::metadata::track",
+    "kodecs_mp4::metadata::defaults",
+    "kodecs_mp4::metadata::sequence",
+    "kodecs_mp4::metadata::fragment_track",
+    "kodecs_mp4::entry::esds",
+    "kodecs_mp4::entry::audio_esds",
+    "kodecs_mp4::entry::descriptions",
+    "kodecs_mp4::entry::describe",
+]

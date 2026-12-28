@@ -26,7 +26,7 @@ Decided 2026-12-25 (afk, `/quest-afk` backlog pruning):
 
 - ✅ Decouple `kodecs-flv` from the dropped `#543` micro-parser crates by
   exposing raw codec sequence-header bytes cleanly (matching
-  [kodecs-mp4/box-core](/quest/m2/kodecs-mp4/box-core.md) and `kodecs-mpegts`)
+  kodecs-mp4/box-core and `kodecs-mpegts`)
   and using existing `kodecs-h264`, `kodecs-h265`, and `kodecs-opus` where
   helpful (rejected: blocking the pilot on creating separate `kodecs-aac`/`av1`/`vp9`
   parser crates).
@@ -100,6 +100,5 @@ Verification and verdict:
 
 ## Related
 
-- [kodecs-mp4 box core](/quest/m2/kodecs-mp4/box-core.md) - sibling native Rattle sans-IO container extraction keeping raw codec config bytes
 - [Port kodecs-rtmp wire layer and session state machines to native Rattle](/quest/m2/rattle-port/kodecs-rtmp/README.md) - sibling Rattle port sharing FLV tag / AMF0 script-tag concepts
 - [moq-dev/moq#13816](https://github.com/moq-dev/moq/issues/13816) - aligns `moq-dev/moq`'s `quest/0.24/kodecs-flv.md` wait with `[patch.crates-io]` evaluation
