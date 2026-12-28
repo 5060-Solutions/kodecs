@@ -33,4 +33,3 @@ bounded loss-list expansion.
 ## Related
 
 - [ARQ, TSBPD, and engine](/quest/m2/rattle-port/kodecs-srt/arq-tsbpd-and-engine.md)
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)

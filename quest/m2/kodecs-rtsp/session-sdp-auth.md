@@ -52,7 +52,7 @@ versions, and release gating.
   is redacted too. This replaces the text scrubbing `moq-rtsp` does on
   `retina`'s messages (`rs/moq-rtsp/src/error.rs:49-97`).
 - **Verification**:
-  - Prove the `.rt` modules via `snek` on x86-64 Linux.
+  - Prove the `.rt` modules via `snek` on x86-64 or ARM64 Linux.
   - Unit and property tests on hostile, truncated, and arbitrarily split input,
     the RFC 7616 and RFC 2617 Digest examples, and tests that no secret planted
     in a URL, header, or SDP body reaches an error's `Display` or `Debug`.

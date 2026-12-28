@@ -42,7 +42,7 @@ zero-alloc per-frame encoding.
    - Keep per-frame encoding zero-alloc on caller-owned output buffers (planar
      and interleaved `f32` inputs).
 3. **Verification**:
-   - Prove all `.rt` encoder modules via `snek` on x86-64 Linux.
+   - Prove all `.rt` encoder modules via `snek` on x86-64 or ARM64 Linux.
    - Verify every supported layout (mono through 7.1), sample rate (8–96 kHz),
      live `set_bitrate` sweep, non-finite sample rejection, 6.1 rejection,
      priming delay alignment, and `<= 6144 bits/ch` cap against both

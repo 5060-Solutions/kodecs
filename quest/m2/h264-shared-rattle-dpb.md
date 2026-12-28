@@ -150,7 +150,7 @@ Implementation steps:
      now supplies both H.264 syntax and DPB management.
 
 5. **Verification**:
-   - Prove the `.rt` sources via `snek` on x86-64 Linux.
+   - Prove the `.rt` sources via `snek` on x86-64 or ARM64 Linux.
    - Verify 99/99 bit-exact ITU-T H.264.1 conformance in `kodecs-h264`
      (`kodecs-h264/README.md:6`) plus `just reference`.
    - Verify `kodecs-vaapi`: all mock and bounds tests, fuzz seed replay,
@@ -175,4 +175,3 @@ Implementation steps:
 ## Related
 
 - [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264/README.md) - coordinates so `refs.rs` is ported to native Rattle once rather than twice
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving

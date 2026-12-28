@@ -63,7 +63,7 @@ boundaries, `mir2rs` targets, and release gating.
    - Provide raw AU and ADTS framing support and zero-alloc caller-owned planar
      and interleaved `f32` output APIs (`swole` zero-alloc check on decode).
 4. **Verification**:
-   - Prove all `.rt` modules via `snek` on x86-64 Linux.
+   - Prove all `.rt` modules via `snek` on x86-64 or ARM64 Linux.
    - Verify bit-exact parity across interpreter, debug, release, ASan, `wasm32`
      (`+simd128` and scalar), SSE2/AVX2/NEON, and verify AAC-LC conformance
      streams against ISO/IEC 14496-26 tolerances and FFmpeg 9.0 in

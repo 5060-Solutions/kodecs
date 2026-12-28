@@ -37,7 +37,7 @@ versions, and release gating.
 - **RTCP sender reports**: per stream, the Q32.32 NTP timestamp with its
   extended RTP timestamp, so callers can place streams against each other.
 - **Verification**:
-  - Prove the `.rt` modules via `snek` on x86-64 Linux.
+  - Prove the `.rt` modules via `snek` on x86-64 or ARM64 Linux.
   - Check RFC payload examples, and compare output with `retina 0.4.22` on
     clean, fragmented, lossy, and hostile packets in an uncommitted harness, so
     `retina` never enters this workspace. Explain each difference, such as the

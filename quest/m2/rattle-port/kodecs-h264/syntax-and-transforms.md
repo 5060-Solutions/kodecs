@@ -46,4 +46,3 @@ plumbing rather than duplicating PR #642's CI setup.
 
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md)
-- [rattle snek pin bump](/quest/m2/rattle-snek-pin-bump.md)

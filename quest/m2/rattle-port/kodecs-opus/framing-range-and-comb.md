@@ -36,4 +36,3 @@ foundation independently before SILK and CELT integration.
 
 - [SILK](/quest/m2/rattle-port/kodecs-opus/silk.md)
 - [CELT and API](/quest/m2/rattle-port/kodecs-opus/celt-and-api.md)
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)

@@ -60,7 +60,7 @@ release gating.
      amplitude below `1.0` smoothly without hard-clipping harmonics and setting
      telemetry `saturated` accurately.
 5. **Verification**:
-   - Prove all `.rt` modules via `snek` on x86-64 Linux.
+   - Prove all `.rt` modules via `snek` on x86-64 or ARM64 Linux.
    - Verify bit-exact parity across interpreter, debug, release, ASan, `wasm32`
      (`+simd128` and scalar), SSE2/AVX2/NEON, and verify zero per-quantum heap
      allocations via `swole`.

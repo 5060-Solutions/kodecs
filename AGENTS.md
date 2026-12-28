@@ -10,7 +10,7 @@ On Windows, which has no Nix, run `just` from Git Bash with the tools the Nightl
 
 The root `snek.toml` pins the release, compiler, standard library and default test targets. Put a crate's `snek.toml` beside its `src/` under `rattle/` or inside a `kodecs-*` package. The recipes present `kodecs-foo` to snek as `rattle/kodecs_foo`. For Git builds, run `python just/rattle.py emit <program> <output-dir>` from the workspace root to translate verified MIR in either layout. Keep `#![total]` and `#![never_panics]` on the native `.rt` core. The proof covers Rattle MIR. Test the generated Rust and thin Rust shell separately.
 
-After editing Rattle, run `just rattle-prove` on x86-64 Linux and commit the updated `mir/` records with the sources. `just rattle-check` verifies cached or public HTTPS objects against those records. For an unpublished digest, the Linux x86-64 queue proves it locally. Only the protected main release uploads MIR.
+After editing Rattle, run `just rattle-prove` on x86-64 or ARM64 Linux (such as `azure-arm`) and commit the updated `mir/` records with the sources. `just rattle-check` verifies cached or public HTTPS objects against those records. For an unpublished digest, the Linux queue proves it locally. Only the protected main release uploads MIR.
 
 On a non-proving host, copy the matching `*.rpkg.zst` and any `*.lines` files from the prover's `${XDG_CACHE_HOME:-$HOME/.cache}/snek/mir/` to the same cache directory locally. Leave the `seen*` files behind so `just rattle-check` rechecks the bytes. Run it before building. `just rattle-package` temporarily materializes `src/generated/` and checks and tests the unpacked crates offline without snek.
 

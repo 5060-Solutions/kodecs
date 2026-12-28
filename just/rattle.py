@@ -3,7 +3,6 @@
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import subprocess
@@ -325,6 +324,13 @@ def package_in_copy(crates):
             )
 
 
+def can_prove():
+    status = subprocess.run(["snek", "toolchain", "--can-prove"]).returncode
+    if status not in (0, 1):
+        sys.exit(f"snek toolchain --can-prove exited with {status}")
+    return status == 0
+
+
 def run(action, args, cleanup):
     files, crates = discover()
     manifests = crates
@@ -349,7 +355,6 @@ def run(action, args, cleanup):
         snek("rs", "emit", program, "--out", Path(out).resolve(), *options)
         return
 
-    prover = (platform.system(), platform.machine()) == ("Linux", "x86_64")
     if action == "check":
         # A crate can land before release.yml uploads its MIR, so look for every program's, not
         # only the changed ones', but prove only those that this change's Cargo tasks build. Only
@@ -369,15 +374,15 @@ def run(action, args, cleanup):
             built = built_crates(crates)
             unproven = [crate for crate in unproven if crate in built]
         # Nothing publishes a proof-only library, so only its own proof can check it.
-        if prover and proofs_changed():
+        if proofs_changed() and can_prove():
             unproven += [crate for crate, manifest in crates.items() if "rs" not in manifest]
         if not unproven:
             return
         crates = unproven
 
     if action in ("check", "prove", "mir-check"):
-        if not prover:
-            sys.exit("Prove on x86-64 Linux and copy its snek/mir cache (see AGENTS.md)")
+        if not can_prove():
+            sys.exit("Prove on x86-64 or ARM64 Linux and copy its snek/mir cache (see AGENTS.md)")
         snek("toolchain")
         prove_args = ["--write" if action == "prove" else "--check"]
         for crate in crates:

@@ -50,7 +50,7 @@ Settled (2026-12-26, maintainer, `/quest-import` of
 - ✅ Go on `kodecs-aac` in native Rattle through `mir2rs` (native +
   `wasm32 +simd128`), split into four quests (`aac-lc-decoder`, `he-aac-sbr-ps`,
   `aac-lc-encoder`, and `eval`) using shared Rattle workspace plumbing and
-  [the snek pin bump](/quest/m2/rattle-snek-pin-bump.md), holding
+  the snek pin bump, holding
   `release = false` in `.release-plz.toml` until `moq-dev/moq` evaluation
   passes (rejected: decode-only first epic; deferring quest creation until
   shared plumbing and pin bump land; no-go / closing `#556`).
@@ -90,4 +90,3 @@ Shared rules for every quest in this epic:
 - [Port kodecs-opus range coder, SILK, and CELT to native Rattle](/quest/m2/rattle-port/kodecs-opus/README.md) - sibling native-Rattle audio codec targeting native and `wasm32 +simd128`
 - [Extract sans-IO kodecs-flv](/quest/m2/kodecs-flv.md) - sibling native-Rattle crate with the same pre-publish `moq` evaluation gate
 - [kodecs-mp4](/quest/m2/kodecs-mp4/README.md) - sibling native-Rattle crate extracting raw `AudioSpecificConfig` bytes for `kodecs-aac`
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving

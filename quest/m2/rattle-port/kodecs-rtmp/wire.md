@@ -36,4 +36,3 @@ chunk deserializer into `chunk.rt` rather than regressing to the older
 
 - [sessions](/quest/m2/rattle-port/kodecs-rtmp/sessions.md)
 - [RTMP throughput](/quest/m2/kodecs-rtmp-throughput.md) - if the direct-indexed `ChunkDeserializer` lands in Rust first, migrate and preserve it here
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)

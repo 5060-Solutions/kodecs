@@ -35,7 +35,7 @@ Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
 
 - ✅ Write `kodecs-flv` in native Rattle via `snek` (gated on
   shared Rattle workspace plumbing and
-  [the snek pin bump](/quest/m2/rattle-snek-pin-bump.md) for shared CI, R2 MIR
+  the snek pin bump for shared CI, R2 MIR
   fetch/upload, and offline crates.io `.rs` materialization) with proven `#![total]` / `#![never_panics]` `.rt` modules
   behind a thin Rust API shell and plain `.rs` materialized in crates.io
   tarballs (rejected: writing `kodecs-flv` in handwritten Rust first and
@@ -79,7 +79,7 @@ Non-goals (stay in `moq`):
 
 Verification and verdict:
 
-- Prove `.rt` modules via `snek` on x86-64 Linux, add unit, property, and
+- Prove `.rt` modules via `snek` on x86-64 or ARM64 Linux, add unit, property, and
   demux/mux round-trip tests plus fuzz targets on hostile/truncated bytes
   (bounded allocations, fail loud on invalid input), and verify that unpacking
   the packed `.crate` archive builds and passes tests offline with plain
@@ -103,4 +103,3 @@ Verification and verdict:
 - [kodecs-mp4 box core](/quest/m2/kodecs-mp4/box-core.md) - sibling native Rattle sans-IO container extraction keeping raw codec config bytes
 - [Port kodecs-rtmp wire layer and session state machines to native Rattle](/quest/m2/rattle-port/kodecs-rtmp/README.md) - sibling Rattle port sharing FLV tag / AMF0 script-tag concepts
 - [moq-dev/moq#13816](https://github.com/moq-dev/moq/issues/13816) - aligns `moq-dev/moq`'s `quest/0.24/kodecs-flv.md` wait with `[patch.crates-io]` evaluation
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving

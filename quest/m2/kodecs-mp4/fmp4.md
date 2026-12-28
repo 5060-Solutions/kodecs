@@ -60,7 +60,7 @@ broadcast/catalog/producer/consumer adapters) into `kodecs-mp4::fmp4::{Demux, Mu
   `kodecs-mp4`, and expose codec-agnostic visual/audio init inspection
   accessors (`colr`, `pasp`, `spatial`, dimensions, audio rate/channels, raw
   codec config bytes) for `hang` and `moq-hls`.
-- **Verification**: prove the `.rt` modules via `snek` on x86-64 Linux, port
+- **Verification**: prove the `.rt` modules via `snek` on x86-64 or ARM64 Linux, port
   `fmp4` unit and property tests (plus unique `rattle2/parity/mux` vectors),
   add allocation-ceiling tests covering every attack vector from
   `moq-mux/src/container/fmp4/metadata.rs`, and register streaming `fmp4` demux

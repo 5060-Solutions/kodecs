@@ -7,14 +7,17 @@ targets = ["host", "asan", "wasm32", "armv7", "simd"]
 # SHA256SUMS entries in nix/<release-tag>.json. Update them together.
 [upstream.snek]
 url = "https://github.com/kixel-ai/rattle2"
-pins = { "snek-v0.1.1" = "777bd4497c5d04047d319103efd4f8cf4bd06670" }
+pins = { "snek-v0.2.0" = "b8be3f3bb5951f0e482e4121be6db2e2745bc4f5" }
 
-# Compiler and proven standard library bundled with that release.
+# The Rattle that release proves with. Each proving host pins its compiler and proven standard
+# library, and every `mir/sources.sha256` attests them all, so either host writes the same records.
 [rattle]
 commit = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
-compiler = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
 
-[rattle.stdlib]
-repository = "kixel-ai/rattle2"
-release = "stdlib-3237c149"
-sha256 = "ed0eff63bc4401008137d0b09a4d79fef21ee8188d606429ac89f46112bdb6aa"
+[rattle.hosts.x86_64-linux]
+compiler = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
+stdlib = "ed0eff63bc4401008137d0b09a4d79fef21ee8188d606429ac89f46112bdb6aa"
+
+[rattle.hosts.aarch64-linux]
+compiler = "26943cbedefc84d665db0a9440f908d2c5ba12fa1db990ce7d9839179cf78327"
+stdlib = "65942464a24bdfb82a41ad47abd37f12975e04d738e6b1383d905aec8e779a9d"

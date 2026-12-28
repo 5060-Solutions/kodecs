@@ -35,4 +35,3 @@ isolated generated runtime, and offline plain `.rs` package verification.
 
 - [wire and handshake](/quest/m2/rattle-port/kodecs-srt/wire-and-handshake.md)
 - [ARQ, TSBPD, and engine](/quest/m2/rattle-port/kodecs-srt/arq-tsbpd-and-engine.md)
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)

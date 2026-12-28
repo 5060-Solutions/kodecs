@@ -57,7 +57,7 @@ Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
 
 - ✅ Write `kodecs-mp4` in native Rattle via `snek` (gated on
   shared Rattle workspace plumbing and
-  [the snek pin bump](/quest/m2/rattle-snek-pin-bump.md) for shared CI, R2 MIR
+  the snek pin bump for shared CI, R2 MIR
   fetch/upload, and offline crates.io `.rs` materialization), reconciling and graduating the pure non-MoQ ISOBMFF/fMP4
   modules from `kixel-ai/rattle2` (`moq_mux_core`'s `fmp4.rt`, `edit.rt`,
   `time.rt`, `whole.rt`, `written.rt`; `mux_init`; `mux_write`; `mux_timing`;
@@ -182,7 +182,7 @@ Implementation:
   codec-agnostic visual/audio metadata accessors (dimensions, `colr`, `pasp`,
   `spatial`, sample rate/channels, raw codec config bytes) so downstream callers
   avoid duplicating multi-codec `match` arms.
-- **Verification**: prove the `.rt` modules via `snek` on x86-64 Linux, verify
+- **Verification**: prove the `.rt` modules via `snek` on x86-64 or ARM64 Linux, verify
   `cargo package` builds offline with plain `cargo` and no `snek`, port
   `kixelated/mp4-atom` fixtures, add `decode -> encode -> decode` round-trip
   idempotence property tests over the kept box set plus preserved unknown
@@ -202,4 +202,3 @@ Implementation:
 ## Related
 
 - [#540](https://github.com/moq-dev/kodecs/issues/540)
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving

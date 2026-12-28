@@ -34,4 +34,3 @@ in `kodecs-opus/README.md`.
 - [SILK](/quest/m2/rattle-port/kodecs-opus/silk.md)
 - [CELT and API](/quest/m2/rattle-port/kodecs-opus/celt-and-api.md)
 - [rattle2 float-DSP spike](https://github.com/kixel-ai/rattle2/issues/352)
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md)

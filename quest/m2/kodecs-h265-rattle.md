@@ -30,7 +30,7 @@ Decided 2026-12-26 (maintainer, `/quest-plan`): split shared snek, CI, MIR,
 packaging, and release plumbing into
 rattle-workspace-plumbing, then track
 the container-safe and ARM64 release in
-[rattle-snek-pin-bump](/quest/m2/rattle-snek-pin-bump.md). This quest now
+rattle-snek-pin-bump. This quest now
 graduates only `rattle/rbsp` and `rattle/kodecs_h265` on top of those shared
 quests.
 
@@ -40,9 +40,7 @@ Implementation steps:
    - Reuse rattle-workspace-plumbing's
      pinned snek, dynamic Rattle discovery, path triggers, unprivileged package
      verification, MIR release isolation, and offline crates.io materialization.
-   - Wait for [rattle-snek-pin-bump](/quest/m2/rattle-snek-pin-bump.md) before
-     proving on self-hosted public runners. PR #642 can rebase and trim its
-     duplicated plumbing after the shared quest lands.
+   - Rebase PR #642 and trim the plumbing it duplicates.
 2. **Replace parser and migrate callers**:
    - Replace the handwritten `kodecs-h265` parser and shared bit-reader /
      Annex-B glue (`kodecs-h265/src/bits.rs:6,40`, `kodecs-h265/src/nal.rs:265`)
@@ -101,4 +99,3 @@ Implementation steps:
 - [kodecs-h264 API spike](/quest/m2/kodecs-h264-api-spike.md) - keeps `kodecs-h264`'s bit reader separate from `kodecs-h265` graduation
 - [Port pure-Rust codecs and protocols to native Rattle](/quest/m2/rattle-port/README.md) - downstream Rattle ports use the shared workspace plumbing; only H.264 syntax and MPEG-TS video timing consume this quest's graduated codec sources
 - [Enforce H.265 §7.4.3.2.1 PCM coding block size bounds in Sps::parse](/quest/m2/kodecs-h265-pcm-bounds.md) - parser fix deferred until graduation lands
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe proving and native ARM64 proving

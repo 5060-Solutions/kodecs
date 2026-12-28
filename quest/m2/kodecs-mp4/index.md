@@ -35,7 +35,7 @@ LOC), `rs/moq-mux/src/container/fmp4/edit.rs` (~156 non-test LOC), and
 - **Edit-list semantics**: preserve leading empty edits, pre-start keyframe
   lead-in cap, and B-frame tail preservation across `mp4::Index` and the shared
   `fmp4` edit/sample helpers.
-- **Verification**: prove the new `.rt` modules via `snek` on x86-64 Linux,
+- **Verification**: prove the new `.rt` modules via `snek` on x86-64 or ARM64 Linux,
   add property tests over randomized sample tables and edit lists, differential
   tests comparing resolved sample entries and errors against `moq-mux`'s
   existing MP4 fixtures (`faststart.mp4`, etc.), and an `mp4_index`

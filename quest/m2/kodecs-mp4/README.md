@@ -16,7 +16,7 @@ Imported from [#540](https://github.com/moq-dev/kodecs/issues/540) (building on
 `quest/0.24/kodecs-mp4.md`).
 
 `kodecs-mp4` is written in native Rattle via `snek` (gated on
-shared Rattle workspace plumbing and [snek pin bump](/quest/m2/rattle-snek-pin-bump.md) for the shared `snek`
+shared Rattle workspace plumbing and snek pin bump for the shared `snek`
 toolchain, R2 MIR fetch/upload, and offline crates.io `.rs` materialization),
 reconciling and graduating the non-MoQ ISOBMFF/fMP4 container modules from
 `kixel-ai/rattle2` (`moq_mux_core`'s `fmp4.rt`, `edit.rt`, `time.rt`,

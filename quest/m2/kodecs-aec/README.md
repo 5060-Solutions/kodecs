@@ -34,7 +34,7 @@ Settled (2026-12-26, maintainer, `/quest-import` of
 - ✅ Plan `kodecs-aec` as a native-Rattle epic in `m2` split into four quests
   (`core-resampler-and-limiter`, `aec3-and-delay`, `ns-and-agc2`, and `eval`)
   using shared Rattle workspace plumbing and
-  [the snek pin bump](/quest/m2/rattle-snek-pin-bump.md), targeting
+  the snek pin bump, targeting
   `mir2rs` native + `wasm32 +simd128` and holding `release = false` in
   `.release-plz.toml` until `moq-dev/moq` evaluation passes (rejected: bounded
   pilot quest deferring NS/AGC2; leaving `#582` untracked until `kodecs-aac`
@@ -76,4 +76,3 @@ Shared rules for every quest in this epic:
 - [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352) - completed float-DSP (`f32`/`Simd<f32, N>`) and `wasm32 +simd128` feasibility spike (`bbcd7c6a1`)
 - [Port kodecs-opus range coder, SILK, and CELT to native Rattle](/quest/m2/rattle-port/kodecs-opus/README.md) - sibling native-Rattle audio crate targeting `wasm32 +simd128`
 - [#556](https://github.com/moq-dev/kodecs/issues/556) - sibling native-Rattle `kodecs-aac` audio codec
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - unblocks container-safe and ARM64 proving

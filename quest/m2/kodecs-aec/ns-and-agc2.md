@@ -34,7 +34,7 @@ MIR proof boundaries, `mir2rs` targets, and zero per-quantum heap allocations.
      `core-resampler-and-limiter.md`'s soft-knee limiter (matching
      `sonora 0.3.0`'s post-synthesis AGC2 placement).
 3. **Verification**:
-   - Prove all `.rt` modules via `snek` on x86-64 Linux.
+   - Prove all `.rt` modules via `snek` on x86-64 or ARM64 Linux.
    - Add automated tests in `kodecs-aec-harness` covering stationary fan/pink/babble
      noise suppression (measuring SNR improvement and clean-speech distortion),
      quiet/loud speaker AGC2 convergence without silence pumping, rapid

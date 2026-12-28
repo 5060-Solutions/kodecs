@@ -49,7 +49,7 @@ Implementation and evaluation:
   Exercise `box-core`'s >4 GiB extended-size box headers and streaming `mdat`
   layout so large recordings never buffer whole files or overflow 32-bit box
   sizes.
-- **Writer verification**: prove the `.rt` modules via `snek` on x86-64 Linux,
+- **Writer verification**: prove the `.rt` modules via `snek` on x86-64 or ARM64 Linux,
   add unit and property tests covering both chapter representations (`chpl` and
   `tref`/`chap` text track), unfinished-recording repair, `co64` chunk offsets,
   and >4 GiB layout/header transitions, round-tripping recorded outputs through

@@ -42,7 +42,7 @@ MIR proof boundaries, `mir2rs` targets, and zero per-quantum heap allocations.
      suppressed echo does not cause harsh pumping or chop near-end speech.
    - Report live `erle_db` and echo-path saturation state in telemetry.
 4. **Verification**:
-   - Prove all `.rt` modules via `snek` on x86-64 Linux.
+   - Prove all `.rt` modules via `snek` on x86-64 or ARM64 Linux.
    - Add automated tests in `kodecs-aec-harness` covering:
      - Synthetic room impulse responses (short/long RT60) verifying convergence
        speed and ERLE.

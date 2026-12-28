@@ -83,5 +83,4 @@ Implementation and evaluation steps:
 ## Related
 
 - [#653](https://github.com/moq-dev/kodecs/issues/653) - closed `kodecs-media` umbrella issue whose non-lockstep boundary this pure kernel crate respects
-- [Bump the shared snek pin after the container-safe release](/quest/m2/rattle-snek-pin-bump.md) - enables container-safe and native ARM64 proving
 - [Spike: Add typed decode_access_unit, shared Yuv420, borrowed Parser units, and IDR reporting to kodecs-h264](/quest/m2/kodecs-h264-api-spike.md) - independent codec-level `Yuv420`/NV12 evaluation

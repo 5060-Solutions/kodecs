@@ -40,4 +40,3 @@ and the existing row scheduler remains a thin Rust shell.
 ## Related
 
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)
-- [rattle snek pin bump](/quest/m2/rattle-snek-pin-bump.md)

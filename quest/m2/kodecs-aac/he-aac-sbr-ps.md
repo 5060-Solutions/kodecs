@@ -47,7 +47,7 @@ Symphonia source), Rattle MIR proof boundaries, and zero-alloc decode.
      as each stage is written (`swole bench -p kodecs-aac` on native x86-64 /
      ARM64 NEON and `wasm32 +simd128`), confirming stereo HE-AAC v1/v2 stays
      well inside real-time browser budgets.
-   - Prove all `.rt` modules via `snek` on x86-64 Linux.
+   - Prove all `.rt` modules via `snek` on x86-64 or ARM64 Linux.
    - Verify ISO/IEC 14496-26 SBR and PS conformance streams and FFmpeg 9.0
      differential checks in `kodecs-aac-harness` (including explicit, implicit,
      and GPAC 1-bit-short configs).
