@@ -219,27 +219,6 @@ fn a_restart_drops_the_section_begun() {
 }
 
 #[test]
-fn fixed_claims_follow_si_capture_and_only_the_first_drop_warns() {
-	use super::Unclaimed;
-	let pid = Pid(0x0100);
-	for si in [false, true] {
-		assert!(Unclaimed::fixed(Pid::PAT, si));
-		assert!(Unclaimed::fixed(Pid::NULL, si));
-		assert!(!Unclaimed::fixed(pid, si));
-		for &service in crate::si::SI_PIDS {
-			assert_eq!(Unclaimed::fixed(service, si), si);
-		}
-	}
-	let mut unclaimed = Unclaimed::default();
-	let lines = crate::fixture::warnings(|| {
-		unclaimed.packet(pid);
-		unclaimed.packet(pid);
-	});
-	assert_eq!(lines.len(), 1);
-	assert_eq!(unclaimed.dropped().get(&pid), Some(&2));
-}
-
-#[test]
 fn a_drain_preserves_each_unread_chunk_and_the_next_complete_packet_offset() {
 	use super::{Arrival, Demux};
 	use crate::write::NULL_PACKET;

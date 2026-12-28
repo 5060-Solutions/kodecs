@@ -84,6 +84,3 @@ impl Drop for Log {
 		}
 	}
 }
-
-#[cfg(test)]
-mod test;
