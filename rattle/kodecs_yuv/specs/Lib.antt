@@ -1,0 +1,18 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌≤◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- The bytes of each plane that two pixels of a row take.
+abbrev pub AreSizes : (format y u v : ℕ) → Type 0
+AreSizes format y u v =
+    ((format ≡ 0) × (y ≡ 2) × (u ≡ 1) × (v ≡ 1)) ⊎ ((format ≡ 1) × (y ≡ 2) × (u ≡ 2) × (v ≡ 0))
+    ⊎ ((2 ≤ format) × (y ≡ 4) × (u ≡ 0) × (v ≡ 0))
+
+-- Planes of these lengths have that many pairs of pixels.
+abbrev pub HasPairs : (format pairs y u v : ℕ) → Type 0
+HasPairs format pairs y u v =
+    ((format ≡ 0) × (pairs * 2 ≤ y) × (pairs ≤ u) × (pairs ≤ v)) ⊎ ((format ≡ 1) × (pairs * 2 ≤ y) × (pairs * 2 ≤ u))
+    ⊎ ((format ≡ 2) × (pairs * 4 ≤ y))
+
+abbrev pub HasBlock : (format pair y u v : ℕ) → Type 0
+HasBlock format pair y u v = HasPairs format (pair + 16) y u v

@@ -1,0 +1,376 @@
+//! Rows of pixels, 32 at a time, in 16-bit lanes.
+//!
+//! No kernel widens a vector. A pair of bytes is one 16-bit lane, so a mask and a shift give the even and the odd ones.
+//! A chroma sample then sits in the lane of the two luma samples that it colours. Each weight is split in two, so that both
+//! products fit 16 bits: `x * w / 64 = x * (w >> 6) + (x * (w & 63)) / 64`.
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use std::simd::{ToBytes, num::*, prelude::*};
+
+#[inline(always)]
+pub fn load(from: &[u8], at: usize) -> u8x32
+    requires { at + 32 ≤ length from.now }
+{
+    Simd::from_array(copy_chunk_at::<u8, 32>(from, at))
+}
+
+#[inline(always)]
+pub fn store(to: &mut [u8], at: usize, lanes: u8x32)
+    requires { at + 32 ≤ length to.old }
+    ensures { length to.new ≡ length to.old }
+{
+    let chunk: &mut [u8; 32] = chunk_at_mut(to, at);
+    *chunk = lanes.to_array();
+}
+
+#[inline(always)]
+pub fn words(lanes: u8x32) -> u16x16 {
+    Simd::from_le_bytes(lanes)
+}
+
+#[inline(always)]
+fn doubles(lanes: u16x16) -> u32x8 {
+    Simd::from_le_bytes(lanes.to_le_bytes())
+}
+
+#[inline(always)]
+fn of_doubles(lanes: u32x8) -> u16x16 {
+    Simd::from_le_bytes(lanes.to_le_bytes())
+}
+
+#[inline(always)]
+fn quads(lanes: u16x16) -> u64x4 {
+    Simd::from_le_bytes(lanes.to_le_bytes())
+}
+
+#[inline(always)]
+fn of_quads(lanes: u64x4) -> u16x16 {
+    Simd::from_le_bytes(lanes.to_le_bytes())
+}
+
+#[inline(always)]
+pub fn split(lanes: u8x32) -> (u8x16, u8x16) {
+    let lanes: u64x4 = Simd::from_le_bytes(lanes);
+    (lanes.swizzle([0, 1]).to_le_bytes(), lanes.swizzle([2, 3]).to_le_bytes())
+}
+
+#[inline(always)]
+pub fn join(front: u8x16, back: u8x16) -> u8x32 {
+    // Lanes of 64 bits would make LLVM gather each from eight bytes.
+    front.shuffle(back, [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    ])
+}
+
+#[inline(always)]
+pub fn load_half(from: &[u8], at: usize) -> u8x16
+    requires { at + 16 ≤ length from.now }
+{
+    Simd::from_array(copy_chunk_at::<u8, 16>(from, at))
+}
+
+#[inline(always)]
+pub fn store_half(to: &mut [u8], at: usize, lanes: u8x16)
+    requires { at + 16 ≤ length to.old }
+    ensures { length to.new ≡ length to.old }
+{
+    let chunk: &mut [u8; 16] = chunk_at_mut(to, at);
+    *chunk = lanes.to_array();
+}
+
+/// Shifts each lane right, and puts zeros in its top.
+///
+/// Whether a shift is an instruction is up to the amounts, which the generated Rust compares for every lane. LLVM only
+/// settles that at compile time where it inlines the shift. For wasm, one of sixteen lanes is mostly too long for that, and
+/// such a call takes longer than all of the rest. One of eight never is.
+#[inline(always)]
+pub fn lower(lanes: u16x16, by: u16) -> u16x16
+    requires { by ≤ 15 }
+{
+    of_doubles(doubles(lanes) >> Simd::splat(by as u32)) & Simd::splat(0xffff >> by)
+}
+
+/// The low bytes of `low`, and those of `high` above them, which has to have nothing else.
+#[inline(always)]
+pub fn stack(low: u16x16, high: u16x16) -> u16x16 {
+    low | of_doubles(doubles(high) << Simd::splat(8))
+}
+
+/// The low bytes of the lanes of both.
+#[inline(always)]
+pub fn low_bytes(front: u16x16, back: u16x16) -> u8x32 {
+    let low = Simd::splat(0xff);
+    join((front & low).cast(), (back & low).cast())
+}
+
+/// The low bytes of the lanes of `low` and the high bytes of those of `high`.
+#[inline(always)]
+fn high_bytes(low: u16x16, high: u16x16) -> u8x32 {
+    (lower(low, 8) | (high & Simd::splat(0xff00))).to_le_bytes()
+}
+
+// ---- RGB to YUV
+
+#[inline(always)]
+fn splat(w: i16) -> u16x16 {
+    let lanes: i16x16 = Simd::splat(w);
+    lanes.cast_unsigned()
+}
+
+/// The high and the low halves of the weights of three channels.
+#[derive(Clone, Copy, Drop)]
+pub struct Weights {
+    coarse: (u16x16, u16x16, u16x16),
+    fine: (u16x16, u16x16, u16x16),
+}
+
+#[inline(always)]
+fn weights(first: i16, green: i16, last: i16) -> Weights {
+    Weights {
+        coarse: (splat(first >> 6), splat(green >> 6), splat(last >> 6)),
+        fine: (splat(first & 63), splat(green & 63), splat(last & 63)),
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Forward {
+    luma: Weights,
+    blue: Weights,
+    red: Weights,
+    black: u16x16,
+}
+
+/// ITU-R BT.601, BT.709 and BT.2020 non-constant luminance, each limited and then full. Luma is Q14 and chroma Q12. Green
+/// takes the rounding, so that the luma weights add up to white and those of chroma to zero.
+pub fn forward(code: u8, is_bgr: bool) -> Forward {
+    let (black, yr, yg, yb, ur, ug, ub, vr, vg, vb) = match code {
+        0 => (4224u16, 4207i16, 8260i16, 1604i16, -607i16, -1192i16, 1799i16, 1799i16, -1506i16, -293i16),
+        1 => (128, 4899, 9617, 1868, -691, -1357, 2048, 2048, -1715, -333),
+        2 => (4224, 2991, 10064, 1016, -412, -1387, 1799, 1799, -1634, -165),
+        3 => (128, 3483, 11718, 1183, -469, -1579, 2048, 2048, -1860, -188),
+        4 => (4224, 3696, 9541, 834, -502, -1297, 1799, 1799, -1654, -145),
+        _ => (128, 4304, 11108, 972, -572, -1476, 2048, 2048, -1883, -165),
+    };
+    let ((yr, yb), (ur, ub), (vr, vb)) = if is_bgr { ((yb, yr), (ub, ur), (vb, vr)) } else { ((yr, yb), (ur, ub), (vr, vb)) };
+    Forward {
+        luma: weights(yr, yg, yb),
+        blue: weights(ur, ug, ub),
+        red: weights(vr, vg, vb),
+        black: Simd::splat(black),
+    }
+}
+
+/// Red, green and blue, or the other way round.
+type Channels = (u16x16, u16x16, u16x16);
+
+/// The sum of the products in Q8. `fine` is what the low halves of the weights take, and needs `shift` fewer bits.
+#[inline(always)]
+fn mix(x: Channels, fine: Channels, shift: u16, by: Weights) -> u16x16
+    requires { (1 ≤ shift) × (shift ≤ 15) }
+{
+    let low = fine.0 * by.fine.0 + fine.1 * by.fine.1 + fine.2 * by.fine.2 + Simd::splat(1 << (shift - 1));
+    x.0 * by.coarse.0 + x.1 * by.coarse.1 + x.2 * by.coarse.2 + lower(low, shift)
+}
+
+/// The channels by themselves. The pixels of `a` go to the even lanes, and those of `b` to the odd ones.
+#[inline(always)]
+fn channels(outer: (u16x16, u16x16), green: (u16x16, u16x16)) -> Channels {
+    let (low, half) = (Simd::splat(0xffff), Simd::splat(16));
+    let (a, b) = (doubles(outer.0), doubles(outer.1));
+    let (first, last) = ((a & low) | (b << half), (a >> half) | (b & !low));
+    let (a, b) = (doubles(green.0), doubles(green.1));
+    (of_doubles(first), of_doubles((a & low) | (b << half)), of_doubles(last))
+}
+
+/// Adds two pixels next to each other. Those of `a` go to the even pairs of lanes, and those of `b` to the odd ones.
+#[inline(always)]
+fn fold(a: u16x16, b: u16x16) -> u16x16 {
+    let (a, b) = (quads(a), quads(b));
+    let low = Simd::splat(0xffff_ffff);
+    of_quads((a & low) | (b & !low)) + of_quads((a >> Simd::splat(32)) | (b << Simd::splat(32)))
+}
+
+/// 32 pixels: red and blue, and green, of eight in each vector.
+pub type Pixels = ((u16x16, u16x16, u16x16, u16x16), (u16x16, u16x16, u16x16, u16x16));
+
+#[inline(always)]
+pub fn load_pixels(row: &[u8], at: usize, bytes: usize) -> Pixels
+    requires { ((bytes ≡ 3) ⊎ (bytes ≡ 4)) × (at + 32 * bytes ≤ length row.now) }
+{
+    if bytes == 4 {
+        let (a, b, c, d) = (words(load(row, at)), words(load(row, at + 32)), words(load(row, at + 64)), words(load(row, at + 96)));
+        let low = Simd::splat(0xff);
+        return ((a & low, b & low, c & low, d & low), (lower(a, 8), lower(b, 8), lower(c, 8), lower(d, 8)));
+    }
+    let ((a, e), (b, f)) = (load_eight(row, at), load_eight(row, at + 24));
+    let ((c, g), (d, h)) = (load_eight(row, at + 48), load_eight(row, at + 72));
+    ((a, b, c, d), (e, f, g, h))
+}
+
+/// Eight pixels of three bytes: red and blue, and green.
+#[inline(always)]
+fn load_eight(row: &[u8], at: usize) -> (u16x16, u16x16)
+    requires { at + 24 ≤ length row.now }
+{
+    let (front, back) = (load_half(row, at), load_half(row, at + 8));
+    let outer = join(
+        front.swizzle_dyn(Simd::from_array([0, 255, 2, 255, 3, 255, 5, 255, 6, 255, 8, 255, 9, 255, 11, 255])),
+        back.swizzle_dyn(Simd::from_array([4, 255, 6, 255, 7, 255, 9, 255, 10, 255, 12, 255, 13, 255, 15, 255])),
+    );
+    let green = join(
+        front.swizzle_dyn(Simd::from_array([1, 255, 255, 255, 4, 255, 255, 255, 7, 255, 255, 255, 10, 255, 255, 255])),
+        back.swizzle_dyn(Simd::from_array([5, 255, 255, 255, 8, 255, 255, 255, 11, 255, 255, 255, 14, 255, 255, 255])),
+    );
+    (words(outer), words(green))
+}
+
+/// Two rows of luma.
+///
+/// A list of single bytes is no instruction on most targets, and LLVM then moves them one by one. To interleave two vectors
+/// is one everywhere, and turns the bits of each byte's place by one. So the rows start out in such an order that four turns
+/// put them right.
+#[inline(always)]
+pub fn lumas(p: Pixels, q: Pixels, by: Forward) -> (u8x32, u8x32) {
+    let ((ra, rb, rc, rd), (ga, gb, gc, gd)) = p;
+    let ((sa, sb, sc, sd), (ha, hb, hc, hd)) = q;
+    let front = high_bytes(luma(ra, ga, sa, ha, by), luma(rc, gc, sc, hc, by));
+    let back = high_bytes(luma(rb, gb, sb, hb, by), luma(rd, gd, sd, hd, by));
+    let (front, back) = front.interleave(back);
+    let (front, back) = front.interleave(back);
+    let (front, back) = front.interleave(back);
+    front.interleave(back)
+}
+
+/// Eight pixels of each row in turn, in Q8.
+#[inline(always)]
+fn luma(outer: u16x16, green: u16x16, outer_below: u16x16, green_below: u16x16, by: Forward) -> u16x16 {
+    let x = channels((outer, outer_below), (green, green_below));
+    mix(x, x, 6, by.luma) + by.black
+}
+
+/// Blue and red of sixteen blocks of four pixels, from two rows.
+#[inline(always)]
+pub fn chromas(p: Pixels, q: Pixels, by: Forward) -> (u16x16, u16x16) {
+    let ((ra, rb, rc, rd), (ga, gb, gc, gd)) = p;
+    let ((sa, sb, sc, sd), (ha, hb, hc, hd)) = q;
+    let sums = channels((fold(ra + sa, rc + sc), fold(rb + sb, rd + sd)), (fold(ga + ha, gc + hc), fold(gb + hb, gd + hd)));
+    let two = Simd::splat(2);
+    let means = (lower(sums.0 + two, 2), lower(sums.1 + two, 2), lower(sums.2 + two, 2));
+    // 128.5 less the smallest step, as half of white would otherwise leave 16 bits.
+    let grey = Simd::splat(32895);
+    // Each lane of 64 bits has the pairs of blocks four apart, which two turns put right.
+    let pairs = high_bytes(mix(sums, means, 4, by.blue) + grey, mix(sums, means, 4, by.red) + grey);
+    let pairs = turn(turn(words(pairs)));
+    (pairs & Simd::splat(0xff), lower(pairs, 8))
+}
+
+/// Interleaves the halves of one vector.
+#[inline(always)]
+fn turn(lanes: u16x16) -> u16x16 {
+    lanes.interleave(of_quads(quads(lanes).swizzle([2, 3, 2, 3]))).0
+}
+
+// ---- YUV to RGB
+
+#[derive(Clone, Copy, Drop)]
+pub struct Inverse {
+    black: u16x16,
+    gain: i16,
+    /// What red takes of its chroma, and blue of its own.
+    outer: (i16, i16),
+    /// What green takes of each.
+    green: (i16, i16),
+}
+
+/// In Q13, with the black level and the rounding in Q6.
+pub fn inverse(code: u8, is_bgr: bool) -> Inverse {
+    let (black, gain, rv, gu, gv, bu) = match code {
+        0 => (-1160i16, 9539i16, 13075i16, -3209i16, -6660i16, 16525i16),
+        1 => (32, 8192, 11485, -2819, -5850, 14516),
+        2 => (-1160, 9539, 14686, -1747, -4366, 17305),
+        3 => (32, 8192, 12901, -1535, -3835, 15201),
+        4 => (-1160, 9539, 13752, -1535, -5328, 17545),
+        _ => (32, 8192, 12080, -1348, -4681, 15412),
+    };
+    let (outer, green) = if is_bgr { ((bu, rv), (gu, gv)) } else { ((rv, bu), (gv, gu)) };
+    Inverse { black: splat(black), gain, outer, green }
+}
+
+/// What the three channels add to luma, for the two pixels of each lane.
+type Tints = (u16x16, u16x16, u16x16);
+
+/// A Q13 weight's products in Q6, modulo 2^16. The two halves are as in `mix`, but with 7 bits below.
+#[inline(always)]
+fn scaled(x: u16x16, by: i16) -> u16x16 {
+    x * splat(by >> 7) + lower(x * splat(by & 127) + Simd::splat(64), 7)
+}
+
+/// Chroma is 128 too high, for which each product is too high by its weight: `128 * w` in Q13 is `w` in Q6.
+#[inline(always)]
+fn tints(u: u16x16, v: u16x16, is_bgr: bool, by: Inverse) -> Tints {
+    let (first, last) = if is_bgr { (u, v) } else { (v, u) };
+    let (one, two) = by.green;
+    let fine = first * splat(one & 127) + last * splat(two & 127) + Simd::splat(64);
+    let green = first * splat(one >> 7) + last * splat(two >> 7) + lower(fine, 7);
+    (scaled(first, by.outer.0) - splat(by.outer.0), green - (splat(one) + splat(two)), scaled(last, by.outer.1) - splat(by.outer.1))
+}
+
+/// Every second pixel, as two pairs of bytes.
+#[inline(always)]
+fn tinted(luma: u16x16, tints: Tints, by: Inverse) -> (u16x16, u16x16) {
+    let luma = scaled(luma, by.gain) + by.black;
+    let (first, green, last) = (channel(luma, tints.0), channel(luma, tints.1), channel(luma, tints.2));
+    (stack(first, green), last | Simd::splat(0xff00))
+}
+
+#[inline(always)]
+fn channel(luma: u16x16, tint: u16x16) -> u16x16 {
+    let sum = luma.cast_signed().saturating_add(tint.cast_signed()).simd_max(Simd::splat(0));
+    lower(sum.cast_unsigned(), 6).cast_signed().simd_min(Simd::splat(255)).cast_unsigned()
+}
+
+/// 32 pixels of four bytes.
+#[inline(always)]
+pub fn pixels(y: u8x32, u: u16x16, v: u16x16, is_bgr: bool, by: Inverse) -> (u8x32, u8x32, u8x32, u8x32) {
+    let (y, tints) = (words(y), tints(u, v, is_bgr, by));
+    let (even, even_last) = tinted(y & Simd::splat(0xff), tints, by);
+    let (odd, odd_last) = tinted(lower(y, 8), tints, by);
+    // LLVM makes many moves of lanes of 32 bits, but not of 16.
+    let ((front, back), (front_last, back_last)) = (even.interleave(odd), even_last.interleave(odd_last));
+    let ((a, b), (c, d)) = (front.interleave(front_last), back.interleave(back_last));
+    (a.to_le_bytes(), b.to_le_bytes(), c.to_le_bytes(), d.to_le_bytes())
+}
+
+#[inline(always)]
+pub fn store_pixels(row: &mut [u8], at: usize, bytes: usize, p: (u8x32, u8x32, u8x32, u8x32))
+    requires { ((bytes ≡ 3) ⊎ (bytes ≡ 4)) × (at + 32 * bytes ≤ length row.old) }
+    ensures { length row.new ≡ length row.old }
+{
+    let (a, b, c, d) = p;
+    if bytes == 4 {
+        store(row, at, a);
+        store(row, at + 32, b);
+        store(row, at + 64, c);
+        store(row, at + 96, d);
+    } else {
+        store_sixteen(row, at, a, b);
+        store_sixteen(row, at + 48, c, d);
+    }
+}
+
+/// Sixteen pixels without their fourth bytes.
+#[inline(always)]
+fn store_sixteen(row: &mut [u8], at: usize, front: u8x32, back: u8x32)
+    requires { at + 48 ≤ length row.old }
+    ensures { length row.new ≡ length row.old }
+{
+    let ((a, b), (c, d)) = (split(front), split(back));
+    let first = a.swizzle_dyn(Simd::from_array([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255]))
+        | b.swizzle_dyn(Simd::from_array([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 4]));
+    let second = b.swizzle_dyn(Simd::from_array([5, 6, 8, 9, 10, 12, 13, 14, 255, 255, 255, 255, 255, 255, 255, 255]))
+        | c.swizzle_dyn(Simd::from_array([255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 4, 5, 6, 8, 9]));
+    let third = c.swizzle_dyn(Simd::from_array([10, 12, 13, 14, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]))
+        | d.swizzle_dyn(Simd::from_array([255, 255, 255, 255, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14]));
+    store_half(row, at, first);
+    store_half(row, at + 16, second);
+    store_half(row, at + 32, third);
+}

@@ -1,0 +1,21 @@
+[package]
+name = "kodecs-yuv"
+version = "0.1.0"
+description = "8-bit YUV conversion and scaling with fixed-point Rattle SIMD kernels"
+readme = "README.md"
+include = [
+    "/build.rs",
+    "/README.md",
+    "/mir/**",
+    "/proofs/**",
+    "/snek.toml",
+    "/src/**",
+    "/tests/**",
+]
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

@@ -36,3 +36,7 @@ release = false
 [[package]]
 name = "kodecs-rtsp"
 release = false
+
+[[package]]
+name = "kodecs-yuv"
+release = false

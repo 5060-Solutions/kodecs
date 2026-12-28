@@ -1,0 +1,311 @@
+//! Separable convolution, whose footprint widens with the reduction so that every source sample counts.
+//!
+//! Sixteen rows at a time: down the columns first, to Q6 in 16 bits, and then along rows that lie on their side. So both
+//! passes work on whole vectors, whatever the number of channels.
+use crate::color::{load, lower, split, stack, store_half, words};
+use core::num::{MaybeNan, casts::FloatCast};
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use std::simd::{ToBytes, num::*, prelude::*};
+
+// ---- Weights
+
+/// The source samples that count for sample `at`: the first, and the one after the last. In steps of half a source sample
+/// times `dst`, those centres are less than the radius away. The radius grows with the reduction.
+fn window(at: usize, src: usize, dst: usize, is_cubic: bool) -> (usize, usize)
+    requires { (1 ≤ src) × (1 ≤ dst) }
+    ensures { (result.0 ≤ result.1) × (result.1 ≤ src) }
+{
+    let (from, to) = (src as u64, dst as u64);
+    let centre = (at as u64).wrapping_mul(2).wrapping_add(1).wrapping_mul(from);
+    let reach = if from < to { to } else { from }.wrapping_mul(if is_cubic && src != dst { 4 } else { 2 });
+    let twice = to.saturating_mul(2);
+    let first = centre.saturating_sub(reach);
+    let first = if first < to { 0 } else { (first - to) / twice + 1 };
+    let end = centre.wrapping_add(reach).saturating_sub(to).saturating_sub(1) / twice + 1;
+    let end = if end < from { end as usize } else { src };
+    if first < end as u64 { (first as usize, end) } else { (end, end) }
+}
+
+type Real = MaybeNan<f64>;
+
+fn real(x: f64) -> Real {
+    x.into()
+}
+
+/// The triangle, or Keys' cubic with a = -1/2, at a distance of `t` samples.
+fn curve(t: Real, is_cubic: bool) -> Real {
+    if !is_cubic {
+        real(1.0) - t
+    } else if t < real(1.0) {
+        (real(1.5) * t - real(2.5)) * t * t + real(1.0)
+    } else {
+        ((real(2.5) - real(0.5) * t) * t - real(4.0)) * t + real(2.0)
+    }
+}
+
+/// How much source sample `from` counts for sample `at`, before they are made to add up to one.
+fn weight(from: usize, at: usize, src: usize, dst: usize, is_cubic: bool) -> Real {
+    let own = (from as u64).wrapping_mul(2).wrapping_add(1).wrapping_mul(dst as u64);
+    let centre = (at as u64).wrapping_mul(2).wrapping_add(1).wrapping_mul(src as u64);
+    let sample = (if src < dst { dst } else { src } as u64).wrapping_mul(2);
+    let (away, sample): (Real, Real) = (own.abs_diff(centre).cast(), sample.cast());
+    curve(away / sample, is_cubic)
+}
+
+/// The most samples that any window has.
+pub fn count_taps(src: usize, dst: usize, is_cubic: bool) -> usize {
+    if src == 0 {
+        return 0;
+    }
+    let mut most = 0;
+    for at in 0..dst {
+        let (first, end) = window(at, src, dst, is_cubic);
+        if end - first > most {
+            most = end - first;
+        }
+    }
+    most
+}
+
+/// The first sample of each window, and `taps` weights for each, in Q14. They add up to exactly one, which the heaviest
+/// makes good. A window that has fewer samples, as at an edge, gets zeros.
+pub fn weigh(src: usize, dst: usize, is_cubic: bool, taps: usize, starts: &mut [u32], table: &mut [i16]) {
+    if taps == 0 || src < taps || src > u32::MAX as usize {
+        return;
+    }
+    let most = if dst < starts.len() { dst } else { starts.len() };
+    let most = if most <= table.len() / taps { most } else { table.len() / taps };
+    'windows: for at in 0..most {
+        let (first, end) = window(at, src, dst, is_cubic);
+        let mut total = real(0.0);
+        'total: for from in first..end {
+            total = total + weight(from, at, src, dst, is_cubic);
+        }
+        let start = if first < src - taps { first } else { src - taps };
+        let (mut left, mut heaviest, mut most) = (16384i16, at * taps, 0i16);
+        'taps: for tap in 0..taps {
+            let from = start + tap;
+            let part = if first <= from && from < end { weight(from, at, src, dst, is_cubic) / total * real(16384.0) } else { real(0.0) };
+            let rounded: i16 = if part < real(0.0) { part - real(0.5) } else { part + real(0.5) }.cast();
+            table[at * taps + tap] = rounded;
+            left = left.wrapping_sub(rounded);
+            if rounded > most {
+                most = rounded;
+                heaviest = at * taps + tap;
+            }
+        }
+        table[heaviest] = table[heaviest].wrapping_add(left);
+        starts[at] = start as u32;
+    }
+}
+
+// ---- Down the columns
+
+/// At most 32 bytes, and zeros after them.
+#[inline(always)]
+fn load_some(from: &[u8], at: usize, count: usize) -> u8x32
+    requires { (count ≤ 32) × (at + count ≤ length from.now) }
+{
+    if count == 32 {
+        return load(from, at);
+    }
+    let mut lanes = [0u8; 32];
+    lanes[..count].copy_from_slice(&from[at..at + count]);
+    Simd::from_array(lanes)
+}
+
+/// One row of Q6 sums. The first weight is for the row that `src` starts with, and `row` has room for whole vectors.
+#[inline(always)]
+fn sum_rows(src: &[u8], stride: usize, width: usize, weights: &[i16], row: &mut [i16])
+    requires { (1 ≤ length weights.now) × ((length weights.now - 1) * stride + width ≤ length src.now) }
+    ensures { length row.new ≡ length row.old }
+{
+    let blocks = row.len() / 32;
+    let taps = weights.len();
+    'blocks: for block in 0..blocks {
+        let x = block * 32;
+        if x >= width {
+            break;
+        }
+        let count = if width - x < 32 { width - x } else { 32 };
+        let (mut even, mut odd): (u16x16, u16x16) = (Simd::splat(0), Simd::splat(0));
+        let mut tap = 0;
+        'taps: while tap < taps {
+            let weight = weights[tap];
+            let lanes = words(load_some(src, tap * stride + x, count));
+            let coarse: u16x16 = Simd::splat(weight >> 8).cast_unsigned();
+            let fine: u16x16 = Simd::splat(weight & 255).cast_unsigned();
+            let (low, high) = (lanes & Simd::splat(0xff), lower(lanes, 8));
+            even = even + low * coarse + lower(low * fine + Simd::splat(128), 8);
+            odd = odd + high * coarse + lower(high * fine + Simd::splat(128), 8);
+            tap += 1;
+        }
+        let (front, back) = even.interleave(odd);
+        store_words(row, x, front);
+        store_words(row, x + 16, back);
+    }
+}
+
+#[inline(always)]
+fn store_words(to: &mut [i16], at: usize, lanes: u16x16)
+    requires { at + 16 ≤ length to.old }
+    ensures { length to.new ≡ length to.old }
+{
+    let chunk: &mut [i16; 16] = chunk_at_mut(to, at);
+    *chunk = lanes.cast_signed().to_array();
+}
+
+#[inline(always)]
+fn load_words(from: &[i16], at: usize) -> u16x16
+    requires { at + 16 ≤ length from.now }
+{
+    let lanes: i16x16 = Simd::from_array(copy_chunk_at::<i16, 16>(from, at));
+    // To add nothing makes LLVM load a vector, where for wasm it would else load the lanes.
+    lanes.cast_unsigned() + Simd::splat(0)
+}
+
+/// Up to sixteen rows of sums, one after another in `band`. Each start and its weights give a row.
+pub fn vertical(src: &[u8], stride: usize, width: usize, starts: &[u32], table: &[i16], taps: usize, columns: usize, band: &mut [i16]) {
+    if taps == 0 || columns == 0 || stride == 0 {
+        return;
+    }
+    let most = if starts.len() < 16 { starts.len() } else { 16 };
+    'rows: for at in 0..most {
+        let start = starts[at] as usize;
+        if at >= table.len() / taps || at >= band.len() / columns || src.len() / stride < start {
+            break;
+        }
+        let from = src.split_at(start * stride).1;
+        if from.len() < width || (from.len() - width) / stride < taps - 1 {
+            break;
+        }
+        sum_rows(from, stride, width, &table[at * taps..at * taps + taps], &mut band[at * columns..at * columns + columns]);
+    }
+}
+
+// ---- Along the rows, on their side
+
+/// Sixteen vectors, by any of the four steps that turn their lanes into columns.
+type Square = [u16x16; 16];
+
+#[inline(always)]
+fn weave(v: Square) -> Square {
+    let (a, b) = v[0].interleave(v[8]);
+    let (c, d) = v[1].interleave(v[9]);
+    let (e, f) = v[2].interleave(v[10]);
+    let (g, h) = v[3].interleave(v[11]);
+    let (i, j) = v[4].interleave(v[12]);
+    let (k, l) = v[5].interleave(v[13]);
+    let (m, n) = v[6].interleave(v[14]);
+    let (o, p) = v[7].interleave(v[15]);
+    [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p]
+}
+
+/// `on_side` gets the sixteen rows of `band`, with those of a column next to each other.
+#[inline(always)]
+fn turn(band: &[i16], columns: usize, on_side: &mut [i16])
+    requires { (16 * columns ≤ length band.now) × (16 * columns ≤ length on_side.old) }
+    ensures { length on_side.new ≡ length on_side.old }
+{
+    'squares: for square in 0..columns / 16 {
+        let x = square * 16;
+        let v = [
+            load_words(band, x), load_words(band, columns + x), load_words(band, 2 * columns + x), load_words(band, 3 * columns + x), load_words(band, 4 * columns + x), load_words(band, 5 * columns + x), load_words(band, 6 * columns + x), load_words(band, 7 * columns + x),
+            load_words(band, 8 * columns + x), load_words(band, 9 * columns + x), load_words(band, 10 * columns + x), load_words(band, 11 * columns + x), load_words(band, 12 * columns + x), load_words(band, 13 * columns + x), load_words(band, 14 * columns + x), load_words(band, 15 * columns + x),
+        ];
+        let v = weave(weave(weave(weave(v))));
+        let mut at = 0;
+        'columns: while at < 16 {
+            store_words(on_side, 16 * (x + at), v[at]);
+            at += 1;
+        }
+    }
+}
+
+/// One column of the output, as the bytes of its sixteen rows. `from` is where its first sample's column starts, and `step`
+/// how far the next one's is.
+#[inline(always)]
+fn sum_columns(on_side: &[i16], from: usize, step: usize, weights: &[i16]) -> u16x16
+    requires { (1 ≤ length weights.now) × (from + (length weights.now - 1) * step + 16 ≤ length on_side.now) }
+{
+    let (mut even, mut odd): (i32x8, i32x8) = (Simd::splat(1 << 19), Simd::splat(1 << 19));
+    let taps = weights.len();
+    let sixteen = Simd::splat(16);
+    let mut tap = 0;
+    'taps: while tap < taps {
+        let lanes: i32x8 = Simd::from_le_bytes(load_words(on_side, from + tap * step).to_le_bytes());
+        let weight: i32x8 = Simd::splat(weights[tap] as i32);
+        even = even + ((lanes << sixteen) >> sixteen) * weight;
+        odd = odd + (lanes >> sixteen) * weight;
+        tap += 1;
+    }
+    let both = ((even >> Simd::splat(20)) & Simd::splat(0xffff)) | ((odd >> Simd::splat(20)) << sixteen);
+    let both: i16x16 = Simd::from_le_bytes(both.to_le_bytes());
+    both.simd_max(Simd::splat(0)).simd_min(Simd::splat(255)).cast_unsigned()
+}
+
+/// Sixteen rows of `band` to those of `out`, with `room` bytes for each, a multiple of 16. `on_side` is scratch as large as
+/// `band`, whose rows have `columns` sums, also a multiple of 16.
+pub fn horizontal(
+    band: &[i16], on_side: &mut [i16], columns: usize, channels: usize, starts: &[u32], table: &[i16], taps: usize, room: usize,
+    out: &mut [u8],
+) {
+    if taps == 0 || channels == 0 || channels > 4 || band.len() / 16 < columns || on_side.len() / 16 < columns || out.len() / 16 < room {
+        return;
+    }
+    turn(band, columns, on_side);
+    let (mut pixel, mut channel) = (0, 0);
+    let pixels = if starts.len() <= table.len() / taps { starts.len() } else { table.len() / taps };
+    // The last start for which all of its samples are there.
+    if columns / channels < taps {
+        return;
+    }
+    let last = columns / channels - taps;
+    'squares: for square in 0..room / 16 {
+        let mut sums: Square = [Simd::splat(0); 16];
+        let mut at = 0;
+        'columns: while at < 16 {
+            if pixel >= pixels {
+                break;
+            }
+            let start = starts[pixel] as usize;
+            if start <= last {
+                let weights = &table[pixel * taps..pixel * taps + taps];
+                sums[at] = sum_columns(on_side, (start * channels + channel) * 16, channels * 16, weights);
+            }
+            channel += 1;
+            if channel == channels {
+                channel = 0;
+                pixel += 1;
+            }
+            at += 1;
+        }
+        let rows = weave_rows(weave_rows(weave_rows(pairs(sums))));
+        let mut pair = 0;
+        'rows: while pair < 8 {
+            let (upper, lower) = split(rows[pair].to_le_bytes());
+            store_half(out, 2 * pair * room + square * 16, upper);
+            store_half(out, (2 * pair + 1) * room + square * 16, lower);
+            pair += 1;
+        }
+    }
+}
+
+/// Each two columns, as the bytes of one vector.
+#[inline(always)]
+fn pairs(v: Square) -> [u16x16; 8] {
+    [
+        stack(v[0], v[1]), stack(v[2], v[3]), stack(v[4], v[5]), stack(v[6], v[7]), stack(v[8], v[9]), stack(v[10], v[11]),
+        stack(v[12], v[13]), stack(v[14], v[15]),
+    ]
+}
+
+/// One of the three steps from eight pairs of columns to sixteen rows.
+#[inline(always)]
+fn weave_rows(v: [u16x16; 8]) -> [u16x16; 8] {
+    let (a, b) = v[0].interleave(v[4]);
+    let (c, d) = v[1].interleave(v[5]);
+    let (e, f) = v[2].interleave(v[6]);
+    let (g, h) = v[3].interleave(v[7]);
+    [a, b, c, d, e, f, g, h]
+}

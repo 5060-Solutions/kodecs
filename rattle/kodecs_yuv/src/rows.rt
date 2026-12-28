@@ -1,0 +1,224 @@
+//! What Rust calls to convert, a row or a pair of rows at a time.
+//!
+//! Each takes as many whole pixels as all of its slices have, 32 at a time. The last ones go through the same loop, in a
+//! block of their own. Formats are 0 for I420, 1 for NV12, whose chroma is `u`, and 2 for YUYV, whose only plane is `y`.
+use crate::color::*;
+use std::simd::{ToBytes, prelude::*};
+
+/// How many bytes of each plane two pixels of a row take.
+fn sizes(format: u8) -> (usize, usize, usize)
+    ensures { specs.AreSizes format result.0 result.1 result.2 }
+{
+    match format {
+        0 => (2, 1, 1),
+        1 => (2, 2, 0),
+        _ => (4, 0, 0),
+    }
+}
+
+/// How many pairs of pixels are in all of them.
+#[inline(always)]
+fn pairs_in(len: usize, size: usize, most: usize) -> usize
+    ensures { (result ≤ most) × (result * size ≤ len) }
+{
+    if size == 0 || most <= len / size { most } else { len / size }
+}
+
+/// Copies what a last block has of a plane.
+#[inline(always)]
+fn copy_part(to: &mut [u8], at: usize, from: &[u8], start: usize, count: usize)
+    requires { (at + count ≤ length to.old) × (start + count ≤ length from.now) }
+    ensures { length to.new ≡ length to.old }
+{
+    to[at..at + count].copy_from_slice(&from[start..start + count]);
+}
+
+/// Luma, and the blue and red chroma of each two pixels.
+#[inline(always)]
+fn load_yuv(y: &[u8], u: &[u8], v: &[u8], pair: usize, format: u8) -> (u8x32, u16x16, u16x16)
+    requires { specs.HasBlock format pair (length y.now) (length u.now) (length v.now) }
+{
+    let low = Simd::splat(0xff);
+    match format {
+        0 => (load(y, 2 * pair), load_half(u, pair).cast(), load_half(v, pair).cast()),
+        1 => {
+            let uv = words(load(u, 2 * pair));
+            (load(y, 2 * pair), uv & low, lower(uv, 8))
+        }
+        _ => {
+            let (front, back) = (words(load(y, 4 * pair)), words(load(y, 4 * pair + 32)));
+            let uv = words(low_bytes(lower(front, 8), lower(back, 8)));
+            (low_bytes(front, back), uv & low, lower(uv, 8))
+        }
+    }
+}
+
+/// Only 4:2:0 has a second row of luma.
+#[inline(always)]
+fn store_yuv(
+    y: &mut [u8], z: &mut [u8], u: &mut [u8], v: &mut [u8], pair: usize, format: u8, lumas: (u8x32, u8x32), chromas: (u16x16, u16x16),
+)
+    requires { specs.HasBlock format pair (length y.old) (length u.old) (length v.old) }
+    requires second { (format ≡ 2) ⊎ (2 * pair + 32 ≤ length z.old) }
+    ensures { (length y.new ≡ length y.old) × (length z.new ≡ length z.old) × (length u.new ≡ length u.old) × (length v.new ≡ length v.old) }
+{
+    let ((top, bottom), (blue, red)) = (lumas, chromas);
+    if format == 0 {
+        store(y, 2 * pair, top);
+        store(z, 2 * pair, bottom);
+        store_half(u, pair, blue.cast());
+        store_half(v, pair, red.cast());
+        return;
+    }
+    let uv = stack(blue, red).to_le_bytes();
+    if format == 1 {
+        store(y, 2 * pair, top);
+        store(z, 2 * pair, bottom);
+        store(u, 2 * pair, uv);
+        return;
+    }
+    let (front, back) = top.interleave(uv);
+    store(y, 4 * pair, front);
+    store(y, 4 * pair + 32, back);
+}
+
+#[inline(always)]
+fn encode_blocks(
+    top: &[u8], bottom: &[u8], y: &mut [u8], z: &mut [u8], u: &mut [u8], v: &mut [u8], pairs: usize, bytes: usize, format: u8,
+    by: Forward,
+) -> usize
+    requires { ((bytes ≡ 3) ⊎ (bytes ≡ 4)) × (format ≤ 2) }
+    requires inputs { (pairs * (2 * bytes) ≤ length top.now) × (pairs * (2 * bytes) ≤ length bottom.now) }
+    requires outputs { specs.HasPairs format pairs (length y.old) (length u.old) (length v.old) }
+    requires second { (format ≡ 2) ⊎ (pairs * 2 ≤ length z.old) }
+    ensures { (result ≤ pairs) × (pairs < result + 16) × (length y.new ≡ length y.old) × (length z.new ≡ length z.old) × (length u.new ≡ length u.old) × (length v.new ≡ length v.old) }
+{
+    let mut at = 0;
+    'blocks: while pairs - at >= 16 {
+        let p = load_pixels(top, at * (2 * bytes), bytes);
+        let q = load_pixels(bottom, at * (2 * bytes), bytes);
+        store_yuv(y, z, u, v, at, format, lumas(p, q, by), chromas(p, q, by));
+        at += 16;
+    }
+    at
+}
+
+/// Two rows of RGB to two of luma, and one of chroma. YUYV has a single row, which is to be both.
+pub fn encode(
+    top: &[u8], bottom: &[u8], y: &mut [u8], z: &mut [u8], u: &mut [u8], v: &mut [u8], bytes: usize, is_bgr: bool, format: u8,
+    code: u8,
+) {
+    if (bytes != 3 && bytes != 4) || format > 2 {
+        return;
+    }
+    let (of_y, of_u, of_v) = sizes(format);
+    let pairs = pairs_in(top.len(), 2 * bytes, pairs_in(bottom.len(), 2 * bytes, top.len()));
+    let pairs = pairs_in(z.len(), if format == 2 { 0 } else { 2 }, pairs);
+    let pairs = pairs_in(y.len(), of_y, pairs_in(u.len(), of_u, pairs_in(v.len(), of_v, pairs)));
+    let by = forward(code, is_bgr);
+    let at = encode_blocks(top, bottom, y, z, u, v, pairs, bytes, format, by);
+    let left = pairs - at;
+    if left > 0 {
+        let (mut a, mut b) = ([0u8; 128], [0u8; 128]);
+        copy_part(&mut a, 0, top, at * (2 * bytes), left * (2 * bytes));
+        copy_part(&mut b, 0, bottom, at * (2 * bytes), left * (2 * bytes));
+        let (mut c, mut d, mut e, mut f) = ([0u8; 64], [0u8; 32], [0u8; 32], [0u8; 32]);
+        encode_blocks(&a, &b, &mut c, &mut d, &mut e, &mut f, 16, bytes, format, by);
+        copy_part(y, at * of_y, &c, 0, left * of_y);
+        copy_part(u, at * of_u, &e, 0, left * of_u);
+        copy_part(v, at * of_v, &f, 0, left * of_v);
+        if format != 2 {
+            copy_part(z, at * 2, &d, 0, left * 2);
+        }
+    }
+}
+
+#[inline(always)]
+fn decode_blocks(y: &[u8], u: &[u8], v: &[u8], row: &mut [u8], pairs: usize, bytes: usize, is_bgr: bool, format: u8, by: Inverse) -> usize
+    requires { ((bytes ≡ 3) ⊎ (bytes ≡ 4)) × (format ≤ 2) }
+    requires inputs { specs.HasPairs format pairs (length y.now) (length u.now) (length v.now) }
+    requires outputs { pairs * (2 * bytes) ≤ length row.old }
+    ensures { (result ≤ pairs) × (pairs < result + 16) × (length row.new ≡ length row.old) }
+{
+    let mut at = 0;
+    'blocks: while pairs - at >= 16 {
+        let (luma, blue, red) = load_yuv(y, u, v, at, format);
+        store_pixels(row, at * (2 * bytes), bytes, pixels(luma, blue, red, is_bgr, by));
+        at += 16;
+    }
+    at
+}
+
+/// A row of luma with its chroma to RGB.
+pub fn decode(y: &[u8], u: &[u8], v: &[u8], row: &mut [u8], bytes: usize, is_bgr: bool, format: u8, code: u8) {
+    if (bytes != 3 && bytes != 4) || format > 2 {
+        return;
+    }
+    let (of_y, of_u, of_v) = sizes(format);
+    let pairs = pairs_in(row.len(), 2 * bytes, row.len());
+    let pairs = pairs_in(y.len(), of_y, pairs_in(u.len(), of_u, pairs_in(v.len(), of_v, pairs)));
+    let by = inverse(code, is_bgr);
+    let at = decode_blocks(y, u, v, row, pairs, bytes, is_bgr, format, by);
+    let left = pairs - at;
+    if left > 0 {
+        let (mut a, mut b, mut c, mut d) = ([0u8; 64], [0u8; 32], [0u8; 32], [0u8; 128]);
+        copy_part(&mut a, 0, y, at * of_y, left * of_y);
+        copy_part(&mut b, 0, u, at * of_u, left * of_u);
+        copy_part(&mut c, 0, v, at * of_v, left * of_v);
+        decode_blocks(&a, &b, &c, &mut d, 16, bytes, is_bgr, format, by);
+        copy_part(row, at * (2 * bytes), &d, 0, left * (2 * bytes));
+    }
+}
+
+#[inline(always)]
+fn repack_blocks(
+    y: &[u8], z: &[u8], u: &[u8], v: &[u8], to_y: &mut [u8], to_z: &mut [u8], to_u: &mut [u8], to_v: &mut [u8], pairs: usize,
+    format: u8, to: u8,
+) -> usize
+    requires { (format ≤ 2) × (to ≤ 1) }
+    requires first { specs.HasPairs format pairs (length y.now) (length u.now) (length v.now) }
+    requires second { specs.HasPairs format pairs (length z.now) (length u.now) (length v.now) }
+    requires outputs { specs.HasPairs to pairs (length to_y.old) (length to_u.old) (length to_v.old) × (pairs * 2 ≤ length to_z.old) }
+    ensures { (result ≤ pairs) × (pairs < result + 16) × (length to_y.new ≡ length to_y.old) × (length to_z.new ≡ length to_z.old) × (length to_u.new ≡ length to_u.old) × (length to_v.new ≡ length to_v.old) }
+{
+    let mut at = 0;
+    'blocks: while pairs - at >= 16 {
+        let (top, blue, red) = load_yuv(y, u, v, at, format);
+        let (bottom, blue_below, red_below) = load_yuv(z, u, v, at, format);
+        let one = Simd::splat(1);
+        let chromas = (lower(blue + blue_below + one, 1), lower(red + red_below + one, 1));
+        store_yuv(to_y, to_z, to_u, to_v, at, to, (top, bottom), chromas);
+        at += 16;
+    }
+    at
+}
+
+/// Two rows of any format to 4:2:0, with the mean of what YUYV has for each.
+pub fn repack(
+    y: &[u8], z: &[u8], u: &[u8], v: &[u8], to_y: &mut [u8], to_z: &mut [u8], to_u: &mut [u8], to_v: &mut [u8], format: u8,
+    to: u8,
+) {
+    if format > 2 || to > 1 {
+        return;
+    }
+    let ((of_y, of_u, of_v), (_to_y, for_u, for_v)) = (sizes(format), sizes(to));
+    let pairs = pairs_in(y.len(), of_y, pairs_in(z.len(), of_y, y.len()));
+    let pairs = pairs_in(u.len(), of_u, pairs_in(v.len(), of_v, pairs));
+    let pairs = pairs_in(to_y.len(), 2, pairs_in(to_z.len(), 2, pairs));
+    let pairs = pairs_in(to_u.len(), for_u, pairs_in(to_v.len(), for_v, pairs));
+    let at = repack_blocks(y, z, u, v, to_y, to_z, to_u, to_v, pairs, format, to);
+    let left = pairs - at;
+    if left > 0 {
+        let (mut a, mut b, mut c, mut d) = ([0u8; 64], [0u8; 64], [0u8; 32], [0u8; 32]);
+        copy_part(&mut a, 0, y, at * of_y, left * of_y);
+        copy_part(&mut b, 0, z, at * of_y, left * of_y);
+        copy_part(&mut c, 0, u, at * of_u, left * of_u);
+        copy_part(&mut d, 0, v, at * of_v, left * of_v);
+        let (mut e, mut f, mut g, mut h) = ([0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32]);
+        repack_blocks(&a, &b, &c, &d, &mut e, &mut f, &mut g, &mut h, 16, format, to);
+        copy_part(to_y, at * 2, &e, 0, left * 2);
+        copy_part(to_z, at * 2, &f, 0, left * 2);
+        copy_part(to_u, at * for_u, &g, 0, left * for_u);
+        copy_part(to_v, at * for_v, &h, 0, left * for_v);
+    }
+}

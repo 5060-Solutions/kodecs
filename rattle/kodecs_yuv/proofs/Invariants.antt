@@ -1,0 +1,69 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ⊤
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.kodecs_yuv.crate.given use rows-decode_blocks-given, rows-encode_blocks-given, rows-repack_blocks-given, scale-horizontal-given, scale-sum_columns-given, scale-turn-given, scale-sum_rows-given, scale-vertical-given, scale-weigh-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub rows-encode_blocks {𝓁} : rows-encode_blocks-given {𝓁, _}
+rows-encode_blocks = record {
+  blocks = λ now. (now.at ≤ now.pairs) × (length now.y.old ≡ length now.args.y.old)
+    × (length now.z.old ≡ length now.args.z.old) × (length now.u.old ≡ length now.args.u.old) × (length now.v.old ≡ length now.args.v.old);
+  blocks-measure = λ now. now.pairs - now.at;
+}
+
+abbrev pub rows-decode_blocks {𝓁} : rows-decode_blocks-given {𝓁, _}
+rows-decode_blocks = record {
+  blocks = λ now. (now.at ≤ now.pairs) × (length now.row.old ≡ length now.args.row.old);
+  blocks-measure = λ now. now.pairs - now.at;
+}
+
+abbrev pub scale-weigh {𝓁} : scale-weigh-given {𝓁, _}
+scale-weigh = record {
+  windows = λ now. (length now.table.old ≡ length now.args.table.old) × (length now.starts.old ≡ length now.args.starts.old);
+  total = λ now. ⊤;
+  taps = λ now. (length now.table.old ≡ length now.args.table.old) × (now.heaviest < length now.table.old);
+}
+
+abbrev pub scale-sum_rows {𝓁} : scale-sum_rows-given {𝓁, _}
+scale-sum_rows = record {
+  blocks = λ now. length now.row.old ≡ length now.args.row.old;
+  taps = λ now. now.tap ≤ now.taps;
+  taps-measure = λ now. now.taps - now.tap;
+}
+
+abbrev pub scale-vertical {𝓁} : scale-vertical-given {𝓁, _}
+scale-vertical = record {
+  rows = λ now. length now.band.old ≡ length now.args.band.old;
+}
+
+abbrev pub scale-turn {𝓁} : scale-turn-given {𝓁, _}
+scale-turn = record {
+  squares = λ now. length now.on_side.old ≡ length now.args.on_side.old;
+  columns = λ now. (now.at ≤ 16) × (length now.on_side.old ≡ length now.args.on_side.old);
+  columns-measure = λ now. 16 - now.at;
+}
+
+abbrev pub scale-sum_columns {𝓁} : scale-sum_columns-given {𝓁, _}
+scale-sum_columns = record {
+  taps = λ now. now.tap ≤ now.taps;
+  taps-measure = λ now. now.taps - now.tap;
+}
+
+abbrev pub scale-horizontal {𝓁} : scale-horizontal-given {𝓁, _}
+scale-horizontal = record {
+  squares = λ now. (length now.out.old ≡ length now.args.out.old) × (now.channel < now.channels);
+  columns = λ now. (now.at ≤ 16) × (now.channel < now.channels);
+  columns-measure = λ now. 16 - now.at;
+  rows = λ now. (now.pair ≤ 8) × (length now.out.old ≡ length now.args.out.old);
+  rows-measure = λ now. 8 - now.pair;
+}
+
+abbrev pub rows-repack_blocks {𝓁} : rows-repack_blocks-given {𝓁, _}
+rows-repack_blocks = record {
+  blocks = λ now. (now.at ≤ now.pairs) × (length now.to_y.old ≡ length now.args.to_y.old) × (length now.to_z.old ≡ length now.args.to_z.old)
+    × (length now.to_u.old ≡ length now.args.to_u.old) × (length now.to_v.old ≡ length now.args.to_v.old);
+  blocks-measure = λ now. now.pairs - now.at;
+}

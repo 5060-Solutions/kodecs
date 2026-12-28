@@ -1,0 +1,28 @@
+[package]
+name = "kodecs-yuv-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kodecs-yuv = { path = "../../rattle/kodecs_yuv" }
+
+[[bin]]
+name = "yuv_convert"
+path = "fuzz_targets/yuv_convert.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "yuv_scale"
+path = "fuzz_targets/yuv_scale.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

@@ -1,0 +1,22 @@
+#![total]
+#![never_panics]
+
+pub mod color;
+pub mod rows;
+pub mod scale;
+
+// A program keeps the entry points reachable in the verified MIR. The prover also runs it, and expects 0.
+fn main() -> u8 {
+    let (mut y, mut z, mut u, mut v, mut rgb) = ([0u8; 2], [0u8; 2], [0u8; 1], [0u8; 1], [0u8; 8]);
+    rows::encode(&[0; 8], &[0; 8], &mut y, &mut z, &mut u, &mut v, 4, false, 0, 0);
+    rows::decode(&y, &u, &v, &mut rgb, 4, false, 0, 0);
+    let (mut luma, mut below, mut uv) = ([0u8; 2], [0u8; 2], [0u8; 2]);
+    rows::repack(&y, &z, &u, &v, &mut luma, &mut below, &mut uv, &mut [], 0, 1);
+    let taps = scale::count_taps(2, 1, true);
+    let (mut starts, mut table, mut band, mut on_side, mut out) = ([0u32; 1], [0i16; 8], [0i16; 512], [0i16; 512], [0u8; 256]);
+    scale::weigh(2, 1, true, taps, &mut starts, &mut table);
+    scale::vertical(&y, 2, 2, &[0], &[16384], 1, 32, &mut band);
+    scale::horizontal(&band, &mut on_side, 32, 1, &starts, &table, taps, 16, &mut out);
+    // Black stays black.
+    if out[0] == 16 && uv[0] == 128 && rgb[0] == 0 { 0 } else { 1 }
+}
