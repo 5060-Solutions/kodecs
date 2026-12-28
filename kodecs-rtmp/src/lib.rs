@@ -1,5 +1,3 @@
-#![cfg_attr(not(any(test, feature = "fuzz")), forbid(unsafe_code))]
-
 //! Networking-agnostic RTMP: a [`Server`] and a [`Client`] that each take a connection from its
 //! first byte to its one publish or playback, then hand it to a role with only the calls that
 //! make sense there.
@@ -54,27 +52,61 @@
 //! Advisory Database (both crate names), and RustSec advisory database had no
 //! published advisories for rml_rtmp or rml_amf0 on that date. Upstream has had
 //! no commits since the checked head.
+//!
+//! # Wire implementation
+//!
+//! Rattle proves termination and absence of panics in the 64-bit MIR for AMF0,
+//! chunks and the simple handshake. Tests check the generated Rust against the
+//! interpreter. Its private runtime must preserve slice lifetimes, layout and
+//! unique ownership of transferred vectors, including their lengths and capacities.
+#![cfg_attr(not(any(test, feature = "fuzz")), deny(unsafe_code))]
 #![warn(missing_docs)]
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 #![warn(unreachable_pub, unnameable_types)]
+// mir2rs emits the generated wire translation and runtime into private modules.
+// Rattle proves its MIR, while the handwritten protocol and session shells remain safe Rust.
+include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 
+// mir2rs uses UnsafeCell for owned state. Shared methods only inspect that
+// state, and every operation that changes or frees it needs exclusive access.
+impl std::panic::RefUnwindSafe for api::Encoder {}
+impl std::panic::RefUnwindSafe for api::Headers {}
+impl std::panic::RefUnwindSafe for api::Decoder {}
+impl std::panic::RefUnwindSafe for api::Handshake {}
+
+#[cfg(test)]
+mod test;
+
+#[cfg_attr(not(any(test, feature = "fuzz")), forbid(unsafe_code))]
 pub mod amf0;
+#[cfg_attr(not(any(test, feature = "fuzz")), forbid(unsafe_code))]
 pub mod client;
 #[cfg(any(test, feature = "fuzz"))]
 #[doc(hidden)]
 pub mod fuzz;
+#[cfg_attr(not(any(test, feature = "fuzz")), forbid(unsafe_code))]
 pub mod server;
+#[cfg_attr(not(any(test, feature = "fuzz")), forbid(unsafe_code))]
 pub mod time;
 
+#[cfg_attr(not(any(test, feature = "fuzz")), forbid(unsafe_code))]
 mod capabilities;
+#[cfg_attr(not(any(test, feature = "fuzz")), forbid(unsafe_code))]
 mod chunk_io;
+#[cfg_attr(not(any(test, feature = "fuzz")), forbid(unsafe_code))]
 mod connection;
 #[cfg(any(test, feature = "fuzz"))]
+#[cfg_attr(not(any(test, feature = "fuzz")), forbid(unsafe_code))]
 mod drive;
+#[cfg_attr(not(any(test, feature = "fuzz")), forbid(unsafe_code))]
 mod error;
+#[cfg_attr(not(any(test, feature = "fuzz")), forbid(unsafe_code))]
 mod handshake;
+#[cfg_attr(not(any(test, feature = "fuzz")), forbid(unsafe_code))]
 mod io;
+#[cfg_attr(not(any(test, feature = "fuzz")), forbid(unsafe_code))]
 mod messages;
+#[cfg_attr(not(any(test, feature = "fuzz")), forbid(unsafe_code))]
 mod publish_mode;
 
 pub use capabilities::FourCcSupport;

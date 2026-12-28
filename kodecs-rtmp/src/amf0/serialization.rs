@@ -3,7 +3,7 @@
 
 use super::Amf0Value;
 use super::errors::Amf0SerializationError;
-use super::markers;
+use crate::api;
 
 /// Serializes values into an amf0 encoded vector of bytes
 pub fn serialize(values: &Vec<Amf0Value>) -> Result<Vec<u8>, Amf0SerializationError> {
@@ -16,43 +16,37 @@ pub fn serialize(values: &Vec<Amf0Value>) -> Result<Vec<u8>, Amf0SerializationEr
 }
 
 fn serialize_value(value: &Amf0Value, bytes: &mut Vec<u8>) -> Result<(), Amf0SerializationError> {
-	match value {
-		Amf0Value::Boolean(value) => bytes.extend([markers::BOOLEAN_MARKER, u8::from(*value)]),
-		Amf0Value::Null => bytes.push(markers::NULL_MARKER),
-		Amf0Value::Undefined => bytes.push(markers::UNDEFINED_MARKER),
-		Amf0Value::Number(value) => {
-			bytes.push(markers::NUMBER_MARKER);
-			bytes.extend_from_slice(&value.to_be_bytes());
-		}
-		Amf0Value::Utf8String(value) => {
-			bytes.push(markers::STRING_MARKER);
-			write_string(bytes, value)?;
-		}
+	let scalar = match value {
+		Amf0Value::Boolean(value) => api::Value::Boolean(*value),
+		Amf0Value::Null => api::Value::Null,
+		Amf0Value::Undefined => api::Value::Undefined,
+		Amf0Value::Number(value) => api::Value::Number(value.to_bits()),
+		Amf0Value::Utf8String(value) => api::Value::Utf8String(value),
 		Amf0Value::Object(properties) => {
-			bytes.push(markers::OBJECT_MARKER);
+			api::begin_object(bytes);
 			for (name, value) in properties {
-				write_string(bytes, name)?;
+				api::encode_string(name, bytes).map_err(encode_error)?;
 				serialize_value(value, bytes)?;
 			}
-			bytes.extend_from_slice(&markers::UTF_8_EMPTY_MARKER.to_be_bytes());
-			bytes.push(markers::OBJECT_END_MARKER);
+			api::end_object(bytes);
+			return Ok(());
 		}
 		Amf0Value::StrictArray(values) => {
-			bytes.push(markers::STRICT_ARRAY_MARKER);
-			bytes.extend_from_slice(&(values.len() as u32).to_be_bytes());
+			api::begin_array(values.len() as u32, bytes);
 			for value in values {
 				serialize_value(value, bytes)?;
 			}
+			return Ok(());
 		}
-	}
-	Ok(())
+	};
+	api::encode(scalar, 0, bytes).map_err(encode_error)
 }
 
-fn write_string(bytes: &mut Vec<u8>, value: &str) -> Result<(), Amf0SerializationError> {
-	let len = u16::try_from(value.len()).map_err(|_| Amf0SerializationError::NormalStringTooLong)?;
-	bytes.extend_from_slice(&len.to_be_bytes());
-	bytes.extend_from_slice(value.as_bytes());
-	Ok(())
+fn encode_error(error: api::EncodeError) -> Amf0SerializationError {
+	match error {
+		api::EncodeError::StringTooLong => Amf0SerializationError::NormalStringTooLong,
+		api::EncodeError::Invalid(_) => unreachable!("only scalars and names cross the owned encoder boundary"),
+	}
 }
 
 #[cfg(test)]

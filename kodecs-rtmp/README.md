@@ -15,3 +15,12 @@ A fork of [rml_rtmp and rml_amf0](https://github.com/KallDrexx/rust-media-libs).
 [moq-rtmp](https://crates.io/crates/moq-rtmp) originally vendored the fork to bridge RTMP to Media over QUIC.
 
 Licensed under [MIT](LICENSE), as the upstream crates are.
+
+## Rattle proof boundary
+
+AMF0, chunk and header planning, and the simple handshake are native Rattle cores. Rattle proves
+termination and panic freedom for their 64-bit `core` and `alloc` MIR. The Rust shell stores
+the payload bytes, so received chunks and sent media can share them. The generated `mir2rs`
+translation and runtime contain unsafe implementation details and are tested, as are `rustc`, the
+Rust shell, and 32-bit target builds. The test suite covers interpreter parity, allocation
+behavior, wire vectors, fuzz replay, conformance, and FFmpeg interoperability.

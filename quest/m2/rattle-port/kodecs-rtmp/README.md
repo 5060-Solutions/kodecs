@@ -25,5 +25,4 @@ and plain `.rs` crates.io materialization.
 
 ## Related
 
-- [wire](/quest/m2/rattle-port/kodecs-rtmp/wire.md)
 - [sessions](/quest/m2/rattle-port/kodecs-rtmp/sessions.md)

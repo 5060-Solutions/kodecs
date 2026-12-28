@@ -1,4 +1,3 @@
-use crate::messages::MessageSerializationError;
 use thiserror::Error;
 
 /// An error serializing an RTMP message into RTMP chunks.
@@ -22,8 +21,4 @@ pub(crate) enum ChunkSerializationError {
 		/// The rejected chunk size.
 		attempted_chunk_size: u32,
 	},
-
-	/// Occurs when an error is returned when trying to create a set chunk size message
-	#[error("Failed to create SetChunkSize message: {0}")]
-	SetChunkSizeMessageCreationFailure(#[from] MessageSerializationError),
 }

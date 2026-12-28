@@ -1,7 +1,8 @@
 //! Validated views into a message. Containers retain their encoded bytes instead
 //! of allocating a node for every value the peer supplies.
 
-use super::{Amf0DeserializationError as Error, markers};
+use super::Amf0DeserializationError as Error;
+use crate::api;
 
 /// One decoded AMF0 value borrowing from the validated message.
 #[derive(Clone, Copy, Debug)]
@@ -40,14 +41,25 @@ pub struct Properties<'a> {
 
 impl<'a> Values<'a> {
 	/// Validate the entire message, including fields no caller will read.
-	pub fn decode(mut bytes: &'a [u8]) -> Result<Self, Error> {
-		let input = bytes;
-		let mut count = 0;
-		while !bytes.is_empty() {
-			read_value(&mut bytes, 0)?;
-			count += 1;
+	pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
+		let values = api::Values::decode(bytes).map_err(|error| match error {
+			api::Amf0Error::MaxDepthExceeded => Error::MaxDepthExceeded,
+			api::Amf0Error::UnknownMarker(marker) => Error::UnknownMarker { marker },
+			api::Amf0Error::UnexpectedEof => Error::UnexpectedEof,
+			api::Amf0Error::InvalidString(len, remaining) => {
+				// Recreate the public Utf8Error from exactly the rejected string or name.
+				let end = bytes.len() - remaining;
+				Error::StringParseError(std::str::from_utf8(&bytes[end - len..end]).unwrap_err())
+			}
+		})?;
+		Ok(Self::from_wire(values))
+	}
+
+	fn from_wire(values: api::Values<'a>) -> Self {
+		Self {
+			bytes: values.remaining(),
+			count: values.len(),
 		}
-		Ok(Self { bytes: input, count })
 	}
 
 	/// Whether all top-level values have been read.
@@ -65,12 +77,10 @@ impl<'a> Iterator for Values<'a> {
 	type Item = Value<'a>;
 
 	fn next(&mut self) -> Option<Self::Item> {
-		if self.count == 0 {
-			return None;
-		}
-		self.count -= 1;
-		// The immutable slice was validated before constructing this view.
-		Some(read_value(&mut self.bytes, 0).expect("validated AMF0 value"))
+		let mut values = api::Values::resume(self.bytes, self.count);
+		let value = values.next().expect("validated AMF0 sequence")?;
+		*self = Self::from_wire(values);
+		Some(Value::from_wire(value))
 	}
 }
 
@@ -78,12 +88,10 @@ impl<'a> Iterator for Properties<'a> {
 	type Item = (&'a str, Value<'a>);
 
 	fn next(&mut self) -> Option<Self::Item> {
-		if self.bytes.is_empty() {
-			return None;
-		}
-		let name = read_string(&mut self.bytes).expect("validated AMF0 property name");
-		let value = read_value(&mut self.bytes, 0).expect("validated AMF0 property");
-		Some((name, value))
+		let mut properties = api::Properties::resume(self.bytes);
+		let property = properties.next().expect("validated AMF0 properties")?;
+		self.bytes = properties.remaining();
+		Some((property.name(), Value::from_wire(property.value())))
 	}
 }
 
@@ -91,12 +99,28 @@ impl<'a> Properties<'a> {
 	/// The value of the last property named `name`, as a peer's later duplicate overrides
 	/// an earlier one.
 	pub fn get(self, name: &str) -> Option<Value<'a>> {
-		// Match the owned map's last-value-wins behavior without retaining keys.
-		self.filter(|(key, _)| *key == name).map(|(_, value)| value).last()
+		api::Properties::resume(self.bytes)
+			.get(name)
+			.expect("validated AMF0 properties")
+			.map(Value::from_wire)
 	}
 }
 
 impl<'a> Value<'a> {
+	fn from_wire(value: api::Value<'a>) -> Self {
+		match value {
+			api::Value::Number(bits) => Self::Number(f64::from_bits(bits)),
+			api::Value::Boolean(value) => Self::Boolean(value),
+			api::Value::Utf8String(text) => Self::Utf8String(text),
+			api::Value::Object(properties) => Self::Object(Properties {
+				bytes: properties.remaining(),
+			}),
+			api::Value::StrictArray(values) => Self::StrictArray(Values::from_wire(values)),
+			api::Value::Null => Self::Null,
+			api::Value::Undefined => Self::Undefined,
+		}
+	}
+
 	/// The number, if this is a [`Value::Number`].
 	pub fn get_number(self) -> Option<f64> {
 		if let Self::Number(value) = self {
@@ -132,64 +156,6 @@ impl<'a> Value<'a> {
 			None
 		}
 	}
-}
-
-fn take<'a>(bytes: &mut &'a [u8], length: usize) -> Result<&'a [u8], Error> {
-	let (value, rest) = bytes.split_at_checked(length).ok_or(Error::UnexpectedEof)?;
-	*bytes = rest;
-	Ok(value)
-}
-
-fn read_string<'a>(bytes: &mut &'a [u8]) -> Result<&'a str, Error> {
-	let length = u16::from_be_bytes(take(bytes, 2)?.try_into().unwrap()) as usize;
-	Ok(std::str::from_utf8(take(bytes, length)?)?)
-}
-
-fn read_value<'a>(bytes: &mut &'a [u8], depth: usize) -> Result<Value<'a>, Error> {
-	let marker = take(bytes, 1)?[0];
-	if matches!(
-		marker,
-		markers::OBJECT_MARKER | markers::ECMA_ARRAY_MARKER | markers::STRICT_ARRAY_MARKER
-	) && depth >= 64
-	{
-		return Err(Error::MaxDepthExceeded);
-	}
-	Ok(match marker {
-		markers::NUMBER_MARKER => Value::Number(f64::from_be_bytes(take(bytes, 8)?.try_into().unwrap())),
-		// AMF0 2.3: zero is false and any other byte is true.
-		markers::BOOLEAN_MARKER => Value::Boolean(take(bytes, 1)?[0] != 0),
-		markers::STRING_MARKER => Value::Utf8String(read_string(bytes)?),
-		markers::NULL_MARKER => Value::Null,
-		markers::UNDEFINED_MARKER => Value::Undefined,
-		markers::OBJECT_MARKER | markers::ECMA_ARRAY_MARKER => {
-			if marker == markers::ECMA_ARRAY_MARKER {
-				// ECMA counts are advisory; the object terminator delimits the entries.
-				take(bytes, 4)?;
-			}
-			let start = *bytes;
-			loop {
-				if bytes.starts_with(&[0, 0, markers::OBJECT_END_MARKER]) {
-					let properties = &start[..start.len() - bytes.len()];
-					take(bytes, 3)?;
-					break Value::Object(Properties { bytes: properties });
-				}
-				read_string(bytes)?;
-				read_value(bytes, depth + 1)?;
-			}
-		}
-		markers::STRICT_ARRAY_MARKER => {
-			let count = u32::from_be_bytes(take(bytes, 4)?.try_into().unwrap()) as usize;
-			let start = *bytes;
-			for _ in 0..count {
-				read_value(bytes, depth + 1)?;
-			}
-			Value::StrictArray(Values {
-				bytes: &start[..start.len() - bytes.len()],
-				count,
-			})
-		}
-		_ => return Err(Error::UnknownMarker { marker }),
-	})
 }
 
 /// Decode every value in `bytes` into owned values.
@@ -293,6 +259,7 @@ mod tests {
 
 #[cfg(test)]
 mod bounds {
+	use super::super::markers;
 	use super::*;
 	use crate::amf0::allocation::measure;
 

@@ -37,6 +37,7 @@ pub enum Amf0Value {
 	Undefined,
 }
 
+#[cfg(test)]
 mod markers {
 	pub(super) const NUMBER_MARKER: u8 = 0;
 	pub(super) const BOOLEAN_MARKER: u8 = 1;

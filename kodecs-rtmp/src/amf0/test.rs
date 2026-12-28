@@ -61,3 +61,13 @@ proptest! {
 		prop_assert!(matches!(decoded[..], [Value::Boolean(value)] if value == (byte != 0)));
 	}
 }
+
+#[test]
+fn nested_invalid_utf8_reports_the_rejected_string() {
+	let bytes = b"\x03\0\x01x\x0a\0\0\0\x01\x02\0\x02a\xff\0\0\x09";
+	let Err(Amf0DeserializationError::StringParseError(error)) = Values::decode(bytes) else {
+		panic!("expected a UTF-8 error");
+	};
+	assert_eq!(error.valid_up_to(), 1);
+	assert_eq!(error.error_len(), Some(1));
+}

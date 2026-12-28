@@ -1,0 +1,103 @@
+//! The simple RTMP C0/C1/C2 and S0/S1/S2 handshake. Packet 2 echoes packet 1.
+//! The caller supplies the random bytes, so this core performs no system calls.
+
+/// Packets 1 and 2 have this many bytes.
+pub const PACKET: usize = 1536;
+/// How many random bytes packet 1 needs after its timestamp and version fields.
+pub const RANDOM: usize = PACKET - 8;
+const VERSION: u8 = 3;
+
+/// Why a handshake failed.
+#[derive(Clone, Copy, Drop)]
+pub enum HandshakeError {
+    /// The peer does not speak version 3.
+    BadVersion,
+    /// The handshake has already finished or failed.
+    Finished,
+}
+
+#[derive(Clone, Copy, Drop)]
+enum Stage {
+    Start,
+    Version,
+    Packet1,
+    Packet2,
+    Finished,
+}
+
+/// One side of a simple RTMP handshake.
+#[derive(Drop)]
+pub struct Handshake {
+    stage: Stage,
+    /// Bytes of a packet that is not whole. After completion, bytes after packet 2.
+    input: Vec<u8>,
+    random: Vec<u8>,
+    ghost enough: { length random ≡ 1528 },
+}
+
+impl Handshake {
+    /// Creates a handshake when exactly one packet's random bytes were supplied.
+    pub fn new(random: &[u8]) -> Option<Handshake> {
+        if random.len() != RANDOM {
+            return None;
+        }
+        let mut own = Vec::with_capacity(RANDOM);
+        own.extend_from_slice(random);
+        Some(Handshake { stage: Stage::Start, input: Vec::new(), random: own })
+    }
+
+    /// Appends our version and packet 1 once. A client calls this first.
+    pub fn start(&mut self, out: &mut Vec<u8>) {
+        if let Stage::Start = self.stage {
+            self.stage = Stage::Version;
+            out.push(VERSION);
+            out.extend_from_slice(&[0; 8]);
+            out.extend_from_slice(self.random.as_slice());
+        }
+    }
+
+    /// Reads peer bytes, appending the packet 1 echo and reporting completion.
+    pub fn process(&mut self, bytes: &[u8], out: &mut Vec<u8>) -> Result<bool, HandshakeError> {
+        let mut rest = bytes;
+        if let Stage::Finished = self.stage {
+            return Err(HandshakeError::Finished);
+        }
+        if let Stage::Start | Stage::Version = self.stage {
+            match rest {
+                &[] => {
+                    self.start(out);
+                    return Ok(false);
+                }
+                &[version, ref after @ ..] => {
+                    if version != VERSION {
+                        self.stage = Stage::Finished;
+                        return Err(HandshakeError::BadVersion);
+                    }
+                    rest = after;
+                }
+            }
+            self.start(out);
+            self.stage = Stage::Packet1;
+        }
+        self.input.extend_from_slice(rest);
+        if let Stage::Packet1 = self.stage {
+            if self.input.len() < PACKET {
+                return Ok(false);
+            }
+            out.extend_from_slice(&self.input[..PACKET]);
+            self.input = self.input.split_off(PACKET);
+            self.stage = Stage::Packet2;
+        }
+        if self.input.len() < PACKET {
+            return Ok(false);
+        }
+        self.input = self.input.split_off(PACKET);
+        self.stage = Stage::Finished;
+        Ok(true)
+    }
+
+    /// Bytes received after the complete handshake.
+    pub fn remaining(&self) -> &[u8] {
+        self.input.as_slice()
+    }
+}

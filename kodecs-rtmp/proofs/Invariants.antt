@@ -1,0 +1,120 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kodecs_rtmp.crate.given use
+    amf0-encode-size-type, amf0-encode_array-given, amf0-encode_array-size-type, amf0-encode_object-given,
+    amf0-encode_object-size-type, amf0-impl-Properties-a-get-given, amf0-impl-Reader-a-elements-given,
+    amf0-impl-Reader-a-elements-size-type, amf0-impl-Reader-a-number-given, amf0-impl-Reader-a-properties-given,
+    amf0-impl-Reader-a-properties-size-type, amf0-impl-Reader-a-value-size-type, amf0-impl-Values-a-decode-given,
+    cases-amf0_encoded-given, cases-decode_chunks-given, cases-handshake-given, cases-put_properties-given,
+    cases-put_properties-size-type, cases-put_value-size-type, cases-put_values-given, cases-put_values-size-type,
+    cases-serializer-given,
+    chunk-find-given,
+    chunk-follow-given, cases-unchunk-given, cases-put_message-given
+from Rattle.kodecs_rtmp.specs use Sound
+from RattleGenerated.Prelude use ⊤, length, ◌-◌, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, ◌≡◌, ◌^◌
+
+-- ---- AMF0: a container at depth 64 is refused, so each step into one is a step towards 0
+
+abbrev pub amf0-impl-Reader-a-value-size {𝓁} : amf0-impl-Reader-a-value-size-type {𝓁}
+amf0-impl-Reader-a-value-size self depth = 2 * (65 - depth)
+
+abbrev pub amf0-impl-Reader-a-properties-size {𝓁} : amf0-impl-Reader-a-properties-size-type {𝓁}
+amf0-impl-Reader-a-properties-size self depth = 2 * (65 - depth) - 1
+
+abbrev pub amf0-impl-Reader-a-elements-size {𝓁} : amf0-impl-Reader-a-elements-size-type {𝓁}
+amf0-impl-Reader-a-elements-size self depth = 2 * (65 - depth) - 1
+
+abbrev pub amf0-encode-size {𝓁} : amf0-encode-size-type {𝓁}
+amf0-encode-size value depth out = 2 * (65 - depth)
+
+abbrev pub amf0-encode_object-size {𝓁} : amf0-encode_object-size-type {𝓁}
+amf0-encode_object-size properties depth out = 2 * (65 - depth) - 1
+
+abbrev pub amf0-encode_array-size {𝓁} : amf0-encode_array-size-type {𝓁}
+amf0-encode_array-size values depth out = 2 * (65 - depth) - 1
+
+abbrev pub amf0-impl-Reader-a-number {𝓁} : amf0-impl-Reader-a-number-given {𝓁, _}
+amf0-impl-Reader-a-number = record {
+  bytes = λ now. (now.i ≤ now.count) × (now.value < 256 ^ now.i);
+  bytes-measure = λ now. now.count - now.i;
+}
+
+abbrev pub amf0-impl-Reader-a-properties {𝓁} : amf0-impl-Reader-a-properties-given {𝓁, _}
+amf0-impl-Reader-a-properties = record {
+  properties = λ now. length now.self.old.rest.now ≤ length now.args.self.old.rest.now;
+  properties-measure = λ now. length now.self.rest.now;
+}
+
+abbrev pub amf0-impl-Reader-a-elements {𝓁} : amf0-impl-Reader-a-elements-given {𝓁, _}
+amf0-impl-Reader-a-elements = record {
+  elements = λ now.
+    (length now.self.old.rest.now ≤ length now.start.now)
+    × (length now.start.now ≤ length now.args.self.old.rest.now);
+  elements-measure = λ now. now.left;
+}
+
+abbrev pub amf0-impl-Values-a-decode {𝓁} : amf0-impl-Values-a-decode-given {𝓁, _}
+amf0-impl-Values-a-decode = record {
+  values = λ now. now.count + length now.reader.rest.now ≤ length now.bytes.now;
+  values-measure = λ now. length now.reader.rest.now;
+}
+
+abbrev pub amf0-impl-Properties-a-get {𝓁} : amf0-impl-Properties-a-get-given {𝓁, _}
+amf0-impl-Properties-a-get = record { properties = λ _. ⊤; properties-measure = λ now. length now.rest.bytes.now }
+
+abbrev pub amf0-encode_object {𝓁} : amf0-encode_object-given {𝓁, _}
+amf0-encode_object = record { properties = λ _. ⊤; properties-measure = λ now. length now.rest.bytes.now }
+
+abbrev pub amf0-encode_array {𝓁} : amf0-encode_array-given {𝓁, _}
+amf0-encode_array = record { values = λ _. ⊤; values-measure = λ now. now.rest.count }
+
+-- ---- Chunks
+
+abbrev pub chunk-find {𝓁} : chunk-find-given {𝓁, _}
+chunk-find = record { streams = λ _. ⊤; streams-measure = λ now. length now.streams - now.i }
+
+abbrev pub chunk-follow {𝓁} : chunk-follow-given {𝓁, _}
+chunk-follow = record {
+  chunks = λ now. (now.left ≤ now.args.left) × (now.args.start ≤ now.end) × (now.end ≤ length now.input.now);
+  chunks-measure = λ now. now.left;
+}
+
+-- ---- The cases
+
+abbrev pub cases-put_value-size {𝓁} : cases-put_value-size-type {𝓁}
+cases-put_value-size value depth out = 2 * (65 - depth)
+
+abbrev pub cases-put_values-size {𝓁} : cases-put_values-size-type {𝓁}
+cases-put_values-size values depth out = 2 * (65 - depth) + 1
+
+abbrev pub cases-put_properties-size {𝓁} : cases-put_properties-size-type {𝓁}
+cases-put_properties-size properties depth out = 2 * (65 - depth) + 1
+
+abbrev pub cases-amf0_encoded {𝓁} : cases-amf0_encoded-given {𝓁, _}
+cases-amf0_encoded = record { values = λ _. ⊤; values-measure = λ now. now.rest.count }
+
+abbrev pub cases-put_values {𝓁} : cases-put_values-given {𝓁, _}
+cases-put_values = record { values = λ _. ⊤; values-measure = λ now. now.rest.count }
+
+abbrev pub cases-put_properties {𝓁} : cases-put_properties-given {𝓁, _}
+cases-put_properties = record { properties = λ _. ⊤; properties-measure = λ now. length now.rest.bytes.now }
+
+abbrev pub cases-handshake {𝓁} : cases-handshake-given {𝓁, _}
+cases-handshake = record { pieces = λ _. ⊤; pieces-measure = λ now. length now.pieces.rest.now }
+
+abbrev pub cases-decode_chunks {𝓁} : cases-decode_chunks-given {𝓁, _}
+cases-decode_chunks = record {
+  pieces = λ now. Sound now.decoder;
+  pieces-measure = λ now. length now.pieces.rest.now;
+  runs = λ now. Sound now.decoder;
+}
+
+abbrev pub cases-unchunk {𝓁} : cases-unchunk-given {𝓁, _}
+cases-unchunk = record { chunks = λ _. ⊤; chunks-measure = λ now. length now.rest }
+
+abbrev pub cases-put_message {𝓁} : cases-put_message-given {𝓁, _}
+cases-put_message = record { chunks = λ _. ⊤; chunks-measure = λ now. length now.rest }
+
+abbrev pub cases-serializer {𝓁} : cases-serializer-given {𝓁, _}
+cases-serializer = record { steps = λ _. ⊤; steps-measure = λ now. length now.rest; fill = λ _. ⊤ }

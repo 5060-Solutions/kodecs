@@ -89,9 +89,7 @@ impl Io {
 	/// The client's side of a new connection, which opens the handshake.
 	pub(crate) fn client(seed: [u8; 32]) -> Self {
 		let (handshake, opening) = Handshake::from_seed(seed).generate_outbound_p0_and_p1();
-		let mut io = Self::new(Some(Handshaking::InProgress(HandshakeInProgress::WaitingForP0(
-			handshake,
-		))));
+		let mut io = Self::new(Some(Handshaking::InProgress(handshake)));
 		io.queue(opening);
 		io
 	}

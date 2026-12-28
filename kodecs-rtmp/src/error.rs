@@ -142,7 +142,6 @@ impl From<ChunkSerializationError> for Error {
 	fn from(error: ChunkSerializationError) -> Self {
 		match error {
 			ChunkSerializationError::MessageTooLong { size } => Self::MessageTooLong { size },
-			ChunkSerializationError::SetChunkSizeMessageCreationFailure(error) => error.into(),
 			ChunkSerializationError::InvalidMaxChunkSize { .. } => unreachable!("our chunk size is a valid constant"),
 		}
 	}

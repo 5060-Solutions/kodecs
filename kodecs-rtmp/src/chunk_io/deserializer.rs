@@ -1,91 +1,15 @@
-use super::chunk_header::{ChunkHeader, ChunkHeaderFormat};
+use crate::api::{ChunkError, Decoder, Run};
 use crate::chunk_io::ChunkDeserializationError;
 use crate::messages::MessagePayload;
 use crate::time::RtmpTimestamp;
 use bytes::{Buf, Bytes, BytesMut};
-use std::collections::HashMap;
 use std::mem;
 
-const INITIAL_MAX_CHUNK_SIZE: usize = 128;
-const MAX_INITIAL_TIMESTAMP: u32 = 0xff_ffff;
-// The basic header has six bits for the common case. IDs 0 and 1 escape to longer forms.
-const DIRECT: usize = 64;
-// Allow control and media roles without letting every wire ID pin history.
+#[cfg(any(test, feature = "fuzz"))]
 const MAX_CHUNK_STREAMS: usize = 256;
-// Four maximal 24-bit messages fit. Charge declared lengths before allocating.
+// Four maximal 24-bit messages fit. The decoder charges declared lengths against the same budget.
 const MAX_ASSEMBLY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
-
-/// Header history doubles as the metadata of any message in progress. Commit a
-/// chunk only once its entire body is present, so a partial assembly is never empty.
-struct CsidSlot {
-	header: ChunkHeader,
-	data: BytesMut,
-}
-
-struct Streams {
-	direct: [Option<CsidSlot>; DIRECT],
-	overflow: HashMap<u32, CsidSlot>,
-	count: usize,
-}
-
-impl Streams {
-	fn get_mut(&mut self, csid: u32) -> Option<&mut CsidSlot> {
-		match self.direct.get_mut(csid as usize) {
-			Some(slot) => slot.as_mut(),
-			None => self.overflow.get_mut(&csid),
-		}
-	}
-
-	fn slot(&mut self, csid: u32, format: ChunkHeaderFormat) -> Result<&mut CsidSlot, ChunkDeserializationError> {
-		let mut new = || {
-			if self.count == MAX_CHUNK_STREAMS {
-				return Err(ChunkDeserializationError::ChunkStreamLimit);
-			}
-			if format != ChunkHeaderFormat::Full {
-				return Err(ChunkDeserializationError::NoPreviousChunkOnStream { csid });
-			}
-			self.count += 1;
-			Ok(CsidSlot {
-				header: ChunkHeader::new(),
-				data: BytesMut::new(),
-			})
-		};
-		if let Some(slot) = self.direct.get_mut(csid as usize) {
-			return match slot {
-				Some(slot) => Ok(slot),
-				None => Ok(slot.insert(new()?)),
-			};
-		}
-		use std::collections::hash_map::Entry;
-		match self.overflow.entry(csid) {
-			Entry::Occupied(entry) => Ok(entry.into_mut()),
-			Entry::Vacant(entry) => Ok(entry.insert(new()?)),
-		}
-	}
-
-	/// Make room for declared lengths even when other streams borrowed
-	/// oversized slabs. Only copy bytes that peers actually sent.
-	fn trim(&mut self) {
-		for slot in self.direct.iter_mut().flatten().chain(self.overflow.values_mut()) {
-			let length = slot.header.message_length as usize;
-			if slot.data.capacity() > length {
-				// A slab grown from input is already more than half full. Give
-				// it its exact charge so the next chunk cannot trigger another
-				// growth and trim. A recycled slab may hold only one chunk.
-				// In that case require twice as much input before growing again.
-				let mut tight = BytesMut::with_capacity(length.min(2 * slot.data.len()));
-				tight.extend_from_slice(&slot.data);
-				slot.data = tight;
-			}
-		}
-	}
-
-	#[cfg(any(test, feature = "fuzz"))]
-	fn slots(&self) -> impl Iterator<Item = &CsidSlot> {
-		self.direct.iter().flatten().chain(self.overflow.values())
-	}
-}
 
 /// Keep one released frame per power-of-two size class. The 24-bit message
 /// length bounds the largest index at 24. Smaller frames cannot evict a
@@ -133,13 +57,14 @@ impl Slabs {
 	}
 }
 
-/// One connection's incoming chunk history and interleaved messages.
+/// Rattle owns chunk history, reservations and where each payload lies in the input.
+/// Rust owns the bytes, so payloads can share them with the caller.
 pub(crate) struct ChunkDeserializer {
-	max_chunk_size: usize,
-	buffer: BytesMut,
-	/// Dropped on a fatal error. Keep the table off the stack as roles change hands.
-	streams: Option<Box<Streams>>,
-	assembly_bytes: usize,
+	decoder: Decoder,
+	/// Unread input. Dropped on a fatal error, which refuses any more.
+	buffer: Option<BytesMut>,
+	/// What came of each chunk stream's incomplete message, by [`Run::index`].
+	assemblies: Vec<BytesMut>,
 	slabs: Slabs,
 }
 
@@ -152,14 +77,9 @@ impl Default for ChunkDeserializer {
 impl ChunkDeserializer {
 	pub(crate) fn new() -> Self {
 		Self {
-			max_chunk_size: INITIAL_MAX_CHUNK_SIZE,
-			buffer: BytesMut::with_capacity(4096),
-			streams: Some(Box::new(Streams {
-				direct: [const { None }; DIRECT],
-				overflow: HashMap::new(),
-				count: 0,
-			})),
-			assembly_bytes: 0,
+			decoder: Decoder::new(),
+			buffer: Some(BytesMut::with_capacity(4096)),
+			assemblies: Vec::new(),
 			slabs: Slabs::default(),
 		}
 	}
@@ -174,135 +94,107 @@ impl ChunkDeserializer {
 	) -> Result<Option<MessagePayload>, ChunkDeserializationError> {
 		let result = self.push(bytes).and_then(|()| self.read_message());
 		if result.is_err() {
-			self.streams = None;
-			self.assembly_bytes = 0;
-			self.buffer = BytesMut::new();
+			self.decoder.poison();
+			self.buffer = None;
+			self.assemblies = Vec::new();
 			self.slabs = Slabs::default();
 		}
 		result
 	}
 
+	/// Check the connection budget before copying any new input.
 	pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), ChunkDeserializationError> {
-		if self.streams.is_none() {
-			return Err(ChunkDeserializationError::Poisoned);
-		}
-		if bytes.len() > MAX_INPUT_BYTES - self.buffer.len() {
+		let buffer = self.buffer.as_mut().ok_or(ChunkDeserializationError::Poisoned)?;
+		if bytes.len() > MAX_INPUT_BYTES - buffer.len() {
 			return Err(ChunkDeserializationError::InputLimit);
 		}
-		self.buffer.extend_from_slice(bytes);
+		buffer.extend_from_slice(bytes);
 		Ok(())
 	}
 
 	fn read_message(&mut self) -> Result<Option<MessagePayload>, ChunkDeserializationError> {
-		let streams = self.streams.as_mut().ok_or(ChunkDeserializationError::Poisoned)?;
-		while let Some(&basic) = self.buffer.first() {
-			// The cursor is speculative until a complete chunk arrives. Even a
-			// fragmented extended header needs at most 18 bytes reparsed.
-			let mut cursor = &self.buffer[1..];
-			let csid = match basic & 63 {
-				0 if !cursor.is_empty() => 64 + u32::from(cursor.get_u8()),
-				1 if cursor.len() >= 2 => 64 + u32::from(cursor.get_u16_le()),
-				0 | 1 => break,
-				id => u32::from(id),
-			};
-			let format = match basic >> 6 {
-				0 => ChunkHeaderFormat::Full,
-				1 => ChunkHeaderFormat::TimeDeltaWithoutMessageStreamId,
-				2 => ChunkHeaderFormat::TimeDeltaOnly,
-				_ => ChunkHeaderFormat::Empty,
-			};
-			let slot = streams.slot(csid, format)?;
-			let Some(header) = slot.parse_header(format, &mut cursor) else {
-				break;
-			};
-			let length = header.message_length as usize;
-			let first = slot.data.is_empty();
-			if !first
-				&& (header.message_length != slot.header.message_length
-					|| header.message_type_id != slot.header.message_type_id
-					|| header.message_stream_id != slot.header.message_stream_id
-					|| header.timestamp != slot.header.timestamp)
-			{
-				return Err(ChunkDeserializationError::InconsistentMessage { csid });
-			}
-			if first && length > self.max_chunk_size && length > MAX_ASSEMBLY_BYTES - self.assembly_bytes {
-				return Err(ChunkDeserializationError::AssemblyLimit);
-			}
-			let mut chunk = (length - slot.data.len()).min(self.max_chunk_size);
-			if cursor.len() < chunk {
-				break;
-			}
-			if first && chunk != length {
-				// The declaration fits. Discard cached capacity before it could
-				// deny a legitimate reservation, then reparse this one header.
-				if self.slabs.extra > MAX_ASSEMBLY_BYTES - self.assembly_bytes - length {
-					self.slabs = Slabs::default();
-					streams.trim();
+		let buffer = self.buffer.as_mut().ok_or(ChunkDeserializationError::Poisoned)?;
+		while let Some(run) = self.decoder.next(buffer)? {
+			let end = self.decoder.consumed();
+			let data = if run.is_direct() {
+				buffer.advance(run.start());
+				buffer.split_to(end - run.start()).freeze()
+			} else {
+				// The decoder has already released the reservation of a complete message.
+				let reserved = self.decoder.charged() + if run.is_complete() { run.length() } else { 0 };
+				let index = run.index();
+				if self.assemblies.len() <= index {
+					self.assemblies.resize_with(index + 1, BytesMut::new);
+				}
+				if self.assemblies[index].is_empty() {
+					// The declaration fits. Discard cached capacity before it could
+					// deny a legitimate reservation.
+					if self.slabs.extra > MAX_ASSEMBLY_BYTES - reserved {
+						self.slabs = Slabs::default();
+						trim(&self.decoder, &mut self.assemblies);
+					}
+					self.assemblies[index] = self.slabs.take(run.length());
+				}
+				let data = &mut self.assemblies[index];
+				append(
+					data,
+					&run,
+					&buffer[run.start()..end],
+					&mut self.slabs,
+					MAX_ASSEMBLY_BYTES - reserved,
+				);
+				buffer.advance(end);
+				if !run.is_complete() {
 					continue;
 				}
-				self.assembly_bytes += length;
-				slot.data = self.slabs.take(length);
-			}
-			slot.header = header;
-			if first && chunk == length {
-				self.buffer.advance(self.buffer.len() - cursor.len());
-				return Ok(Some(slot.message(self.buffer.split_to(length).freeze())));
-			}
-
-			// Stay on this slot across consecutive one-byte type 3 continuations.
-			// Skip repeated extended timestamps without applying the delta again.
-			let continuation = if header.timestamp_field >= MAX_INITIAL_TIMESTAMP {
-				5
-			} else {
-				1
+				self.slabs.finish(mem::take(data))
 			};
-			loop {
-				slot.append(
-					&cursor[..chunk],
-					&mut self.slabs,
-					MAX_ASSEMBLY_BYTES - self.assembly_bytes,
-				);
-				cursor = &cursor[chunk..];
-				if slot.data.len() == length {
-					self.buffer.advance(self.buffer.len() - cursor.len());
-					self.assembly_bytes -= length;
-					let data = self.slabs.finish(mem::take(&mut slot.data));
-					return Ok(Some(slot.message(data)));
-				}
-				chunk = (length - slot.data.len()).min(self.max_chunk_size);
-				if csid >= DIRECT as u32 || cursor.len() < continuation + chunk || cursor[0] != (0xc0 | csid as u8) {
-					break;
-				}
-				cursor = &cursor[continuation..];
-			}
-			self.buffer.advance(self.buffer.len() - cursor.len());
+			return Ok(Some(MessagePayload {
+				timestamp: RtmpTimestamp::new(run.timestamp()),
+				type_id: run.kind(),
+				message_stream_id: run.stream(),
+				data,
+			}));
 		}
 		Ok(None)
 	}
 
-	pub(crate) fn set_max_chunk_size(&mut self, new_size: usize) -> Result<(), ChunkDeserializationError> {
-		if !(1..=super::MAX_CHUNK_SIZE as usize).contains(&new_size) {
-			return Err(ChunkDeserializationError::InvalidMaxChunkSize { chunk_size: new_size });
-		}
-		self.max_chunk_size = new_size;
-		Ok(())
+	pub(crate) fn set_max_chunk_size(&mut self, chunk_size: usize) -> Result<(), ChunkDeserializationError> {
+		self.decoder
+			.set_max_chunk(chunk_size)
+			.then_some(())
+			.ok_or(ChunkDeserializationError::InvalidMaxChunkSize { chunk_size })
 	}
 
 	/// Discard an incomplete payload but retain header history.
 	pub(crate) fn abort(&mut self, csid: u32) {
-		if let Some(slot) = self.streams.as_mut().and_then(|s| s.get_mut(csid))
-			&& !slot.data.is_empty()
-		{
-			let length = slot.header.message_length as usize;
-			self.assembly_bytes -= length;
-			self.slabs.extra -= slot.data.capacity().saturating_sub(length);
-			slot.data = BytesMut::new();
+		let charged = self.decoder.charged();
+		if let Some(index) = self.decoder.abort(csid) {
+			let length = charged - self.decoder.charged();
+			let data = mem::take(&mut self.assemblies[index]);
+			self.slabs.extra -= data.capacity().saturating_sub(length);
 		}
+	}
+
+	/// Each incomplete message's chunk stream, declared length and bytes.
+	#[cfg(any(test, feature = "fuzz"))]
+	fn assemblies(&self) -> impl Iterator<Item = (u32, usize, &BytesMut)> {
+		self.assemblies.iter().enumerate().filter_map(|(index, data)| {
+			let (csid, length, received) = self.decoder.stream_info(index).unwrap();
+			assert_eq!(received, data.len(), "the decoder lost track of its bytes");
+			(length != 0).then_some((csid, length, data))
+		})
 	}
 
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn assert_bounded(&self) {
-		assert!(self.buffer.len() <= MAX_INPUT_BYTES);
+		assert!(
+			self.buffer
+				.as_ref()
+				.is_none_or(|buffer| buffer.len() <= MAX_INPUT_BYTES)
+		);
+		assert!(self.decoder.stream_count() <= MAX_CHUNK_STREAMS);
+		assert!(self.assemblies.len() <= self.decoder.stream_count());
 		let mut charged = 0;
 		let mut extra = 0;
 		for (index, slab) in self.slabs.idle.iter().enumerate() {
@@ -311,72 +203,48 @@ impl ChunkDeserializer {
 				extra += 1 << index;
 			}
 		}
-		if let Some(streams) = &self.streams {
-			assert_eq!(streams.count, streams.slots().count());
-			assert!(streams.count <= MAX_CHUNK_STREAMS);
-			for slot in streams.slots() {
-				if !slot.data.is_empty() {
-					let length = slot.header.message_length as usize;
-					assert!(slot.data.len() < length);
-					assert!(slot.data.capacity() <= length.next_power_of_two());
-					charged += length;
-					extra += slot.data.capacity().saturating_sub(length);
-				} else {
-					assert_eq!(slot.data.capacity(), 0);
-				}
-			}
+		for data in &self.assemblies {
+			assert!(!data.is_empty() || data.capacity() == 0);
 		}
-		assert_eq!(charged, self.assembly_bytes);
+		for (_, length, data) in self.assemblies() {
+			assert!(data.len() < length, "a complete message stayed buffered");
+			assert!(data.capacity() <= length.next_power_of_two());
+			charged += length;
+			extra += data.capacity().saturating_sub(length);
+		}
+		assert_eq!(charged, self.decoder.charged(), "assemblies disagree with their charge");
 		assert_eq!(extra, self.slabs.extra);
 		assert!(charged + extra <= MAX_ASSEMBLY_BYTES);
 	}
 }
 
-impl CsidSlot {
-	fn message(&self, data: Bytes) -> MessagePayload {
-		MessagePayload {
-			timestamp: self.header.timestamp,
-			type_id: self.header.message_type_id,
-			message_stream_id: self.header.message_stream_id,
-			data,
+/// Make room for declared lengths even when other streams borrowed
+/// oversized slabs. Only copy bytes that peers actually sent.
+fn trim(decoder: &Decoder, assemblies: &mut [BytesMut]) {
+	for (index, data) in assemblies.iter_mut().enumerate().filter(|(_, data)| !data.is_empty()) {
+		let (_, length, _) = decoder.stream_info(index).expect("an assembly has a chunk stream");
+		if data.capacity() > length {
+			// A slab grown from input is already more than half full. Give
+			// it its exact charge so the next chunk cannot trigger another
+			// growth and trim. A recycled slab may hold only one chunk.
+			// In that case require twice as much input before growing again.
+			let mut tight = BytesMut::with_capacity(length.min(2 * data.len()));
+			tight.extend_from_slice(data);
+			*data = tight;
 		}
 	}
+}
 
-	fn parse_header(&self, format: ChunkHeaderFormat, bytes: &mut &[u8]) -> Option<ChunkHeader> {
-		let mut header = self.header;
-		if format != ChunkHeaderFormat::Empty {
-			header.timestamp_field = bytes.try_get_uint(3).ok()? as u32;
-		}
-		if matches!(
-			format,
-			ChunkHeaderFormat::Full | ChunkHeaderFormat::TimeDeltaWithoutMessageStreamId
-		) {
-			header.message_length = bytes.try_get_uint(3).ok()? as u32;
-			header.message_type_id = bytes.try_get_u8().ok()?;
-		}
-		if format == ChunkHeaderFormat::Full {
-			header.message_stream_id = bytes.try_get_u32_le().ok()?;
-		}
-		// Keep the marker in history even when the extended value is smaller.
-		let time = if header.timestamp_field == MAX_INITIAL_TIMESTAMP {
-			bytes.try_get_u32().ok()?
-		} else {
-			header.timestamp_field
-		};
-		if format == ChunkHeaderFormat::Full {
-			header.timestamp = RtmpTimestamp::new(time);
-		} else if format != ChunkHeaderFormat::Empty || self.data.is_empty() {
-			header.timestamp = header.timestamp + time;
-		}
-		Some(header)
-	}
-
-	fn append(&mut self, chunk: &[u8], slabs: &mut Slabs, available: usize) {
-		let needed = self.data.len() + chunk.len();
-		if needed > self.data.capacity() {
+/// Copy a run's payload without the headers between its chunks.
+fn append(data: &mut BytesMut, run: &Run, bytes: &[u8], slabs: &mut Slabs, available: usize) {
+	let (size, gap, length) = (run.size(), run.gap(), run.length());
+	let mut rest = bytes;
+	loop {
+		let (chunk, after) = rest.split_at(rest.len().min(size));
+		let needed = data.len() + chunk.len();
+		if needed > data.capacity() {
 			// Grow from received bytes only. Charge any rounding past the
 			// declaration, falling back to its exact size under pressure.
-			let length = self.header.message_length as usize;
 			let rounded = needed.next_power_of_two();
 			let extra = rounded.saturating_sub(length);
 			let capacity = if extra <= available - slabs.extra {
@@ -386,10 +254,27 @@ impl CsidSlot {
 				length
 			};
 			let mut slab = BytesMut::with_capacity(capacity);
-			slab.extend_from_slice(&self.data);
-			self.data = slab;
+			slab.extend_from_slice(data);
+			*data = slab;
 		}
-		self.data.extend_from_slice(chunk);
+		data.extend_from_slice(chunk);
+		if after.is_empty() {
+			break;
+		}
+		rest = &after[gap..];
+	}
+}
+
+impl From<ChunkError> for ChunkDeserializationError {
+	fn from(error: ChunkError) -> Self {
+		match error {
+			ChunkError::NoPreviousChunk(csid) => Self::NoPreviousChunkOnStream { csid },
+			ChunkError::ChunkStreamLimit => Self::ChunkStreamLimit,
+			ChunkError::AssemblyLimit => Self::AssemblyLimit,
+			ChunkError::InputLimit => Self::InputLimit,
+			ChunkError::InconsistentMessage(csid) => Self::InconsistentMessage { csid },
+			ChunkError::Poisoned => Self::Poisoned,
+		}
 	}
 }
 

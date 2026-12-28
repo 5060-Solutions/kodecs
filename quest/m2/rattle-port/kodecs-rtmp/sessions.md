@@ -12,7 +12,7 @@ including #658's additive error taxonomy.
 Decided 2026-12-26 (maintainer, `/quest-plan`): land session state machines on
 top of the wire child. Preserve vectored `Io` output, shared media payloads
 and cancel-safe partial writes when migrating `io.rs`. The chunk decoder
-belongs to [wire.md](/quest/m2/rattle-port/kodecs-rtmp/wire.md).
+belongs to the native Rattle wire layer.
 
 - Port `src/{messages/*,capabilities.rs,connection.rs,client/*,server/*,drive/*,io.rs}`
   to `#![total]` / `#![never_panics]` `.rt` modules enforcing
@@ -31,10 +31,6 @@ belongs to [wire.md](/quest/m2/rattle-port/kodecs-rtmp/wire.md).
 ## Hosts
 
 - linux - run sessions, models, interop, and Rattle proof checks here.
-
-## Required
-
-- [wire](/quest/m2/rattle-port/kodecs-rtmp/wire.md)
 
 ## Related
 

@@ -1,0 +1,146 @@
+//! Messages to chunks.
+
+use crate::header::{Header, FULL, NO_STREAM, NO_LENGTH, EMPTY, MARKER, MAX_CHUNK};
+
+/// A header has 24 bits for the length of a message.
+pub const MAX_MESSAGE: usize = 0xff_ffff;
+
+const SET_CHUNK_SIZE: u8 = 1;
+
+/// What to send around the data of a message: `first`, then each `size` bytes of the data with `continuation` between
+/// them. The data itself stays with the caller, who can send it to many peers.
+#[derive(Drop)]
+pub struct Headers {
+    first: [u8; 16],
+    first_len: usize,
+    continuation: [u8; 5],
+    continuation_len: usize,
+    size: usize,
+    ghost first_fits: { first_len ≤ 16 },
+    ghost continuation_fits: { continuation_len ≤ 5 },
+    ghost chunk: { 1 ≤ size },
+}
+
+impl Headers {
+    pub fn first(&self) -> &[u8] {
+        &self.first[..self.first_len]
+    }
+
+    pub fn continuation(&self) -> &[u8] {
+        &self.continuation[..self.continuation_len]
+    }
+
+    /// Of the chunks when this message was encoded.
+    pub fn size(&self) -> usize
+        ensures { 1 ≤ result }
+    {
+        self.size
+    }
+}
+
+#[derive(Drop)]
+pub struct Encoder {
+    max_chunk: usize,
+    // The first chunk of the last message on each chunk stream, including its format.
+    previous: [Option<(u8, Header)>; 5],
+    ghost chunk: { (1 ≤ max_chunk) × (max_chunk < 2 ^ 31) },
+}
+
+impl Encoder {
+    pub fn new() -> Encoder {
+        Encoder { max_chunk: 128, previous: [None; 5] }
+    }
+
+    /// Gives the headers of the message that tells the peer of a new size, which has to be sent, and then uses it. Its
+    /// data is the size in 4 bytes with the most significant first. `None` if no chunk can have this size.
+    pub fn set_max_chunk(&mut self, size: u32, timestamp: u32) -> Option<Headers> {
+        if size == 0 || size as u64 > MAX_CHUNK as u64 {
+            return None;
+        }
+        let headers = self.encode(timestamp, SET_CHUNK_SIZE, 0, 4, true)?;
+        self.max_chunk = size as usize;
+        Some(headers)
+    }
+
+    /// Gives the headers of a message of `length` bytes, which has to be sent. `uncompressed` writes all of the first
+    /// header, which some peers need. `None` if it is longer than [`MAX_MESSAGE`], and then nothing changes.
+    pub fn encode(&mut self, timestamp: u32, kind: u8, stream: u32, length: usize, uncompressed: bool) -> Option<Headers> {
+        if length > MAX_MESSAGE {
+            return None;
+        }
+        let slot = slot_of(kind);
+        // These numbers leave room for a basic header of one byte.
+        let csid = slot as u8 + 2;
+        let full = Header { timestamp, field: timestamp, length: length as u32, kind, stream };
+        let (format, header) = if uncompressed { (FULL, full) } else { self.compress(slot, full) };
+        self.previous[slot] = Some((format, header));
+        Some(write(format, csid, header, self.max_chunk))
+    }
+
+    /// Compress against the previous message on this chunk stream.
+    fn compress(&self, slot: usize, full: Header) -> (u8, Header)
+        requires { slot < 5 }
+        ensures { result.0 ≤ 3 }
+    {
+        let Some((format, previous)) = self.previous[slot] else { return (FULL, full) };
+        if full.stream != previous.stream || full.timestamp < previous.timestamp {
+            return (FULL, full);
+        }
+        // RTMP timestamps are only ordered within half a 32-bit cycle.
+        let delta = full.timestamp.wrapping_sub(previous.timestamp);
+        if delta >= 1 << 31 {
+            return (FULL, full);
+        }
+        let header = Header { field: delta, ..full };
+        if full.kind != previous.kind || full.length != previous.length {
+            (NO_STREAM, header)
+        } else if delta != previous.field || (format == FULL && delta != 0) {
+            // Some peers treat the implicit delta after a full header as zero.
+            (NO_LENGTH, header)
+        } else {
+            (EMPTY, header)
+        }
+    }
+}
+
+fn write(format: u8, csid: u8, header: Header, size: usize) -> Headers
+    requires { (format ≤ 3) × (csid < 64) }
+    requires { 1 ≤ size }
+{
+    let [_, f2, f1, f0] = header.field.min(MARKER).to_be_bytes();
+    let [_, l2, l1, l0] = header.length.to_be_bytes();
+    let [s0, s1, s2, s3] = header.stream.to_le_bytes();
+    // Shorter formats leave out the end of this.
+    let mut first = [format * 64 + csid, f2, f1, f0, l2, l1, l0, header.kind, s0, s1, s2, s3, 0, 0, 0, 0];
+    let mut first_len = match format {
+        FULL => 12,
+        NO_STREAM => 8,
+        NO_LENGTH => 4,
+        _ => 1,
+    };
+    let [t3, t2, t1, t0] = header.field.to_be_bytes();
+    let continuation = [EMPTY * 64 + csid, t3, t2, t1, t0];
+    let mut continuation_len = 1;
+    if header.field >= MARKER {
+        first[first_len] = t3;
+        first[first_len + 1] = t2;
+        first[first_len + 2] = t1;
+        first[first_len + 3] = t0;
+        first_len += 4;
+        continuation_len = 5;
+    }
+    Headers { first, first_len, continuation, continuation_len, size }
+}
+
+/// Kinds of messages that alternate have chunk streams of their own, so that their headers stay short.
+fn slot_of(kind: u8) -> usize
+    ensures { result < 5 }
+{
+    match kind {
+        1..=6 => 0,
+        18 | 19 => 1,
+        9 => 2,
+        8 => 3,
+        _ => 4,
+    }
+}

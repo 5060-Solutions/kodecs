@@ -1,6 +1,8 @@
 use super::*;
 use crate::chunk_io::ChunkDeserializer;
-use crate::time::RtmpTimestamp;
+use crate::messages::RtmpMessage;
+const MAX_INITIAL_TIMESTAMP: u32 = 0xff_ffff;
+const MAX_MESSAGE_LENGTH: usize = 0xff_ffff;
 use bytes::Bytes;
 use std::io::{Cursor, Read};
 fn read_exact<const N: usize>(cursor: &mut Cursor<Vec<u8>>) -> [u8; N] {

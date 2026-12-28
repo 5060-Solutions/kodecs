@@ -76,3 +76,70 @@ fn regressions() {
 		}
 	}
 }
+
+/// Replay unique Rattle parity captures with whole and split reads.
+#[test]
+fn parity_captures_accept_whole_and_split_reads() {
+	for (index, (_, capture)) in CAPTURES.iter().enumerate() {
+		let mut input = vec![1, 0];
+		input.extend_from_slice(&capture[1 + 2 * 1536..]);
+		let whole = crate::api::chunks(&input[1..]);
+		for split in [0, 1] {
+			input[1] = split;
+			assert_eq!(crate::api::chunks(&input[1..]).bytes(), whole.bytes());
+			assert!(rtmp_chunk(&input), "capture {index}, split {split}");
+		}
+	}
+}
+
+/// The Rattle parity edge vectors exercise the assembly budget, abort reclamation,
+/// and inconsistent continuation headers that random inputs rarely reach.
+#[test]
+fn parity_chunk_edges_preserve_limits_and_headers() {
+	let edges = parity_chunk_edges();
+	// Four longest messages fit. Aborting one frees exactly one slot.
+	// A type 1 continuation must preserve both length and kind.
+	let expected = [true, false, true, false, true, false, false, false];
+	for (index, edge) in edges.into_iter().enumerate() {
+		for split in [0, 1] {
+			let mut input = vec![1, split];
+			input.extend_from_slice(&edge);
+			assert_eq!(rtmp_chunk(&input), expected[index], "edge {index}, split {split}");
+			let trace = crate::api::chunks(&input[1..]);
+			let suffix = match index {
+				0 | 2 => &[1, 0, 0, 0][..],              // one-byte chunks
+				1 | 3 => &[202, 205],                    // assembly limit, then poisoned
+				4 => &[3, 0, 0, 0, 1, 2, 3, 1, 0, 0, 0], // payload and chunk size
+				_ => &[204, 3, 0, 0, 0, 205],            // inconsistent on stream 3, then poisoned
+			};
+			assert!(trace.bytes().ends_with(suffix), "edge {index}, split {split}");
+		}
+	}
+}
+
+fn parity_chunk_edges() -> Vec<Vec<u8>> {
+	const LONGEST: u32 = 0xff_ffff;
+	fn full(csid: u8, length: u32, kind: u8, data: &[u8]) -> Vec<u8> {
+		let length = length.to_be_bytes();
+		[
+			&[csid, 0, 0, 0, length[1], length[2], length[3], kind, 1, 0, 0, 0][..],
+			data,
+		]
+		.concat()
+	}
+	let start = full(2, 4, 1, &1_u32.to_be_bytes());
+	let open =
+		|csids: std::ops::Range<u8>| -> Vec<u8> { csids.flat_map(|csid| full(csid, LONGEST, 9, &[csid])).collect() };
+	let abort = [&full(2, 4, 2, &[0])[..], &[0xc2, 0, 0xc2, 0, 0xc2, 3]].concat();
+	let short = full(3, 3, 9, &[1]);
+	vec![
+		[&start[..], &open(3..7)].concat(),
+		[&start[..], &open(3..8)].concat(),
+		[&start[..], &open(3..7), &abort, &open(7..8)].concat(),
+		[&start[..], &open(3..7), &abort, &open(7..9)].concat(),
+		[&start[..], &short, &[0x43, 0, 0, 0, 0, 0, 3, 9, 2, 0xc3, 3]].concat(),
+		[&start[..], &short, &[0x43, 0, 0, 0, 0, 0, 2, 9, 2]].concat(),
+		[&start[..], &short, &[0x43, 0, 0, 0, 0, 0, 4, 9, 2]].concat(),
+		[&start[..], &short, &[0x43, 0, 0, 0, 0, 0, 3, 8, 2]].concat(),
+	]
+}

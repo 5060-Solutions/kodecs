@@ -133,7 +133,7 @@ fn start(peer_type: Role, seed: u64) -> (Stage, Vec<u8>) {
 		Role::Server => (Stage::Initial(handshake), Vec::new()),
 		Role::Client => {
 			let (handshake, bytes) = handshake.generate_outbound_p0_and_p1();
-			(Stage::InProgress(HandshakeInProgress::WaitingForP0(handshake)), bytes)
+			(Stage::InProgress(handshake), bytes)
 		}
 	}
 }

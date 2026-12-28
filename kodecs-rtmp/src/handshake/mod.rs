@@ -8,12 +8,10 @@ mod errors;
 
 pub(crate) use self::errors::HandshakeError;
 
+use crate::api;
 use std::fmt;
 
 const RTMP_PACKET_SIZE: usize = 1536;
-/// The only RTMP version we speak: plaintext, with no encryption.
-const RTMP_VERSION: u8 = 3;
-
 /// Outcome of advancing an in-progress RTMP [`Handshake`] with incoming bytes.
 #[derive(Debug)]
 pub(crate) enum HandshakeStep {
@@ -27,49 +25,9 @@ pub(crate) enum HandshakeStep {
 	},
 }
 
-#[derive(Debug)]
-pub(crate) struct Initial;
-#[derive(Debug)]
-pub(crate) struct WaitingForP0;
-#[derive(Debug)]
-pub(crate) struct WaitingForP1 {
-	input_buffer: Vec<u8>,
-}
-#[derive(Debug)]
-pub(crate) struct WaitingForP2 {
-	input_buffer: Vec<u8>,
-}
+pub(crate) struct Handshake(DeterministicRng);
 
-#[derive(Debug)]
-pub(crate) enum HandshakeInProgress {
-	WaitingForP0(Handshake<WaitingForP0>),
-	WaitingForP1(Handshake<WaitingForP1>),
-	WaitingForP2(Handshake<WaitingForP2>),
-}
-
-impl HandshakeInProgress {
-	pub(crate) fn process_bytes(self, data: &[u8]) -> Result<HandshakeStep, HandshakeError> {
-		match self {
-			Self::WaitingForP0(h) => h.process_bytes(data),
-			Self::WaitingForP1(h) => h.process_bytes(data),
-			Self::WaitingForP2(h) => h.process_bytes(data),
-		}
-	}
-
-	#[cfg(any(test, feature = "fuzz"))]
-	pub(crate) fn assert_bounded(&self) {
-		match self {
-			Self::WaitingForP0(_) => {}
-			Self::WaitingForP1(h) => h.assert_bounded(),
-			Self::WaitingForP2(h) => h.assert_bounded(),
-		}
-	}
-}
-
-pub(crate) struct Handshake<S = Initial> {
-	rng: Box<DeterministicRng>,
-	state: S,
-}
+pub(crate) struct HandshakeInProgress(api::Handshake);
 
 struct DeterministicRng {
 	state: [u64; 4],
@@ -108,168 +66,66 @@ impl DeterministicRng {
 	}
 }
 
-impl<S: fmt::Debug> fmt::Debug for Handshake<S> {
+impl fmt::Debug for Handshake {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("Handshake")
-			.field("state", &self.state)
-			.finish_non_exhaustive()
+		f.write_str("Handshake { state: Initial, .. }")
 	}
 }
 
-impl<S> Handshake<S> {
-	fn transition<N>(self, state: N) -> Handshake<N> {
-		Handshake { rng: self.rng, state }
+impl fmt::Debug for HandshakeInProgress {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("HandshakeInProgress").finish_non_exhaustive()
 	}
 }
 
-impl Handshake<Initial> {
+impl Handshake {
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn with_seed(seed: u64) -> Self {
-		Self::from_rng(Box::new(DeterministicRng::from_u64(seed)))
+		Self(DeterministicRng::from_u64(seed))
 	}
 
 	pub(crate) fn from_seed(seed: [u8; 32]) -> Self {
-		Self::from_rng(Box::new(DeterministicRng::from_seed(seed)))
+		Self(DeterministicRng::from_seed(seed))
 	}
 
-	fn from_rng(rng: Box<DeterministicRng>) -> Self {
-		Self { rng, state: Initial }
+	fn begin(mut self) -> HandshakeInProgress {
+		let mut random = [0; RTMP_PACKET_SIZE - 8];
+		self.0.fill_bytes(&mut random);
+		HandshakeInProgress(api::Handshake::new(&random).expect("one packet of random padding"))
 	}
 
-	/// Creates packets 0 and 1 and advances to [`WaitingForP0`].
-	pub(crate) fn generate_outbound_p0_and_p1(mut self) -> (Handshake<WaitingForP0>, Vec<u8>) {
-		let mut p1 = [0_u8; RTMP_PACKET_SIZE];
-		self.rng.fill_bytes(&mut p1[8..]);
+	pub(crate) fn generate_outbound_p0_and_p1(self) -> (HandshakeInProgress, Vec<u8>) {
+		let mut handshake = self.begin();
 		let mut output = Vec::with_capacity(1 + RTMP_PACKET_SIZE);
-		output.push(RTMP_VERSION);
-		output.extend_from_slice(&p1);
-		(self.transition(WaitingForP0), output)
+		handshake.0.start(&mut output);
+		(handshake, output)
 	}
 
 	pub(crate) fn process_bytes(self, data: &[u8]) -> Result<HandshakeStep, HandshakeError> {
-		if data.first().is_some_and(|&version| version != RTMP_VERSION) {
-			return Err(HandshakeError::BadVersionId);
-		}
-		let (next, mut response_bytes) = self.generate_outbound_p0_and_p1();
-		match next.process_bytes(data)? {
-			HandshakeStep::InProgress {
-				handshake,
-				response_bytes: more,
-			} => {
-				response_bytes.extend(more);
-				Ok(HandshakeStep::InProgress {
-					handshake,
-					response_bytes,
-				})
-			}
-			HandshakeStep::Completed {
-				response_bytes: more,
-				remaining_bytes,
-			} => {
-				response_bytes.extend(more);
-				Ok(HandshakeStep::Completed {
-					response_bytes,
-					remaining_bytes,
-				})
-			}
-		}
+		self.begin().process_bytes(data)
 	}
 }
 
-impl Handshake<WaitingForP0> {
-	/// Processes incoming bytes starting with the peer's P0 version byte.
-	pub(crate) fn process_bytes(self, data: &[u8]) -> Result<HandshakeStep, HandshakeError> {
-		let Some((&version, rest)) = data.split_first() else {
-			return Ok(HandshakeStep::InProgress {
-				handshake: HandshakeInProgress::WaitingForP0(self),
-				response_bytes: Vec::new(),
-			});
-		};
-
-		if version != RTMP_VERSION {
-			return Err(HandshakeError::BadVersionId);
-		}
-
-		let next = self.transition(WaitingForP1 {
-			input_buffer: Vec::with_capacity(RTMP_PACKET_SIZE),
-		});
-		next.process_bytes(rest)
-	}
-}
-
-impl Handshake<WaitingForP1> {
-	/// Processes incoming bytes until P1 is complete, then continues into [`WaitingForP2`].
+impl HandshakeInProgress {
 	pub(crate) fn process_bytes(mut self, data: &[u8]) -> Result<HandshakeStep, HandshakeError> {
-		self.state.input_buffer.extend_from_slice(data);
-		if self.state.input_buffer.len() < RTMP_PACKET_SIZE {
-			return Ok(HandshakeStep::InProgress {
-				handshake: HandshakeInProgress::WaitingForP1(self),
-				response_bytes: Vec::new(),
-			});
-		}
-
-		let mut received_packet_1 = [0_u8; RTMP_PACKET_SIZE];
-		received_packet_1.copy_from_slice(&self.state.input_buffer[..RTMP_PACKET_SIZE]);
-		self.state.input_buffer.drain(..RTMP_PACKET_SIZE);
-		let p2_response = received_packet_1.to_vec();
-
-		let input_buffer = std::mem::take(&mut self.state.input_buffer);
-		let next = self.transition(WaitingForP2 { input_buffer });
-		match next.process_bytes(&[])? {
-			HandshakeStep::InProgress {
-				handshake,
-				response_bytes: _,
-			} => Ok(HandshakeStep::InProgress {
-				handshake,
-				response_bytes: p2_response,
+		let mut response_bytes = Vec::new();
+		match self.0.process(data, &mut response_bytes) {
+			Ok(false) => Ok(HandshakeStep::InProgress {
+				handshake: self,
+				response_bytes,
 			}),
-			HandshakeStep::Completed {
-				response_bytes: _,
-				remaining_bytes,
-			} => Ok(HandshakeStep::Completed {
-				response_bytes: p2_response,
-				remaining_bytes,
+			Ok(true) => Ok(HandshakeStep::Completed {
+				response_bytes,
+				remaining_bytes: self.0.remaining().to_vec(),
 			}),
+			Err(api::HandshakeError::BadVersion) => Err(HandshakeError::BadVersionId),
+			Err(api::HandshakeError::Finished) => unreachable!("completion and errors consume the handshake"),
 		}
 	}
 
-	/// Panics if the handshake holds a whole P1 it should have consumed.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn assert_bounded(&self) {
-		assert!(
-			self.state.input_buffer.len() < RTMP_PACKET_SIZE,
-			"{} handshake bytes buffered",
-			self.state.input_buffer.len()
-		);
-	}
-}
-
-impl Handshake<WaitingForP2> {
-	/// Processes incoming bytes until P2 is complete, consuming the handshake.
-	pub(crate) fn process_bytes(mut self, data: &[u8]) -> Result<HandshakeStep, HandshakeError> {
-		self.state.input_buffer.extend_from_slice(data);
-		if self.state.input_buffer.len() < RTMP_PACKET_SIZE {
-			return Ok(HandshakeStep::InProgress {
-				handshake: HandshakeInProgress::WaitingForP2(self),
-				response_bytes: Vec::new(),
-			});
-		}
-
-		self.state.input_buffer.drain(..RTMP_PACKET_SIZE);
-		Ok(HandshakeStep::Completed {
-			response_bytes: Vec::new(),
-			remaining_bytes: self.state.input_buffer,
-		})
-	}
-
-	/// Panics if the handshake holds a whole P2 it should have consumed.
-	#[cfg(any(test, feature = "fuzz"))]
-	pub(crate) fn assert_bounded(&self) {
-		assert!(
-			self.state.input_buffer.len() < RTMP_PACKET_SIZE,
-			"{} handshake bytes buffered",
-			self.state.input_buffer.len()
-		);
+		assert!(self.0.remaining().len() < RTMP_PACKET_SIZE);
 	}
 }
 
@@ -308,7 +164,7 @@ mod tests {
 	#[test]
 	fn partial_chunks_and_leftovers() {
 		let (_, c01) = Handshake::with_seed(1).generate_outbound_p0_and_p1();
-		let mut state = HandshakeInProgress::WaitingForP0(Handshake::with_seed(2).generate_outbound_p0_and_p1().0);
+		let mut state = Handshake::with_seed(2).generate_outbound_p0_and_p1().0;
 		for chunk in c01.chunks(17) {
 			state = match state.process_bytes(chunk).unwrap() {
 				HandshakeStep::InProgress { handshake, .. } => handshake,
