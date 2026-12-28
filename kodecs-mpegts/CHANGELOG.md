@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1](https://github.com/moq-dev/kodecs/compare/kodecs-mpegts-v0.5.0...kodecs-mpegts-v0.5.1) - 2026-12-28
+
+### Other
+
+- updated the following local packages: kodecs-h264
+
 ## [0.5.0](https://github.com/moq-dev/kodecs/compare/kodecs-mpegts-v0.4.0...kodecs-mpegts-v0.5.0) - 2026-12-28
 
 ### Added

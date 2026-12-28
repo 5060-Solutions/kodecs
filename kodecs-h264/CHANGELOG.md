@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.8.0...kodecs-h264-v0.8.1) - 2026-12-28
+
+### Other
+
+- Fix kodecs-h264 Rate::Variable quality plateau on camera-1080p ([#748](https://github.com/moq-dev/kodecs/pull/748))
+
 ## [0.8.0](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.7.0...kodecs-h264-v0.8.0) - 2026-12-28
 
 ### Added
