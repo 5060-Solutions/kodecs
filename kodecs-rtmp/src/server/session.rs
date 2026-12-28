@@ -1,6 +1,6 @@
 use super::{Config, Connect, Message, PlayOptions, PlayStart};
-use crate::amf0::{Amf0Value, Value, Values};
-use crate::capabilities::exact_u32;
+use crate::amf0::Amf0Value;
+use crate::api::{self, ServerAction, ServerSession};
 use crate::io::Media;
 use crate::messages::{Command, MessagePayload, PeerBandwidthLimitType, RtmpMessage, UserControlEvent};
 use crate::time::RtmpTimestamp;
@@ -22,21 +22,9 @@ pub(super) const STREAM: u32 = 1;
 /// The server's side of the protocol, which every role drives and answers through.
 pub(super) struct Session {
 	pub(super) io: Io,
-	state: State,
-	/// The client closed the stream, which ends the connection.
-	pub(super) closed: bool,
-}
-
-enum State {
-	Handshake(Config),
-	/// Waiting for `connect`.
-	Started(Config),
-	/// Waiting for `createStream`.
-	Connected(Connect),
-	/// Waiting for `publish` or `play`.
-	Created(Connect),
-	/// A role holds the connection's one stream.
-	Requested,
+	core: ServerSession,
+	config: Config,
+	connect: Option<Connect>,
 }
 
 /// What the client's input means to the role that holds the session.
@@ -62,15 +50,20 @@ impl Session {
 	pub(super) fn new(io: Io, config: Config) -> Self {
 		Self {
 			io,
-			state: State::Handshake(config),
-			closed: false,
+			core: ServerSession::new(),
+			config,
+			connect: None,
 		}
+	}
+
+	pub(super) fn closed(&self) -> bool {
+		self.core.closed()
 	}
 
 	/// Handles what the client sent up to the next event. `None` once nothing remains, or once
 	/// the client closed the stream. An error ends the connection.
 	pub(super) fn poll(&mut self, now: Duration) -> Result<Option<Event>, Error> {
-		if self.closed {
+		if self.closed() {
 			return Ok(None);
 		}
 		let result = self.advance(now);
@@ -84,9 +77,7 @@ impl Session {
 		if !self.io.poll_handshake()? {
 			return Ok(None);
 		}
-		if let State::Handshake(config) = &mut self.state {
-			let config = mem::take(config);
-			self.state = State::Started(config);
+		if self.core.greet() {
 			self.greet()?;
 		}
 		let timestamp = RtmpTimestamp::from_elapsed(now);
@@ -131,7 +122,8 @@ impl Session {
 	}
 
 	/// Queues an `onStatus` on the stream.
-	pub(super) fn status(&mut self, code: &str, description: &str, timestamp: RtmpTimestamp) -> Result<(), Error> {
+	pub(super) fn status(&mut self, which: api::Status, timestamp: RtmpTimestamp) -> Result<(), Error> {
+		let (code, description) = api::status(which);
 		let status = Amf0Value::Object(status_object("status", code, description));
 		self.io.reply(
 			RtmpMessage::command("onStatus", 0.0, Amf0Value::Null, vec![status]),
@@ -143,7 +135,7 @@ impl Session {
 	/// Refuses the request the role holds and ends the connection, saying nothing to a client
 	/// that already withdrew it.
 	pub(super) fn reject(mut self, code: &str, description: &str, now: Duration) -> Result<Io, Error> {
-		if !self.closed {
+		if !self.closed() {
 			self.refuse(code, description, 0.0, STREAM, RtmpTimestamp::from_elapsed(now))?;
 			self.io.end();
 		}
@@ -151,7 +143,7 @@ impl Session {
 	}
 
 	fn handle(&mut self, payload: MessagePayload, timestamp: RtmpTimestamp) -> Result<Option<Event>, Error> {
-		let streaming = payload.message_stream_id == STREAM && matches!(self.state, State::Requested);
+		let streaming = self.core.streaming(payload.message_stream_id);
 		match payload.type_id {
 			// Raised undecoded, so a marker this crate cannot parse ends nothing.
 			18 => {
@@ -182,41 +174,85 @@ impl Session {
 		command: Command<'_>,
 		timestamp: RtmpTimestamp,
 	) -> Result<Option<Event>, Error> {
-		match command.name {
-			"connect" => self.connect(command, timestamp)?,
-			"createStream" => self.create_stream(command, timestamp)?,
-			"publish" | "play" => return self.request(stream_id, command, timestamp),
-			// closeStream is sent on the stream it closes; deleteStream names it as an argument.
-			"closeStream" => return self.close_stream(stream_id, timestamp),
-			"deleteStream" => {
-				if let Some(Value::Number(number)) = command.arguments.into_iter().next()
-					&& let Some(stream_id) = exact_u32(number)
-				{
-					return self.close_stream(stream_id, timestamp);
-				}
+		let action = self
+			.core
+			.handle(
+				stream_id,
+				command.name,
+				command.transaction_id.to_bits(),
+				command.arguments.wire(),
+			)
+			.expect("validated command arguments");
+		let (key, kind) = match action {
+			ServerAction::Ignore => return Ok(None),
+			ServerAction::RepeatedConnect => return Err(Error::RepeatedConnect),
+			ServerAction::Connect => {
+				self.connect(command, timestamp)?;
+				return Ok(None);
 			}
-			_ => {}
-		}
-		Ok(None)
+			ServerAction::Created => {
+				// Flash clients read the result only on stream zero.
+				let id = vec![Amf0Value::Number(f64::from(STREAM))];
+				self.io.reply(
+					RtmpMessage::command("_result", command.transaction_id, Amf0Value::Null, id),
+					timestamp,
+					0,
+				)?;
+				return Ok(None);
+			}
+			ServerAction::Refuse(code, description, id, stream) => {
+				self.refuse(code, description, f64::from_bits(id), stream, timestamp)?;
+				return Ok(None);
+			}
+			ServerAction::End => {
+				self.io.end();
+				return Ok(Some(Event::Message(Message::End)));
+			}
+			ServerAction::Publish(key, mode) => (
+				key,
+				Kind::Publish(match mode {
+					api::Mode::Live => PublishMode::Live,
+					api::Mode::Append => PublishMode::Append,
+					api::Mode::Record => PublishMode::Record,
+				}),
+			),
+			ServerAction::Play(key, start, duration, reset) => {
+				let seconds = |n: u32| Duration::from_secs(n.into());
+				(
+					key,
+					Kind::Play(PlayOptions {
+						start: match start {
+							api::Start::Either => PlayStart::LiveOrRecorded,
+							api::Start::Live => PlayStart::Live,
+							api::Start::Recorded(n) => PlayStart::Recorded(seconds(n)),
+						},
+						duration: duration.map(seconds),
+						reset,
+					}),
+				)
+			}
+		};
+		let connect = self.connect.take().expect("one request follows a successful connect");
+		Ok(Some(Event::Requested(Requested {
+			connect,
+			stream_key: key.to_owned(),
+			kind,
+		})))
 	}
 
-	/// Accepts every connect: what an application allows depends on the request that follows.
 	fn connect(&mut self, connect: Command<'_>, timestamp: RtmpTimestamp) -> Result<(), Error> {
-		let State::Started(config) = &mut self.state else {
-			return Err(Error::RepeatedConnect);
-		};
 		let mut properties = HashMap::from([
 			("fmsVer".to_owned(), Amf0Value::Utf8String("FMS/3,0,1,1233".to_owned())),
 			("capabilities".to_owned(), Amf0Value::Number(31.0)),
 		]);
-		properties.extend(mem::take(&mut config.connect_properties));
+		properties.extend(mem::take(&mut self.config.connect_properties));
 
 		let transaction_id = connect.transaction_id;
 		let connect = Connect::parse(connect.object).ok_or(Error::NoAppName)?;
-		let description = "Connection succeeded.";
-		let mut status = status_object("status", "NetConnection.Connect.Success", description);
+		let (code, description) = api::status(api::Status::Connect);
+		let mut status = status_object("status", code, description);
 		status.insert("objectEncoding".to_owned(), Amf0Value::Number(connect.object_encoding));
-		self.state = State::Connected(connect);
+		self.connect = Some(connect);
 		let result = RtmpMessage::command(
 			"_result",
 			transaction_id,
@@ -224,117 +260,6 @@ impl Session {
 			vec![Amf0Value::Object(status)],
 		);
 		self.io.reply(result, timestamp, 0)
-	}
-
-	fn create_stream(&mut self, create: Command<'_>, timestamp: RtmpTimestamp) -> Result<(), Error> {
-		match mem::replace(&mut self.state, State::Requested) {
-			State::Connected(connect) => {
-				self.state = State::Created(connect);
-				let id = vec![Amf0Value::Number(f64::from(STREAM))];
-				// Flash clients read the result only on stream 0.
-				self.io.reply(
-					RtmpMessage::command("_result", create.transaction_id, Amf0Value::Null, id),
-					timestamp,
-					0,
-				)
-			}
-			state => {
-				self.state = state;
-				self.refuse(
-					"NetConnection.Call.Failed",
-					"one stream is allowed after connect",
-					create.transaction_id,
-					0,
-					timestamp,
-				)
-			}
-		}
-	}
-
-	/// Raises a valid `publish` or `play` on the created stream, and refuses any other.
-	fn request(
-		&mut self,
-		stream_id: u32,
-		mut request: Command<'_>,
-		timestamp: RtmpTimestamp,
-	) -> Result<Option<Event>, Error> {
-		match self.parse_request(stream_id, &mut request) {
-			Ok((stream_key, kind)) => {
-				let State::Created(connect) = mem::replace(&mut self.state, State::Requested) else {
-					unreachable!("a valid request needs a created stream");
-				};
-				Ok(Some(Event::Requested(Requested {
-					connect,
-					stream_key,
-					kind,
-				})))
-			}
-			Err((code, description)) => {
-				self.refuse(code, description, request.transaction_id, stream_id, timestamp)?;
-				Ok(None)
-			}
-		}
-	}
-
-	/// The stream key and options of a `publish` or `play`, or the status code and description
-	/// that refuse it.
-	fn parse_request(
-		&self,
-		stream_id: u32,
-		request: &mut Command<'_>,
-	) -> Result<(String, Kind), (&'static str, &'static str)> {
-		const PUBLISH: &str = "NetStream.Publish.Failed";
-		const PLAY: &str = "NetStream.Play.Failed";
-		let publish = request.name == "publish";
-		let failed = if publish { PUBLISH } else { PLAY };
-
-		let Some(Value::Utf8String(stream_key)) = request.arguments.next() else {
-			return Err(match publish {
-				true => ("NetStream.Publish.BadName", "Invalid publish arguments"),
-				false => (PLAY, "Invalid play arguments"),
-			});
-		};
-		match self.state {
-			State::Created(_) if stream_id == STREAM => {}
-			State::Handshake(_) | State::Started(_) if publish => {
-				return Err((PUBLISH, "Can't publish before connecting"));
-			}
-			State::Handshake(_) | State::Started(_) => return Err((PLAY, "Can't play before connecting")),
-			_ => return Err((failed, "create one stream before requesting publish or play")),
-		}
-		let kind = if publish {
-			let Some(Value::Utf8String(mode)) = request.arguments.next() else {
-				return Err((PUBLISH, "Invalid publish arguments"));
-			};
-			Kind::Publish(PublishMode::parse(mode).ok_or((PUBLISH, "Invalid publish mode given"))?)
-		} else {
-			Kind::Play(PlayOptions::parse(&mut request.arguments))
-		};
-		Ok((stream_key.to_owned(), kind))
-	}
-
-	/// Ends the connection when the client closes its stream: it carries one publish or one
-	/// playback, never a replacement.
-	fn close_stream(&mut self, stream_id: u32, timestamp: RtmpTimestamp) -> Result<Option<Event>, Error> {
-		if stream_id != STREAM {
-			return Ok(None);
-		}
-		match self.state {
-			State::Requested => {
-				self.closed = true;
-				self.io.end();
-				return Ok(Some(Event::Message(Message::End)));
-			}
-			State::Created(_) => self.refuse(
-				"NetStream.Call.Failed",
-				"stream has not started",
-				0.0,
-				stream_id,
-				timestamp,
-			)?,
-			_ => {}
-		}
-		Ok(None)
 	}
 
 	fn refuse(
@@ -355,23 +280,4 @@ fn status_object(level: &str, code: &str, description: &str) -> HashMap<String, 
 	[("level", level), ("code", code), ("description", description)]
 		.map(|(name, value)| (name.to_owned(), Amf0Value::Utf8String(value.to_owned())))
 		.into()
-}
-
-impl PlayOptions {
-	/// Reads the arguments after `play`'s stream key.
-	fn parse(arguments: &mut Values<'_>) -> Self {
-		let seconds = |number: f64| Duration::from_secs(u64::from(number as u32));
-		Self {
-			start: match arguments.next() {
-				Some(Value::Number(-1.0)) => PlayStart::Live,
-				Some(Value::Number(start)) if start >= 0.0 => PlayStart::Recorded(seconds(start)),
-				_ => PlayStart::LiveOrRecorded,
-			},
-			duration: match arguments.next() {
-				Some(Value::Number(duration)) if duration >= 0.0 => Some(seconds(duration)),
-				_ => None,
-			},
-			reset: matches!(arguments.next(), Some(Value::Boolean(true))),
-		}
-	}
 }

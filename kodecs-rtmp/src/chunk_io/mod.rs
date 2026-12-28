@@ -15,6 +15,7 @@ Send outbound messages in serialization order.
 */
 
 /// The largest chunk size in RTMP's 31-bit Set Chunk Size field.
+#[cfg(any(test, feature = "fuzz"))]
 pub(crate) const MAX_CHUNK_SIZE: u32 = 0x7fff_ffff;
 
 mod deserialization_errors;

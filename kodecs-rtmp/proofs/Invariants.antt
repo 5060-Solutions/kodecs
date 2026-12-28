@@ -1,6 +1,9 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
+from Rattle.kodecs_rtmp.crate.given use server-ascii-given, client-contains-given
+from Rattle.kodecs_rtmp.crate.given use capabilities-object-given, capabilities-text-given, capabilities-fourcc-given
+
 from Rattle.kodecs_rtmp.crate.given use
     amf0-encode-size-type, amf0-encode_array-given, amf0-encode_array-size-type, amf0-encode_object-given,
     amf0-encode_object-size-type, amf0-impl-Properties-a-get-given, amf0-impl-Reader-a-elements-given,
@@ -118,3 +121,25 @@ cases-put_message = record { chunks = λ _. ⊤; chunks-measure = λ now. length
 
 abbrev pub cases-serializer {𝓁} : cases-serializer-given {𝓁, _}
 cases-serializer = record { steps = λ _. ⊤; steps-measure = λ now. length now.rest; fill = λ _. ⊤ }
+
+abbrev pub capabilities-object {𝓁} : capabilities-object-given {𝓁, _}
+capabilities-object = record {
+  properties = λ _. ⊤;
+  properties-measure = λ now. length now.rest.bytes.now;
+  keys = λ _. ⊤;
+  keys-measure = λ now. length now.entries - now.i;
+  later = λ _. ⊤;
+  later-measure = λ now. length now.entries - now.j;
+}
+
+abbrev pub capabilities-text {𝓁} : capabilities-text-given {𝓁, _}
+capabilities-text = record { parts = λ _. ⊤; parts-measure = λ now. length now.bytes - now.i }
+
+abbrev pub capabilities-fourcc {𝓁} : capabilities-fourcc-given {𝓁, _}
+capabilities-fourcc = record { items = λ _. ⊤; items-measure = λ now. now.items.count }
+
+abbrev pub server-ascii {𝓁} : server-ascii-given {𝓁, _}
+server-ascii = record { letters = λ _. ⊤; letters-measure = λ now. length now.name - now.i }
+
+abbrev pub client-contains {𝓁} : client-contains-given {𝓁, _}
+client-contains = record { search = λ _. ⊤; search-measure = λ now. length now.code - now.i }

@@ -1,0 +1,141 @@
+//! The client has one outstanding transaction, then one active stream.
+use crate::amf0::{Amf0Error, Value, Values, Properties};
+use crate::capabilities::exact_u32;
+
+#[derive(Clone, Copy, Drop)]
+enum Phase { Handshake, Connecting, Creating, Requesting, Active, Complete }
+
+#[derive(Clone, Copy, Drop)]
+pub enum Call { Connect, Create, Publish, Play }
+
+#[derive(Drop)]
+pub struct ClientSession {
+    phase: Phase,
+    play: bool,
+    stream: u32,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum ClientAction<'a> {
+    Ignore, Create, NoStreamId, Request(u32, bool), Accepted,
+    Refused(Call, &'a str, &'a str), Failed(&'a str, &'a str),
+    NoStatusCode, Status(&'a str, &'a str), End,
+}
+
+fn contains(code: &[u8], word: &[u8]) -> bool {
+    let mut i = 0;
+    'search: while i < code.len() {
+        if word.len() > code.len() - i { break; }
+        if &code[i..i + word.len()] == word { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn failed(code: &[u8]) -> bool {
+    contains(code, "Failed".as_bytes()) || contains(code, "NotFound".as_bytes())
+        || contains(code, "BadName".as_bytes()) || contains(code, "Denied".as_bytes())
+        || contains(code, "Rejected".as_bytes()) || contains(code, "Unauthorized".as_bytes())
+}
+
+fn field<'a>(props: Option<Properties<'a>>, key: &str) -> Result<Option<&'a str>, Amf0Error> {
+    if let Some(object) = props {
+        if let Some(Value::Utf8String(text)) = object.get(key)? { return Ok(Some(text)); }
+    }
+    Ok(None)
+}
+
+fn complete(code: &str) -> bool { code.as_bytes() == "NetStream.Play.Complete".as_bytes() }
+
+// A malformed script tag still crosses as raw data.
+pub fn playback_end(data: &[u8]) -> bool {
+    let Ok(mut values) = Values::decode(data) else { return false };
+    let Ok(Some(Value::Utf8String(name))) = values.next() else { return false };
+    if name.as_bytes() != "onPlayStatus".as_bytes() { return false; }
+    let Ok(Some(Value::Object(props))) = values.next() else { return false };
+    match field(Some(props), "code") { Ok(Some(code)) => complete(code), _ => false }
+}
+
+impl ClientSession {
+    pub fn new(play: bool) -> ClientSession {
+        ClientSession { phase: Phase::Handshake, play, stream: 0 }
+    }
+
+    pub fn greet(&mut self) -> bool {
+        if let Phase::Handshake = self.phase {
+            self.phase = Phase::Connecting;
+            return true;
+        }
+        false
+    }
+
+    pub fn stream(&self) -> u32 { self.stream }
+    pub fn completed(&self) -> bool { matches!(self.phase, Phase::Complete) }
+
+    fn awaiting(&self) -> Call {
+        match self.phase {
+            Phase::Handshake | Phase::Connecting => Call::Connect,
+            Phase::Creating => Call::Create,
+            _ => if self.play { Call::Play } else { Call::Publish },
+        }
+    }
+
+    // Media may be the first evidence that play was accepted.
+    pub fn media(&mut self, stream: u32) -> bool {
+        if !self.play || stream != self.stream { return false; }
+        if let Phase::Requesting = self.phase { self.phase = Phase::Active; }
+        matches!(self.phase, Phase::Active)
+    }
+
+    pub fn finish(&mut self) { self.phase = Phase::Complete; }
+
+    pub fn handle<'a>(&mut self, stream: u32, name: &str, id: u64, mut args: Values<'a>)
+        -> Result<ClientAction<'a>, Amf0Error>
+    {
+        let expected: u32 = match self.awaiting() { Call::Connect => 1, Call::Create => 2, _ => 0 };
+        let key = name.as_bytes();
+        if key == "_result".as_bytes() {
+            if exact_u32(id) != Some(expected) { return Ok(ClientAction::Ignore); }
+            match self.phase {
+                Phase::Connecting => {
+                    self.phase = Phase::Creating;
+                    return Ok(ClientAction::Create);
+                }
+                Phase::Creating => {
+                    let Some(Value::Number(bits)) = args.next()? else { return Ok(ClientAction::NoStreamId) };
+                    let Some(number) = exact_u32(bits) else { return Ok(ClientAction::NoStreamId) };
+                    self.stream = number;
+                    self.phase = Phase::Requesting;
+                    return Ok(ClientAction::Request(number, self.play));
+                }
+                _ => return Ok(ClientAction::Ignore),
+            }
+        }
+        let error = key == "_error".as_bytes();
+        if error {
+            if exact_u32(id) != Some(expected) { return Ok(ClientAction::Ignore); }
+        } else if key != "onStatus".as_bytes() { return Ok(ClientAction::Ignore); }
+        let props = match args.next()? { Some(Value::Object(obj)) => Some(obj), _ => None };
+        let code = match field(props, "code")? {
+            Some(code) => code,
+            None if error => "",
+            None => return Ok(ClientAction::NoStatusCode),
+        };
+        let description = field(props, "description")?.unwrap_or("");
+        if error || field(props, "level")?.unwrap_or("").as_bytes() == "error".as_bytes() || failed(code.as_bytes()) {
+            if let Phase::Active = self.phase { return Ok(ClientAction::Failed(code, description)); }
+            return Ok(ClientAction::Refused(self.awaiting(), code, description));
+        }
+        if complete(code) {
+            return Ok(if self.media(stream) { ClientAction::End } else { ClientAction::Ignore });
+        }
+        let start = if self.play { "NetStream.Play.Start" } else { "NetStream.Publish.Start" };
+        if code.as_bytes() == start.as_bytes() {
+            if let Phase::Requesting = self.phase {
+                self.phase = Phase::Active;
+                return Ok(ClientAction::Accepted);
+            }
+        } else if let Phase::Active = self.phase { return Ok(ClientAction::Status(code, description)); }
+        Ok(ClientAction::Ignore)
+    }
+}

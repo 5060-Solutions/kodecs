@@ -1,0 +1,55 @@
+//! RTMP 5.4.3–5.4.5. Count cumulative bytes modulo 2^32 separately
+//! from the distance to the next acknowledgement, which can span a wrap.
+use crate::messages::{Bandwidth, Control};
+
+#[derive(Drop)]
+pub struct Flow {
+    received: u32,
+    since_ack: u32,
+    window: u32,
+    limit: Option<(u32, bool)>,
+    announced: Option<u32>,
+}
+
+impl Flow {
+    pub fn new() -> Flow {
+        Flow { received: 0, since_ack: 0, window: 0, limit: None, announced: None }
+    }
+
+    pub fn receive(&mut self, count: u32) {
+        self.received = self.received.wrapping_add(count);
+        self.since_ack = self.since_ack.saturating_add(count);
+    }
+
+    pub fn acknowledge(&mut self) -> Option<u32> {
+        if self.window == 0 || self.since_ack < self.window { return None; }
+        self.since_ack = 0;
+        Some(self.received)
+    }
+
+    pub fn announce(&mut self, window: u32) { self.announced = Some(window); }
+    pub fn announced(&self) -> Option<u32> { self.announced }
+
+    fn bandwidth(&mut self, size: u32, kind: Bandwidth) -> Option<Control> {
+        let limit = match (kind, self.limit) {
+            (Bandwidth::Hard, _) | (Bandwidth::Dynamic, Some((_, true))) => (size, true),
+            (Bandwidth::Soft, Some((current, _))) => (size.min(current), false),
+            (Bandwidth::Soft, None) => (size, false),
+            (Bandwidth::Dynamic, _) => return None,
+        };
+        self.limit = Some(limit);
+        if self.announced == Some(limit.0) { return None; }
+        self.announce(limit.0);
+        Some(Control::Window(limit.0))
+    }
+
+    pub fn control(&mut self, message: Control) -> Option<Control> {
+        match message {
+            Control::Window(window) => self.window = window,
+            Control::Peer(size, kind) => return self.bandwidth(size, kind),
+            Control::Ping(time) => return Some(Control::Pong(time)),
+            _ => {}
+        }
+        None
+    }
+}

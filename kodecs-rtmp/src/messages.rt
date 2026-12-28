@@ -1,0 +1,119 @@
+//! RTMP protocol and user controls, and the AMF0 command envelope.
+use crate::amf0::{Amf0Error, Value, Values};
+use crate::header::MAX_CHUNK;
+
+#[derive(Clone, Copy, Drop)]
+pub enum Bandwidth { Hard, Soft, Dynamic }
+
+#[derive(Clone, Copy, Drop)]
+pub enum Control {
+    Chunk(u32), Abort(u32), Ack(u32), Window(u32), Peer(u32, Bandwidth),
+    Begin(u32), Eof(u32), Dry(u32), Buffer(u32, u32), Recorded(u32),
+    Ping(u32), Pong(u32), Empty(u32), Ready(u32),
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Body { Audio, Video, Control(Control), Unknown }
+
+#[derive(Clone, Copy, Drop)]
+pub enum MessageError { Truncated, Invalid }
+
+fn word(data: &[u8]) -> Result<u32, MessageError> {
+    match data {
+        &[a, b, c, d, ..] => Ok(u32::from_be_bytes([a, b, c, d])),
+        _ => Err(MessageError::Truncated),
+    }
+}
+
+pub fn decode_body(kind: u8, data: &[u8]) -> Result<Body, MessageError> {
+    Ok(Body::Control(match kind {
+        1 => {
+            let size = word(data)?;
+            if size == 0 || size as usize > MAX_CHUNK { return Err(MessageError::Invalid); }
+            Control::Chunk(size)
+        }
+        2 => Control::Abort(word(data)?),
+        3 => Control::Ack(word(data)?),
+        4 => {
+            let &[hi, lo, ref rest @ ..] = data else { return Err(MessageError::Truncated) };
+            match u16::from_be_bytes([hi, lo]) {
+                0 => Control::Begin(word(rest)?),
+                1 => Control::Eof(word(rest)?),
+                2 => Control::Dry(word(rest)?),
+                3 => {
+                    if rest.len() < 8 { return Err(MessageError::Truncated); }
+                    Control::Buffer(word(rest)?, word(&rest[4..])?)
+                }
+                4 => Control::Recorded(word(rest)?),
+                6 => Control::Ping(word(rest)?),
+                7 => Control::Pong(word(rest)?),
+                31 => Control::Empty(word(rest)?),
+                32 => Control::Ready(word(rest)?),
+                _ => return Ok(Body::Unknown),
+            }
+        }
+        5 => Control::Window(word(data)?),
+        6 => {
+            if data.len() < 5 { return Err(MessageError::Truncated); }
+            Control::Peer(word(data)?, match data[4] {
+                0 => Bandwidth::Hard,
+                1 => Bandwidth::Soft,
+                2 => Bandwidth::Dynamic,
+                _ => return Err(MessageError::Invalid),
+            })
+        }
+        8 => return Ok(Body::Audio),
+        9 => return Ok(Body::Video),
+        15 | 17 | 18 | 20 => return Err(MessageError::Invalid),
+        _ => return Ok(Body::Unknown),
+    }))
+}
+
+fn event(out: &mut Vec<u8>, code: u16, value: u32) {
+    out.extend_from_slice(&code.to_be_bytes());
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+pub fn encode_control(control: Control, out: &mut Vec<u8>) -> bool {
+    match control {
+        Control::Chunk(size) => {
+            if size == 0 || size as usize > MAX_CHUNK { return false; }
+            out.extend_from_slice(&size.to_be_bytes());
+        }
+        Control::Abort(value) | Control::Ack(value) | Control::Window(value) =>
+            out.extend_from_slice(&value.to_be_bytes()),
+        Control::Peer(size, kind) => {
+            out.extend_from_slice(&size.to_be_bytes());
+            out.push(match kind { Bandwidth::Hard => 0, Bandwidth::Soft => 1, Bandwidth::Dynamic => 2 });
+        }
+        Control::Begin(id) => event(out, 0, id),
+        Control::Eof(id) => event(out, 1, id),
+        Control::Dry(id) => event(out, 2, id),
+        Control::Buffer(id, length) => {
+            event(out, 3, id);
+            out.extend_from_slice(&length.to_be_bytes());
+        }
+        Control::Recorded(id) => event(out, 4, id),
+        Control::Ping(time) => event(out, 6, time),
+        Control::Pong(time) => event(out, 7, time),
+        Control::Empty(id) => event(out, 31, id),
+        Control::Ready(id) => event(out, 32, id),
+    }
+    true
+}
+
+pub fn command_body(kind: u8, data: &[u8]) -> Option<&[u8]> {
+    match (kind, data) {
+        (17, &[0, ref rest @ ..]) => Some(rest),
+        (17 | 20, _) => Some(data),
+        _ => None,
+    }
+}
+
+pub fn command<'a>(data: &'a [u8]) -> Result<Option<(&'a str, u64, Value<'a>, Values<'a>)>, Amf0Error> {
+    let mut values = Values::decode(data)?;
+    let Some(Value::Utf8String(name)) = values.next()? else { return Ok(None) };
+    let Some(Value::Number(id)) = values.next()? else { return Ok(None) };
+    let Some(object) = values.next()? else { return Ok(None) };
+    Ok(Some((name, id, object, values)))
+}

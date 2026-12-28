@@ -18,9 +18,11 @@ Licensed under [MIT](LICENSE), as the upstream crates are.
 
 ## Rattle proof boundary
 
-AMF0, chunk and header planning, and the simple handshake are native Rattle cores. Rattle proves
+AMF0, chunk and header planning, the simple handshake, session state machines, Enhanced RTMP
+capability parsing, flow control, and sans-IO I/O accounting are native Rattle cores. Rattle proves
 termination and panic freedom for their 64-bit `core` and `alloc` MIR. The Rust shell stores
 the payload bytes, so received chunks and sent media can share them. The generated `mir2rs`
 translation and runtime contain unsafe implementation details and are tested, as are `rustc`, the
-Rust shell, and 32-bit target builds. The test suite covers interpreter parity, allocation
-behavior, wire vectors, fuzz replay, conformance, and FFmpeg interoperability.
+Rust shell, and 32-bit target builds. The wire cores have interpreter parity and allocation tests.
+Session, flow-control, capability, and I/O cores are covered by Rust, klaw, fuzz, conformance, and
+FFmpeg interoperability suites.

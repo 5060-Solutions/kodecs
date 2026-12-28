@@ -40,9 +40,19 @@ pub struct Properties<'a> {
 }
 
 impl<'a> Values<'a> {
+	pub(crate) fn wire(self) -> api::Values<'a> {
+		api::Values::resume(self.bytes, self.count)
+	}
+
 	/// Validate the entire message, including fields no caller will read.
 	pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
-		let values = api::Values::decode(bytes).map_err(|error| match error {
+		api::Values::decode(bytes)
+			.map(Self::from_wire)
+			.map_err(|error| Self::error(bytes, error))
+	}
+
+	pub(crate) fn error(bytes: &[u8], error: api::Amf0Error) -> Error {
+		match error {
 			api::Amf0Error::MaxDepthExceeded => Error::MaxDepthExceeded,
 			api::Amf0Error::UnknownMarker(marker) => Error::UnknownMarker { marker },
 			api::Amf0Error::UnexpectedEof => Error::UnexpectedEof,
@@ -51,11 +61,10 @@ impl<'a> Values<'a> {
 				let end = bytes.len() - remaining;
 				Error::StringParseError(std::str::from_utf8(&bytes[end - len..end]).unwrap_err())
 			}
-		})?;
-		Ok(Self::from_wire(values))
+		}
 	}
 
-	fn from_wire(values: api::Values<'a>) -> Self {
+	pub(crate) fn from_wire(values: api::Values<'a>) -> Self {
 		Self {
 			bytes: values.remaining(),
 			count: values.len(),
@@ -107,7 +116,19 @@ impl<'a> Properties<'a> {
 }
 
 impl<'a> Value<'a> {
-	fn from_wire(value: api::Value<'a>) -> Self {
+	pub(crate) fn wire(self) -> api::Value<'a> {
+		match self {
+			Self::Number(number) => api::Value::Number(number.to_bits()),
+			Self::Boolean(value) => api::Value::Boolean(value),
+			Self::Utf8String(text) => api::Value::Utf8String(text),
+			Self::Object(properties) => api::Value::Object(api::Properties::resume(properties.bytes)),
+			Self::StrictArray(items) => api::Value::StrictArray(items.wire()),
+			Self::Null => api::Value::Null,
+			Self::Undefined => api::Value::Undefined,
+		}
+	}
+
+	pub(crate) fn from_wire(value: api::Value<'a>) -> Self {
 		match value {
 			api::Value::Number(bits) => Self::Number(f64::from_bits(bits)),
 			api::Value::Boolean(value) => Self::Boolean(value),

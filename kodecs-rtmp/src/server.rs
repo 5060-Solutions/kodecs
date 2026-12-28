@@ -88,6 +88,7 @@ pub use self::connect::Connect;
 
 use self::session::{Event, Kind, STREAM, Session};
 use crate::amf0::Amf0Value;
+use crate::api::Status;
 use crate::messages::{MessagePayload, RtmpMessage, UserControlEvent};
 use crate::time::RtmpTimestamp;
 use crate::{Error, Io, PublishMode};
@@ -251,21 +252,20 @@ impl Publish {
 				self.early = Some(message);
 			}
 		}
-		Ok(self.session.closed)
+		Ok(self.session.closed())
 	}
 
 	/// Tells the client to start publishing. Fails with [`Error::Closed`] once
 	/// [`poll_closed`](Self::poll_closed) saw the request withdrawn.
 	pub fn accept(mut self, now: Duration) -> Result<Publisher, Error> {
-		if self.session.closed {
+		if self.session.closed() {
 			return Err(Error::Closed);
 		}
 		let timestamp = RtmpTimestamp::from_elapsed(now);
 		// User control messages travel on message stream 0 (RTMP 6.2).
 		let begin = RtmpMessage::UserControl(UserControlEvent::StreamBegin(STREAM));
 		self.session.io.reply(begin, timestamp, 0)?;
-		self.session
-			.status("NetStream.Publish.Start", "Publishing started.", timestamp)?;
+		self.session.status(Status::Publish, timestamp)?;
 		Ok(Publisher {
 			session: self.session,
 			early: self.early,
@@ -344,7 +344,7 @@ impl Play {
 	/// Tells the client that playback starts. Fails with [`Error::Closed`] once
 	/// [`poll_closed`](Self::poll_closed) saw the request withdrawn.
 	pub fn accept(mut self, now: Duration) -> Result<Player, Error> {
-		if self.session.closed {
+		if self.session.closed() {
 			return Err(Error::Closed);
 		}
 		let timestamp = RtmpTimestamp::from_elapsed(now);
@@ -352,9 +352,8 @@ impl Play {
 		// message stream 0 (RTMP 6.2 and 7.2.2.1).
 		let begin = RtmpMessage::UserControl(UserControlEvent::StreamBegin(STREAM));
 		self.session.io.reply(begin, timestamp, 0)?;
-		self.session.status("NetStream.Play.Reset", "Reset stream", timestamp)?;
-		self.session
-			.status("NetStream.Play.Start", "Playback started.", timestamp)?;
+		self.session.status(Status::Reset, timestamp)?;
+		self.session.status(Status::Play, timestamp)?;
 		let started = Amf0Value::Utf8String("NetStream.Data.Start".to_owned());
 		for values in [
 			vec![
@@ -485,7 +484,7 @@ impl Player {
 	}
 
 	fn send(&mut self, type_id: u8, data: Bytes, timestamp: RtmpTimestamp) -> Result<(), Error> {
-		if self.session.closed {
+		if self.session.closed() {
 			return Err(Error::Closed);
 		}
 		self.session.io.send(MessagePayload {
@@ -501,10 +500,9 @@ impl Player {
 	///
 	/// A client that already stopped is told nothing.
 	pub fn finish(mut self, now: Duration) -> Result<Io, Error> {
-		if !self.session.closed {
+		if !self.session.closed() {
 			let timestamp = RtmpTimestamp::from_elapsed(now);
-			self.session
-				.status("NetStream.Play.Complete", "Playback completed.", timestamp)?;
+			self.session.status(Status::Complete, timestamp)?;
 			self.session.io.end();
 		}
 		Ok(self.session.io)
@@ -515,5 +513,5 @@ impl Player {
 /// the stream.
 fn poll_viewer(session: &mut Session, now: Duration) -> Result<bool, Error> {
 	while session.poll(now)?.is_some() {}
-	Ok(session.closed)
+	Ok(session.closed())
 }

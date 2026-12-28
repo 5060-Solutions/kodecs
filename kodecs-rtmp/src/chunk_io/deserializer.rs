@@ -9,6 +9,7 @@ use std::mem;
 const MAX_CHUNK_STREAMS: usize = 256;
 // Four maximal 24-bit messages fit. The decoder charges declared lengths against the same budget.
 const MAX_ASSEMBLY_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(any(test, feature = "fuzz"))]
 const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Keep one released frame per power-of-two size class. The 24-bit message
@@ -105,7 +106,7 @@ impl ChunkDeserializer {
 	/// Check the connection budget before copying any new input.
 	pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), ChunkDeserializationError> {
 		let buffer = self.buffer.as_mut().ok_or(ChunkDeserializationError::Poisoned)?;
-		if bytes.len() > MAX_INPUT_BYTES - buffer.len() {
+		if !crate::api::input_room(buffer.len(), bytes.len()) {
 			return Err(ChunkDeserializationError::InputLimit);
 		}
 		buffer.extend_from_slice(bytes);

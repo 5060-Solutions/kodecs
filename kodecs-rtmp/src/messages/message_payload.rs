@@ -1,9 +1,9 @@
-use super::types;
 use crate::amf0::{Value, Values};
+use crate::api;
 use crate::messages::RtmpMessage;
 use crate::messages::{MessageDeserializationError, MessageSerializationError};
 use crate::time::RtmpTimestamp;
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use std::fmt;
 
 /// Represents a raw RTMP message
@@ -50,23 +50,17 @@ impl MessagePayload {
 	/// Reads a command (type 20, or type 17 carrying AMF0 behind a zero byte) without allocating
 	/// a tree of values, or `None` for any other message.
 	pub(crate) fn command(&self) -> Result<Option<Command<'_>>, MessageDeserializationError> {
-		let data = match (self.type_id, &self.data[..]) {
-			(17, [0, data @ ..]) | (17 | 20, data) => data,
-			_ => return Ok(None),
+		let Some(data) = api::command_body(self.type_id, &self.data) else {
+			return Ok(None);
 		};
-		let mut values = Values::decode(data)?;
-		let Some(Value::Utf8String(name)) = values.next() else {
-			return Err(MessageDeserializationError::InvalidMessageFormat);
-		};
-		let Some(Value::Number(transaction_id)) = values.next() else {
-			return Err(MessageDeserializationError::InvalidMessageFormat);
-		};
-		let object = values.next().ok_or(MessageDeserializationError::InvalidMessageFormat)?;
+		let (name, id, object, arguments) = api::command(data)
+			.map_err(|error| Values::error(data, error))?
+			.ok_or(MessageDeserializationError::InvalidMessageFormat)?;
 		Ok(Some(Command {
 			name,
-			transaction_id,
-			object,
-			arguments: values,
+			transaction_id: f64::from_bits(id),
+			object: Value::from_wire(object),
+			arguments: Values::from_wire(arguments),
 		}))
 	}
 
@@ -86,33 +80,28 @@ impl MessagePayload {
 	/// Decodes control and media messages. AMF0 messages (types 15, 17, 18, and 20) return
 	/// `InvalidMessageFormat`: read them through the borrowed views of [`MessagePayload::command`]
 	/// and [`Values::decode`], which allocate nothing per value a peer sends.
+	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn to_rtmp_message(&self) -> Result<RtmpMessage, MessageDeserializationError> {
-		match self.type_id {
-			1 => types::set_chunk_size::deserialize(self.data.clone()),
-			2 => Ok(RtmpMessage::Abort {
-				stream_id: read_u32(&self.data)?,
-			}),
-			3 => Ok(RtmpMessage::Acknowledgement {
-				sequence_number: read_u32(&self.data)?,
-			}),
-			4 => types::user_control::deserialize(self.data.clone()),
-			5 => Ok(RtmpMessage::WindowAcknowledgement {
-				size: read_u32(&self.data)?,
-			}),
-			6 => types::set_peer_bandwidth::deserialize(self.data.clone()),
-			8 => Ok(RtmpMessage::AudioData {
+		Ok(match self.body()? {
+			api::Body::Audio => RtmpMessage::AudioData {
 				data: self.data.clone(),
-			}),
-			9 => Ok(RtmpMessage::VideoData {
+			},
+			api::Body::Video => RtmpMessage::VideoData {
 				data: self.data.clone(),
-			}),
-			15 | 17 | 18 | 20 => Err(MessageDeserializationError::InvalidMessageFormat),
-
-			_ => Ok(RtmpMessage::Unknown {
+			},
+			api::Body::Control(control) => control.into(),
+			api::Body::Unknown => RtmpMessage::Unknown {
 				type_id: self.type_id,
 				data: self.data.clone(),
-			}),
-		}
+			},
+		})
+	}
+
+	pub(crate) fn body(&self) -> Result<api::Body, MessageDeserializationError> {
+		api::decode_body(self.type_id, &self.data).map_err(|error| match error {
+			api::MessageError::Invalid => MessageDeserializationError::InvalidMessageFormat,
+			api::MessageError::Truncated => std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into(),
+		})
 	}
 
 	/// This creates a `MessagePayload` from an `RtmpMessage`.
@@ -131,10 +120,6 @@ impl MessagePayload {
 				data
 			}
 
-			RtmpMessage::Abort { stream_id: value }
-			| RtmpMessage::Acknowledgement { sequence_number: value }
-			| RtmpMessage::WindowAcknowledgement { size: value } => Bytes::copy_from_slice(&value.to_be_bytes()),
-
 			RtmpMessage::Amf0Command {
 				command_name,
 				transaction_id,
@@ -152,13 +137,13 @@ impl MessagePayload {
 
 			RtmpMessage::Amf0Data { values } => crate::amf0::serialize(&values)?.into(),
 
-			RtmpMessage::SetChunkSize { size } => types::set_chunk_size::serialize(size)?,
-
-			RtmpMessage::SetPeerBandwidth { size, limit_type } => {
-				types::set_peer_bandwidth::serialize(limit_type, size)
+			other => {
+				let mut out = Vec::with_capacity(10);
+				if !api::encode_control(other.control().expect("control message"), &mut out) {
+					return Err(MessageSerializationError::InvalidChunkSize);
+				}
+				out.into()
 			}
-
-			RtmpMessage::UserControl(event) => types::user_control::serialize(event),
 		};
 
 		Ok(MessagePayload {
@@ -168,14 +153,6 @@ impl MessagePayload {
 			timestamp,
 		})
 	}
-}
-
-fn read_u32(data: &[u8]) -> std::io::Result<u32> {
-	let mut data = data;
-	if data.remaining() < 4 {
-		return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
-	}
-	Ok(data.get_u32())
 }
 
 #[cfg(any(test, feature = "fuzz"))]

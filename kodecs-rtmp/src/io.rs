@@ -1,17 +1,19 @@
-use crate::Error;
 use crate::chunk_io::Headers;
 use crate::connection::Connection;
 use crate::handshake::{Handshake, HandshakeError, HandshakeInProgress, HandshakeStep};
 use crate::messages::{MessagePayload, RtmpMessage};
 use crate::time::RtmpTimestamp;
+use crate::{Error, api};
 use bytes::Bytes;
 use std::collections::VecDeque;
 use std::io::IoSlice;
 use std::time::Duration;
 
 /// The maximum number of protocol-reply bytes that may wait to be sent.
+#[cfg(any(test, feature = "fuzz"))]
 pub(crate) const MAX_REPLY_BYTES: usize = 256 * 1024;
 /// The maximum number of peer bytes retained before they are decoded.
+#[cfg(test)]
 const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 
 /// A connection's bytes in both directions, the handshake included.
@@ -32,19 +34,18 @@ pub struct Io {
 	greeting: Vec<u8>,
 	pub(crate) connection: Connection,
 	outgoing: VecDeque<Packet>,
-	/// Wire offset into the front packet. A short write can end inside any slice.
-	offset: usize,
-	/// Repeated references to one payload can queue more than usize::MAX bytes on 32-bit.
-	queued: u64,
-	/// How many leading bytes of `outgoing` run through its last reply: everything but the
-	/// media a role queued since. `read` waits for them, so replies cannot pile up.
-	replies: u64,
-	/// Protocol-reply bytes queued since the last drain. Media queued by a role is not included.
-	pending_reply_bytes: usize,
-	/// `read` took bytes that no poll has exhausted yet.
-	unpolled: bool,
-	/// Nothing more is read or queued. What is already queued can still be sent.
-	ended: bool,
+	cursor: api::Cursor,
+}
+
+impl Error {
+	fn blocked(block: api::Blocked) -> Self {
+		match block {
+			api::Blocked::Ended => Self::Ended,
+			api::Blocked::Unpolled => Self::Unpolled,
+			api::Blocked::Unsent => Self::Unsent,
+			api::Blocked::Replies => Self::Limit(crate::Limit::PendingReplies),
+		}
+	}
 }
 
 enum Packet {
@@ -90,7 +91,7 @@ impl Io {
 	pub(crate) fn client(seed: [u8; 32]) -> Self {
 		let (handshake, opening) = Handshake::from_seed(seed).generate_outbound_p0_and_p1();
 		let mut io = Self::new(Some(Handshaking::InProgress(handshake)));
-		io.queue(opening);
+		io.queue_reply(opening).expect("the handshake fits an empty queue");
 		io
 	}
 
@@ -106,19 +107,14 @@ impl Io {
 			greeting: Vec::new(),
 			connection: Connection::default(),
 			outgoing: VecDeque::new(),
-			offset: 0,
-			queued: 0,
-			replies: 0,
-			pending_reply_bytes: 0,
-			unpolled: false,
-			ended: false,
+			cursor: api::Cursor::new(),
 		}
 	}
 
 	/// Whether [`read`](Self::read) takes more input: the last was polled until nothing
 	/// remained, the replies to it were sent, and the connection goes on.
 	pub fn wants_read(&self) -> bool {
-		self.readable().is_ok()
+		self.cursor.readable().is_ok()
 	}
 
 	/// Takes bytes read from the peer, in order and in pieces of any size, for the next poll to
@@ -130,19 +126,19 @@ impl Io {
 	/// 32 MiB never reaches. Polling the bytes can also fail with [`Error::Limit`] when the
 	/// protocol replies they trigger exceed 256 KiB before they are sent to the peer.
 	pub fn read(&mut self, bytes: &[u8]) -> Result<(), Error> {
-		self.readable()?;
+		self.cursor.readable().map_err(Error::blocked)?;
 		if bytes.is_empty() {
 			return Ok(());
 		}
 		if self.handshake.is_some() {
-			if bytes.len() > MAX_INPUT_BYTES.saturating_sub(self.greeting.len()) {
+			if !api::input_room(self.greeting.len(), bytes.len()) {
 				return Err(Error::Limit(crate::error::Limit::UndecodedInput));
 			}
 			self.greeting.extend_from_slice(bytes);
 		} else {
 			self.receive(bytes)?;
 		}
-		self.unpolled = true;
+		self.cursor.read();
 		Ok(())
 	}
 
@@ -151,7 +147,7 @@ impl Io {
 	/// A small `Bytes` slice can retain a much larger allocation. For long
 	/// queues, copy small received frames once before sharing them across peers.
 	pub fn outgoing_len(&self) -> usize {
-		usize::try_from(self.queued).unwrap_or(usize::MAX)
+		usize::try_from(self.cursor.queued()).unwrap_or(usize::MAX)
 	}
 
 	/// Fill `dst` with the next nonempty wire slices and return how many were filled.
@@ -163,7 +159,7 @@ impl Io {
 	/// writer's vector limit and the number of chunks to send per call.
 	pub fn outgoing_slices<'a>(&'a self, dst: &mut [IoSlice<'a>]) -> usize {
 		let mut filled = 0;
-		let mut offset = self.offset;
+		let mut offset = self.cursor.offset();
 		for packet in &self.outgoing {
 			while offset < packet.len() {
 				let Some(slot) = dst.get_mut(filled) else { return filled };
@@ -186,34 +182,18 @@ impl Io {
 		assert!(count <= self.outgoing_len(), "sent more bytes than queued");
 		let mut remaining = count;
 		while remaining != 0 {
-			let available = self.outgoing[0].len() - self.offset;
-			if remaining < available {
-				self.offset += remaining;
-				break;
+			let (used, spent) = self.cursor.advance(self.outgoing[0].len(), remaining);
+			assert!(used != 0, "wire cursor and packet deque disagree");
+			if spent {
+				self.outgoing.pop_front();
 			}
-			self.outgoing.pop_front();
-			self.offset = 0;
-			remaining -= available;
-		}
-		self.queued -= count as u64;
-		self.replies = self.replies.saturating_sub(count as u64);
-		if self.replies == 0 {
-			self.pending_reply_bytes = 0;
-		}
-	}
-
-	fn readable(&self) -> Result<(), Error> {
-		match self {
-			Self { ended: true, .. } => Err(Error::Ended),
-			Self { unpolled: true, .. } => Err(Error::Unpolled),
-			Self { replies: 1.., .. } => Err(Error::Unsent),
-			_ => Ok(()),
+			remaining -= used;
 		}
 	}
 
 	/// Stops reading and queueing, keeping what is already queued.
 	pub(crate) fn end(&mut self) {
-		self.ended = true;
+		self.cursor.end();
 	}
 
 	/// Panics if the connection holds more of the peer's input than its limits allow.
@@ -223,22 +203,22 @@ impl Io {
 			handshake.assert_bounded();
 		}
 		self.connection.deserializer.assert_bounded();
-		assert!(self.pending_reply_bytes <= MAX_REPLY_BYTES);
-		assert!(self.replies <= self.queued);
+		assert!(self.cursor.replies().1 <= MAX_REPLY_BYTES);
+		assert!(self.cursor.replies().0 <= self.cursor.queued());
 		assert_eq!(
-			self.queued + self.offset as u64,
+			self.cursor.queued() + self.cursor.offset() as u64,
 			self.outgoing.iter().map(|p| p.len() as u64).sum::<u64>()
 		);
 		assert!(
 			self.outgoing
 				.front()
-				.map_or(self.offset == 0, |p| self.offset < p.len())
+				.map_or(self.cursor.offset() == 0, |p| self.cursor.offset() < p.len())
 		);
 	}
 
 	/// Advances the handshake with what was read, returning whether it has completed.
 	pub(crate) fn poll_handshake(&mut self) -> Result<bool, Error> {
-		if self.ended {
+		if self.cursor.ended() {
 			return Err(Error::Ended);
 		}
 		let Some(handshake) = self.handshake.take() else {
@@ -261,7 +241,7 @@ impl Io {
 			} => {
 				self.queue_reply(response_bytes)?;
 				self.handshake = Some(Handshaking::InProgress(handshake));
-				self.unpolled = false;
+				self.cursor.exhausted();
 				Ok(false)
 			}
 			HandshakeStep::Completed {
@@ -278,15 +258,15 @@ impl Io {
 	/// The next whole message after the handshake. `None` once what was read is exhausted,
 	/// which acknowledges it if the peer's window is due.
 	pub(crate) fn next(&mut self, now: Duration) -> Result<Option<MessagePayload>, Error> {
-		if self.ended {
+		if self.cursor.ended() {
 			return Err(Error::Ended);
 		}
 		let message = self.connection.deserializer.get_next_message(&[])?;
-		if message.is_none() && self.unpolled {
-			self.unpolled = false;
-			if let Some(ack) = self.connection.acknowledge(RtmpTimestamp::from_elapsed(now))? {
-				self.queue_reply(ack)?;
-			}
+		if message.is_none()
+			&& self.cursor.exhausted()
+			&& let Some(ack) = self.connection.acknowledge(RtmpTimestamp::from_elapsed(now))?
+		{
+			self.queue_reply(ack)?;
 		}
 		Ok(message)
 	}
@@ -294,10 +274,11 @@ impl Io {
 	/// Returns the media `payload` holds, or applies any other message to the connection, queueing
 	/// its answer. Fails on AMF0, which [`MessagePayload::command`] reads.
 	pub(crate) fn media(&mut self, payload: &MessagePayload, timestamp: RtmpTimestamp) -> Result<Option<Media>, Error> {
-		match payload.to_rtmp_message()? {
-			RtmpMessage::AudioData { data } => return Ok(Some(Media::Audio(data))),
-			RtmpMessage::VideoData { data } => return Ok(Some(Media::Video(data))),
-			message => {
+		match payload.body()? {
+			api::Body::Audio => return Ok(Some(Media::Audio(payload.data.clone()))),
+			api::Body::Video => return Ok(Some(Media::Video(payload.data.clone()))),
+			api::Body::Unknown => {}
+			api::Body::Control(message) => {
 				if let Some(answer) = self.connection.control(message, timestamp)? {
 					self.queue_reply(answer)?;
 				}
@@ -319,40 +300,27 @@ impl Io {
 
 	/// Queues a reply or another packet the connection's progress depends on.
 	pub(crate) fn queue_reply(&mut self, packet: Vec<u8>) -> Result<(), Error> {
-		if self.ended {
-			return Err(Error::Ended);
+		self.cursor.queue(packet.len(), true).map_err(Error::blocked)?;
+		if !packet.is_empty() {
+			self.outgoing.push_back(Packet::Reply(packet));
 		}
-		if self.pending_reply_bytes.saturating_add(packet.len()) > MAX_REPLY_BYTES {
-			return Err(Error::Limit(crate::error::Limit::PendingReplies));
-		}
-		self.queue(packet);
 		Ok(())
 	}
 
 	/// Queues media, which does not hold back reading.
 	pub(crate) fn send(&mut self, message: MessagePayload) -> Result<(), Error> {
-		if self.ended {
+		if self.cursor.ended() {
 			return Err(Error::Ended);
 		}
 		let headers = self.connection.serializer.headers(&message, false)?;
-		self.queued += headers.wire_len as u64;
+		self.cursor.queue(headers.wire_len, false).map_err(Error::blocked)?;
 		self.outgoing.push_back(Packet::Media(headers, message.data));
 		Ok(())
 	}
 
-	fn queue(&mut self, reply: Vec<u8>) {
-		// An empty handshake response must not turn media queued before it into a reply.
-		if !reply.is_empty() {
-			self.queued += reply.len() as u64;
-			self.replies = self.queued;
-			self.pending_reply_bytes += reply.len();
-			self.outgoing.push_back(Packet::Reply(reply));
-		}
-	}
-
 	fn receive(&mut self, bytes: &[u8]) -> Result<(), Error> {
 		self.connection.deserializer.push(bytes)?;
-		self.connection.bytes_received += bytes.len() as u64;
+		self.connection.flow.receive(bytes.len() as u32);
 		Ok(())
 	}
 }

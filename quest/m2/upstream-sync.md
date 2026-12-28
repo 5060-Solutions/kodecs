@@ -40,7 +40,6 @@ Each run, for every row below:
 | kodecs-vaapi, kodecs-h265 | [chromeos/cros-libva](https://github.com/chromeos/cros-libva), [chromeos/cros-codecs](https://github.com/chromeos/cros-codecs), and the [discord/cros-libva](https://github.com/discord/cros-libva) and [discord/cros-codecs](https://github.com/discord/cros-codecs) baselines | `kodecs-vaapi/README.md` | FFmpeg's VA-API encoders, GStreamer's `va` plugin, Chromium's `media/gpu/vaapi` (AV1, pipelined encode over a surface pool) |
 | kodecs-nvenc | [ViliamVadocz/nvidia-video-codec-sdk](https://github.com/ViliamVadocz/nvidia-video-codec-sdk), and NVIDIA's Video Codec SDK releases | `kodecs-nvenc/README.md` | FFmpeg's `nvenc` and `cuviddec`, the SDK's samples |
 | kodecs-v4l | [raymanfx/libv4l-rs](https://github.com/raymanfx/libv4l-rs) | `kodecs-v4l/README.md` | ChromeOS's `v4l2r`, libcamera |
-| kodecs-rtmp | [KallDrexx/rust-media-libs](https://github.com/KallDrexx/rust-media-libs) | `kodecs-rtmp/src/lib.rs` | FFmpeg's RTMP, Veovera's enhanced-RTMP spec |
 | kodecs-srt | [rosalyntg/srt-rs](https://github.com/rosalyntg/srt-rs) | `kodecs-srt/src/lib.rs` | Haivision's libsrt |
 | kodecs-alsa | [diwic/alsa-rs](https://github.com/diwic/alsa-rs) | `kodecs-alsa/README.md` | cpal's ALSA host |
 | kodecs-pipewire | [pipewire-rs](https://gitlab.freedesktop.org/pipewire/pipewire-rs) | `kodecs-pipewire/README.md` | PipeWire's C examples, OBS's PipeWire capture |

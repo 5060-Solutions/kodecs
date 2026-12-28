@@ -14,7 +14,7 @@ fn sent(replies: &mut Replies, bytes: Option<Vec<u8>>) -> Vec<RtmpMessage> {
 /// only over a Hard one.
 #[test]
 fn a_bandwidth_limit_announces_changed_windows() {
-	use PeerBandwidthLimitType::{Dynamic, Hard, Soft};
+	use crate::messages::PeerBandwidthLimitType::{Dynamic, Hard, Soft};
 	let mut connection = Connection::default();
 	let mut replies = Replies::default();
 	let configured = connection.window_acknowledgement(2500, NOW, false).unwrap();
@@ -33,7 +33,7 @@ fn a_bandwidth_limit_announces_changed_windows() {
 	] {
 		let case = format!("{size} {limit_type:?}");
 		let limit = RtmpMessage::SetPeerBandwidth { size, limit_type };
-		let answer = connection.control(limit, NOW).unwrap();
+		let answer = connection.control(limit.control().unwrap(), NOW).unwrap();
 		let expected: Vec<_> = announced
 			.map(|size| RtmpMessage::WindowAcknowledgement { size })
 			.into_iter()
@@ -46,15 +46,14 @@ fn a_bandwidth_limit_announces_changed_windows() {
 /// the cumulative count modulo 2^32.
 #[test]
 fn a_maximal_window_acknowledges_the_cumulative_count() {
-	let mut connection = Connection {
-		bytes_received: (1 << 32) + 6,
-		bytes_received_at_last_ack: 8,
-		..Connection::default()
-	};
-	let window = RtmpMessage::WindowAcknowledgement { size: u32::MAX };
-	assert_eq!(connection.control(window, NOW).unwrap(), None);
+	let mut connection = Connection::default();
+	connection.control(Control::Window(8), NOW).unwrap();
+	connection.flow.receive(8);
+	assert_eq!(connection.flow.acknowledge(), Some(8));
+	connection.flow.receive(u32::MAX - 1);
+	assert_eq!(connection.control(Control::Window(u32::MAX), NOW).unwrap(), None);
 	assert_eq!(connection.acknowledge(NOW).unwrap(), None);
-	connection.bytes_received += 1;
+	connection.flow.receive(1);
 	let mut replies = Replies::default();
 	replies.receive(&connection.acknowledge(NOW).unwrap().expect("the window is due"));
 	assert_eq!(replies.acks, [7]);
@@ -66,10 +65,8 @@ fn a_maximal_window_acknowledges_the_cumulative_count() {
 fn a_zero_window_acknowledges_nothing() {
 	let mut connection = Connection::default();
 	for (size, acknowledged) in [(1, true), (0, false)] {
-		connection
-			.control(RtmpMessage::WindowAcknowledgement { size }, NOW)
-			.unwrap();
-		connection.bytes_received += 100;
+		connection.control(Control::Window(size), NOW).unwrap();
+		connection.flow.receive(100);
 		assert_eq!(connection.acknowledge(NOW).unwrap().is_some(), acknowledged);
 	}
 }
@@ -99,7 +96,7 @@ fn an_abort_drops_only_the_named_message() {
 	}
 	// The low six bits of a chunk's first byte name its chunk stream.
 	let stream_id = u32::from(dropped[0] & 0x3f);
-	assert_eq!(connection.control(RtmpMessage::Abort { stream_id }, NOW).unwrap(), None);
+	assert_eq!(connection.control(Control::Abort(stream_id), NOW).unwrap(), None);
 	for (bytes, payload) in [(&replacement[..], replacement_payload), (&kept[first..], kept_payload)] {
 		assert_eq!(connection.deserializer.get_next_message(bytes).unwrap(), Some(payload));
 	}

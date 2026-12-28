@@ -281,7 +281,7 @@ impl Role for Publisher {}
 impl sealed::Sealed for Publisher {
 	fn start(io: Io, accepted: Accepted) -> Self {
 		Self {
-			stream: Stream::new(io, Command::Publish, accepted.stream_id, None),
+			stream: Stream::new(io, accepted.core, None),
 			connected: accepted.connected,
 		}
 	}
@@ -334,7 +334,7 @@ impl Publisher {
 		self.stream.io.send(MessagePayload {
 			timestamp,
 			type_id,
-			message_stream_id: self.stream.id,
+			message_stream_id: self.stream.core.stream(),
 			data,
 		})
 	}
@@ -344,7 +344,7 @@ impl Publisher {
 	/// [`Error::Limit`] when the final protocol reply would exceed the pending
 	/// reply limit.
 	pub fn finish(mut self, now: Duration) -> Result<Io, Error> {
-		let id = self.stream.id;
+		let id = self.stream.core.stream();
 		let delete = RtmpMessage::command("deleteStream", 0.0, Amf0Value::Null, vec![Amf0Value::Number(id.into())]);
 		self.stream.io.reply(delete, RtmpTimestamp::from_elapsed(now), id)?;
 		self.stream.io.end();
@@ -396,7 +396,7 @@ impl Role for Player {}
 impl sealed::Sealed for Player {
 	fn start(io: Io, accepted: Accepted) -> Self {
 		Self {
-			stream: Stream::new(io, Command::Play, accepted.stream_id, accepted.early),
+			stream: Stream::new(io, accepted.core, accepted.early),
 			connected: accepted.connected,
 		}
 	}

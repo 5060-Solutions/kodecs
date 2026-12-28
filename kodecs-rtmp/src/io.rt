@@ -1,0 +1,82 @@
+//! The socket driver owns the packet deque. The cursor counts wire bytes,
+//! including headers and repeated references to the same media allocation.
+use crate::chunk::MAX_INPUT;
+
+const MAX_REPLY: usize = 256 * 1024;
+
+pub fn input_room(held: usize, added: usize) -> bool
+    ensures { result ≡ true → held + added ≤ 67108864 }
+{
+    held <= MAX_INPUT && added <= MAX_INPUT - held
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Blocked { Ended, Unpolled, Unsent, Replies }
+
+#[derive(Drop)]
+pub struct Cursor {
+    offset: usize,
+    queued: u64,
+    // Prefix ending with the last reply, including any intervening media.
+    barrier: u64,
+    // Only protocol bytes count against the budget between drains.
+    pending: usize,
+    unpolled: bool,
+    ended: bool,
+    ghost bounded: { pending ≤ 262144 },
+    ghost prefix: { barrier ≤ queued },
+}
+
+impl Cursor {
+    pub fn new() -> Cursor {
+        Cursor { offset: 0, queued: 0, barrier: 0, pending: 0, unpolled: false, ended: false }
+    }
+
+    pub fn readable(&self) -> Result<(), Blocked> {
+        if self.ended { return Err(Blocked::Ended); }
+        if self.unpolled { return Err(Blocked::Unpolled); }
+        if self.barrier != 0 { return Err(Blocked::Unsent); }
+        Ok(())
+    }
+
+    pub fn read(&mut self) { self.unpolled = true; }
+
+    pub fn exhausted(&mut self) -> bool {
+        let was = self.unpolled;
+        self.unpolled = false;
+        was
+    }
+
+    pub fn end(&mut self) { self.ended = true; }
+    pub fn ended(&self) -> bool { self.ended }
+    pub fn offset(&self) -> usize { self.offset }
+    pub fn queued(&self) -> u64 { self.queued }
+    pub fn replies(&self) -> (u64, usize) { (self.barrier, self.pending) }
+
+    pub fn queue(&mut self, len: usize, reply: bool) -> Result<(), Blocked> {
+        if self.ended { return Err(Blocked::Ended); }
+        if len == 0 { return Ok(()); }
+        if reply && len > MAX_REPLY - self.pending { return Err(Blocked::Replies); }
+        let Some(total) = self.queued.checked_add(len as u64) else { return Err(Blocked::Replies) };
+        self.queued = total;
+        if reply {
+            self.barrier = total;
+            self.pending += len;
+        }
+        Ok(())
+    }
+
+    // Advance only on a confirmed write. Return the number taken and whether
+    // the packet is spent, so the shell can release exactly that reference.
+    pub fn advance(&mut self, packet: usize, count: usize) -> (usize, bool) {
+        if packet <= self.offset { return (0, false); }
+        let available = packet - self.offset;
+        let used = count.min(available);
+        if used as u64 > self.queued { return (0, false); }
+        self.barrier = self.barrier.saturating_sub(used as u64);
+        self.queued -= used as u64;
+        if self.barrier == 0 { self.pending = 0; }
+        self.offset = if used == available { 0 } else { self.offset + used };
+        (used, used == available)
+    }
+}

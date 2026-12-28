@@ -1,4 +1,4 @@
-//! Translate the proven Rattle wire core for a Git build, or validate its
+//! Translate the proven Rattle core for a Git build, or validate its
 //! materialized source in a crates.io archive.
 
 use std::{env, fs, path::Path, process::Command};
