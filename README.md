@@ -80,15 +80,17 @@ The table describes the workspace. Releases on crates.io are versioned independe
 
 | Crate | Capability | Platform | Safety and verification | License |
 | --- | --- | --- | --- | --- |
-| [kodecs-aac](kodecs-aac) (unreleased) | Decode AAC-LC and HE-AAC v1/v2, raw and ADTS, and encode raw AAC-LC, mono to 7.1 | Rust and WebAssembly | Rattle MIR proofs, reference and conformance tests | MIT and BSD-3-Clause |
+| [kodecs-aac](kodecs-aac) [↗](https://crates.io/crates/kodecs-aac "crates.io") | Decode AAC-LC and HE-AAC v1/v2, raw and ADTS, and encode raw AAC-LC, mono to 7.1 | Rust and WebAssembly | Rattle MIR proofs, reference and conformance tests | MIT and BSD-3-Clause |
+| [kodecs-aec](kodecs-aec) [↗](https://crates.io/crates/kodecs-aec "crates.io") | Cancel echo, suppress noise, level speech and limit peaks in 10 ms frames, 16 to 48 kHz | Rust and WebAssembly | Rattle MIR proofs, synthetic room tests, fuzz replay | BSD-3-Clause |
 | [kodecs-h264](kodecs-h264) [↗](https://crates.io/crates/kodecs-h264 "crates.io") | Parse and write AVC, decode progressive 8-bit 4:2:0 through High, encode Constrained Baseline and Main | Rust | Rattle, Verus, conformance, SIMD vs scalar tests | MIT or Apache-2.0 |
 | [kodecs-h265](rattle/kodecs_h265) [↗](https://crates.io/crates/kodecs-h265 "crates.io") | Parse HEVC parameter sets and slice headers | Rust | Proven Rattle syntax, differential fuzzing | BSD-3-Clause and MIT |
 | [kodecs-opus](kodecs-opus) [↗](https://crates.io/crates/kodecs-opus "crates.io") | Encode mono/stereo, decode multistream, inspect packets | Rattle, Rust shell | Rattle-proven codec core, libopus comparisons | BSD-3-Clause |
-| [kodecs-flv](kodecs-flv) | Read and write FLV files and bare Enhanced RTMP messages | Rattle and Rust | Proven MIR, wire round trips | MIT or Apache-2.0 |
-| [kodecs-mp4](kodecs-mp4) (unreleased) | Stream fMP4/CMAF and index, record or repair MP4 files | Rattle and Rust | Proven MIR, wire fixtures and fuzz replay | MIT or Apache-2.0 |
+| [kodecs-yuv](rattle/kodecs_yuv) [↗](https://crates.io/crates/kodecs-yuv "crates.io") | Convert 8-bit I420, NV12 and YUYV to and from RGB, and scale on the CPU | Rattle and Rust | Rattle MIR proofs, comparisons with `f64` equations | MIT or Apache-2.0 |
+| [kodecs-flv](kodecs-flv) [↗](https://crates.io/crates/kodecs-flv "crates.io") | Read and write FLV files and bare Enhanced RTMP messages | Rattle and Rust | Proven MIR, wire round trips | MIT or Apache-2.0 |
+| [kodecs-mp4](kodecs-mp4) [↗](https://crates.io/crates/kodecs-mp4 "crates.io") | Stream fMP4/CMAF and index, record or repair MP4 files | Rattle and Rust | Proven MIR, wire fixtures and fuzz replay | MIT or Apache-2.0 |
 | [kodecs-mpegts](kodecs-mpegts) [↗](https://crates.io/crates/kodecs-mpegts "crates.io") | Demux, packetize, recover clocks and schedule transport streams | Rattle and Rust | Rattle MIR proofs, property tests and fuzz replay | MIT or Apache-2.0 |
 | [kodecs-rtmp](kodecs-rtmp) [↗](https://crates.io/crates/kodecs-rtmp "crates.io") | Serve, dial, publish and play RTMP | Rust | Bounded parsing, model tests, FFmpeg interop | MIT |
-| [kodecs-rtsp](kodecs-rtsp) | Sans-IO RTSP 1.0 client, RTP depacketizers and RTCP sender reports | Rattle, Rust | MIR proof, redacted errors, fuzz targets | MIT or Apache-2.0 |
+| [kodecs-rtsp](kodecs-rtsp) [↗](https://crates.io/crates/kodecs-rtsp "crates.io") | Sans-IO RTSP 1.0 client, RTP depacketizers and RTCP sender reports | Rattle, Rust | MIR proof, redacted errors, fuzz targets | MIT or Apache-2.0 |
 | [kodecs-srt](kodecs-srt) [↗](https://crates.io/crates/kodecs-srt "crates.io") | SRT live mode, handshakes, timed delivery and retransmission | Rust | Rattle-proven protocol core, model tests, libsrt interop | Apache-2.0 |
 | [kodecs-alsa](kodecs-alsa) [↗](https://crates.io/crates/kodecs-alsa "crates.io") | Stream PCM and enumerate devices | Linux | Miri and null PCM tests | MIT or Apache-2.0 |
 | [kodecs-pipewire](kodecs-pipewire) [↗](https://crates.io/crates/kodecs-pipewire "crates.io") | Stream media, inspect the registry and handle SPA types | Linux | Miri and local daemon tests | MIT |
@@ -121,8 +123,9 @@ Main profile encoding, and the encoder's half sample cache. Regenerate it on Lin
 For [browser timings, pixel comparisons and the full WASM module size](demo/README.md#browser-measurements),
 run `nix develop .#demo --command just demo-test`.
 
-Four workspace members are for testing and benchmarking only.
+Five workspace members are for testing and benchmarking only.
 [`kodecs-aac-harness`](kodecs-aac-harness) checks AAC-LC and HE-AAC decoding against reference PCM, direct `f64` transforms and FFmpeg, and AAC-LC encoding against FFmpeg and quality bounds.
+[`kodecs-aec-harness`](kodecs-aec-harness) checks echo cancellation, noise suppression and gain control in synthetic rooms, and measures speed and WebAssembly size.
 [`kodecs-h264-harness`](kodecs-h264-harness) checks H.264 conformance and encoder reconstructions, and benchmarks kodecs-h264's decoder kernels.
 [`kodecs-h264-reference`](kodecs-h264-reference) compares H.264 codecs with OpenH264, FFmpeg and x264, scores video quality with libvmaf, and checks H.265 parsing against FFmpeg.
 [`kodecs-opus-harness`](kodecs-opus-harness) checks the Rust port against C libopus.

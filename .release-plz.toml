@@ -20,27 +20,3 @@ git_tag_name = "{{ package }}-v{{ version }}"
 # `<package>-v<version>` (release-plz tags only what it publishes, and `just semver` fails
 # every breaking change without the tag), adds its crates.io trusted publisher (repository
 # moq-dev/kodecs, workflow release.yml, environment publish), then deletes its entry.
-
-[[package]]
-name = "kodecs-aac"
-release = false
-
-[[package]]
-name = "kodecs-aec"
-release = false
-
-[[package]]
-name = "kodecs-flv"
-release = false
-
-[[package]]
-name = "kodecs-mp4"
-release = false
-
-[[package]]
-name = "kodecs-rtsp"
-release = false
-
-[[package]]
-name = "kodecs-yuv"
-release = false

@@ -14,8 +14,7 @@ Non-goals: rewriting the five Linux `dlopen`/ioctl FFI driver crates
 (`kodecs-alsa`, `kodecs-pipewire`, `kodecs-v4l`, `kodecs-vaapi`, `kodecs-nvenc`),
 which stay thin Rust FFI wrappers (extracting pure parser/DPB state cores to
 Rattle only where clearly worthwhile); porting new containers
-([kodecs-mp4](/quest/m2/kodecs-mp4/README.md),
-kodecs-flv) or `kodecs-aac`
+(`kodecs-mp4`, `kodecs-flv`) or `kodecs-aac`
 ([#556](https://github.com/moq-dev/kodecs/issues/556) /
 [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352)), which
 are written in native Rattle from the start.
@@ -127,5 +126,4 @@ Shared rules for every child quest in this epic:
 
 ## Related
 
-- [kodecs-mp4](/quest/m2/kodecs-mp4/README.md) - new container crate written in native Rattle
 - [#556](https://github.com/moq-dev/kodecs/issues/556) - `kodecs-aac` Rattle-first codec (float-DSP spike [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352) completed in `bbcd7c6a1`)

@@ -4,7 +4,6 @@ AAC-LC, HE-AAC v1 and HE-AAC v2 decoding and AAC-LC encoding for native Rust and
 `wasm32-unknown-unknown`, including `+simd128`. The decoder accepts MPEG-4 raw access
 units or complete MPEG-2 and MPEG-4 ADTS frames. It recognizes `mp4a.40.2`,
 `mp4a.40.02`, `mp4a.67`, `mp4a.40.5`, `mp4a.40.05` and `mp4a.40.29`.
-This crate is under evaluation and has no crates.io release yet.
 
 ## Getting started
 

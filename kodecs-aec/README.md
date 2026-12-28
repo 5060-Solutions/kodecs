@@ -128,6 +128,4 @@ them, and knocks. Fuzzing
 looks for calls that make the output or the telemetry not finite. A test counts
 allocations.
 
-This crate remains unreleased while its evaluation quest awaits a maintainer's
-Keep, Revise, or Drop verdict.
-It is BSD-3-Clause licensed. See `LICENSE`.
+This crate is BSD-3-Clause licensed. See `LICENSE`.
