@@ -11,7 +11,7 @@ mod generated {
 }
 use generated::{api, mir, rt, simd};
 
-pub use api::{Config, Error, Header, Layout, Signal, parse_adts, parse_config};
+pub use api::{Config, EncodeError, Error, Header, Layout, Signal, parse_adts, parse_config};
 
 #[cfg(feature = "internals")]
 #[doc(hidden)]
@@ -24,6 +24,10 @@ pub mod internals {
 #[forbid(unsafe_code)]
 mod decoder;
 pub use decoder::Decoder;
+
+#[forbid(unsafe_code)]
+mod encoder;
+pub use encoder::{ChannelLayout, Encoder};
 
 #[cfg(feature = "fuzz")]
 #[doc(hidden)]

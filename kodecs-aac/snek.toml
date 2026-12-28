@@ -25,12 +25,22 @@ exports = [
   "kodecs_aac::qmf::split",
   "kodecs_aac::qmf::join",
   "kodecs_aac::planes::interleave",
+  "kodecs_aac::encode::bitrates",
+  "kodecs_aac::encode::plan",
+  "kodecs_aac::encode::impl-Plan::config",
+  "kodecs_aac::encode::impl-Plan::channels",
+  "kodecs_aac::encode::impl-Plan::bitrate",
+  "kodecs_aac::encode::impl-Plan::most_bytes",
+  "kodecs_aac::encode::impl-State::new",
+  "kodecs_aac::encode::load",
+  "kodecs_aac::encode::encode",
 ]
 interpreted = [
   "kodecs_aac::bit_cases::block_cases",
   "kodecs_aac::bit_cases::config_cases",
   "kodecs_aac::bit_cases::adts_cases",
   "kodecs_aac::bit_cases::spectral_cases",
+  "kodecs_aac::encode_cases::encode_cases",
   "kodecs_aac::cases::filterbank_cases",
   "kodecs_aac::cases::qmf_cases",
 ]

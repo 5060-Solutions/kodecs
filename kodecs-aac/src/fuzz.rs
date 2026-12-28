@@ -1,5 +1,5 @@
 //! Stable replay and libFuzzer use the same targets.
-use crate::{Decoder, api, parse_adts, parse_config};
+use crate::{ChannelLayout, Decoder, Encoder, api, parse_adts, parse_config};
 
 #[path = "../tests/data/he.rs"]
 mod he;
@@ -64,6 +64,74 @@ pub fn aac_decode(bytes: &[u8]) {
 	}
 }
 
+const RATES: [u32; 12] = [
+	96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000,
+];
+
+/// A rate, a layout and a bitrate, then frames of six bytes: what to do, how loud, and a sample
+/// that can be anything. Every unit has to decode, and to stay within both limits on its size.
+pub fn aac_encode(bytes: &[u8]) {
+	let Some((&[rate, layout, bitrate], frames)) = bytes.split_first_chunk::<3>() else {
+		return;
+	};
+	let rate = RATES[usize::from(rate) % RATES.len()];
+	let Ok(layout) = ChannelLayout::try_from(usize::from(layout % 10)) else {
+		return;
+	};
+	let channels = layout.channels();
+	let (least, most) = Encoder::bitrates(rate, layout).unwrap().into_inner();
+	let bits = |it: u8| least + ((u64::from(most - least) * u64::from(it).pow(2)) / 255u64.pow(2)) as u32;
+	let mut encoder = Encoder::new(rate, layout, bits(bitrate)).unwrap();
+	let mut decoder = Decoder::new(&encoder.config()).unwrap();
+	let config = decoder.config();
+	assert_eq!((usize::from(config.channels), config.rate), (channels, rate));
+
+	let mut unit = vec![0; encoder.max_packet_len()];
+	let mut samples = vec![0.0; channels * Encoder::FRAME_LEN];
+	let mut pcm = vec![0.0; channels * decoder.frame_len()];
+	let mut noise = 0x9e37_79b9_u32;
+	let (mut spent, mut allowed) = (0u64, 0u64);
+	for frame in frames.as_chunks::<6>().0.iter().take(32) {
+		let [op, level, raw @ ..] = *frame;
+		let raw = f32::from_le_bytes(raw);
+		let gain = 2.0f32.powi(i32::from(level % 40) - 24);
+		let start = usize::from(op >> 4) * 64;
+		for (i, it) in samples.iter_mut().enumerate() {
+			let (t, channel) = (i / channels, i % channels);
+			noise = noise.wrapping_mul(0x915f_77f5).wrapping_add(1);
+			let white = (noise as i32) as f32 / 2.0f32.powi(31);
+			*it = match op & 7 {
+				_ if t < start => 0.0,
+				0 => 0.0,
+				1 => gain * white,
+				2 => gain * (t as f32 * (channel + 1) as f32 * f32::from(level) / 256.0).sin(),
+				3 if t == start => raw,
+				4 if t % 2 == 0 => raw,
+				5 => raw,
+				6 if channel == 0 => gain * white,
+				7 if t % 128 == usize::from(level) % 128 => gain,
+				_ => 0.0,
+			};
+		}
+		if op & 8 != 0 {
+			encoder.set_bitrate(bits(level)).unwrap();
+		}
+		match encoder.encode_interleaved(&samples, &mut unit) {
+			Ok(length) => {
+				assert!(length <= encoder.max_packet_len());
+				(spent, allowed) = (
+					spent + 8 * length as u64 * u64::from(rate),
+					allowed + 1024 * u64::from(encoder.bitrate()),
+				);
+				assert!(spent <= allowed);
+				decoder.decode_interleaved(&unit[..length], &mut pcm).unwrap();
+				assert!(pcm.iter().all(|x| x.is_finite()));
+			}
+			Err(_) => assert!(samples.iter().any(|x| !x.is_finite() || x.abs() > 65536.0)),
+		}
+	}
+}
+
 /// Both the nightly corpus and stable replay include the interpreter cases
 /// and real audio with and without transport headers.
 pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
@@ -90,6 +158,26 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
 			"adts_cases" => seeds.push(("aac_adts", bytes)),
 			"block_cases" => seeds.push(("aac_decode", bytes)),
 			_ => {}
+		}
+	}
+	for layout in [1, 2, 3, 4, 5, 6, 8] {
+		for (rate, bitrate) in [(0, 40), (3, 90), (4, 255), (8, 0), (11, 120)] {
+			let mut seed = vec![rate, layout, bitrate];
+			for (op, level, raw) in [
+				(1, 20, 0.0f32),
+				(2, 23, 0.0),
+				(0x81, 23, 0.0),
+				(0x1f, 24, 0.0),
+				(4, 0, 65536.0),
+				(3, 0, f32::NAN),
+				(0, 0, 0.0),
+				(5, 0, 1e-40),
+				(6, 22, 0.0),
+			] {
+				seed.extend([op, level]);
+				seed.extend(raw.to_le_bytes());
+			}
+			seeds.push(("aac_encode", seed));
 		}
 	}
 	let mut bytes = &include_bytes!("../tests/data/tones.aac")[..];

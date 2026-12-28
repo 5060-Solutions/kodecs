@@ -1,0 +1,33 @@
+//! Logarithms and powers, near enough to choose by, from products and sums that give the same bits on every host.
+
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+use crate::bands::real;
+
+pub type Real = MaybeNan<f32>;
+
+/// The binary logarithm of a positive number, to about 2^-18. Zero counts as 2^-127.
+pub fn log2(value: Real) -> Real {
+    let bits = value.to_bits();
+    let exponent: Real = ((bits >> 23) & 255).cast();
+    let part = real(f32::from_bits(bits & 0x7f_ffff | 0x3f80_0000));
+    // The series of the inverse hyperbolic tangent, about the square root of 2.
+    let turn = (part - 1.4142135) / (part + 1.4142135);
+    let square = turn * turn;
+    exponent - 126.5 + turn * (square * (square * 0.57707802 + 0.96179669) + 2.8853901)
+}
+
+/// A power of 2, to about 2^-17 of itself, from 2^-126 to 2^127.
+pub fn exp2(value: Real) -> Real {
+    let value = value.max(real(-126.0)).min(real(127.0));
+    let whole = value.floor();
+    let part = value - whole - 0.5;
+    let series = part * (part * (part * (part * (part * 0.0013333558 + 0.0096181291) + 0.055504109) + 0.24022651) + 0.69314718) + 1.0;
+    let biased: u32 = (whole + 127.0).cast();
+    series * 1.4142135 * real(f32::from_bits(biased.min(254) << 23))
+}
+
+/// The energy ratio that so many decibels are.
+pub fn decibels(value: Real) -> Real {
+    exp2(value * 0.33219281)
+}

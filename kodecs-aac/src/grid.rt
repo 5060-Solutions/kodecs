@@ -1,0 +1,101 @@
+//! How the lines of a frame divide into cells, each of which has a scalefactor and a codebook. A cell is a band of a long
+//! window, or a band of a group of short ones, whose lines are next to each other here as they are in the stream.
+
+/// Eight groups of 15 bands are the most.
+pub const CELLS: usize = 128;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Grid {
+    /// The `window_sequence`, and `window_shape` below it.
+    pub window: u8,
+    pub groups: u8,
+    /// Of each group.
+    pub bands: u8,
+    /// How many windows each group has.
+    pub sizes: [u8; 8],
+    /// Where each cell starts, and the one after it.
+    pub edges: [u16; CELLS],
+    /// Which cells have the sum and the difference of two channels.
+    pub joint: [bool; CELLS],
+    /// How many bands are sent.
+    pub sent: u8,
+}
+
+pub const EMPTY: Grid = Grid {
+    window: 0,
+    groups: 1,
+    bands: 0,
+    sizes: [1; 8],
+    edges: [0; CELLS],
+    joint: [false; CELLS],
+    sent: 0,
+};
+
+impl Grid {
+    pub fn short(&self) -> bool { self.window >> 1 == 2 }
+
+    pub fn cells(&self) -> usize
+        ensures { result < 128 }
+    {
+        (self.groups as usize * self.bands as usize).min(CELLS - 1)
+    }
+
+    /// The lines of a cell.
+    pub fn span(&self, cell: usize) -> (usize, usize)
+        requires { cell < 127 }
+        ensures { (result.0 ≤ result.1) × (result.1 ≤ 1024) }
+    {
+        let to = (self.edges[cell + 1] as usize).min(1024);
+        ((self.edges[cell] as usize).min(to), to)
+    }
+}
+
+/// The grid of a window sequence with these bands. `sizes` counts for short windows, of which it has eight.
+pub fn grid(window: u8, swb: &[u16], groups: u8, sizes: [u8; 8]) -> Grid {
+    let mut it = EMPTY;
+    it.window = window;
+    let short = window >> 1 == 2;
+    it.groups = if short { groups.min(8) } else { 1 };
+    let bands = swb.len().saturating_sub(1).min(if short { 15 } else { 51 });
+    it.bands = bands as u8;
+    if short { it.sizes = sizes; }
+    let mut cell = 0usize;
+    let mut start = 0u32;
+    for g in 0..it.groups as usize {
+        if g >= 8 { break; }
+        let size = if short { sizes[g] as u32 } else { 1 };
+        let from = start.min(1024);
+        for b in 0..bands {
+            if cell < CELLS && b < swb.len() {
+                it.edges[cell] = (from + size * swb[b] as u32).min(1024) as u16;
+                cell += 1;
+            }
+        }
+        start = (from + size * if short { 128 } else { 1024 }).min(1024);
+    }
+    if cell < CELLS { it.edges[cell] = 1024; }
+    it
+}
+
+/// Puts the lines of eight short windows in the order of the cells, window after window in each.
+pub fn weave(from: &[f32; 1024], it: &Grid, swb: &[u16], to: &mut [f32; 1024]) {
+    let mut at = 0usize;
+    let mut window = 0usize;
+    for g in 0..it.groups as usize {
+        if g >= 8 { break; }
+        let size = it.sizes[g] as usize;
+        let first = window.min(8);
+        for b in 1..swb.len() {
+            for w in 0..size {
+                let base = (first + w) * 128;
+                for line in swb[b - 1] as usize..swb[b] as usize {
+                    if at < 1024 && base + line < 1024 {
+                        to[at] = from[base + line];
+                        at += 1;
+                    }
+                }
+            }
+        }
+        window = (first + size).min(8);
+    }
+}

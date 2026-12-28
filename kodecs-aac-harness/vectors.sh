@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# From the root dev shell. Pin the ISO/IEC 14496-26 streams before passing
+# From the root dev shell. Check the encoder against FFmpeg, and then the
+# decoder. Pin the ISO/IEC 14496-26 streams before passing
 # them to FFmpeg. No fixtures need to be installed on the build host.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -7,6 +8,7 @@ out=$PWD/.tmp/vectors
 mkdir -p "$out"
 version=$(ffmpeg -version)
 [[ $version == "ffmpeg version 9.0"* ]] || { echo "requires FFmpeg 9.0" >&2; exit 1; }
+cargo test --locked --release -p kodecs-aac-harness --test encode -- --ignored --nocapture
 while read -r digest file; do
     if [[ ! -f $out/$file ]]; then
         curl -fsS "https://fate-suite.ffmpeg.org/aac/$file" -o "$out/$file.part"

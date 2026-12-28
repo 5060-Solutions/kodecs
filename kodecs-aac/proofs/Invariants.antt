@@ -142,3 +142,6 @@ qmf-join = record {
   taps = λ now. now.at ≤ 64 × (now.at % 8 ≡ 0);
   taps-measure = λ now. 64 - now.at;
 }
+
+abbrev pub writer-impl-BitWriter-a-put {𝓁} : given.writer-impl-BitWriter-a-put-given {𝓁, _}
+writer-impl-BitWriter-a-put = record { bytes = λ now. length now.self.old.data.old ≡ length now.args.self.old.data.old }

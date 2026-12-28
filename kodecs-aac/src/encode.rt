@@ -1,0 +1,512 @@
+//! AAC-LC encoding: what a stream needs to know, and one access unit after another.
+
+use std::num::casts::FloatCast;
+use crate::attack::{self, Watch, attacked};
+use crate::bands::{offsets, real, sample};
+use crate::config::rate_of;
+use crate::filterbank::{Scratch, Sequence, Shape, analyze};
+use crate::grid::{self, Grid, grid as divide, weave};
+use crate::levels::Real;
+use crate::masking::{self, Slopes, Track, join, mask, measure, prepare, slopes};
+use crate::quantize::{COARSEST, Count, Sink, coarseness, emit, extent, finish, gain, quantize};
+use crate::writer::BitWriter;
+
+/// Why something can't be encoded.
+#[derive(Clone, Copy)]
+pub enum EncodeError {
+    /// The sample rate isn't one of the twelve from 8000 to 96000 Hz that have an index of their own.
+    Rate,
+    /// The encoder has no such channel layout.
+    Channels,
+    /// The bitrate is too low for an access unit of silence, or too high for the largest one that a decoder has to take.
+    Bitrate,
+    /// A sample is infinite, not a number, or more than 65536 times full scale.
+    Sample,
+    /// A slice hasn't got the size that it needs.
+    Size,
+}
+
+/// Samples per channel in an access unit.
+pub const FRAME: usize = 1024;
+/// A decoder's input buffer has this many bits for each channel but the one for low frequencies.
+const CHANNEL_BITS: u32 = 6144;
+/// `ID_SCE`, `ID_CPE`, `ID_LFE` and `ID_END`.
+const SINGLE: u8 = 0;
+const PAIR: u8 = 1;
+const LOW: u8 = 3;
+const END: u8 = 7;
+
+/// An element of an access unit, with its first channel in the order of the stream.
+#[derive(Clone, Copy, Drop)]
+struct Element {
+    kind: u8,
+    tag: u8,
+    first: u8,
+}
+
+const NONE: Element = Element { kind: END, tag: 0, first: 0 };
+
+/// What an encoder's settings come to.
+#[derive(Clone, Copy, Drop)]
+pub struct Plan {
+    rate: u32,
+    index: u8,
+    /// The `channelConfiguration`.
+    number: u8,
+    channels: u8,
+    elements: [Element; 5],
+    count: u8,
+    /// Where each channel of the stream is in the input.
+    sources: [u8; 8],
+    /// What an access unit may have at most.
+    most: u32,
+    bitrate: u32,
+    /// How many bands of a long and a short window the bitrate is enough for.
+    long: u8,
+    short: u8,
+    slopes: Slopes,
+    short_slopes: Slopes,
+}
+
+/// The elements of a `channelConfiguration`, and where its channels are in the input: front left and right, center, low
+/// frequencies, back left and right, back center, side left and right, of those that there are.
+fn elements(number: u8) -> Option<(u8, [Element; 5], [u8; 8])> {
+    let single = Element { kind: SINGLE, tag: 0, first: 0 };
+    let front = Element { kind: PAIR, tag: 0, first: 1 };
+    let second = Element { kind: PAIR, tag: 1, first: 3 };
+    Some(match number {
+        1 => (1, [single, NONE, NONE, NONE, NONE], [0, 1, 2, 3, 4, 5, 6, 7]),
+        2 => (2, [Element { kind: PAIR, tag: 0, first: 0 }, NONE, NONE, NONE, NONE], [0, 1, 2, 3, 4, 5, 6, 7]),
+        3 => (3, [single, front, NONE, NONE, NONE], [2, 0, 1, 3, 4, 5, 6, 7]),
+        4 => (4, [single, front, Element { kind: SINGLE, tag: 1, first: 3 }, NONE, NONE], [2, 0, 1, 3, 4, 5, 6, 7]),
+        5 => (5, [single, front, second, NONE, NONE], [2, 0, 1, 3, 4, 5, 6, 7]),
+        6 => (6, [single, front, second, Element { kind: LOW, tag: 0, first: 5 }, NONE], [2, 0, 1, 4, 5, 3, 6, 7]),
+        12 => (
+            8,
+            [single, front, second, Element { kind: PAIR, tag: 2, first: 5 }, Element { kind: LOW, tag: 0, first: 7 }],
+            [2, 0, 1, 6, 7, 4, 5, 3],
+        ),
+        _ => return None,
+    })
+}
+
+/// The bits of each element of an access unit that has only zeros, but for the end. An attack brings short windows, even if
+/// nothing of it gets sent, and they take four more than a long one. The element for low frequencies never has them.
+fn silent(kind: u8) -> u32 { if kind == PAIR { 47 } else if kind == SINGLE { 33 } else if kind == LOW { 29 } else { 0 } }
+
+/// The highest frequency that is worth coding at so many bits per second for each channel. In between, it is on the line from
+/// one of these to the next. Beyond the last there are bits enough for all.
+fn cutoff(bitrate: u32) -> u32 {
+    const STEPS: [(u32, u32); 9] = [
+        (0, 2000), (8000, 4000), (16000, 6500), (24000, 9000), (32000, 13000), (48000, 16000), (64000, 18000), (96000, 20000),
+        (128000, 22000),
+    ];
+    let (mut from, mut low) = (0u32, 0u32);
+    for (to, high) in STEPS {
+        if bitrate < to {
+            let part = (bitrate.saturating_sub(from) as u64 * high.saturating_sub(low) as u64 / to.saturating_sub(from).max(1) as u64).min(20000);
+            return low.saturating_add(part as u32);
+        }
+        (from, low) = (to, high);
+    }
+    if bitrate < 160000 { 22000 } else { 48000 }
+}
+
+/// How many bands start below a frequency.
+fn below(swb: &[u16], hertz: u32, rate: u32, lines: u32) -> u8 {
+    let mut bands = 0u8;
+    for b in 1..swb.len().min(64) {
+        if swb[b - 1] as u64 * rate as u64 >= 2 * hertz.min(100000) as u64 * lines as u64 { break; }
+        bands = b as u8;
+    }
+    bands
+}
+
+/// The least and the greatest bitrate for a rate and a `channelConfiguration`.
+pub fn bitrates(rate: u32, number: u8) -> Result<(u32, u32), EncodeError> {
+    index(rate)?;
+    let Some((channels, elements, _)) = elements(number) else { return Err(EncodeError::Channels); };
+    let mut bits = 3u32;
+    let mut full = channels as u32;
+    for it in elements {
+        bits = bits.saturating_add(silent(it.kind));
+        if it.kind == LOW { full = full.saturating_sub(1); }
+    }
+    let least = ((bits.min(1000) + 7) / 8 * 8) as u64 * rate as u64;
+    let most = CHANNEL_BITS as u64 * full.min(8) as u64 * rate as u64 / 1024;
+    Ok((((least + 1023) / 1024).min(0xffff_ffff) as u32, most.min(0xffff_ffff) as u32))
+}
+
+/// The `samplingFrequencyIndex` of a rate.
+fn index(rate: u32) -> Result<u8, EncodeError> {
+    // The last one is 7350 Hz, which has no table of bands of its own.
+    for i in 0..12u8 {
+        if let Ok(it) = rate_of(i as u32) { if it == rate { return Ok(i); } }
+    }
+    Err(EncodeError::Rate)
+}
+
+pub fn plan(rate: u32, number: u8, bitrate: u32) -> Result<Plan, EncodeError> {
+    let index = index(rate)?;
+    let (least, most) = bitrates(rate, number)?;
+    if bitrate < least || bitrate > most { return Err(EncodeError::Bitrate); }
+    let Some((channels, elements, sources)) = elements(number) else { return Err(EncodeError::Channels); };
+    let (mut count, mut full) = (0u8, channels as u32);
+    for it in elements {
+        if it.kind != END { count = count.saturating_add(1); }
+        if it.kind == LOW { full = full.saturating_sub(1); }
+    }
+    let (swb, short_swb) = (offsets(rate, false), offsets(rate, true));
+    let hertz = cutoff(bitrate / full.max(1));
+    Ok(Plan {
+        rate,
+        index,
+        number,
+        channels,
+        elements,
+        count,
+        sources,
+        most: CHANNEL_BITS * full.min(8),
+        bitrate,
+        long: below(swb, hertz, rate, 1024),
+        short: below(short_swb, hertz, rate, 128),
+        // A sine of amplitude 1 has half of that in each sample. The transform multiplies energies by 2048 and by 256.
+        slopes: slopes(rate, swb, 1024, real(1048576.0)),
+        short_slopes: slopes(rate, short_swb, 128, real(16384.0)),
+    })
+}
+
+impl Plan {
+    /// The `AudioSpecificConfig`: five bits of object type 2, four of rate, four of channels, and zeros.
+    pub fn config(&self) -> [u8; 2] {
+        let word = 2u32 << 11 | (self.index as u32 & 15) << 7 | (self.number as u32 & 15) << 3;
+        [(word >> 8 & 0xff) as u8, (word & 0xff) as u8]
+    }
+
+    pub fn channels(&self) -> u8 { self.channels }
+
+    pub fn bitrate(&self) -> u32 { self.bitrate }
+
+    /// The size of the largest access unit.
+    pub fn most_bytes(&self) -> usize { (self.most / 8) as usize }
+}
+
+/// What a channel keeps from one frame to the next.
+#[derive(Clone, Copy, Drop)]
+struct Voice {
+    past: [f32; 1024],
+    fresh: [f32; 1024],
+    window: u8,
+    watch: Watch,
+    /// Whether the element had an attack in the last frame.
+    late: bool,
+    limits: [f32; 64],
+}
+
+const SILENT: Voice = Voice {
+    past: [0.0; 1024],
+    fresh: [0.0; 1024],
+    window: 0,
+    watch: attack::QUIET,
+    late: false,
+    limits: [f32::INFINITY; 64],
+};
+
+/// All that an encoder works with. Only the voices, the savings and the usual demand matter from one call to the next.
+#[derive(Clone, Copy, Drop)]
+pub struct State {
+    voices: [Voice; 8],
+    /// Bits that earlier frames had left, and the part of one that the last frame's share was rounded down by.
+    saved: u32,
+    rest: u32,
+    /// How coarse frames are at this bitrate when the savings are as they should be.
+    size: f32,
+    bitrate: u32,
+    tracks: [Track; 8],
+    grids: [Grid; 5],
+    spectrum: [f32; 1024],
+    other: [f32; 1024],
+    scratch: Scratch,
+}
+
+impl State {
+    pub fn new() -> State {
+        State {
+            voices: [SILENT; 8],
+            saved: 0,
+            rest: 0,
+            size: 0.0,
+            bitrate: 0,
+            tracks: [masking::EMPTY; 8],
+            grids: [grid::EMPTY; 5],
+            spectrum: [0.0; 1024],
+            other: [0.0; 1024],
+            scratch: Scratch::new(),
+        }
+    }
+}
+
+/// Takes the next 1024 samples of one channel of the input, which are `step` apart from `first` on. Nothing of a frame counts
+/// until `encode`, so a caller can stop at an error.
+pub fn load(plan: &Plan, state: &mut State, channel: usize, samples: &[f32], first: usize, step: usize) -> Result<(), EncodeError> {
+    if step == 0 || step > 8 || first >= step || samples.len() < step * FRAME { return Err(EncodeError::Size); }
+    for (at, &source) in plan.sources.iter().enumerate() {
+        if source as usize != channel || at >= 8 { continue; }
+        for i in 0..FRAME {
+            let it = samples[first + i * step];
+            // Also refuses infinity and NaN.
+            if !(it.abs() <= 65536.0) { return Err(EncodeError::Sample); }
+            state.voices[at].fresh[i] = it;
+        }
+    }
+    Ok(())
+}
+
+fn sequence(window: u8) -> Sequence {
+    match window >> 1 {
+        0 => Sequence::OnlyLong,
+        1 => Sequence::LongStart,
+        2 => Sequence::EightShort,
+        _ => Sequence::LongStop,
+    }
+}
+
+fn shape(window: u8) -> Shape { if window & 1 == 0 { Shape::Sine } else { Shape::Kaiser } }
+
+fn transform(voice: &Voice, window: u8, spectrum: &mut [f32; 1024], scratch: &mut Scratch) {
+    // It only fails for slices of another length.
+    let _done = analyze(&voice.past, &voice.fresh, sequence(window), shape(voice.window), shape(window), spectrum, scratch);
+}
+
+/// Puts the lines into the order of the cells, and leaves out those that the bitrate isn't enough for.
+fn arrange(spectrum: &[f32; 1024], grid: &Grid, swb: &[u16], track: &mut Track) {
+    if grid.short() { weave(spectrum, grid, swb, &mut track.lines); } else { track.lines = *spectrum; }
+    measure(track, grid);
+}
+
+/// Works out an element's lines and their noise limits.
+fn analyze_element(plan: &Plan, state: &mut State, at: usize)
+    requires { at < 5 }
+{
+    let element = plan.elements[at];
+    let first = (element.first as usize).min(6);
+    let pair = element.kind == PAIR;
+    let mut attack = attacked(&state.voices[first].fresh, &mut state.voices[first].watch);
+    if pair {
+        let other = attacked(&state.voices[first + 1].fresh, &mut state.voices[first + 1].watch);
+        attack = attack || other;
+    }
+    let low = element.kind == LOW;
+    let first = (element.first as usize).min(7);
+    // The element for low frequencies has to have long windows of the first shape.
+    let window = if low { 0 } else { attack::next(state.voices[first].window, state.voices[first].late, attack) };
+    state.voices[first].late = attack;
+    let short = window >> 1 == 2;
+    transform(&state.voices[first], window, &mut state.spectrum, &mut state.scratch);
+    let second = (first + 1).min(7);
+    if pair { transform(&state.voices[second], window, &mut state.other, &mut state.scratch); }
+    if low { for i in 12..1024usize { state.spectrum[i] = 0.0; } }
+    let (groups, sizes) = if !short { (1, [1; 8]) } else {
+        attack::groups(&state.spectrum, if pair { Some(&state.other) } else { None })
+    };
+    let swb = offsets(plan.rate, short);
+    state.grids[at] = divide(window, swb, groups, sizes);
+    let grid = &mut state.grids[at];
+    let slopes = if short { &plan.short_slopes } else { &plan.slopes };
+    arrange(&state.spectrum, grid, swb, &mut state.tracks[first]);
+    mask(&mut state.tracks[first], grid, slopes, &mut state.voices[first].limits);
+    if pair {
+        arrange(&state.other, grid, swb, &mut state.tracks[second]);
+        mask(&mut state.tracks[second], grid, slopes, &mut state.voices[second].limits);
+        let mut other = state.tracks[second];
+        join(&mut state.tracks[first], &mut other, grid);
+        prepare(&mut other, grid);
+        state.tracks[second] = other;
+        state.voices[second].window = window;
+    }
+    prepare(&mut state.tracks[first], grid);
+    state.voices[first].window = window;
+}
+
+fn header<S: Sink>(grid: &Grid, to: &mut S) {
+    to.put(0, 1);
+    to.put(grid.window as u32, 3);
+    if grid.short() {
+        to.put(grid.sent as u32, 4);
+        for g in 0..grid.groups as usize {
+            if g >= 8 { break; }
+            // A one for each window that continues a group.
+            for w in 0..grid.sizes[g] {
+                if g > 0 || w > 0 { to.put((w > 0) as u32, 1); }
+            }
+        }
+    } else {
+        to.put(grid.sent as u32, 6);
+        // No prediction.
+        to.put(0, 1);
+    }
+}
+
+/// Writes or counts the whole access unit, but for the last byte's padding.
+fn write<S: Sink>(plan: &Plan, state: &State, to: &mut S) {
+    for at in 0..5usize {
+        let element = plan.elements[at];
+        if element.kind == END { break; }
+        let grid = &state.grids[at];
+        let first = (element.first as usize).min(6);
+        to.put(element.kind as u32, 3);
+        to.put(element.tag as u32, 4);
+        if element.kind != PAIR {
+            let track = &state.tracks[(element.first as usize).min(7)];
+            gain(track, grid, to);
+            header(grid, to);
+            emit(track, grid, to);
+            continue;
+        }
+        // Both channels have the same windows and the same bands.
+        to.put(1, 1);
+        header(grid, to);
+        // Decoders disagree on what `ms_mask_present` 2 means for intensity stereo, so we never send it.
+        let bands = grid.bands as usize;
+        let mut some = false;
+        for cell in 0..grid.cells() {
+            if bands > 0 && cell % bands < grid.sent as usize { some = some || grid.joint[cell]; }
+        }
+        to.put(some as u32, 2);
+        if some {
+            for cell in 0..grid.cells() {
+                if bands > 0 && cell % bands < grid.sent as usize { to.put(grid.joint[cell] as u32, 1); }
+            }
+        }
+        for track in [&state.tracks[first], &state.tracks[first + 1]] {
+            gain(track, grid, to);
+            emit(track, grid, to);
+        }
+    }
+    to.put(END as u32, 3);
+}
+
+/// Quantizes the whole frame, and gives how many bits it takes.
+fn attempt(plan: &Plan, state: &mut State, size: u32, middle: Real) -> u32 {
+    let coarse = coarseness(size, middle);
+    for at in 0..5usize {
+        let element = plan.elements[at];
+        if element.kind == END { break; }
+        let grid = &mut state.grids[at];
+        let bands = if grid.short() { plan.short } else { plan.long } as usize;
+        let first = (element.first as usize).min(7);
+        let second = if element.kind == PAIR { (first + 1).min(7) } else { first };
+        let mut sent = 0;
+        for it in first..second + 1 {
+            quantize(&mut state.tracks[it.min(7)], grid, &coarse, bands);
+            sent = extent(&state.tracks[it.min(7)], grid).max(sent);
+        }
+        grid.sent = sent.min(63) as u8;
+        for it in first..second + 1 { finish(&mut state.tracks[it.min(7)], grid); }
+    }
+    let mut count = Count { bits: 0 };
+    write(plan, state, &mut count);
+    count.bits
+}
+
+/// The mean of the fourth roots of the noise limits, over the cells that aren't below theirs, and whether there are any.
+fn middle(plan: &Plan, state: &State) -> (Real, bool) {
+    let (mut sum, mut count) = (real(1e-6), real(1e-6));
+    let mut some = false;
+    for at in 0..5usize {
+        let element = plan.elements[at];
+        if element.kind == END { break; }
+        let grid = &state.grids[at];
+        let first = element.first as usize;
+        for it in first..first + if element.kind == PAIR { 2 } else { 1 } {
+            let track = &state.tracks[it.min(7)];
+            for cell in 0..grid.cells() {
+                if track.energy[cell] > track.limit[cell] {
+                    sum += real(track.quarter[cell]);
+                    count += real(1.0);
+                    some = true;
+                }
+            }
+        }
+    }
+    (sum / count, some)
+}
+
+/// Finds how coarse to quantize, and does so. `guess` is right if it stays within the limit. Without one, the search is for the
+/// finest from `floor` on that does. The coarsest always fits, as it sends nothing.
+fn search(plan: &Plan, state: &mut State, middle: Real, guess: Option<u32>, limit: u32, floor: u32) -> u32 {
+    let (finest, guess) = match guess { Some(it) => (false, it), None => (true, COARSEST / 2) };
+    let (mut low, mut high) = (floor.min(COARSEST), COARSEST);
+    let mut size = guess.min(COARSEST);
+    let mut step = 4u32;
+    let mut last = size;
+    for _i in 0..20usize {
+        last = size;
+        if attempt(plan, state, size, middle) <= limit {
+            high = size;
+            if !finest && size == guess { return size; }
+        } else {
+            low = size.saturating_add(1);
+        }
+        if low >= high { break; }
+        // From the guess on, in growing steps, and then between the two ends.
+        size = if high == COARSEST && low.saturating_add(step) < high { low.saturating_add(step) } else { low + (high - low) / 2 };
+        size = size.min(COARSEST);
+        step = step.saturating_mul(2).min(COARSEST);
+    }
+    if last != high { attempt(plan, state, high, middle); }
+    high
+}
+
+/// Encodes the frame that `load` took for each channel, and gives the bytes of its access unit. This one decodes to the frame
+/// before, so a stream starts with 1024 samples of silence, and a last frame of it brings out the end.
+pub fn encode(plan: &Plan, state: &mut State, to: &mut [u8]) -> Result<usize, EncodeError> {
+    let most = plan.most;
+    if to.len() < plan.most_bytes() { return Err(EncodeError::Size); }
+    for at in 0..5usize {
+        if plan.elements[at].kind == END { break; }
+        analyze_element(plan, state, at);
+    }
+
+    // Each frame's share, and what earlier ones left. No decoder holds more than the most that one unit may have.
+    let sum = plan.bitrate as u64 * 1024 + state.rest as u64;
+    let rate = plan.rate.max(1) as u64;
+    let share = (sum / rate).min(most as u64) as u32;
+    let budget = state.saved.saturating_add(share).min(most);
+    // The savings that leave as much room for more as for less.
+    let goal = (most.saturating_sub(share)).min(share.saturating_mul(6)) / 2;
+    // In whole bytes, as the unit is. An expensive frame leaves some of the savings for the next one.
+    let limit = share.saturating_add(state.saved / 4 * 3).min(budget) / 8 * 8;
+
+    let (middle, some) = middle(plan, state);
+    // At a new bitrate, or one that leaves hardly any savings, each frame just takes the share that it has. Where there can be
+    // savings, it only does down to about 25 dB below the noise limits: a stream that starts quietly has a use for them later.
+    let savings = goal > share / 4;
+    let steady = state.bitrate == plan.bitrate && savings;
+    let (wanted, saved): (Real, Real) = (goal.max(1).cast(), state.saved.cast());
+    // From 3 for no savings to 0 for those that we want, and on for more.
+    let far = (real(1.0) - saved / wanted) * 3.0;
+    let guess: u32 = (real(state.size) + far * 5.0).max(real(0.0)).cast();
+    let guess = guess.min(COARSEST);
+    let size = search(plan, state, middle, if steady { Some(guess) } else { None }, limit, if savings && !steady { 130 } else { 0 });
+
+    let bytes = ((budget / 8) as usize).min(to.len());
+    let mut bits = BitWriter::new(&mut to[..bytes]);
+    write(plan, state, &mut bits);
+    let Some(length) = bits.finish() else { return Err(EncodeError::Bitrate); };
+
+    for voice in state.voices.iter_mut() { voice.past = voice.fresh; }
+    state.rest = (sum % rate) as u32;
+    state.saved = budget.saturating_sub((8 * length.min(8192)) as u32);
+    // Silence says nothing about how coarse to be.
+    if some {
+        let (size, guess): (Real, Real) = (size.cast(), guess.cast());
+        // Where the guess took too many bits, the next one starts closer to what did fit. Savings far over what we want are
+        // about to be lost, as after a pause, so there it changes faster.
+        let speed = if far < real(-2.0) { real(2.0) } else { real(0.5) };
+        let next = if steady { real(state.size) + far * speed + (size - guess) * 0.25 } else { size };
+        state.size = sample(next.max(real(0.0)));
+        state.bitrate = plan.bitrate;
+    }
+    Ok(length)
+}

@@ -2,6 +2,10 @@
 #![forbid(unsafe_code)]
 pub mod he;
 
+pub mod fixtures;
+pub mod loas;
+pub mod quality;
+
 use kodecs_aac::internals::{Sequence, Shape};
 use std::f64::consts::PI;
 

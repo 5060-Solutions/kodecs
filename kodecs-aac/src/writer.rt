@@ -1,0 +1,50 @@
+//! Bits, highest first, into a buffer that nothing gets past the end of.
+
+pub struct BitWriter<'a> {
+    data: &'a mut [u8],
+    /// Whole bytes so far. Those past the end count too, and `finish` refuses them.
+    length: usize,
+    /// The bits after those.
+    word: u64,
+    held: u32,
+    ghost few: { held < 8 },
+}
+
+impl Drop for BitWriter<'_> {
+    fn drop(&mut self);
+}
+
+impl<'a> BitWriter<'a> {
+    pub fn new(data: &'a mut [u8]) -> BitWriter<'a> {
+        BitWriter { data, length: 0, word: 0, held: 0 }
+    }
+
+    /// The low `count` bits of a value, of which there are 24 at most.
+    pub fn put(&mut self, value: u32, count: u32)
+        requires { count ≤ 24 }
+        ensures { length self.new.data.old ≡ length self.old.data.old }
+    {
+        let mask = (1u32 << count).wrapping_sub(1);
+        let word = self.word << count | (value & mask) as u64;
+        let held = self.held + count;
+        let bytes = held / 8;
+        let rest = held % 8;
+        'bytes: for i in 0..bytes {
+            let byte = (word >> (rest + 8 * (bytes - 1 - i)) & 0xff) as u8;
+            if self.length < self.data.len() { self.data[self.length] = byte; }
+            self.length = self.length.saturating_add(1);
+        }
+        self.word = word & 0xff;
+        self.held = rest;
+    }
+
+    /// Fills up the last byte with zeros, and gives how many there are, if they all fit.
+    pub fn finish(mut self) -> Option<usize>
+    {
+        if self.held != 0 {
+            let more = 8 - self.held;
+            self.put(0, more);
+        }
+        if self.length <= self.data.len() { Some(self.length) } else { None }
+    }
+}

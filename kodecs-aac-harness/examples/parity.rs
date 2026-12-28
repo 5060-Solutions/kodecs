@@ -9,6 +9,9 @@ mod adts {
 mod config {
 	pub use kodecs_aac::{Config, Signal, parse_config};
 }
+mod encode {
+	pub use kodecs_aac::internals::{EncodeError, State, encode, load, plan};
+}
 mod error {
 	pub use kodecs_aac::Error;
 }
@@ -34,9 +37,12 @@ mod bit_cases;
 #[path = "../../kodecs-aac/src/cases.rt"]
 #[rustfmt::skip]
 mod cases;
+#[path = "../../kodecs-aac/src/encode_cases.rt"]
+#[rustfmt::skip]
+mod encode_cases;
 
 fn replay() {
-	let mut seen = [false; 6];
+	let mut seen = [false; 7];
 	for line in include_str!("../../kodecs-aac/mir/cases.txt").lines() {
 		let mut parts = line.split(' ');
 		let name = parts.next().unwrap();
@@ -53,6 +59,7 @@ fn replay() {
 			"filterbank_cases" => (3, cases::filterbank_cases(&bytes)),
 			"qmf_cases" => (4, cases::qmf_cases(&bytes)),
 			"block_cases" => (5, bit_cases::block_cases(&bytes)),
+			"encode_cases" => (6, encode_cases::encode_cases(&bytes)),
 			_ => panic!("unknown parity case {name}"),
 		};
 		assert_eq!(actual, expected, "{name} {hex}");

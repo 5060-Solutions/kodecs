@@ -1,7 +1,7 @@
-# AAC decoder checks
+# AAC checks
 
 Run from the workspace root in the Nix development shell. The harness is
-internal. The packaged decoder has no dependencies.
+internal. The packaged crate has no dependencies.
 
 ```sh
 just test kodecs-aac kodecs-aac-harness
@@ -9,6 +9,7 @@ bash kodecs-aac-harness/parity.sh
 bash kodecs-aac-harness/vectors.sh
 bash kodecs-aac-harness/bench.sh
 swole sim --report .tmp/alloc.json -- -p kodecs-aac-harness --bench decode
+swole bench -- -p kodecs-aac-harness --bench encode
 ```
 
 The parity example compiles the Rattle case drivers as Rust and checks their
@@ -22,7 +23,19 @@ nix develop .#nightly --command env RUSTFLAGS=-Zsanitizer=address cargo test \
     -p kodecs-aac-harness --example parity --target x86_64-unknown-linux-gnu
 ```
 
-The conformance script downloads hash-pinned ISO/IEC 14496-26 vectors and
+`tests/encode.rs` encodes every layout at every rate, sweeps the bitrate, and
+holds the size of each access unit and the sum of all to their limits.
+Synthetic music, speech and castanets (`src/fixtures.rs`) have bounds on their
+SNR, log spectral distance and noise-to-mask ratio, which works much like
+that of PEAQ (`src/quality.rs`). A change that improves them should raise the
+bounds.
+
+`vectors.sh` needs FFmpeg 9.0. It first has FFmpeg decode those streams, which
+must match `kodecs-aac` at the full-accuracy limits, and compares the quality
+with that of FFmpeg's encoder. They travel as LOAS (`src/loas.rs`), as ADTS
+can't signal 7.1 with side speakers.
+
+It then downloads hash-pinned ISO/IEC 14496-26 vectors and
 reference PCM from the FATE suite. It checks each in-scope stream against
 FFmpeg at the full-accuracy limits and checks the peak error against the
 quantized 16-bit references. It also compares every channel to direct

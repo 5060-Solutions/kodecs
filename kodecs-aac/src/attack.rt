@@ -1,0 +1,78 @@
+//! When to change to short windows. An encoder that holds back no more than the overlap of its transform learns of an attack
+//! in the frame that has it, whose own window is then the last that can still lead over to short ones. They cover it if it is
+//! late enough in the frame. One that comes earlier stays in a long window, and gets a lower noise limit instead.
+
+use crate::bands::{real, sample};
+use crate::levels::Real;
+
+const LONG: u8 = 0;
+const START: u8 = 1;
+const SHORT: u8 = 2;
+const STOP: u8 = 3;
+
+/// What stays of a channel's last samples.
+#[derive(Clone, Copy, Drop)]
+pub struct Watch {
+    last: f32,
+    /// The level that an attack has to stand out from.
+    level: f32,
+}
+
+pub const QUIET: Watch = Watch { last: 0.0, level: 0.0 };
+
+/// Attacks stand out this many times.
+const RATIO: f32 = 10.0;
+/// About 70 dB below full scale, for 128 samples.
+const FLOOR: f32 = 1e-5;
+
+/// Whether there is an attack in the part of these samples that short windows would cover in the next frame.
+pub fn attacked(samples: &[f32; 1024], watch: &mut Watch) -> bool {
+    let mut last = real(watch.last);
+    let mut level = real(watch.level);
+    let mut found = false;
+    for block in 0..8usize {
+        let mut energy = real(0.0);
+        for i in block * 128..block * 128 + 128 {
+            let now = real(samples[i]);
+            // Low frequencies change slowly, and would hide an attack.
+            let step = now - last * 0.9;
+            last = now;
+            energy += step * step;
+        }
+        if block >= 4 && energy > level * real(RATIO) + real(FLOOR) { found = true; }
+        level = level * 0.6 + energy * 0.4;
+    }
+    watch.last = sample(last);
+    watch.level = sample(level);
+    found
+}
+
+/// The `window_sequence` after another, and `window_shape` in the lowest bit. `late` is whether the last frame had an attack:
+/// only the short windows of this one cover it. One in this frame needs a window now that can lead over to them.
+pub fn next(before: u8, late: bool, attack: bool) -> u8 {
+    let sequence = match before >> 1 {
+        START => SHORT,
+        SHORT => if late || attack { SHORT } else { STOP },
+        _ => if attack { START } else { LONG },
+    };
+    // The Kaiser window, which keeps strong lines out of cells far from them.
+    sequence << 1 | 1
+}
+
+/// Puts short windows that are about as loud as each other in one group, up to four.
+pub fn groups(lines: &[f32; 1024], other: Option<&[f32; 1024]>) -> (u8, [u8; 8]) {
+    let mut sizes = [0u8; 8];
+    let mut group = 0usize;
+    let mut before = real(0.0);
+    for w in 0..8usize {
+        let mut energy: Real = real(1e-3);
+        for i in w * 128..w * 128 + 128 {
+            energy += real(lines[i]) * real(lines[i]);
+            if let Some(other) = other { energy += real(other[i]) * real(other[i]); }
+        }
+        if w > 0 && group < 3 && (energy > before * 4.0 || energy * 8.0 < before) { group += 1; }
+        before = energy;
+        sizes[group & 7] = sizes[group & 7].saturating_add(1);
+    }
+    (group.min(3) as u8 + 1, sizes)
+}

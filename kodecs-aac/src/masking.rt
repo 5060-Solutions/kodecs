@@ -1,0 +1,204 @@
+//! How much noise each cell hides. Each band masks its neighbors, less so with each Bark of distance (Zwicker and Fastl,
+//! Psychoacoustics), and noise masks better than a tone does (Johnston, Transform Coding of Audio Signals Using Perceptual
+//! Noise Criteria, 1988).
+
+use std::num::casts::FloatCast;
+use crate::bands::{real, sample};
+use crate::grid::{CELLS, Grid};
+use crate::levels::{Real, decibels, exp2, log2};
+
+/// What a band width and a rate make of the masking, for one length of window.
+#[derive(Clone, Copy, Drop)]
+pub struct Slopes {
+    /// What a band's noise limit passes on to the next one, and to the one before.
+    up: [f32; 64],
+    down: [f32; 64],
+    /// The energy that can't be heard on its own.
+    quiet: [f32; 64],
+}
+
+/// Traunmüller, Analytical expressions for the tonotopic sensory scale (1990).
+fn bark(hertz: Real) -> Real {
+    hertz * 26.81 / (hertz + 1960.0) - 0.53
+}
+
+/// Terhardt, Calculating virtual pitch (1979), in decibels of sound pressure.
+fn threshold(hertz: Real) -> Real {
+    let kilo = hertz.max(real(20.0)) * 0.001;
+    let dip = kilo - 3.3;
+    let square = kilo * kilo;
+    exp2(log2(kilo) * real(-0.8)) * 3.64 - exp2(dip * dip * real(-0.86561702)) * 6.5 + square * square * 0.001
+}
+
+/// `full` is the energy that a sine of full scale has in one window. We take it as 96 dB of sound pressure.
+pub fn slopes(rate: u32, swb: &[u16], lines: u32, full: Real) -> Slopes {
+    let mut it = Slopes { up: [0.0; 64], down: [0.0; 64], quiet: [0.0; 64] };
+    let rate: Real = rate.cast();
+    let lines: Real = lines.cast();
+    let width = rate * 0.5 / lines;
+    let mut before = real(0.0);
+    for b in 1..swb.len().min(64) {
+        let (low, high): (Real, Real) = (swb[b - 1].cast(), swb[b].cast());
+        let middle = bark((low + high) * 0.5 * width);
+        let far = middle - before;
+        before = middle;
+        it.up[b - 1] = sample(decibels(far * real(-15.0)));
+        it.down[b - 1] = sample(decibels(far * real(-30.0)));
+        // The least within the band, whose edges are above or below the ear's best frequency.
+        let best = real(3300.0).max(low * width).min(high * width);
+        it.quiet[b - 1] = sample(full * decibels(threshold(best) - 96.0));
+    }
+    it
+}
+
+/// One channel of a frame on its way into the stream.
+#[derive(Clone, Copy, Drop)]
+pub struct Track {
+    pub lines: [f32; 1024],
+    /// Their magnitudes to the power of 3/4, which is what the quantizer rounds.
+    pub roots: [f32; 1024],
+    pub levels: [i16; 1024],
+    /// Of each cell, the energy, the noise limit, the sum of the square roots of the magnitudes, and the largest of `roots`.
+    pub energy: [f32; CELLS],
+    pub limit: [f32; CELLS],
+    pub form: [f32; CELLS],
+    pub peak: [f32; CELLS],
+    /// The fourth root of the limit.
+    pub quarter: [f32; CELLS],
+    /// The scalefactor for a noise energy of 1.
+    pub offset: [f32; CELLS],
+    /// The scalefactor, or -1 for a cell of zeros.
+    pub scale: [i16; CELLS],
+    pub book: [u8; CELLS],
+}
+
+pub const EMPTY: Track = Track {
+    lines: [0.0; 1024],
+    roots: [0.0; 1024],
+    levels: [0; 1024],
+    energy: [0.0; CELLS],
+    limit: [0.0; CELLS],
+    form: [0.0; CELLS],
+    peak: [0.0; CELLS],
+    quarter: [0.0; CELLS],
+    offset: [0.0; CELLS],
+    scale: [-1; CELLS],
+    book: [0; CELLS],
+};
+
+fn measure_cell(track: &mut Track, grid: &Grid, cell: usize)
+    requires { cell < 127 }
+{
+    let (from, to) = grid.span(cell);
+    let (mut energy, mut form, mut peak) = (real(0.0), real(0.0), real(0.0));
+    for i in from..to {
+        let size = real(track.lines[i]).abs();
+        let root = size.sqrt();
+        let power = root * root.sqrt();
+        track.roots[i] = sample(power);
+        energy += size * size;
+        form += root;
+        peak = peak.max(power);
+    }
+    track.energy[cell] = sample(energy);
+    track.form[cell] = sample(form);
+    track.peak[cell] = sample(peak);
+}
+
+pub fn measure(track: &mut Track, grid: &Grid) {
+    for cell in 0..grid.cells() { measure_cell(track, grid, cell); }
+}
+
+/// The share of a cell's energy that it hides in noise of its own. The mean of the square roots of the magnitudes says how flat
+/// it is: for noise, its fourth power is about 0.46 of the mean of the squares.
+fn own(track: &Track, grid: &Grid, cell: usize) -> Real
+    requires { cell < 127 }
+{
+    let energy = real(track.energy[cell]);
+    if !(energy > real(1e-9)) { return real(0.0); }
+    let (from, to) = grid.span(cell);
+    let count: Real = ((to - from) as u32).cast();
+    let mean = real(track.form[cell]) / count;
+    let square = mean * mean;
+    let flat = log2(square * square * count / energy) + 1.1;
+    // From 0 for noise to 1 for a tone.
+    let tone = (flat * real(-0.25)).max(real(0.0)).min(real(1.0));
+    energy * decibels(tone * real(-10.0) - 9.0)
+}
+
+/// Works out the noise limits. `past` has those of the last long window, or infinity: noise spreads over the whole window, and
+/// so ahead of whatever just became loud, unless the limit stays near what it was.
+pub fn mask(track: &mut Track, grid: &Grid, slopes: &Slopes, past: &mut [f32; 64]) {
+    let bands = (grid.bands as usize).min(63);
+    let cells = grid.cells();
+    let short = grid.short();
+    for g in 0..grid.groups as usize {
+        if g >= 8 { break; }
+        let first = g * bands;
+        let size: Real = grid.sizes[g].cast();
+        let mut carry = real(0.0);
+        for b in 0..bands {
+            let cell = first + b;
+            if cell >= cells { break; }
+            carry = own(track, grid, cell).max(carry * real(slopes.up[b]));
+            track.limit[cell] = sample(carry);
+        }
+        carry = real(0.0);
+        for back in 0..bands {
+            let b = bands - 1 - back;
+            let cell = first + b;
+            if cell >= cells { continue; }
+            carry = real(track.limit[cell]).max(carry);
+            let mut limit = carry;
+            carry *= real(slopes.down[b]);
+            if short {
+                limit = limit.max(real(slopes.quiet[b]) * size);
+            } else {
+                let kept = limit;
+                limit = limit.min(real(past[b]) * 6.0).max(limit * 0.03).max(real(slopes.quiet[b]));
+                past[b] = sample(kept);
+            }
+            track.limit[cell] = sample(limit);
+        }
+    }
+    if short { *past = [f32::INFINITY; 64]; }
+}
+
+/// What the search for a scalefactor starts from. For noise that is spread evenly between two steps of the quantizer, whose
+/// steps grow with the fourth root of the magnitude, the energy is 4/27 of the form times the step to the power of 3/2.
+pub fn prepare(track: &mut Track, grid: &Grid) {
+    for cell in 0..grid.cells() {
+        let limit = real(track.limit[cell]);
+        track.quarter[cell] = sample(limit.sqrt().sqrt());
+        track.offset[cell] = sample(log2(real(6.75) / real(track.form[cell]).max(real(1e-9))) * 2.6666667 + 160.0);
+    }
+}
+
+/// Codes the sum and the difference of two channels in each cell where that takes fewer bits.
+pub fn join(left: &mut Track, right: &mut Track, grid: &mut Grid) {
+    for cell in 0..grid.cells() {
+        grid.joint[cell] = false;
+        let (from, to) = grid.span(cell);
+        let mut cross = real(0.0);
+        for i in from..to { cross += real(left.lines[i]) * real(right.lines[i]); }
+        let (l, r) = (real(left.energy[cell]), real(right.energy[cell]));
+        let middle = ((l + r) * 0.25 + cross * 0.5).max(real(0.0));
+        let side = ((l + r) * 0.25 - cross * 0.5).max(real(0.0));
+        // Each of the two has the noise of both.
+        let limit = real(left.limit[cell]).min(real(right.limit[cell])) * 0.5;
+        let apart = (l / real(left.limit[cell]) + 1.0) * (r / real(right.limit[cell]) + 1.0);
+        let together = (middle / limit + 1.0) * (side / limit + 1.0);
+        if together < apart {
+            grid.joint[cell] = true;
+            for i in from..to {
+                let (l, r) = (real(left.lines[i]), real(right.lines[i]));
+                left.lines[i] = sample((l + r) * 0.5);
+                right.lines[i] = sample((l - r) * 0.5);
+            }
+            measure_cell(left, grid, cell);
+            measure_cell(right, grid, cell);
+            left.limit[cell] = sample(limit);
+            right.limit[cell] = sample(limit);
+        }
+    }
+}

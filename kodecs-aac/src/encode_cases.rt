@@ -1,0 +1,64 @@
+//! What Rattle's interpreter runs on each line of `mir/cases.txt`. The tests in `kodecs-aac-harness` compile this same file
+//! as Rust, against the translation, so it has to mean the same in both languages.
+
+use crate::encode::{EncodeError, State, encode, load, plan};
+
+fn mixed(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(0x100000001b3).rotate_left(5)
+}
+
+fn failed(hash: u64, error: EncodeError) -> u64 {
+    mixed(hash, match error {
+        EncodeError::Rate => 201,
+        EncodeError::Channels => 202,
+        EncodeError::Bitrate => 203,
+        EncodeError::Sample => 204,
+        EncodeError::Size => 205,
+    })
+}
+
+/// The `channelConfiguration`, the rate in units of 25 Hz (two bytes) and the bitrate in thousands (two bytes). Then there is a
+/// frame for each byte: silence, noise that starts anywhere in the frame, or samples that nothing can encode.
+pub fn encode_cases(bytes: &[u8]) -> u64 {
+    if bytes.len() < 5 { return 0; }
+    let rate = (bytes[1] as u32 * 256 + bytes[2] as u32) * 25;
+    let bitrate = (bytes[3] as u32 * 256 + bytes[4] as u32) * 1000;
+    let plan = match plan(rate, bytes[0], bitrate) {
+        Ok(it) => it,
+        Err(e) => return failed(17, e),
+    };
+    let [first, second] = plan.config();
+    let mut hash = mixed(mixed(mixed(17, first as u64), second as u64), plan.most_bytes() as u64);
+    let mut state = State::new();
+    let mut unit = [0u8; 5376];
+    let mut noise = 0x9e3779b97f4a7c15u64;
+    for &it in &bytes[5..] {
+        for channel in 0..plan.channels() as usize {
+            let mut samples = [0.0f32; 1024];
+            let start = (it & 31) as usize * 32;
+            for sample in samples[start..].iter_mut() {
+                noise = mixed(noise, 0x9e3779b97f4a7c15);
+                let bits = (noise >> 32) as u32;
+                *sample = match it >> 5 {
+                    0 => 0.0,
+                    // From 1/8 to 1/4, from 2^-11 to 2^-10, and then too much for anything.
+                    1..=3 => f32::from_bits(bits & 0x807f_ffff | 0x3e00_0000),
+                    4..=6 => f32::from_bits(bits & 0x807f_ffff | 0x3a00_0000),
+                    _ => f32::from_bits(bits | 0x7f80_0000),
+                };
+            }
+            if let Err(e) = load(&plan, &mut state, channel, &samples, 0, 1) { hash = failed(hash, e); }
+        }
+        match encode(&plan, &mut state, &mut unit) {
+            Ok(length) => {
+                hash = mixed(hash, length as u64);
+                for &byte in unit[..length.min(5376)].iter() { hash = mixed(hash, byte as u64); }
+            }
+            Err(e) => hash = failed(hash, e),
+        }
+    }
+    match encode(&plan, &mut state, &mut unit[..plan.most_bytes().clamp(1, 5377) - 1]) {
+        Ok(_) => 0,
+        Err(e) => failed(hash, e),
+    }
+}

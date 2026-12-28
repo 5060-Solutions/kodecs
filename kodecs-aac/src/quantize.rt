@@ -1,0 +1,397 @@
+//! Scalefactors, quantized lines, codebooks, and what they cost.
+
+use std::num::casts::FloatCast;
+use crate::bands::{real, sample};
+use crate::codes::{CODES, PAIRS, QUADS, SCALES, SIGNED_PAIRS, SIGNED_QUADS, STARTS};
+use crate::grid::{CELLS, Grid};
+use crate::levels::{Real, exp2, log2};
+use crate::masking::Track;
+use crate::writer::BitWriter;
+
+/// The largest magnitude that an escape can stand for.
+const LARGEST: i32 = 8191;
+/// Two scalefactors after each other differ by no more.
+const REACH: i32 = 60;
+/// What a magnitude needs above a whole number to be rounded up. Rounding down more often than up takes fewer bits, and lines
+/// are more often below the middle between two steps than above it.
+const ROUND: f32 = 0.4054;
+/// Sizes from which nothing is sent.
+pub const COARSEST: u32 = 400;
+
+/// How coarse a frame is. Each cell has noise halfway, in decibels, between its limit and what all cells have on average: noise
+/// at the limits everywhere hides best but takes far more bits than even noise, and few streams have enough for it.
+#[derive(Clone, Copy, Drop)]
+pub struct Coarseness {
+    factor: f32,
+    /// Nothing is sent at all.
+    all: bool,
+}
+
+/// `middle` is the mean of the fourth roots of the limits.
+pub fn coarseness(size: u32, middle: Real) -> Coarseness {
+    let steps: Real = size.cast();
+    // Half a decibel each, from 90 below the limits on. This is squared before it counts.
+    Coarseness { factor: sample(middle * exp2((steps - 180.0) * 0.083048205)), all: size >= COARSEST }
+}
+
+/// Three quarters of a scalefactor's step, as a power of 2: what `roots` are divided by.
+fn divisor(scale: i32) -> Real {
+    const SIXTEENTHS: [f32; 16] = [
+        1.0, 1.0442737824274138, 1.0905077326652577, 1.1387886347566916, 1.189207115002721, 1.2418578120734840,
+        1.2968395546510096, 1.3542555469368927, 1.4142135623730951, 1.4768261459394993, 1.5422108254079407,
+        1.6104903319492543, 1.681792830507429, 1.7562521603732995, 1.8340080864093424, 1.9152065613971474,
+    ];
+    let steps = (160 - scale.clamp(0, 255)) * 3;
+    let exponent = ((steps >> 4) + 127).clamp(1, 254) as u32;
+    real(SIXTEENTHS[(steps & 15) as usize]) * real(f32::from_bits(exponent << 23))
+}
+
+/// How far from what the noise asks for a scalefactor may move.
+const PLAY: usize = 6;
+/// What it costs to move one, for each line, in 1/256 of a bit. The noise grows by 2^(3/8) with each step, the bits shrink by
+/// 3/16, and at the start the two are worth the same.
+const MOVED: [u32; 2 * PLAY + 1] = [127, 92, 61, 36, 17, 4, 0, 5, 21, 50, 94, 156, 241];
+
+/// Moves scalefactors toward each other where that saves more bits than it costs, by the shortest path.
+fn smooth(track: &mut Track, grid: &Grid) {
+    let mut paths = [[0u8; 13]; CELLS];
+    let mut costs = [0u32; 13];
+    let mut last = -1i32;
+    for cell in 0..grid.cells() {
+        let scale = track.scale[cell] as i32;
+        if scale < 0 { continue; }
+        let (from, to) = grid.span(cell);
+        let count = (to - from) as u32;
+        let mut next = [0u32; 13];
+        for k in 0..13usize {
+            let (mut best, mut path) = (u32::MAX, 0u8);
+            for j in 0..13usize {
+                let step = scale.saturating_sub(last).saturating_add(k as i32 - j as i32).clamp(-REACH, REACH) + REACH;
+                let bits = if last < 0 { 0 } else { SCALES[step as usize] & 31 };
+                let cost = costs[j].saturating_add(256 * bits);
+                if cost < best { (best, path) = (cost, j as u8); }
+            }
+            next[k] = best.saturating_add(count * MOVED[k]);
+            paths[cell][k] = path;
+        }
+        costs = next;
+        last = scale;
+    }
+    let mut at = 0usize;
+    for k in 1..13usize { if costs[k] < costs[at.min(12)] { at = k; } }
+    let cells = grid.cells();
+    for back in 0..cells {
+        let cell = cells - 1 - back;
+        let scale = track.scale[cell] as i32;
+        if scale < 0 { continue; }
+        track.scale[cell] = (scale + at.min(12) as i32 - PLAY as i32).clamp(0, 255) as i16;
+        at = paths[cell][at.min(12)] as usize;
+    }
+}
+
+/// Picks the scalefactor of each cell, and quantizes it.
+pub fn quantize(track: &mut Track, grid: &Grid, coarse: &Coarseness, bands: usize) {
+    let cells = grid.cells();
+    let mut highest = -1i32;
+    for cell in 0..cells {
+        track.scale[cell] = -1;
+        let square = real(track.quarter[cell]) * real(coarse.factor);
+        let noise = square * square;
+        let band = if grid.bands == 0 { 0 } else { cell % grid.bands as usize };
+        if coarse.all || band >= bands || !(real(track.energy[cell]) > noise) { continue; }
+        let wanted: i32 = (real(track.offset[cell]) + log2(noise) * 2.6666667).round().cast();
+        let peak = real(track.peak[cell]);
+        let scale = wanted.clamp(0, 255);
+        if peak * divisor(scale) + real(ROUND) < real(1.0) { continue; }
+        track.scale[cell] = scale as i16;
+        highest = highest.max(scale);
+    }
+    smooth(track, grid);
+    for cell in 0..cells {
+        let (from, to) = grid.span(cell);
+        let scale = track.scale[cell] as i32;
+        if scale < 0 {
+            for i in from..to { track.levels[i] = 0; }
+            continue;
+        }
+        // No magnitude may be larger than an escape.
+        let least: i32 = (log2(real(track.peak[cell]) * 0.000122085) * 5.3333333 + 160.0).ceil().cast();
+        let scale = scale.max(highest.saturating_sub(REACH)).max(least).clamp(0, 255);
+        let mut some = false;
+        let factor = divisor(scale);
+        for i in from..to {
+            let size: i32 = (real(track.roots[i]) * factor + real(ROUND)).cast();
+            let size = size.clamp(0, LARGEST) as i16;
+            some = some || size != 0;
+            track.levels[i] = if track.lines[i] < 0.0 { -size } else { size };
+        }
+        track.scale[cell] = if some { scale.clamp(0, 255) as i16 } else { -1 };
+    }
+}
+
+/// How many bands have to be sent for all cells that aren't zeros.
+pub fn extent(track: &Track, grid: &Grid) -> usize {
+    let bands = grid.bands as usize;
+    let mut most = 0;
+    for cell in 0..grid.cells() {
+        if track.scale[cell] >= 0 && bands > 0 { most = (cell % bands + 1).max(most); }
+    }
+    most
+}
+
+/// For a book that hasn't got the numbers.
+const NEVER: u32 = 1 << 20;
+
+fn escape(size: i32) -> u32 {
+    if size < 16 { 0 } else { 2 * (31 - (size as u32).leading_zeros().min(27)) - 3 }
+}
+
+/// The bits that each book takes for these lines.
+fn tally(levels: &[i16]) -> [u32; 12] {
+    let mut largest = 0i32;
+    for &it in levels { largest = largest.max((it as i32).abs()); }
+    let mut costs = [NEVER; 12];
+    if largest == 0 { costs[0] = 0; }
+    if largest <= 2 {
+        let mut sum = 0u64;
+        for at in 0..levels.len() / 4 {
+            let mut index = 0u32;
+            for i in 4 * at..(4 * at + 4).min(levels.len()) {
+                let it = levels[i] as i32;
+                let digit = if largest <= 1 { it + 1 } else { it.abs() };
+                index = index.wrapping_mul(3).wrapping_add(digit.clamp(0, 2) as u32);
+            }
+            let index = index.min(80) as usize;
+            sum = sum.wrapping_add(if largest <= 1 { SIGNED_QUADS[index] } else { QUADS[index] });
+        }
+        if largest <= 1 {
+            costs[1] = (sum & 0xfff) as u32;
+            costs[2] = (sum >> 12 & 0xfff) as u32;
+            sum >>= 24;
+        }
+        costs[3] = (sum & 0xfff) as u32;
+        costs[4] = (sum >> 12 & 0xfff) as u32;
+    }
+    let mut sum = 0u64;
+    let mut signed = 0u32;
+    let mut escapes = 0u32;
+    for at in 0..levels.len() / 2 {
+        if 2 * at + 1 >= levels.len() { break; }
+        let (a, b) = (levels[2 * at] as i32, levels[2 * at + 1] as i32);
+        let index = 9 * (a.clamp(-4, 4) + 4) + b.clamp(-4, 4) + 4;
+        signed = signed.wrapping_add(SIGNED_PAIRS[index as usize]);
+        let (a, b) = (a.abs(), b.abs());
+        sum = sum.wrapping_add(PAIRS[(17 * a.min(16) + b.min(16)) as usize]);
+        if largest >= 16 { escapes = escapes.wrapping_add(escape(a)).wrapping_add(escape(b)); }
+    }
+    if largest <= 4 {
+        costs[5] = signed & 0xfff;
+        costs[6] = signed >> 12 & 0xfff;
+    }
+    if largest <= 7 {
+        costs[7] = (sum & 0xfff) as u32;
+        costs[8] = (sum >> 12 & 0xfff) as u32;
+    }
+    if largest <= 12 {
+        costs[9] = (sum >> 24 & 0xfff) as u32;
+        costs[10] = (sum >> 36 & 0xfff) as u32;
+    }
+    costs[11] = ((sum >> 48 & 0xfff) as u32).wrapping_add(escapes);
+    // Such a cell also has a scalefactor.
+    if largest == 0 { for book in 1..12usize { costs[book] = costs[book].wrapping_add(1); } }
+    costs
+}
+
+/// The cheapest of these, and which it is.
+fn least(costs: &[u32; 12]) -> (u32, u8)
+    ensures { result.1 < 12 }
+{
+    let mut best = (costs[0], 0u8);
+    for book in 1..12u8 {
+        if costs[book as usize] < best.0 { best = (costs[book as usize], book); }
+    }
+    (best.0, best.1.min(11))
+}
+
+/// Picks the codebooks, by the shortest path over the bands of each group. A run of bands with the same book is a section,
+/// whose book and length take a few bits.
+fn choose(track: &mut Track, grid: &Grid) {
+    let bands = grid.bands as usize;
+    let sent = (grid.sent as usize).min(63);
+    // Four bits of book, and the length. The bits of a longer length are left out here.
+    let header = if grid.short() { 7 } else { 9 };
+    for g in 0..grid.groups as usize {
+        if g >= 8 { break; }
+        let first = g * bands;
+        let mut paths = [[0u8; 12]; 64];
+        let mut costs = [0u32; 12];
+        let mut last = 0u8;
+        for b in 0..sent {
+            let cell = first + b;
+            if cell >= CELLS - 1 { break; }
+            let (from, to) = grid.span(cell);
+            let bits = tally(&track.levels[from..to]);
+            let (best, book) = least(&costs);
+            let change = if b == 0 { header } else { best.saturating_add(header) };
+            for k in 0..12usize {
+                let stay = if b == 0 { NEVER } else { costs[k] };
+                let (cost, from) = if stay <= change { (stay, k as u8) } else { (change, book) };
+                costs[k] = cost.saturating_add(bits[k]);
+                paths[b][k] = from;
+            }
+            last = least(&costs).1;
+        }
+        for back in 0..sent {
+            let b = sent - 1 - back;
+            let cell = first + b;
+            if cell >= CELLS { continue; }
+            track.book[cell] = last;
+            last = paths[b][last.min(11) as usize];
+        }
+    }
+}
+
+/// Picks the codebooks, which leaves nothing open.
+pub fn finish(track: &mut Track, grid: &Grid) {
+    choose(track, grid);
+    // Cells of zeros in a section with others have a scalefactor that nobody needs. Repeating the last takes one bit.
+    let bands = grid.bands as usize;
+    let mut last = global(track, grid);
+    for cell in 0..grid.cells() {
+        if track.scale[cell] >= 0 { last = track.scale[cell]; }
+        else if track.book[cell] != 0 && bands > 0 && cell % bands < grid.sent as usize { track.scale[cell] = last; }
+    }
+}
+
+/// The scalefactor of the first cell that isn't zeros, which `global_gain` has.
+fn global(track: &Track, grid: &Grid) -> i16
+    ensures { ⊤ }
+{
+    for cell in 0..grid.cells() {
+        if track.scale[cell] >= 0 { return track.scale[cell]; }
+    }
+    0
+}
+
+/// Where bits go. Counting them runs the same code as writing them, so the two can't differ.
+pub trait Sink {
+    fn put(&mut self, value: u32, count: u32)
+        requires { count ≤ 24 };
+}
+
+pub struct Count {
+    pub bits: u32,
+}
+
+impl Drop for Count {
+    fn drop(&mut self);
+}
+
+impl Sink for Count {
+    #[inline]
+    fn put(&mut self, _value: u32, count: u32) {
+        self.bits = self.bits.saturating_add(count);
+    }
+}
+
+impl Sink for BitWriter<'_> {
+    #[inline]
+    fn put(&mut self, value: u32, count: u32) {
+        BitWriter::put(self, value, count);
+    }
+}
+
+fn word<S: Sink>(to: &mut S, entry: u32) {
+    to.put(entry >> 5 & 0x7_ffff, (entry & 31).min(24));
+}
+
+/// An `individual_channel_stream` without its `ics_info`, which `info` writes for the first channel of a pair or none.
+pub fn emit<S: Sink>(track: &Track, grid: &Grid, to: &mut S) {
+    let bands = grid.bands as usize;
+    let sent = grid.sent as usize;
+    let short = grid.short();
+    let (bits, longest) = if short { (3, 7) } else { (5, 31) };
+    for g in 0..grid.groups as usize {
+        if g >= 8 { break; }
+        let first = g * bands;
+        let mut from = 0usize;
+        for b in 0..sent {
+            let cell = first + b;
+            if cell >= CELLS - 1 { break; }
+            if b + 1 < sent && track.book[cell + 1] == track.book[cell] { continue; }
+            to.put(track.book[cell] as u32, 4);
+            let mut left = (b + 1).saturating_sub(from) as u32 & 63;
+            for _i in 0..9usize {
+                to.put(left.min(longest), bits);
+                if left < longest { break; }
+                left -= longest;
+            }
+            from = b + 1;
+        }
+    }
+    let mut last = global(track, grid) as i32;
+    for g in 0..grid.groups as usize {
+        for b in 0..sent {
+            let cell = g.min(8) * bands + b;
+            if cell >= CELLS { break; }
+            if track.book[cell] == 0 { continue; }
+            let scale = track.scale[cell] as i32;
+            word(to, SCALES[(scale.saturating_sub(last).clamp(-REACH, REACH) + REACH) as usize]);
+            last = scale;
+        }
+    }
+    // Neither pulses, nor temporal noise shaping, nor gain control.
+    to.put(0, 3);
+    for g in 0..grid.groups as usize {
+        for b in 0..sent {
+            let cell = g.min(8) * bands + b;
+            if cell >= CELLS - 1 { break; }
+            let (from, end) = grid.span(cell);
+            spectrum(to, track.book[cell], &track.levels[from..end]);
+        }
+    }
+}
+
+/// The first eight bits of an `individual_channel_stream`.
+pub fn gain<S: Sink>(track: &Track, grid: &Grid, to: &mut S) {
+    to.put(global(track, grid).clamp(0, 255) as u32, 8);
+}
+
+fn spectrum<S: Sink>(to: &mut S, book: u8, levels: &[i16]) {
+    if book == 0 || book > 11 { return; }
+    let start = STARTS[book as usize - 1] as usize;
+    let (count, radix, least) = match book {
+        1 | 2 => (4, 3, -1),
+        3 | 4 => (4, 3, 0),
+        5 | 6 => (2, 9, -4),
+        7 | 8 => (2, 8, 0),
+        9 | 10 => (2, 13, 0),
+        _ => (2, 17, 0),
+    };
+    for at in 0..levels.len() / count {
+        let mut index = 0u32;
+        let (mut signs, mut signed) = (0u32, 0u32);
+        for i in 0..count {
+            let Some(&it) = levels.get(at * count + i) else { break; };
+            let digit = if least < 0 { it as i32 - least } else { (it as i32).abs() };
+            index = index.wrapping_mul(radix).wrapping_add(digit.clamp(0, radix as i32 - 1) as u32);
+            if least == 0 && it != 0 {
+                signs = signs << 1 | (it < 0) as u32;
+                signed = signed.saturating_add(1);
+            }
+        }
+        word(to, CODES[(start + index.min(288) as usize).min(1240)]);
+        to.put(signs, signed.min(4));
+        if book == 11 {
+            for i in 0..count {
+                let Some(&it) = levels.get(at * count + i) else { break; };
+                let size = (it as i32).abs();
+                if size < 16 { continue; }
+                // As many ones as the number has bits more than 4, a zero, and those bits.
+                let few = (31 - (size as u32).leading_zeros().min(31)).clamp(4, 12);
+                to.put((1u32 << (few - 3)) - 2, few - 3);
+                to.put(size as u32, few);
+            }
+        }
+    }
+}

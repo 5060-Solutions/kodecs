@@ -3,17 +3,22 @@
 #![total]
 
 pub mod adts;
+mod attack;
 mod bands;
 mod bit_cases;
 mod bits;
 mod books;
 mod cases;
+mod codes;
 pub mod config;
 mod dct;
+pub mod encode;
+mod encode_cases;
 pub mod error;
 mod fft;
 pub mod frame;
 pub mod filterbank;
+mod grid;
 pub mod huffman;
 mod he_tables;
 pub mod hf;
@@ -23,16 +28,22 @@ pub mod sbr;
 mod ps;
 mod ics;
 mod lanes;
+mod levels;
+mod masking;
 pub mod planes;
 pub mod qmf;
+mod quantize;
 mod tables;
 mod stereo;
 mod tns;
+mod writer;
 
 fn main() -> u8 {
     let _up = qmf::upsample(&mut [0.0; 2048], &mut [0.0; 288], &mut [0.0; 1152], &mut qmf::QmfScratch::new());
     let _header = adts::adts_config(&[0xff, 0xf1]);
     let _block = bit_cases::block_cases(&[0x12, 0x08, 0, 0, 0, 7]);
+    let _range = encode::bitrates(48000, 2);
+    let _case = encode_cases::encode_cases(&[2, 7, 128, 0, 128, 40]);
     let bits = bit_cases::config_cases(&[0x12, 0x10]) != 0 && bit_cases::adts_cases(&[0xff, 0xf1]) != 0
         && bit_cases::spectral_cases(&[1, 4, 0]) != 0;
     if bits && cases::filterbank_cases(&[1, 2, 3, 4]) != 0 && cases::qmf_cases(&[1, 2, 3, 4]) != 0 { 0 } else { 1 }

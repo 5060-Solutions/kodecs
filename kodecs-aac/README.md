@@ -1,9 +1,9 @@
 # kodecs-aac
 
-AAC-LC, HE-AAC v1 and HE-AAC v2 decoding for native Rust and WebAssembly, including
-`+simd128`. The decoder accepts MPEG-4 raw access units or complete MPEG-2
-and MPEG-4 ADTS frames. It recognizes `mp4a.40.2`, `mp4a.40.02`, `mp4a.67`,
-`mp4a.40.5`, `mp4a.40.05` and `mp4a.40.29`.
+AAC-LC, HE-AAC v1 and HE-AAC v2 decoding and AAC-LC encoding for native Rust and
+`wasm32-unknown-unknown`, including `+simd128`. The decoder accepts MPEG-4 raw access
+units or complete MPEG-2 and MPEG-4 ADTS frames. It recognizes `mp4a.40.2`,
+`mp4a.40.02`, `mp4a.67`, `mp4a.40.5`, `mp4a.40.05` and `mp4a.40.29`.
 This crate is under evaluation and has no crates.io release yet.
 
 ```rust
@@ -48,11 +48,70 @@ which is not the order of WAVE or FFmpeg. By channel configuration:
 | 11 (6.1) | center, left, right, left surround, right surround, back center, LFE |
 | 12 (7.1) | center, left, right, left side, right side, left back, right back, LFE |
 
-A PCE lists its elements in the order front, side, back, LFE, and a frame
+The encoder takes its input in another order, that of WAVE and FFmpeg, as
+described below. A PCE lists its elements in the order front, side, back, LFE, and a frame
 matches them by element type and tag. For planar output, pass one
 mutable slice per channel to `decode_planar`. Both methods return samples
 per channel and allocate nothing during decode. A rejected packet leaves
 the output and decoder history untouched.
+
+## Encoding
+
+```rust
+use kodecs_aac::{ChannelLayout, EncodeError, Encoder};
+
+/// Interleaved samples to raw access units, and the `AudioSpecificConfig` for them.
+fn encode(pcm: &[f32]) -> Result<([u8; 5], Vec<Vec<u8>>), EncodeError> {
+    let mut encoder = Encoder::new(48000, ChannelLayout::Stereo, 128_000)?;
+    let mut buffer = vec![0; encoder.max_packet_len()];
+    let mut units = Vec::new();
+    let mut frame = [0.0; Encoder::FRAME_LEN * 2];
+    // A last frame of silence brings out the end of the input.
+    for samples in pcm.chunks(frame.len()).chain([&[][..]]) {
+        frame.fill(0.0);
+        frame[..samples.len()].copy_from_slice(samples);
+        let written = encoder.encode_interleaved(&frame, &mut buffer)?;
+        units.push(buffer[..written].to_vec());
+    }
+    Ok((encoder.config(), units))
+}
+# assert_eq!(encode(&[0.1; 5000])?.1.len(), 4);
+# Ok::<(), EncodeError>(())
+```
+
+The encoder takes the twelve standard rates from 8 to 96 kHz, and `f32`
+samples in one slice for each channel or interleaved. The channels are in the
+order of WAVE and FFmpeg. 7.1 with side speakers is
+`channelConfiguration` 12, as 7 has its extra pair in front. ADTS can't carry 12.
+
+| Layout | Channels | Configuration |
+| --- | --- | --- |
+| `Mono` | center | 1 |
+| `Stereo` | left, right | 2 |
+| `Surround30` | left, right, center | 3 |
+| `Surround40` | left, right, center, back center | 4 |
+| `Surround50` | left, right, center, left surround, right surround | 5 |
+| `Surround51` | left, right, center, LFE, left surround, right surround | 6 |
+| `Surround71` | left, right, center, LFE, left back, right back, left side, right side | 12 |
+
+There is no 6.1. An unknown rate, a bitrate outside `Encoder::bitrates`, a
+sample that isn't finite or is over 65536 times full scale, and a slice of the
+wrong size are errors, and leave the stream as it was.
+
+- A decoder gives `Encoder::PRIMING` samples, 1024 per channel, before the
+  first one of the input. The encoder holds back nothing else.
+- `set_bitrate` takes effect with the next frame, bandwidth included, and
+  keeps the stream and its `AudioSpecificConfig`.
+- The stream never spends more than its bitrate. Frames that need less leave
+  up to one largest unit for later ones, and what they never need isn't
+  filled up. No access unit is over 6144 bits for each channel but the LFE.
+- The `AudioSpecificConfig` says that there is no SBR. Decoders, this one
+  included, may otherwise expect it at 24 kHz and below, and double the rate.
+
+It uses long and short windows, mid/side stereo, a masking model and a bit
+reservoir, but no TNS, noise substitution or intensity stereo. As it doesn't
+look ahead, an attack early in a frame stays in a long window. The encoder then
+lowers the noise there instead, which hides less of it than short windows do.
 
 ## Scope
 
@@ -93,6 +152,14 @@ Rust included, offline with plain Cargo and no snek. The workspace AAC
 harness replays interpreter results and checks the transforms against
 direct `f64` sums and full streams against ISO/IEC 14496-26 tolerances
 and FFmpeg 9.0.
+
+The proof covers the encoder in the same way: it can't panic, overflow or loop
+forever on any input. That its streams are right and sound good is tested.
+Every layout at every rate decodes with this crate and with FFmpeg 9.0 to
+the same samples. Tests also bound the size of the units and the quality of
+music, speech and attacks. On these synthetic fixtures the encoder has a higher
+SNR than FFmpeg's `aac` at no more bytes, but for one where FFmpeg takes twice
+the bitrate that it is given. Nobody has compared them by ear.
 
 MIT AND BSD-3-Clause. `src/bits.rt` derives from BSD-3-Clause ChromiumOS
 code (LICENSE-rbsp). The rest is MIT, adapted from the AAC bitstream and DSP programs in

@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-aac-harness"
-description = "AAC decoder conformance and transform reference tests"
+description = "AAC conformance, encoder quality and transform reference tests"
 publish = false
 license.workspace = true
 repository.workspace = true
@@ -23,4 +23,8 @@ test = true
 
 [[bench]]
 name = "decode"
+harness = false
+
+[[bench]]
+name = "encode"
 harness = false

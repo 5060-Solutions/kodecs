@@ -42,7 +42,9 @@ maintainer keep verdict.
      uncommitted local `[patch.crates-io]` / path override:
      - Rewire `rs/moq-audio` AAC encode and decode onto `kodecs-aac` (removing
        `symphonia-codec-aac` and `oxideav-aac`), running `moq-audio` tests and
-       measuring compile time, binary size, and encode/decode speed.
+       measuring compile time, binary size, and encode/decode speed. Take the
+       `AudioSpecificConfig` from `Encoder::config`: 7.1 is
+       `channelConfiguration` 12 there, which ADTS can't carry, and not 7.
      - Build the `wasm32-unknown-unknown +simd128` fallback path for
        `@moq/browser` (alongside `kodecs-opus`) and measure total brotli WASM
        bundle size and decode/encode latency against `@moq/libav` (`2.02 MiB`)
@@ -67,10 +69,6 @@ maintainer keep verdict.
 ## Hosts
 
 - linux - `just ci`, `kodecs-aac-harness`, and `wasm32` evaluation run on Linux
-
-## Required
-
-- [Implement AAC-LC encoder in kodecs-aac](/quest/m2/kodecs-aac/aac-lc-encoder.md) - completes AAC-LC encode needed by `moq-audio` and `@moq/browser`
 
 ## Closes
 
