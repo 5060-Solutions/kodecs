@@ -236,6 +236,12 @@ fn read_size(data: &mut &[u8]) -> Result<u16, Error> {
 	Ok(first + 4 * u16::from(take_byte(data)?))
 }
 
+/// Validate framing and return the total number of samples per channel without allocating.
+pub fn samples(packet: &[u8], sample_rate: u32) -> Result<usize, Error> {
+	let rate = SampleRate::try_from(sample_rate)?;
+	Ok(Packet::parse(packet)?.samples(rate))
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

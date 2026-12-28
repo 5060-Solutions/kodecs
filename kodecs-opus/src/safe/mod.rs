@@ -12,6 +12,7 @@ pub(crate) mod range;
 mod silk;
 mod soft_clip;
 
+pub use config::Bandwidth;
 pub use encoder::{Application, Encoder, InbandFec, Signal};
 pub use error::Error;
 pub use multistream::{Decoder, Mapping};

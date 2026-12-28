@@ -196,6 +196,7 @@ pub struct Encoder {
 	use_dtx: bool,
 	signal: Signal,
 	fec: InbandFec,
+	max_bandwidth: Bandwidth,
 	/// `None` picks a bitrate from the rate and channels.
 	user_bitrate: Option<i32>,
 	/// The bitrate the current packet targets.
@@ -233,6 +234,7 @@ impl Encoder {
 			use_dtx: false,
 			signal: Signal::Auto,
 			fec: InbandFec::Off,
+			max_bandwidth: Bandwidth::Full,
 			user_bitrate: None,
 			bitrate_bps: 3000 + fs * channels as i32,
 			voice_ratio: None,
@@ -325,6 +327,21 @@ impl Encoder {
 		}
 		self.silk_mode.packet_loss_percentage = i32::from(percent);
 		self.celt.set_loss_rate(i32::from(percent));
+		Ok(())
+	}
+
+	/// Limit coded bandwidth without changing the input rate or the RTP clock.
+	pub fn set_max_bandwidth(&mut self, bandwidth: Bandwidth) {
+		self.max_bandwidth = bandwidth;
+	}
+
+	/// Set encoder effort from 0 through 10.
+	pub fn set_complexity(&mut self, level: u8) -> Result<(), Error> {
+		if level > 10 {
+			return Err(Error::BadArg);
+		}
+		self.silk_mode.complexity = i32::from(level);
+		self.celt.set_complexity(usize::from(level));
 		Ok(())
 	}
 
@@ -429,7 +446,7 @@ impl Encoder {
 		let mut is_silence = is_digital_silence(pcm, lsb_depth);
 		let mut analysis_info = Info::default();
 		let mut analysis_read_bak = None;
-		if COMPLEXITY >= 7 && (16000..=48000).contains(&fs) {
+		if self.silk_mode.complexity >= 7 && (16000..=48000).contains(&fs) {
 			analysis_read_bak = Some(self.analysis.read_position());
 			analysis_info = self
 				.analysis
@@ -523,7 +540,15 @@ impl Encoder {
 
 		// The equivalent 20 ms rate, for mode, channel, and bandwidth decisions.
 		let loss = self.silk_mode.packet_loss_percentage;
-		let mut equiv_rate = compute_equiv_rate(self.bitrate_bps, channels, fs / frame_size as i32, loss, None);
+		let complexity = self.silk_mode.complexity;
+		let mut equiv_rate = compute_equiv_rate(
+			self.bitrate_bps,
+			channels,
+			fs / frame_size as i32,
+			complexity,
+			loss,
+			None,
+		);
 
 		let voice_est = match (self.signal, self.voice_ratio) {
 			(Signal::Voice, _) => 127,
@@ -554,7 +579,14 @@ impl Encoder {
 			self.state.stream_channels = channels;
 		}
 		let stream_channels = self.state.stream_channels;
-		equiv_rate = compute_equiv_rate(self.bitrate_bps, stream_channels, fs / frame_size as i32, loss, None);
+		equiv_rate = compute_equiv_rate(
+			self.bitrate_bps,
+			stream_channels,
+			fs / frame_size as i32,
+			complexity,
+			loss,
+			None,
+		);
 
 		// SILK's DTX, when the Opus layer's cannot run: without analysis, or over silence.
 		self.silk_mode.use_dtx = self.use_dtx && !(analysis_info.valid || is_silence);
@@ -637,6 +669,7 @@ impl Encoder {
 			self.bitrate_bps,
 			stream_channels,
 			fs / frame_size as i32,
+			complexity,
 			loss,
 			Some(self.state.mode),
 		);
@@ -704,7 +737,7 @@ impl Encoder {
 			24000 => Bandwidth::SuperWide,
 			_ => Bandwidth::Full,
 		};
-		self.state.bandwidth = self.state.bandwidth.min(nyquist);
+		self.state.bandwidth = self.state.bandwidth.min(nyquist).min(self.max_bandwidth);
 		if let Some(detected) = self.state.detected_bandwidth {
 			// Trust the detector less where a wider band would code transparently, and keep
 			// SILK and hybrid at wideband or more, where narrowing needs redundancy.
@@ -1504,18 +1537,36 @@ fn select_fec(band: &mut Bandwidth, rate: i32, loss: i32, previous: bool) -> boo
 }
 
 /// The rate of 20 ms frames at complexity 10 VBR equivalent to the current settings.
-fn compute_equiv_rate(bitrate: i32, channels: usize, frame_rate: i32, loss: i32, mode: Option<Mode>) -> i32 {
+fn compute_equiv_rate(
+	bitrate: i32,
+	channels: usize,
+	frame_rate: i32,
+	complexity: i32,
+	loss: i32,
+	mode: Option<Mode>,
+) -> i32 {
 	let mut equiv = bitrate;
 	// Smaller frames' overhead.
 	if frame_rate > 50 {
 		equiv -= (40 * channels as i32 + 20) * (frame_rate - 50);
 	}
 	// Complexity makes about 10% difference from 0 to 10.
-	equiv = equiv * (90 + COMPLEXITY) / 100;
+	equiv = equiv * (90 + complexity) / 100;
 	match mode {
 		None => equiv - equiv * loss / (12 * loss + 20),
-		Some(Mode::Celt) => equiv,
-		Some(_) => equiv - equiv * loss / (6 * loss + 10),
+		Some(Mode::Celt) => {
+			if complexity < 5 {
+				equiv * 9 / 10
+			} else {
+				equiv
+			}
+		}
+		Some(_) => {
+			if complexity < 2 {
+				equiv = equiv * 4 / 5;
+			}
+			equiv - equiv * loss / (6 * loss + 10)
+		}
 	}
 }
 
