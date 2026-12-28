@@ -1,9 +1,9 @@
-//! Opus in safe Rust, ported from scalar libopus 1.6.1.
+//! Opus in Rust, ported from scalar libopus 1.6.1.
 //!
 //! [`Decoder`] supports mono, stereo, and multistream [`Mapping`]s, and [`Encoder`] mono and
 //! stereo. Both accept interleaved `f32` or signed `i16` PCM. The [`packet`] module reads packet framing.
 //!
-//! The crate forbids `unsafe` code.
+//! The handwritten modules forbid `unsafe`. Only the private Rattle translation uses it.
 //!
 //! ```
 //! use kodecs_opus::{Application, Decoder, Encoder, Mapping};
@@ -17,7 +17,13 @@
 //! assert_eq!(decoder.final_range(), encoder.final_range());
 //! # Ok::<(), kodecs_opus::Error>(())
 //! ```
-#![forbid(unsafe_code)]
+#![expect(
+	clippy::allow_attributes,
+	clippy::allow_attributes_without_reason,
+	reason = "mir2rs generates its own lint attributes"
+)]
+
+include!(concat!(env!("OUT_DIR"), "/generated/private.rs"));
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
@@ -25,7 +31,11 @@ struct ReadmeDoctests;
 
 #[cfg(feature = "internals")]
 #[doc(hidden)]
+#[forbid(unsafe_code)]
+#[warn(clippy::allow_attributes, clippy::allow_attributes_without_reason)]
 pub mod internals;
+#[forbid(unsafe_code)]
+#[warn(clippy::allow_attributes, clippy::allow_attributes_without_reason)]
 mod safe;
 
 pub use safe::{Application, Decoder, Encoder, Error, InbandFec, Mapping, Signal, packet};

@@ -23,10 +23,6 @@ its own independently verifiable child before top-level CELT/SILK API wiring.
 
 - linux - run SILK harness and Rattle proof checks here.
 
-## Required
-
-- [framing, range, and comb](/quest/m2/rattle-port/kodecs-opus/framing-range-and-comb.md)
-
 ## Related
 
 - [CELT and API](/quest/m2/rattle-port/kodecs-opus/celt-and-api.md)

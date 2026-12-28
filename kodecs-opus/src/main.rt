@@ -1,0 +1,45 @@
+//! Native Opus kernels. Exercise the translated entry points with small frames.
+#![total]
+#![never_panics]
+
+pub mod decoder;
+pub mod encoder;
+pub mod comb;
+pub mod cases;
+pub mod config;
+pub mod packet;
+pub mod multistream;
+
+fn main() -> u8 {
+    let Some(rate) = config::sample_rate(48000) else { return 1 };
+    let _ = config::bandwidth(0);
+    let _ = config::samples_per_frame(0, rate);
+    let _ = packet::has_lbrr(&[0, 1]);
+    let _ = multistream::family0(1);
+    let _ = multistream::valid_mapping(1, 0, &[0]);
+    let _ = multistream::capacity(rate, 1, 960, 2, false);
+    let _ = multistream::duration(&[0, 1], 1, rate);
+    let _ = multistream::output_samples(960, 480, 1, false);
+    let mut buf = [0u8; 12];
+    let mut enc = encoder::Checkpoint::new(buf.len());
+    enc.bit_logp(&mut buf, true, 2);
+    enc.encode_bin(&mut buf, 0, 1, 1);
+    enc.patch_initial_bits(&mut buf, 1, 1);
+    enc.icdf(&mut buf, 0, &[128, 0], 8);
+    enc.uint(&mut buf, 3, 512);
+    let _ = enc.shrink(&mut buf, 10);
+    let _ = (enc.front(), enc.back(), enc.range(), enc.tell(), enc.tell_frac());
+    enc.skip_to_end(10);
+    if enc.finish(&mut buf[..10]).is_err() { return 1; }
+    let hash = cases::range_cases(&[3, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let Ok(tap) = comb::Tapset::try_from(2) else { return 1 };
+    let zero = std::num::MaybeNan::<f32>::new(0.0);
+    let filter = comb::filter(15, zero, tap);
+    let weights = [zero; 120];
+    let Ok(window) = comb::Window::try_from(&weights[..]) else { return 1 };
+    let Some(plan) = comb::comb(comb::fade(filter, filter, Some(window)), 17, 120) else { return 1 };
+    let mut samples = [zero; 137];
+    let mut out = [zero; 120];
+    if hash == 0 || comb::filter_into(&samples, plan, &mut out).is_err()
+        || comb::filter_in_place(&mut samples, plan).is_err() { 1 } else { 0 }
+}

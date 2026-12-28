@@ -30,7 +30,6 @@ in `kodecs-opus/README.md`.
 
 ## Related
 
-- [framing, range, and comb](/quest/m2/rattle-port/kodecs-opus/framing-range-and-comb.md)
 - [SILK](/quest/m2/rattle-port/kodecs-opus/silk.md)
 - [CELT and API](/quest/m2/rattle-port/kodecs-opus/celt-and-api.md)
 - [rattle2 float-DSP spike](https://github.com/kixel-ai/rattle2/issues/352)

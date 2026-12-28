@@ -43,12 +43,12 @@ impl Stream {
 			silk: silk::Decoder::new()?,
 			silk_control: silk::Control {
 				api_channels: channels,
-				api_rate: rate as i32,
+				api_rate: rate.hz() as i32,
 				internal_channels: 0,
 				internal_rate: 0,
 				payload_ms: 0,
 			},
-			frame_size: rate as usize / 400,
+			frame_size: rate.hz() / 400,
 			stream_channels: channels,
 			packet_mode: None,
 			previous_mode: None,
@@ -61,7 +61,7 @@ impl Stream {
 		self.clip_memory = [0.0; 2];
 		self.celt.reset();
 		self.silk.reset();
-		self.frame_size = self.rate as usize / 400;
+		self.frame_size = self.rate.hz() / 400;
 		self.stream_channels = self.channels;
 		self.packet_mode = None;
 		self.previous_mode = None;
@@ -123,7 +123,7 @@ impl Stream {
 
 	/// Decode one Opus frame, or conceal part of a loss. The caller fills any remaining gap.
 	fn decode_frame(&mut self, coded: Option<(Toc, &[u8])>, pcm: &mut [f32], fec: bool) -> Result<usize, Error> {
-		let f20 = self.rate as usize / 50;
+		let f20 = self.rate.hz() / 50;
 		let (f10, f5, f2_5) = (f20 / 2, f20 / 4, f20 / 8);
 		let mut samples = (pcm.len() / self.channels).min(self.frame_size);
 		let mode = if let Some((toc, _)) = coded {
@@ -306,8 +306,8 @@ impl Stream {
 		samples: usize,
 		fec: bool,
 	) -> Result<(), Error> {
-		self.silk_control.payload_ms = (1000 * samples / self.rate as usize).max(10) as u32;
-		if samples >= self.rate as usize / 100 {
+		self.silk_control.payload_ms = (1000 * samples / self.rate.hz()).max(10) as u32;
+		if samples >= self.rate.hz() / 100 {
 			return self.decode_silk_into(range, pcm, samples, fec);
 		}
 		// SILK codes at least 10 ms, so a shorter concealment decodes that much aside.
@@ -348,7 +348,7 @@ impl Stream {
 	}
 
 	fn fade(&self, pcm: &mut [f32], other: &[f32], toward_other: bool) {
-		let step = 48_000 / self.rate as usize;
+		let step = 48_000 / self.rate.hz();
 		for (index, (pcm, other)) in pcm
 			.chunks_exact_mut(self.channels)
 			.zip(other.chunks_exact(self.channels))

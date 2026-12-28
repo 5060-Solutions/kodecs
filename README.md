@@ -3,7 +3,7 @@
 Rust codecs, media protocols and Linux device APIs. Each crate works independently of [MoQ](https://github.com/moq-dev/moq).
 
 - **H.264** — clean-room Rust under MIT or Apache-2.0. Decode as fragments of a NAL unit arrive, down to the last complete macroblock. Rattle proves the decoded picture buffer, and Verus proves parser bounds and motion compensation kernel contracts. The decoder matches [99/99 in-scope ITU-T H.264.1 streams](kodecs-h264-harness/tests/conformance.rs) bit for bit. In the same harness, OpenH264 [fails 43 streams](kodecs-h264-reference/tests/conformance.rs) and differs from FFmpeg on [9 of 10 High-profile 1080p captures](kodecs-h264-reference/tests/clips.rs).
-- **Opus** — a Rust port of scalar libopus 1.6.1 with `#![forbid(unsafe_code)]`. The decoder matches it bit for bit on [12/12 RFC 8251 vectors](kodecs-opus-harness/tests/vectors.rs).
+- **Opus** — a Rust port of scalar libopus 1.6.1. Only the [private Rattle translation](kodecs-opus/README.md#verification-and-scope) uses `unsafe`. The decoder matches it bit for bit on [12/12 RFC 8251 vectors](kodecs-opus-harness/tests/vectors.rs).
 - **Linux hardware** — build without system development headers. ALSA, PipeWire, VA-API and NVIDIA libraries load at runtime with `dlopen`. V4L2 uses kernel ioctls directly.
 
 There is no software decoder here for AV1 (including dav1d), H.265, VP9 or AAC.
@@ -17,7 +17,7 @@ dev shell has, to translate the Rattle sources. The workspace examples generate 
 
 ```sh
 nix develop --command cargo run -p kodecs-h264 --example roundtrip
-cargo run -p kodecs-opus --example roundtrip
+nix develop --command cargo run -p kodecs-opus --example roundtrip
 ```
 
 The [H.264 example](kodecs-h264/examples/roundtrip.rs) compares decoded I420 with the encoder's reconstruction.
@@ -85,7 +85,7 @@ The table describes the workspace. Releases on crates.io are versioned independe
 | --- | --- | --- | --- | --- |
 | [kodecs-h264](kodecs-h264) [↗](https://crates.io/crates/kodecs-h264 "crates.io") | Parse and write AVC, decode progressive 8-bit 4:2:0 through High, encode Constrained Baseline and Main | Rust | Rattle, Verus, conformance, SIMD vs scalar tests | MIT or Apache-2.0 |
 | [kodecs-h265](kodecs-h265) [↗](https://crates.io/crates/kodecs-h265 "crates.io") | Parse HEVC parameter sets and slice headers | Rust | Forbids unsafe, differential fuzzing | BSD-3-Clause |
-| [kodecs-opus](kodecs-opus) [↗](https://crates.io/crates/kodecs-opus "crates.io") | Encode mono/stereo, decode multistream, inspect packets | Rust | Forbids unsafe, libopus comparisons | BSD-3-Clause |
+| [kodecs-opus](kodecs-opus) [↗](https://crates.io/crates/kodecs-opus "crates.io") | Encode mono/stereo, decode multistream, inspect packets | Rust | Handwritten modules forbid unsafe, libopus comparisons | BSD-3-Clause |
 | [kodecs-mpegts](kodecs-mpegts) [↗](https://crates.io/crates/kodecs-mpegts "crates.io") | Demux, packetize, recover clocks and schedule transport streams | Rust | Rattle proofs, property tests and fuzz replay | MIT or Apache-2.0 |
 | [kodecs-rtmp](kodecs-rtmp) [↗](https://crates.io/crates/kodecs-rtmp "crates.io") | Serve, dial, publish and play RTMP | Rust | Bounded parsing, model tests, FFmpeg interop | MIT |
 | [kodecs-srt](kodecs-srt) [↗](https://crates.io/crates/kodecs-srt "crates.io") | SRT live mode, handshakes, timed delivery and retransmission | Rust | Rattle-proven wire and handshake core, model tests, libsrt interop | Apache-2.0 |

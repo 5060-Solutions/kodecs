@@ -1179,8 +1179,11 @@ impl Encoder {
 			ret = tell.div_ceil(8);
 			busted = tell > (max_data_bytes - 1) * 8;
 			main_range = silk_enc.range();
-			// libopus ignores a failed flush; a busted frame is dropped below.
-			let _ = silk_enc.finish();
+			// libopus ignores a failed flush, and a busted frame is dropped below, but an
+			// invalid coding argument would leave a corrupt frame.
+			if let Err(Error::InvalidState) = silk_enc.finish() {
+				return Err(Error::Internal);
+			}
 			nb_compr_bytes = ret;
 		} else {
 			nb_compr_bytes = (max_data_bytes - 1) - redundancy_bytes;
@@ -1706,5 +1709,20 @@ mod tests {
 		encoder.set_bitrate(64_000).unwrap();
 		assert_eq!(encoder.set_bitrate(i32::MAX as u32 + 1), Err(Error::BadArg));
 		assert_eq!(encoder.bitrate(), Ok(64_000));
+	}
+
+	#[test]
+	fn silk_only_reports_an_invalid_range_coder_state() {
+		let mut encoder = Encoder::new(16_000, 1, Application::Voip).unwrap();
+		encoder.set_bitrate(12_000).unwrap();
+		let pcm: [f32; 320] = std::array::from_fn(|i| 0.25 * (i as f32 * 0.1).sin());
+		let mut packet = [0u8; MAX_PACKET];
+		assert!(encoder.encode_float(&pcm, &mut packet).unwrap() > 1);
+		assert!(encoder.state.mode == Mode::Silk);
+
+		// The next packet carries this packet's redundant frame.
+		encoder.silk.corrupt_redundant_frame();
+		assert_eq!(encoder.encode_float(&pcm, &mut packet), Err(Error::Internal));
+		assert!(encoder.state.mode == Mode::Silk);
 	}
 }

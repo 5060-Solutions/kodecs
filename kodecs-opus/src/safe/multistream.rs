@@ -5,6 +5,7 @@ use super::Error;
 use super::decoder::Stream;
 use super::packet::{Packet, SampleRate};
 use super::{celt, math, soft_clip};
+use crate::api as generated;
 
 /// How a multistream packet's Opus streams map to output channels (RFC 7845 §5.1.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,19 +22,14 @@ pub struct Mapping {
 impl Mapping {
 	/// A mono or stereo stream (channel mapping family 0): one stream, coupled when stereo.
 	pub fn family0(channels: u8) -> Result<Self, Error> {
-		match channels {
-			1 => Ok(Self {
-				streams: 1,
-				coupled: 0,
-				table: vec![0],
-			}),
-			2 => Ok(Self {
-				streams: 1,
-				coupled: 1,
-				table: vec![0, 1],
-			}),
-			_ => Err(Error::BadArg),
-		}
+		let Some((streams, coupled, table)) = generated::family0(channels) else {
+			return Err(Error::BadArg);
+		};
+		Ok(Self {
+			streams,
+			coupled,
+			table: table[..usize::from(channels)].to_vec(),
+		})
 	}
 }
 
@@ -93,16 +89,7 @@ impl Decoder {
 		let rate = SampleRate::try_from(sample_rate)?;
 		let streams = usize::from(mapping.streams);
 		let coupled = usize::from(mapping.coupled);
-		let decoded_channels = streams + coupled;
-		if !(1..=255).contains(&mapping.table.len())
-			|| streams == 0
-			|| coupled > streams
-			|| decoded_channels > 255
-			|| mapping
-				.table
-				.iter()
-				.any(|&channel| channel != 255 && usize::from(channel) >= decoded_channels)
-		{
+		if !generated::valid_mapping(mapping.streams, mapping.coupled, &mapping.table) {
 			return Err(Error::BadArg);
 		}
 		let mut decoders = Vec::new();
@@ -112,7 +99,7 @@ impl Decoder {
 		}
 		// One stream's samples of the longest packet, 120 ms, so no decode allocates.
 		let mut scratch = Vec::new();
-		let scratch_len = rate as usize * 3 / 25 * if coupled > 0 { 2 } else { 1 };
+		let scratch_len = rate.hz() * 3 / 25 * if coupled > 0 { 2 } else { 1 };
 		scratch.try_reserve_exact(scratch_len).map_err(|_| Error::AllocFail)?;
 		scratch.resize(scratch_len, 0.0);
 		Ok(Self {
@@ -199,61 +186,28 @@ impl Decoder {
 
 	fn decode_packet<T: Sample>(&mut self, packet: &[u8], pcm: &mut [T], fec: bool) -> Result<usize, Error> {
 		let channels = self.table.len();
-		let capacity = pcm.len() / channels;
-		i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
-		i32::try_from(capacity).map_err(|_| Error::BadArg)?;
-		let rate = self.rate as usize;
-		let capacity = capacity.min(rate * 3 / 25);
-		if capacity == 0 {
-			return Err(Error::BadArg);
-		}
-
 		// `decode` has always clamped a loss to 120 ms and ignored a partial sample, which callers
 		// rely on to pass a whole buffer. `decode_fec` aligns recovery to the end of `pcm`, so
 		// its length must be exactly the gap.
-		if fec
-			&& (!pcm.len().is_multiple_of(channels)
-				|| pcm.len() / channels > rate * 3 / 25
-				|| !capacity.is_multiple_of(rate / 400))
-		{
-			return Err(Error::BadArg);
-		}
+		let capacity = generated::capacity(self.rate, channels, pcm.len(), packet.len(), fec).ok_or(Error::BadArg)?;
+		let streams = self.streams.len();
 		if packet.is_empty() {
-			if !capacity.is_multiple_of(rate / 400) {
-				return Err(Error::BadArg);
-			}
-			return self.decode_streams((0..self.streams.len()).map(|_| Ok(None)), capacity, pcm, false);
+			return self.decode_streams((0..streams).map(|_| Ok(None)), capacity, pcm, false);
 		}
-		if self.streams.len() == 1 {
+		if streams == 1 {
 			let parsed = Packet::parse(packet)?;
-			let samples = parsed.samples(self.rate);
-			if !fec && samples > capacity {
-				return Err(Error::BufferTooSmall);
-			}
-			return self.decode_streams(
-				std::iter::once(Ok(Some(parsed))),
-				if fec { capacity } else { samples },
-				pcm,
-				fec,
-			);
+			let samples = generated::output_samples(capacity, parsed.samples(self.rate), streams, fec)
+				.ok_or(Error::BufferTooSmall)?;
+			return self.decode_streams(std::iter::once(Ok(Some(parsed))), samples, pcm, fec);
 		}
 
-		// Validate every elementary packet and their common duration before decoding any, then
-		// parse them again to decode, which costs less than keeping them.
-		let mut samples = 0;
-		for (index, parsed) in elementary(packet, self.streams.len()).enumerate() {
-			let duration = parsed?.samples(self.rate);
-			if index != 0 && duration != samples {
-				return Err(Error::InvalidPacket);
-			}
-			samples = duration;
-		}
-		if samples > capacity {
-			return Err(Error::BufferTooSmall);
-		}
+		// Validate before advancing any stream. Reparse to avoid retaining a
+		// packet layout for every elementary stream.
+		let duration = generated::duration(packet, streams, self.rate).ok_or(Error::InvalidPacket)?;
+		let samples = generated::output_samples(capacity, duration, streams, fec).ok_or(Error::BufferTooSmall)?;
 		self.decode_streams(
-			elementary(packet, self.streams.len()).map(|parsed| parsed.map(Some)),
-			if fec { capacity } else { samples },
+			elementary(packet, streams).map(|parsed| parsed.map(Some)),
+			samples,
 			pcm,
 			fec,
 		)

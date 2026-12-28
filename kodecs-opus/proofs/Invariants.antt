@@ -1,0 +1,95 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kodecs_opus.crate.given as given
+from RattleGenerated.Prelude use Some, length, ◌-◌, ◌≤◌, ◌<◌, ◌≢◌
+from native.List use get_elem?
+
+abbrev pub decoder-widened {𝓁} : given.decoder-widened-given {𝓁, _}
+decoder-widened = record {
+  bytes = λ now. (now.front ≤ length now.buf.now) × (now.value < now.width) × (now.width ≤ 2147483648);
+  bytes-measure = λ now. 2147483648 - now.width;
+}
+
+abbrev pub decoder-impl-Decoder-a-refill {𝓁} : given.decoder-impl-Decoder-a-refill-given {𝓁, _}
+decoder-impl-Decoder-a-refill = record {
+  bytes = λ now. (now.self.old.raw_bits ≤ 32) × (now.self.old.back ≤ length now.self.old.buf.now)
+      × (now.self.old.front ≤ length now.self.old.buf.now)
+      × (8388608 < now.self.old.width) × (now.self.old.width ≤ 2147483648) × (now.self.old.value < now.self.old.width);
+  bytes-measure = λ now. 32 - now.self.raw_bits;
+}
+
+abbrev pub decoder-impl-Decoder-a-icdf {𝓁} : given.decoder-impl-Decoder-a-icdf-given {𝓁, _}
+decoder-impl-Decoder-a-icdf = record {
+  entries = λ now. (now.i ≤ length now.table.now) × (now.value < now.upper)
+      × ((j : _) → j < now.i → get_elem? now.table.now j ≢ Some 0);
+  entries-measure = λ now. length now.table - now.i;
+}
+
+abbrev pub cases-range_cases {𝓁} : given.cases-range_cases-given {𝓁, _}
+cases-range_cases = record { calls = λ now. now.at ≤ length now.script.now; calls-measure = λ now. length now.script - now.at }
+
+abbrev pub comb-filter_in_place {𝓁} : given.comb-filter_in_place-given {𝓁, _}
+comb-filter_in_place = record {
+  run!loop-i-then-not-is_same = λ now. now.i ≤ 120;
+  run!loop-i-then-not-is_same-measure = λ now. 120 - now.i;
+  run!loop-i-then-gain-new = λ now. now.i ≤ now.args.comb.n;
+  run!loop-i-then-gain-new-measure = λ now. now.args.comb.n - now.i;
+}
+
+abbrev pub comb-filter_into {𝓁} : given.comb-filter_into-given {𝓁, _}
+comb-filter_into = record {
+  run!loop-i-then-not-is_same = λ now. now.i ≤ 120;
+  run!loop-i-then-not-is_same-measure = λ now. 120 - now.i;
+  run!loop-i-then-gain-new = λ now. now.i ≤ now.args.comb.n;
+  run!loop-i-then-gain-new-measure = λ now. now.args.comb.n - now.i;
+  loop-done = λ now. now.done ≤ now.args.comb.n;
+  loop-done-measure = λ now. now.args.comb.n - now.done;
+}
+
+abbrev pub packet-padding {𝓁} : given.packet-padding-given {𝓁, _}
+packet-padding = record {
+  pad = λ now. now.end ≤ length now.data.now;
+  pad-measure = λ now. now.end - now.at;
+}
+
+abbrev pub packet-parse {𝓁} : given.packet-parse-given {𝓁, _}
+packet-parse = record {
+  lengths = λ now. (now.i < now.count) × (now.at ≤ now.end) × (now.known ≤ now.end - now.at);
+  lengths-measure = λ now. now.count - now.i;
+  fill = λ now. now.i ≤ now.count;
+  fill-measure = λ now. now.count - now.i;
+}
+
+abbrev pub multistream-valid_mapping {𝓁} : given.multistream-valid_mapping-given {𝓁, _}
+multistream-valid_mapping = record {
+  channels = λ now. now.i ≤ length now.table.now;
+  channels-measure = λ now. length now.table - now.i;
+}
+
+abbrev pub multistream-duration {𝓁} : given.multistream-duration-given {𝓁, _}
+multistream-duration = record {
+  streams = λ now. now.i ≤ now.streams;
+  streams-measure = λ now. now.streams - now.i;
+}
+
+abbrev pub encoder-impl-Checkpoint-flush {𝓁} : given.encoder-impl-Checkpoint-flush-given {𝓁, _}
+encoder-impl-Checkpoint-flush = record {
+  raw = λ now. now.self.old.front ≤ now.self.old.back;
+  raw-measure = λ now. now.self.raw_bits;
+}
+
+abbrev pub encoder-impl-Checkpoint-narrow {𝓁} : given.encoder-impl-Checkpoint-narrow-given {𝓁, _}
+encoder-impl-Checkpoint-narrow = record {
+  normalize = λ now. (0 < now.width) × (now.width ≤ 2147483648)
+      × (now.self.old.front ≤ now.self.old.back) × (now.self.old.raw_bits ≤ 32)
+      × (8388608 < now.self.old.width) × (now.self.old.width ≤ 2147483648);
+  normalize-measure = λ now. 2147483648 - now.width;
+}
+
+abbrev pub encoder-impl-Checkpoint-finish {𝓁} : given.encoder-impl-Checkpoint-finish-given {𝓁, _}
+encoder-impl-Checkpoint-finish = record {
+  prefix = λ now. (now.self.old.front ≤ now.self.old.back) × (now.self.old.raw_bits ≤ 32)
+      × (8388608 < now.self.old.width) × (now.self.old.width ≤ 2147483648);
+  prefix-measure = λ now. now.remaining;
+}

@@ -1,0 +1,255 @@
+//! RFC 6716 range encoder, from libopus's celt/entenc.c and celt/entcode.c.
+//! Copyright (c) 2001-2011 Timothy B. Terriberry and 2008-2009 Xiph.Org Foundation.
+
+const TOP: u32 = 0x8000_0000;
+const BOTTOM: u32 = 0x80_0000;
+const SHIFT: u32 = 23;
+
+#[derive(Clone, Copy, Drop)]
+pub enum EncodeError { BufferTooSmall, InvalidState }
+
+/// The buffer remains with the caller so a trial can restore just the bytes
+/// it overwrote. The checkpoint holds everything else, including delayed carries.
+#[derive(Clone, Copy, Drop)]
+pub struct Checkpoint {
+    front: usize,
+    back: usize,
+    raw: u32,
+    raw_bits: u32,
+    width: u32,
+    whole_bits: u32,
+    value: u32,
+    pending: Option<u8>,
+    ffs: usize,
+    error: Option<EncodeError>,
+    ghost ordered: { front ≤ back },
+    ghost normalized: { (0x800000 < width) × (width ≤ 0x80000000) },
+    ghost buffered: { raw_bits ≤ 32 },
+}
+
+impl Checkpoint {
+    pub fn new(len: usize) -> Checkpoint {
+        Checkpoint {
+            front: 0, back: len, raw: 0, raw_bits: 0, width: TOP, whole_bits: 33,
+            value: 0, pending: None, ffs: 0, error: None,
+        }
+    }
+
+    #[inline]
+    pub fn front(&self) -> usize { self.front }
+
+    #[inline]
+    pub fn back(&self) -> usize { self.back }
+
+    #[inline]
+    pub fn range(&self) -> u32 { self.width }
+
+    #[inline]
+    pub fn tell(&self) -> u32 {
+        self.whole_bits.wrapping_sub(32 - self.width.leading_zeros())
+    }
+
+    #[inline]
+    pub fn tell_frac(&self) -> u32 {
+        crate::decoder::eighths(self.width, self.whole_bits)
+    }
+
+    pub fn skip_to_end(&mut self, len: usize) {
+        let bytes = (len & 0xffff_ffff) as u32;
+        self.whole_bits = (32 - self.width.leading_zeros()).wrapping_add(bytes.wrapping_mul(8));
+    }
+
+    #[inline]
+    fn fail(&mut self, error: EncodeError) {
+        if self.error.is_none() { self.error = Some(error); }
+    }
+
+    // A run of 0xff bytes must wait for the following carry. Flush it as
+    // one fill, bounded by the space left between the two writers.
+    fn carry(&mut self, buf: &mut [u8], symbol: u32) {
+        if symbol == 255 {
+            self.ffs = self.ffs.saturating_add(1);
+            return;
+        }
+        let carry = ((symbol >> 8) & 1) as u8;
+        let limit = self.back.min(buf.len());
+        if let Some(previous) = self.pending {
+            if self.front < limit {
+                buf[self.front] = previous.wrapping_add(carry);
+                self.front += 1;
+            } else {
+                self.fail(EncodeError::BufferTooSmall);
+            }
+        }
+        self.pending = Some((symbol & 255) as u8);
+        if self.ffs > 0 {
+            let limit = self.back.min(buf.len());
+            let n = self.ffs.min(limit.saturating_sub(self.front));
+            if n > 0 {
+                buf.split_at_mut(self.front).1.split_at_mut(n).0.fill(255u8.wrapping_add(carry));
+                self.front += n;
+            }
+            if n != self.ffs { self.fail(EncodeError::BufferTooSmall); }
+            self.ffs = 0;
+        }
+    }
+
+    /// Select a subinterval and flush its leading bytes until the width is
+    /// above 2^23. Values are the low 32 bits of the coding register.
+    #[inline]
+    fn narrow(&mut self, buf: &mut [u8], offset: u32, width: u32) {
+        if width == 0 || width > TOP {
+            self.fail(EncodeError::InvalidState);
+            return;
+        }
+        let mut width = width;
+        let mut value = self.value.wrapping_add(offset);
+        'normalize: while width <= BOTTOM {
+            self.carry(buf, value >> SHIFT);
+            value = (value << 8) & (TOP - 1);
+            width *= 256;
+            self.whole_bits = self.whole_bits.wrapping_add(8);
+        }
+        self.width = width;
+        self.value = value;
+    }
+
+    #[inline]
+    pub fn encode(&mut self, buf: &mut [u8], start: u32, end: u32, total: u32) {
+        if start >= end || end > total || total > self.width {
+            self.fail(EncodeError::InvalidState);
+            return;
+        }
+        let unit = self.width / total;
+        // Only the first symbol gets the remainder of the division.
+        let offset = if start == 0 { 0 } else { self.width - unit * (total - start) };
+        let upper = self.width - unit * (total - end);
+        self.narrow(buf, offset, upper - offset);
+    }
+
+    #[inline]
+    pub fn encode_bin(&mut self, buf: &mut [u8], start: u32, end: u32, bits: u32) {
+        if bits > 31 { self.fail(EncodeError::InvalidState); return; }
+        self.encode(buf, start, end, 1 << bits);
+    }
+
+    #[inline]
+    pub fn bit_logp(&mut self, buf: &mut [u8], bit: bool, logp: u32) {
+        if logp > 31 { self.fail(EncodeError::InvalidState); return; }
+        let split = self.width >> logp;
+        let rest = self.width - split;
+        if bit { self.narrow(buf, rest, split); } else { self.narrow(buf, 0, rest); }
+    }
+
+    #[inline]
+    pub fn icdf(&mut self, buf: &mut [u8], index: usize, table: &[u8], bits: u32) {
+        if index >= table.len() || bits > 31 { self.fail(EncodeError::InvalidState); return; }
+        let total = 1u32 << bits;
+        let lower = table[index] as u32;
+        let upper = if index == 0 { total } else { table[index - 1] as u32 };
+        if upper > total || lower >= upper { self.fail(EncodeError::InvalidState); return; }
+        self.encode(buf, total - upper, total - lower, total);
+    }
+
+    pub fn uint(&mut self, buf: &mut [u8], value: u32, total: u32) {
+        if total < 2 || value >= total { self.fail(EncodeError::InvalidState); return; }
+        let last = total - 1;
+        let raw = 24u32.saturating_sub(last.leading_zeros());
+        let high = value >> raw;
+        self.encode(buf, high, high + 1, (last >> raw) + 1);
+        if raw > 0 { self.bits(buf, value % (1 << raw), raw); }
+    }
+
+    /// Write complete bytes from the low end of the raw register.
+    fn flush(&mut self, buf: &mut [u8])
+        ensures { self.new.raw_bits < 8 }
+    {
+        'raw: while self.raw_bits >= 8 {
+            if self.front < self.back && self.back <= buf.len() {
+                self.back -= 1;
+                buf[self.back] = (self.raw & 255) as u8;
+            } else if self.error.is_none() {
+                self.error = Some(EncodeError::BufferTooSmall);
+            }
+            self.raw >>= 8;
+            self.raw_bits -= 8;
+        }
+    }
+
+    pub fn bits(&mut self, buf: &mut [u8], value: u32, count: u32) {
+        if count == 0 || count > 25 || value >= 1 << count {
+            self.fail(EncodeError::InvalidState);
+            return;
+        }
+        if self.raw_bits + count > 32 { self.flush(buf); }
+        self.raw |= value << self.raw_bits;
+        self.raw_bits += count;
+        self.whole_bits = self.whole_bits.wrapping_add(count);
+    }
+
+    /// Patch reserved leading bits wherever normalization has left them.
+    pub fn patch_initial_bits(&mut self, buf: &mut [u8], value: u8, bits: u32) {
+        if bits > 8 || value as u32 >= 1 << bits {
+            self.fail(EncodeError::InvalidState);
+            return;
+        }
+        let shift = 8 - bits;
+        let mask = (((1u32 << bits) - 1) << shift) & 255;
+        let patch = ((value as u32) << shift) & 255;
+        if self.front > 0 {
+            if buf.is_empty() { self.fail(EncodeError::BufferTooSmall); return; }
+            buf[0] = (buf[0] & !(mask as u8)) | patch as u8;
+        } else if let Some(byte) = self.pending {
+            self.pending = Some((byte & !(mask as u8)) | patch as u8);
+        } else if self.width <= TOP >> bits {
+            self.value = (self.value & !(mask << SHIFT)) | (patch << SHIFT);
+        } else {
+            self.fail(EncodeError::InvalidState);
+        }
+    }
+
+    /// Move the flushed raw bytes when the final frame length becomes known.
+    pub fn shrink(&mut self, buf: &mut [u8], len: usize) -> bool {
+        if len > buf.len() || self.back > buf.len() { return false; }
+        let removed = buf.len() - len;
+        if removed > self.back - self.front { return false; }
+        buf.copy_within(self.back.., self.back - removed);
+        self.back -= removed;
+        true
+    }
+
+    pub fn finish(&mut self, buf: &mut [u8]) -> Result<(), EncodeError> {
+        // Choose the shortest prefix wholly within the coding interval.
+        let mut bits = self.width.leading_zeros();
+        let mut mask = (TOP - 1) >> bits;
+        let mut end = self.value.wrapping_add(mask) & !mask;
+        if (end | mask) >= self.value.wrapping_add(self.width) {
+            bits += 1;
+            mask >>= 1;
+            end = self.value.wrapping_add(mask) & !mask;
+        }
+        let mut remaining = bits;
+        'prefix: while remaining > 0 {
+            self.carry(buf, end >> SHIFT);
+            end = (end << 8) & (TOP - 1);
+            remaining = remaining.saturating_sub(8);
+        }
+        if self.pending.is_some() || self.ffs > 0 { self.carry(buf, 0); }
+        self.flush(buf);
+        if let Some(error) = self.error { return Err(error); }
+        if self.back > buf.len() { return Err(EncodeError::BufferTooSmall); }
+        buf.split_at_mut(self.back).0.split_at_mut(self.front).1.fill(0);
+        if self.raw_bits > 0 {
+            if self.back == 0 { return Err(EncodeError::BufferTooSmall); }
+            let last = self.back - 1;
+            let spare = (8 - bits % 8) % 8;
+            // At the meeting point raw bits can share the unused low bits.
+            if self.front == self.back && self.raw_bits > spare {
+                buf[last] |= (self.raw % (1 << spare)) as u8;
+                return Err(EncodeError::BufferTooSmall);
+            }
+            buf[last] |= (self.raw & 255) as u8;
+        }
+        Ok(())
+    }
+}

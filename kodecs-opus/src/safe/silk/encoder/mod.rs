@@ -416,6 +416,14 @@ impl Encoder {
 		}
 	}
 
+	/// Queue a redundant frame whose seed no table codes, for the next packet to trip on.
+	#[cfg(test)]
+	pub fn corrupt_redundant_frame(&mut self) {
+		let channel = &mut self.channels[0];
+		channel.lbrr_flags[0] = true;
+		channel.indices_lbrr[0].seed = 4;
+	}
+
 	/// The first channel's `variable_HP_smth1_Q15`, which the Opus layer's high-pass filter
 	/// follows.
 	pub fn variable_hp_smth1_q15(&self) -> i32 {

@@ -34,4 +34,4 @@
 - [kodecs-nvenc](kodecs-nvenc/README.md) — NVIDIA. Supply whole Annex B AVC/HEVC access units to NVDEC. NVDEC also decodes AV1. Share NV12 `cuda::Buffer`s with NVENC.
 
 CI runs both examples and runs README doctests (hardware examples compile only).
-Run either with `nix develop --command cargo run -p kodecs-h264 --example roundtrip` or `cargo run -p kodecs-opus --example roundtrip`.
+Run either with `nix develop --command cargo run -p kodecs-h264 --example roundtrip` or `nix develop --command cargo run -p kodecs-opus --example roundtrip`.

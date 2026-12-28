@@ -35,5 +35,4 @@ It therefore requires framing/range/comb and SILK.
 
 ## Required
 
-- [framing, range, and comb](/quest/m2/rattle-port/kodecs-opus/framing-range-and-comb.md)
 - [SILK](/quest/m2/rattle-port/kodecs-opus/silk.md)

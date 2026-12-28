@@ -15,6 +15,7 @@
 
 use super::Error;
 pub(super) use super::config::{Bandwidth, Mode, SampleRate};
+use crate::api as generated;
 
 /// Samples per channel in each of `packet`'s frames at `sample_rate`, read from its
 /// TOC byte, or `None` for an empty packet or a rate Opus does not code (8, 12, 16,
@@ -28,75 +29,36 @@ pub fn samples_per_frame(packet: &[u8], sample_rate: u32) -> Option<usize> {
 /// audio (RFC 6716 §4.2.3). For multistream, call [`super::Decoder::decode_fec`]
 /// directly so each stream can recover independently.
 pub fn has_lbrr(packet: &[u8]) -> Result<bool, Error> {
-	i32::try_from(packet.len()).map_err(|_| Error::InvalidPacket)?;
-	let parsed = Packet::parse(packet)?;
-	let toc = parsed.toc();
-	if toc.mode() == Mode::Celt {
-		return Ok(false);
-	}
-	let Some(&flags) = parsed.frames().next().and_then(|frame| frame.first()) else {
-		return Ok(false);
-	};
-	let frames = (toc.samples_per_frame(SampleRate::Hz48000) / 960).max(1);
-	Ok(flags & (1 << (7 - frames)) != 0 || (toc.channels() == 2 && flags & (1 << (6 - 2 * frames)) != 0))
+	generated::has_lbrr(packet).ok_or(Error::InvalidPacket)
 }
 
 /// The coded size in bytes of each of `packet`'s frames, its padding parsed off.
 pub fn frame_sizes(packet: &[u8]) -> Result<Vec<usize>, Error> {
-	i32::try_from(packet.len()).map_err(|_| Error::InvalidPacket)?;
 	Ok(Packet::parse(packet)?.frames().map(<[u8]>::len).collect())
 }
 
 /// RFC 6716 limits a packet to 120 ms, or 48 frames of 2.5 ms.
 const MAX_FRAMES: usize = 48;
-const MAX_PACKET_SAMPLES_48K: usize = 5760;
-const MAX_FRAME_BYTES: usize = 1275;
 
 /// The table-of-contents byte that opens each elementary Opus stream packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Toc(u8);
 
 impl Toc {
-	/// Interpret a raw TOC byte.
 	pub(super) const fn new(byte: u8) -> Self {
 		Self(byte)
 	}
-
-	/// The frame's coding mode.
-	pub(super) const fn mode(self) -> Mode {
-		match self.0 >> 3 {
-			0..=11 => Mode::Silk,
-			12..=15 => Mode::Hybrid,
-			_ => Mode::Celt,
-		}
+	pub(super) fn mode(self) -> Mode {
+		generated::mode(self.0)
 	}
-
-	/// The frame's coded audio bandwidth.
-	pub(super) const fn bandwidth(self) -> Bandwidth {
-		match self.0 >> 3 {
-			0..=3 | 16..=19 => Bandwidth::Narrow,
-			4..=7 => Bandwidth::Medium,
-			8..=11 | 20..=23 => Bandwidth::Wide,
-			12..=13 | 24..=27 => Bandwidth::SuperWide,
-			_ => Bandwidth::Full,
-		}
+	pub(super) fn bandwidth(self) -> Bandwidth {
+		generated::bandwidth(self.0)
 	}
-
-	/// The frame's coded channel count.
-	pub(super) const fn channels(self) -> usize {
-		1 + ((self.0 >> 2) & 1) as usize
+	pub(super) fn channels(self) -> usize {
+		generated::channels(self.0)
 	}
-
-	/// The samples per channel in a frame at the chosen output rate.
-	pub(super) const fn samples_per_frame(self, rate: SampleRate) -> usize {
-		let rate = rate as usize;
-		let duration_code = (self.0 >> 3) & 3;
-		match self.mode() {
-			Mode::Celt => (rate << duration_code) / 400,
-			Mode::Hybrid => (rate << (duration_code & 1)) / 100,
-			Mode::Silk if duration_code == 3 => rate * 60 / 1000,
-			Mode::Silk => (rate << duration_code) / 100,
-		}
+	pub(super) fn samples_per_frame(self, rate: SampleRate) -> usize {
+		generated::samples_per_frame(self.0, rate)
 	}
 }
 
@@ -122,76 +84,14 @@ impl<'a> Packet<'a> {
 	}
 
 	fn parse_inner(data: &'a [u8], self_delimited: bool) -> Result<Self, Error> {
-		let (&byte, mut rest) = data.split_first().ok_or(Error::InvalidPacket)?;
-		let toc = Toc::new(byte);
-		let mut padding = 0;
-		let (count, cbr) = match byte & 3 {
-			0 => (1, true),
-			1 => (2, true),
-			2 => (2, false),
-			_ => {
-				let header = take_byte(&mut rest)?;
-				let count = usize::from(header & 0x3f);
-				let samples = toc.samples_per_frame(SampleRate::Hz48000);
-				if count == 0 || count * samples > MAX_PACKET_SAMPLES_48K {
-					return Err(Error::InvalidPacket);
-				}
-				if header & 0x40 != 0 {
-					loop {
-						let byte = take_byte(&mut rest)?;
-						// Reserve padding in the length budget without advancing the payload cursor.
-						let bytes = usize::from(if byte == 255 { 254 } else { byte });
-						let len = rest.len().checked_sub(bytes).ok_or(Error::InvalidPacket)?;
-						rest = &rest[..len];
-						padding += bytes;
-						if byte != 255 {
-							break;
-						}
-					}
-				}
-				(count, header & 0x80 == 0)
-			}
-		};
-
-		let mut sizes = [0; MAX_FRAMES];
-		let mut known_bytes = 0;
-		if !cbr {
-			for size in &mut sizes[..count - 1] {
-				*size = read_size(&mut rest)?;
-				known_bytes += usize::from(*size);
-				if known_bytes > rest.len() {
-					return Err(Error::InvalidPacket);
-				}
-			}
-		}
-
-		let last = if self_delimited {
-			usize::from(read_size(&mut rest)?)
-		} else if cbr {
-			if !rest.len().is_multiple_of(count) {
-				return Err(Error::InvalidPacket);
-			}
-			rest.len() / count
-		} else {
-			rest.len() - known_bytes
-		};
-		if last > MAX_FRAME_BYTES {
-			return Err(Error::InvalidPacket);
-		}
-		let payload_bytes = if cbr {
-			sizes[..count].fill(last as u16);
-			count * last
-		} else {
-			sizes[count - 1] = last as u16;
-			known_bytes + last
-		};
-		let payload = rest.get(..payload_bytes).ok_or(Error::InvalidPacket)?;
-		let payload_offset = data.len() - rest.len() - padding;
+		let layout = generated::parse(data, self_delimited).ok_or(Error::InvalidPacket)?;
+		let count = layout.count;
+		let payload = data.get(layout.start..layout.end).ok_or(Error::InvalidPacket)?;
 		Ok(Self {
-			toc,
-			packet_bytes: payload_offset + payload_bytes + padding,
+			toc: Toc::new(layout.toc),
+			packet_bytes: layout.consumed,
 			payload,
-			sizes,
+			sizes: layout.sizes,
 			count,
 		})
 	}
@@ -202,7 +102,7 @@ impl<'a> Packet<'a> {
 	}
 
 	/// Total samples per channel in the packet at the chosen output rate.
-	pub(super) const fn samples(&self, rate: SampleRate) -> usize {
+	pub(super) fn samples(&self, rate: SampleRate) -> usize {
 		self.count * self.toc.samples_per_frame(rate)
 	}
 
@@ -222,40 +122,5 @@ impl<'a> Packet<'a> {
 	}
 }
 
-fn take_byte(data: &mut &[u8]) -> Result<u8, Error> {
-	let (&byte, rest) = data.split_first().ok_or(Error::InvalidPacket)?;
-	*data = rest;
-	Ok(byte)
-}
-
-fn read_size(data: &mut &[u8]) -> Result<u16, Error> {
-	let first = u16::from(take_byte(data)?);
-	if first < 252 {
-		return Ok(first);
-	}
-	Ok(first + 4 * u16::from(take_byte(data)?))
-}
-
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn self_delimited_streams_leave_the_next_toc_unread() {
-		for (packet, start, sizes) in [
-			(&[0, 2, 11, 12][..], 2, &[2][..]),
-			(&[1, 1, 11, 12], 2, &[1, 1]),
-			(&[2, 0, 1, 12], 3, &[0, 1]),
-			(&[3, 0x42, 2, 1, 11, 12, 21, 22], 4, &[1, 1]),
-			(&[3, 0xc2, 2, 1, 0, 11, 21, 22], 5, &[1, 0]),
-		] {
-			let next = [0xf8, 99];
-			let data = [packet, &next].concat();
-			let parsed = Packet::parse_self_delimited(&data).unwrap();
-			assert_eq!(parsed.payload.as_ptr(), data[start..].as_ptr());
-			assert_eq!(parsed.frames().map(<[u8]>::len).collect::<Vec<_>>(), sizes);
-			assert_eq!(&data[parsed.packet_bytes()..], next);
-			assert!(Packet::parse_self_delimited(&packet[..packet.len() - 1]).is_err());
-		}
-	}
-}
+mod test;

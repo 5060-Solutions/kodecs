@@ -1,0 +1,73 @@
+//! Opus sample rates and RFC 6716 §3.1 TOC configuration.
+//! Copyright (c) 2011 Xiph.Org Foundation and Skype Limited, 2024 Arm Limited.
+
+#[derive(Clone, Copy, Drop)]
+pub enum SampleRate { Hz8000, Hz12000, Hz16000, Hz24000, Hz48000 }
+
+pub fn sample_rate(rate: u32) -> Option<SampleRate> {
+    match rate {
+        8000 => Some(SampleRate::Hz8000),
+        12000 => Some(SampleRate::Hz12000),
+        16000 => Some(SampleRate::Hz16000),
+        24000 => Some(SampleRate::Hz24000),
+        48000 => Some(SampleRate::Hz48000),
+        _ => None,
+    }
+}
+
+impl SampleRate {
+    pub fn hz(self) -> usize
+        ensures { (8000 ≤ result) × (result ≤ 48000) }
+    {
+        match self {
+            Self::Hz8000 => 8000,
+            Self::Hz12000 => 12000,
+            Self::Hz16000 => 16000,
+            Self::Hz24000 => 24000,
+            Self::Hz48000 => 48000,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Mode { Silk, Hybrid, Celt }
+
+/// Ordered by increasing bandwidth.
+#[derive(Clone, Copy, Drop)]
+pub enum Bandwidth { Narrow, Medium, Wide, SuperWide, Full }
+
+pub fn mode(toc: u8) -> Mode {
+    match toc >> 3 {
+        0..=11 => Mode::Silk,
+        12..=15 => Mode::Hybrid,
+        _ => Mode::Celt,
+    }
+}
+
+pub fn bandwidth(toc: u8) -> Bandwidth {
+    match toc >> 3 {
+        0..=3 | 16..=19 => Bandwidth::Narrow,
+        4..=7 => Bandwidth::Medium,
+        8..=11 | 20..=23 => Bandwidth::Wide,
+        12..=13 | 24..=27 => Bandwidth::SuperWide,
+        _ => Bandwidth::Full,
+    }
+}
+
+pub fn channels(toc: u8) -> usize {
+    if toc & 4 == 0 { 1 } else { 2 }
+}
+
+pub fn samples_per_frame(toc: u8, rate: SampleRate) -> usize
+    ensures { (0 < result) × (result ≤ 2880) }
+{
+    // Duration in 2.5 ms units.
+    let d = (toc >> 3) & 3;
+    let ticks = match mode(toc) {
+        Mode::Celt => 1 << d,
+        Mode::Hybrid => 4 << (d & 1),
+        Mode::Silk if d == 3 => 24,
+        Mode::Silk => 4 << d,
+    };
+    rate.hz() / 400 * ticks
+}
