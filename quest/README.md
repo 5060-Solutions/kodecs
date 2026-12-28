@@ -11,7 +11,7 @@ m0 holds urgent work: broken landing, CI, or publishing, and fixes that cannot w
 m1 holds the next work: bugs that reach users (including live SRT sender bugs),
 a Nightly and CI pipeline people can trust, and PipeWire's pre-adoption FFI API.
 m2 holds native Rattle graduation and ports for all six pure-Rust codec and
-protocol crates (`rattle-port/` plus `kodecs-h265` and `kodecs-h264` CABAC/MC),
+protocol crates (`rattle-port/` plus `kodecs-h265`),
 new native Rattle crates (`kodecs-mp4`, `kodecs-flv`, `kodecs-aac`,
 `kodecs-aec`, `kodecs-rtsp`, and the `kodecs-yuv` SIMD spike), pure-Rust
 feature, performance, API, and demo work running in parallel with each crate's

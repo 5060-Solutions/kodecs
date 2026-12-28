@@ -1,11 +1,11 @@
 # kodecs-h264
 
-Clean-room H.264 in Rust under MIT or Apache-2.0. Decode progressive 8-bit
+Clean-room H.264 in Rust and Rattle under MIT or Apache-2.0. Decode progressive 8-bit
 4:2:0 through High profile, encode Constrained Baseline or Main I and P pictures,
 or parse and write bitstreams without enabling either codec. The decoder
 matches [99/99 in-scope ITU-T H.264.1 streams](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264-harness)
-bit for bit. Rattle proves the decoded picture buffer, and Verus checks parser
-bounds and motion compensation kernel contracts.
+bit for bit. Rattle proves the decoded picture buffer, CABAC arithmetic and
+motion compensation. Verus checks parser bounds.
 
 ## Quick start
 
@@ -133,18 +133,33 @@ The `dpb` feature, which `decode` brings, adds only the buffer.
 The parsers refuse malformed input, frames larger than their level allows, slice
 groups with an `Error`.
 Verus proves they stay within the bounds the largest level sets, and that the
-decoder's CAVLC macroblock parsers and picture sizing do too. Verus also proves
-that luma `filter` and `blend` calls through `mc::interpolate` meet their memory
-contracts. Conformance streams and fuzzing check CABAC.
+decoder's CAVLC macroblock parsers and picture sizing do too. It also checks
+reference plane padding.
+
+Rattle proves termination and safety of the 64-bit MIR for the CABAC arithmetic
+engine and the scalar and vector motion compensation kernels. Its contracts
+cover CABAC register bounds and decision transitions, luma quarter samples,
+chroma eighth samples, bi-predictive weighting, rounding, and leaving the
+destination unchanged on rejected blocks, including both planes for paired
+chroma. They leave out the `codIOffset` after each CABAC bin, the bin that a
+bypass returns, and Exp-Golomb values, which the `matches_spec` test compares
+with the standard's procedures.
 
 The state behind `dpb` is written in Rattle, whose proofs cover the Rattle MIR:
 it never panics or loops, holds at most 16 frames and never grows past its
 limits, names only reference frames it holds in each list, gives each
 `LongTermFrameIdx` to one frame, and outputs the least picture order count first.
-The proofs do not cover the translation from MIR to Rust, or the safe Rust that
-moves the handles. Unit tests, `klaw` models, and the conformance streams test
-those. On 64-bit targets the translation leaves out the bounds and overflow
-checks that the proofs make redundant.
+
+These proofs stop at MIR. Tests cover the `mir2rs` translation, its private
+unsafe runtime, and the safe Rust callers, including CABAC binarization,
+streaming, picture-edge clamping, single-list weighting, reconstruction, and
+moving the `dpb` handles. Unit tests, `klaw` models, and the conformance streams
+check the `dpb` wrapper. On 64-bit targets the translation leaves out the bounds
+and overflow checks that the proofs make redundant.
+
+The published crate includes the generated Rust and builds offline with Cargo
+alone. For a Git checkout use the workspace Nix shell and run
+`just rattle-check` before building.
 
 The translation supports little-endian 64-bit targets, wasm32, and 32-bit Arm,
 so `dpb` and the codecs build only there. The syntax builds anywhere. The

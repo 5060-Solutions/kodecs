@@ -8,7 +8,7 @@ from Rattle.kodecs_h264.types use
     Long, P, Short, Unused
 from Rattle.kodecs_h264.specs use
     Has, Refer, Rising, covers, find_long, find_short, initial, is_reference, is_short, moved, place, placed, rank, ranked,
-    refers, same, slots_of, swapped, whole, without
+    refers, same, slots_of, swapped, unswapped, without
 from native.List use get_elem?, length-take, length-drop
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
@@ -78,7 +78,7 @@ refer_ranked kind current max_frame_num list (frame ∷ rest) frames all known =
         (has_refers frame frames (all frame (inl refl)) (rank_reference kind current max_frame_num frame value is)) known
 
 pub refer_whole : (kind : Kind) (current : Current) (max_frame_num : ℕ) (frames : List Frame)
-    → Refer (whole kind current max_frame_num frames) frames
+    → Refer (unswapped kind current max_frame_num frames) frames
 refer_whole kind current max_frame_num frames = refer_ranked kind current max_frame_num [] frames frames (λ _ has. has) tt
 
 pub refer_swapped : (list : List ℕ) (frames : List Frame) → Refer list frames → Refer (swapped list) frames
@@ -91,7 +91,7 @@ pub refer_initial : (kind : Kind) (current : Current) (max_frame_num : ℕ) (fra
 refer_initial P current max_frame_num frames = refer_whole P current max_frame_num frames
 refer_initial Before current max_frame_num frames = refer_whole Before current max_frame_num frames
 refer_initial After current max_frame_num frames =
-    grind (refer_whole After current max_frame_num frames, refer_swapped (whole After current max_frame_num frames) frames)
+    grind (refer_whole After current max_frame_num frames, refer_swapped (unswapped After current max_frame_num frames) frames)
 
 pub refer_take : (count : ℕ) (list : List ℕ) (frames : List Frame) → Refer list frames → Refer (take count list) frames
 refer_take zero _ _ _ = tt

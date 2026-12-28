@@ -36,7 +36,6 @@ that can land after CABAC/MC and syntax/transforms.
 
 ## Required
 
-- [Port kodecs-h264 CABAC and motion compensation to native Rattle](/quest/m2/kodecs-h264-cabac-mc-rattle.md)
 - [syntax and transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md)
 
 ## Related

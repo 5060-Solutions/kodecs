@@ -14,7 +14,8 @@ encoders against their own reconstruction, for kodecs-h264. Unpublished.
   picture that differs from the stream's reference output or whose id differs from
   `order.txt`'s, or on a wrong picture count.
 - `tests/conformance.rs`, part of `just test`, checks that every stream stays `in_scope` and
-  that kodecs-h264 decodes it bit for bit against its reference output. It also checks that
+  that kodecs-h264 decodes it bit for bit against its reference output, with SSE2 vectors forced
+  too on an x86-64 CPU with AVX2. It also checks that
   the comparison catches a changed sample, a missing picture, zeroed ids, and two swapped ids.
 - `benches/kernels.rs` times each of kodecs-h264's decoder kernels alone at every kernel set the
   CPU runs (`just bench -- -p kodecs-h264-harness --bench kernels`).

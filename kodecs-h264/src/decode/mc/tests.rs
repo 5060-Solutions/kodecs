@@ -1,33 +1,56 @@
 use super::*;
 
-/// Check the last byte of the footprint without allocating a plane as large as the address space.
+/// A rejected dual-plane block must leave both destinations unchanged, even
+/// when it is the second plane that ends one byte early.
 #[test]
-fn footprint_at_the_address_limit() {
-	let end = usize::MAX;
-	for extra in [0, 5, 6] {
-		let side = 16 + usize::from(extra);
-		let start = end - ((side - 1) * 32 + side);
-		assert!(within(256, 16, end, start, 32, [16, 16], extra));
-		assert!(!within(256, 16, end, start + 1, 32, [16, 16], extra));
+fn rejects_invalid_footprints_without_writing() {
+	use crate::api::{Block as Region, chroma_pair, luma};
+	let src = [2; 22 * 22];
+	let mut a = [1; 256];
+	let mut b = [3; 256];
+	let block = Region {
+		width: 16,
+		height: 16,
+		at: 0,
+		dst_stride: 16,
+		src_stride: 22,
+	};
+	assert!(!luma(&mut a, &src[1..], block, 2, 2, Write::Put));
+	assert!(!luma(&mut a[1..], &src, block, 2, 2, Write::Put));
+	for huge in [
+		Region {
+			at: usize::MAX,
+			..block
+		},
+		Region {
+			width: usize::MAX,
+			..block
+		},
+		Region {
+			height: usize::MAX,
+			..block
+		},
+	] {
+		assert!(!luma(&mut a, &src, huge, 0, 0, Write::Put));
 	}
-	assert!(!within(256, 16, end, 0, 32, [end, 16], 6));
-	assert!(!within(256, 16, end, 0, 32, [16, end], 6));
-}
-
-/// The direct kernel entry point used by tests checks its own arguments.
-#[test]
-#[should_panic(expected = "outside the kernels' contract")]
-fn filter_refuses_a_short_destination() {
-	let src = vec![0u8; 64 * 64];
-	let mut dst = [0u8; 16];
-	Kernels::detect().filter(Filter::Hv, Write::Put, &mut dst, 16, &src, 0, 64, [16, 16]);
+	let chroma = Region {
+		width: 8,
+		height: 8,
+		at: 0,
+		dst_stride: 8,
+		src_stride: 9,
+	};
+	assert!(!chroma_pair(&mut a, &mut b, &src, &src[..80], chroma, 1, 1, Write::Put));
+	assert!(!chroma_pair(&mut a, &mut b[..63], &src, &src, chroma, 1, 1, Write::Put));
+	assert_eq!(a, [1; 256]);
+	assert_eq!(b, [3; 256]);
 }
 
 /// A block's one check stands in for a check at each kernel, so a plane whose fields lie about its
 /// samples, or a short destination, panics rather than reading or writing outside them.
 #[test]
 fn interpolate_refuses_blocks_outside_its_planes() {
-	let kernels = Kernels::detect();
+	let kernels = Kernels::Simd;
 	let refuses = |plane: &Plane, len: usize, stride: usize, block: Block| {
 		let mut dst = vec![0u8; len];
 		let run = || interpolate(&kernels, Write::Put, &mut dst, stride, plane, block, [2, 2]);
@@ -61,12 +84,15 @@ fn interpolate_refuses_blocks_outside_its_planes() {
 	);
 }
 
-/// Every kernel set matches Table 8-12 worked a sample at a time from the spec's equations, at every
-/// fraction, for blocks inside, across, and past the padding, stored and averaged.
+/// Every kernel set, with every width of vector, matches Table 8-12 worked a sample at a time from the
+/// spec's equations, at every fraction, for blocks inside, across, and past the padding, stored and averaged.
 #[test]
 fn interpolate_matches_the_equations() {
-	let sets = [Set::Scalar, Set::Portable, Set::Baseline, Set::Intrinsics, Set::Asm];
-	let kernels: Vec<_> = sets.into_iter().filter_map(Kernels::new).collect();
+	each_vectors(matches_the_equations);
+}
+
+fn matches_the_equations(vectors: Vectors) {
+	let kernels = [Kernels::Scalar, Kernels::Simd];
 	let mut rng = crate::rng::Rng::new(5);
 	let (width, height) = (24, 20);
 	let mut plane = Plane::new(width, height);
@@ -141,7 +167,7 @@ fn interpolate_matches_the_equations() {
 			for kernels in &kernels {
 				let mut got = before.clone();
 				interpolate(kernels, write, &mut got, stride, &plane, block, mv);
-				assert_eq!(got, want, "{:?}, {write:?}, {block:?}, {mv:?}", kernels.set);
+				assert_eq!(got, want, "{vectors:?}, {kernels:?}, {write:?}, {block:?}, {mv:?}");
 			}
 		}
 	}

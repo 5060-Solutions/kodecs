@@ -5,9 +5,9 @@ use std::cell::RefCell;
 use kodecs_h264::fuzz::{Memory, kernels};
 use libfuzzer_sys::fuzz_target;
 
-/// One buffer between two inaccessible pages, so the assembly kernels, which AddressSanitizer
-/// cannot instrument, fault on any access outside it too. It keeps its mapping while each buffer
-/// fits, so a run costs no system calls.
+/// One buffer between two inaccessible pages, so a kernel faults on any access outside it, even one
+/// that AddressSanitizer does not instrument. It keeps its mapping while each buffer fits, so a run
+/// costs no system calls.
 struct Guarded {
 	map: *mut u8,
 	/// The whole mapping's length, guards included.

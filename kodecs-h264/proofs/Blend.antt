@@ -1,0 +1,103 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Blend ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.core.specs.Numbers.Simd as Simd
+from Rattle.kodecs_h264.crate.needs use blend-put-row-requires-goal, blend-row-returns-clause-is-goal
+from Rattle.kodecs_h264.specs use AreWeights, clip, offsets, weigh
+from Rattle.kodecs_h264.crate.proofs.Lanes use maps, same, splats, taken, zips
+from Rattle.kodecs_h264.crate.proofs.Painted use sized
+from Rattle.kodecs_h264.crate.proofs.Rows use sample-small
+from Rattle.kodecs_h264.types use Weights
+from RattleIntegers.Integer use floor_div, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
+from native.List use drop, get_or, length, take
+from native.Nat use mul-le-mul_left
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One lane
+
+within : (p : ℕ) → p < 256 → p ≤ 255
+within p small = omega small
+
+-- What a sample's product can be, by its weight's sign.
+product : (p : ℕ) (w : ℤ) → p < 256
+    → ((pos 0 ≤ℤ pos p *ℤ w) × (pos p *ℤ w ≤ℤ pos 255 *ℤ w)) ⊎ ((pos 255 *ℤ w ≤ℤ pos p *ℤ w) × (pos p *ℤ w ≤ℤ pos 0))
+product p (pos n) small =
+    let most : p * n ≤ 255 * n = omega (mul-le-mul_left n (within p small)) in inl (omega, omega most)
+product p (negsuc n) small =
+    let most : p * suc n ≤ 255 * suc n = omega (mul-le-mul_left (suc n) (within p small)) in inr (grind only most, grind only most)
+
+abbrev IsShort : ℤ → Type 0
+IsShort v = (negsuc 32639 ≤ℤ v) × (v ≤ℤ pos 32640)
+
+-- Shifting twice, and rounding between, is the standard's one division.
+halved : (k : ℕ) (s o : ℤ) → k ≤ 7 → IsShort s → (negsuc 127 ≤ℤ o) → (o ≤ℤ pos 127)
+    → Simd.i16.add (Simd.i16.shr (Simd.i16.add (Simd.i16.shr s (pos k)) (pos 1)) (pos 1)) o ≡ floor_div (s +ℤ pos (2 ^ k)) (2 ^ (k + 1)) +ℤ o
+halved zero s o _ s' o' o'' = grind
+halved (suc zero) s o _ s' o' o'' = grind
+halved (suc (suc zero)) s o _ s' o' o'' = grind
+halved (suc (suc (suc zero))) s o _ s' o' o'' = grind
+halved (suc (suc (suc (suc zero)))) s o _ s' o' o'' = grind
+halved (suc (suc (suc (suc (suc zero))))) s o _ s' o' o'' = grind
+halved (suc (suc (suc (suc (suc (suc zero)))))) s o _ s' o' o'' = grind
+halved (suc (suc (suc (suc (suc (suc (suc zero))))))) s o _ s' o' o'' = grind
+halved (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) s o few s' o' o'' = absurd (omega few)
+
+-- A sum of both products stays in 16 bits, as the weights' sum is limited too.
+summed : (p q : ℕ) (w0 w1 : ℤ) → p < 256 → q < 256 → (negsuc 127 ≤ℤ w0) × (w0 ≤ℤ pos 128) → (negsuc 127 ≤ℤ w1) × (w1 ≤ℤ pos 128)
+    → (negsuc 127 ≤ℤ w0 +ℤ w1) × (w0 +ℤ w1 ≤ℤ pos 128) → IsShort (pos p *ℤ w0) × IsShort (pos q *ℤ w1) × IsShort (pos p *ℤ w0 +ℤ pos q *ℤ w1)
+summed p q w0 w1 p8 q8 a b both =
+    let one = product p w0 p8 in
+    let two = product q w1 q8 in
+    go (pos p *ℤ w0) (pos q *ℤ w1) one two
+  where
+    go : (x y : ℤ) → ((pos 0 ≤ℤ x) × (x ≤ℤ pos 255 *ℤ w0)) ⊎ ((pos 255 *ℤ w0 ≤ℤ x) × (x ≤ℤ pos 0))
+        → ((pos 0 ≤ℤ y) × (y ≤ℤ pos 255 *ℤ w1)) ⊎ ((pos 255 *ℤ w1 ≤ℤ y) × (y ≤ℤ pos 0)) → IsShort x × IsShort y × IsShort (x +ℤ y)
+    go x y (inl i) (inl j) = (grind only (i, a), grind only (j, b), grind only (i, j, both))
+    go x y (inl i) (inr j) = (grind only (i, a), grind only (j, b), grind only (i, j, a, b))
+    go x y (inr i) (inl j) = (grind only (i, a), grind only (j, b), grind only (i, j, a, b))
+    go x y (inr i) (inr j) = (grind only (i, a), grind only (j, b), grind only (i, j, both))
+
+exact : (x y : ℤ) → IsShort x × IsShort y × IsShort (x +ℤ y) → Simd.i16.add (Simd.i16.from_number x) (Simd.i16.from_number y) ≡ x +ℤ y
+exact x y it = grind
+
+weigh16 : (it : Weights) (p q : ℕ) → AreWeights it → p < 256 → q < 256
+    → clip (Simd.i16.add (Simd.i16.shr (Simd.i16.add (Simd.i16.shr
+        (Simd.i16.add (Simd.i16.mul (pos p) it.w0) (Simd.i16.mul (pos q) it.w1)) (pos it.log_wd)) (pos 1)) (pos 1)) (offsets it))
+      ≡ weigh it p q
+weigh16 it p q (few, a, a', b, b', c, c', o0, o0', o1, o1') p8 q8 =
+    let small = summed p q it.w0 it.w1 p8 q8 (a, a') (b, b') (c, c') in
+    ap clip (ap (λ sum. Simd.i16.add (Simd.i16.shr (Simd.i16.add (Simd.i16.shr sum (pos it.log_wd)) (pos 1)) (pos 1)) (offsets it))
+        (exact (pos p *ℤ it.w0) (pos q *ℤ it.w1) small)
+      ∙ halved it.log_wd (pos p *ℤ it.w0 +ℤ pos q *ℤ it.w1) (offsets it) few small.2 (grind only (o0, o1)) (grind only (o0', o1')))
+
+pub blend-row-returns-clause-is {𝓁} : blend-row-returns-clause-is-goal {𝓁}
+blend-row-returns-clause-is g known =
+    let dst = known.args.dst.old in
+    let other = known.args.other.now in
+    let to = known.args.to in
+    let from = known.args.from in
+    let weights = known.args.weights in
+    let limits = known.requires.unnamed-1.2 in
+    let (first, second) = known.requires.unnamed-2 in
+    let (shift, offset) = known.requires.unnamed-3 in
+    let one = known.splat.ensures.value ∙ splats g.W (pos 1) in
+    let one' = known.splat-2.ensures.value ∙ splats g.W (pos 1) in
+    let sums = known.add-sums.ensures.value ∙ zips g.W (known.mul.ensures.value ∙ zips g.W known.widened.ensures.value first)
+      (known.mul-2.ensures.value ∙ zips g.W known.widened-2.ensures.value second) in
+    let rounded = known.shr-2.ensures.value ∙ zips g.W (known.add.ensures.value ∙ zips g.W (known.shr.ensures.value ∙ zips g.W sums shift) one) one' in
+    let row = known.clipped-samples.ensures.value _ (known.add-2.ensures.value ∙ zips g.W rounded offset)
+      ∙ same g.W (λ i. weigh16 weights (get_or dst (to + i) 0) (get_or other (from + i) 0) limits
+          (sample-small dst known.ranges.dst-items (to + i)) (sample-small other known.ranges.other-items (from + i))) in
+    let new = known.end-row ∙ known.to_array-row.ensures.value ∙ row in
+    known.end-dst ∙ known.chunk_at_mut-row.ensures.after (ap length new ∙ sized g.W _) ∙ ap (λ it. take to dst ++ it ++ drop (to + g.W) dst) new
+
+pub blend-put-row-requires {𝓁} : blend-put-row-requires-goal {𝓁}
+blend-put-row-requires g known =
+    record {
+      unnamed-1 = (omega, omega, known.requires.unnamed-2);
+      unnamed-2 = (known.splat.ensures.value ∙ splats g.W _, known.splat-2.ensures.value ∙ splats g.W _);
+      unnamed-3 = (known.splat-shift.ensures.value ∙ splats g.W _, known.splat-offset.ensures.value ∙ splats g.W _);
+    }

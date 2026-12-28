@@ -6,11 +6,7 @@
 use kodecs_h264::internals::{Kernel, Workload};
 use swole::bench;
 
-fn workload(kernel: Kernel) -> Workload {
-	Workload::new(kernel).expect("Kernel::all lists only kernels this CPU runs")
-}
-
-#[bench(args = Kernel::all(), setup = workload, before = Workload::reset, items = Kernel::items)]
+#[bench(args = Kernel::all(), setup = Workload::new, before = Workload::reset, items = Kernel::items)]
 fn kernel(workload: &mut Workload) -> u64 {
 	workload.run()
 }

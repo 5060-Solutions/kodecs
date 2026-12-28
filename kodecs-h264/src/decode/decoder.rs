@@ -445,12 +445,12 @@ impl Default for Decoder {
 impl Decoder {
 	/// A decoder that has seen no parameter sets, using the fastest kernels this CPU runs.
 	pub fn new() -> Self {
-		Self::with_kernels(Kernels::detect())
+		Self::with_kernels(Kernels::Simd)
 	}
 
 	/// A decoder as [`new`](Self::new) makes, but following `config`.
 	pub fn with_config(config: Config) -> Self {
-		Self::with_config_and_kernels(config, Kernels::detect())
+		Self::with_config_and_kernels(config, Kernels::Simd)
 	}
 
 	/// A decoder that has seen no parameter sets, running `kernels`.

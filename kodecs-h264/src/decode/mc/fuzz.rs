@@ -1,11 +1,9 @@
-//! The `kernels` fuzz target's body: each portable, SIMD, and assembly kernel against its scalar twin, on
-//! buffers exactly as long as the memory contract allows, flush against memory the caller makes
-//! fault, so any read or write a byte outside the contract crashes.
+//! Compare generated SIMD and scalar interpolation with guard pages at both slice boundaries.
 
-use super::{Filter, Kernels, Set, Write};
+use super::each_vectors;
+use crate::api::{self, Block, Write};
 
-/// Where the SIMD kernels' buffers live. The fuzz target backs it with guard pages, which catch
-/// the assembly's accesses too, where AddressSanitizer sees only compiled code.
+/// Where the fuzz target places a buffer next to a guard page.
 pub trait Memory {
 	/// Copies `bytes` to where touching the byte just before them (`at_start`), or just after
 	/// them, faults, and returns them there.
@@ -24,72 +22,39 @@ impl Memory for Exact {
 	}
 }
 
-/// The kernel sets to check against the scalar twins: the portable set, and every SIMD set this
-/// CPU runs.
-fn sets() -> Vec<Kernels> {
-	[Set::Portable, Set::Baseline, Set::Intrinsics, Set::Asm]
-		.into_iter()
-		.filter_map(Kernels::new)
-		.collect()
-}
-
-/// Runs one filter, storing and averaging, on fuzzed samples, geometry, and strides, and checks that
-/// each set writes exactly what the scalar twin does, leaving the bytes between rows alone, with
-/// every buffer flush against faulting memory at its start and then its end.
-///
-/// The first byte picks the filter (its value mod 4) and the width (16, 8, or 4,
-/// by its value / 4 mod 3), the second the height, the next two pad each stride past its minimum,
-/// the fifth fills `dst` beforehand, and the rest are the samples, repeated.
+/// The first bytes pick a fractional position, size, strides and fill. Repeat
+/// the remaining samples to fill exactly the source footprint.
 pub fn kernels<M: Memory>(data: &[u8], memory: &mut [M; 2]) {
-	let sets = sets();
 	let [op, h, src_pad, dst_pad, fill, samples @ ..] = data else {
 		return;
 	};
-	let w = [16, 8, 4][usize::from(op / 4 % 3)];
-	let h = usize::from(h % 16) + 1;
-	let dst_stride = w + usize::from(dst_pad % 32);
-	// Zeros only when there are no samples to repeat.
+	let width = [16, 8, 4][usize::from(op / 16 % 3)];
+	let height = usize::from(h % 16) + 1;
+	let (x, y) = (op & 3, (op >> 2) & 3);
 	let mut samples = samples.iter().copied().cycle().chain(core::iter::repeat(0));
-	let mut take = |len: usize| -> Vec<u8> { samples.by_ref().take(len).collect() };
-	// The last row needs only its `w` bytes.
-	let blank = vec![*fill; (h - 1) * dst_stride + w];
-	let scalar = Kernels::new(Set::Scalar).expect("the scalar kernels run everywhere");
 	let [dst_memory, src_memory] = memory;
-
-	let kind = [Filter::H, Filter::V, Filter::Hv, Filter::Copy][usize::from(op % 4)];
-	// The footprint is the whole of `src`: `h + 5` rows of `w + 5`, the last ending the slice.
-	let src_stride = w + 5 + usize::from(src_pad % 32);
-	let src = take((h + 4) * src_stride + w + 5);
-	if kind == Filter::Copy {
-		// The average of two predictions copies from the block alone.
-		let b = &take(16 * (h - 1) + w);
-		let mut want = blank.clone();
-		scalar.blend(&mut want, dst_stride, b, [w, h]);
-		for set in &sets {
-			for at_start in [true, false] {
-				let b = src_memory.place(b, at_start);
-				let got = dst_memory.place(&blank, at_start);
-				set.blend(got, dst_stride, b, [w, h]);
-				assert_eq!(got, &want[..], "{:?} blend, {w}x{h}", set.set);
-			}
-		}
-	}
+	let dst_stride = width + usize::from(dst_pad % 32);
+	let src_stride = width + 6 + usize::from(src_pad % 32);
+	let block = Block {
+		dst_stride,
+		src_stride,
+		at: 0,
+		width,
+		height,
+	};
+	let blank = vec![*fill; (height - 1) * dst_stride + width];
+	let src: Vec<_> = samples.by_ref().take((height + 5) * src_stride + width + 6).collect();
 	for write in [Write::Put, Write::Average] {
 		let mut want = blank.clone();
-		scalar.filter(kind, write, &mut want, dst_stride, &src, 0, src_stride, [w, h]);
-		for set in &sets {
-			for at_start in [true, false] {
-				let src = src_memory.place(&src, at_start);
-				let got = dst_memory.place(&blank, at_start);
-				set.filter(kind, write, got, dst_stride, src, 0, src_stride, [w, h]);
-				assert_eq!(
-					got,
-					&want[..],
-					"{:?} {kind:?}, {write:?}, {w}x{h}, src stride {src_stride}",
-					set.set
-				);
+		assert!(api::scalar_luma(&mut want, &src, block, x, y, write));
+		each_vectors(|vectors| {
+			for start in [false, true] {
+				let got = dst_memory.place(&blank, start);
+				let input = src_memory.place(&src, start);
+				assert!(api::luma(got, input, block, x, y, write));
+				assert_eq!(got, want, "{vectors:?}");
 			}
-		}
+		});
 	}
 }
 
@@ -105,7 +70,7 @@ mod tests {
 	/// width and height with the tightest strides.
 	#[test]
 	fn regressions() {
-		for op in 0..12 {
+		for op in 0..48 {
 			for h in 0..16 {
 				// 17 samples, prime to each tightest stride, so rows and the two operands differ.
 				run(&[

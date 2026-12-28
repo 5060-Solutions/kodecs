@@ -224,15 +224,15 @@ swapped [] = []
 swapped (one ∷ []) = [ one ]
 swapped (one ∷ other ∷ rest) = other ∷ one ∷ rest
 
-abbrev pub whole : Kind → Current → ℕ → List Frame → List ℕ
-whole kind current max_frame_num frames = slots_of (ranked kind current max_frame_num [] frames)
+abbrev pub unswapped : Kind → Current → ℕ → List Frame → List ℕ
+unswapped kind current max_frame_num frames = slots_of (ranked kind current max_frame_num [] frames)
 
 abbrev pub initial : Kind → Current → ℕ → List Frame → List ℕ
-initial P current max_frame_num frames = whole P current max_frame_num frames
-initial Before current max_frame_num frames = whole Before current max_frame_num frames
+initial P current max_frame_num frames = unswapped P current max_frame_num frames
+initial Before current max_frame_num frames = unswapped Before current max_frame_num frames
 initial After current max_frame_num frames =
-    cond (same (whole After current max_frame_num frames) (whole Before current max_frame_num frames))
-      (swapped (whole After current max_frame_num frames)) (whole After current max_frame_num frames)
+    cond (same (unswapped After current max_frame_num frames) (unswapped Before current max_frame_num frames))
+      (swapped (unswapped After current max_frame_num frames)) (unswapped After current max_frame_num frames)
 
 abbrev pub without : ℕ → List ℕ → List ℕ
 without _ [] = []

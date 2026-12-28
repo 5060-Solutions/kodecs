@@ -17,11 +17,10 @@ each unit.
 yields at most one picture, that none both comes out and is reported lost, and that a
 stream with no loss outputs what it does a NAL unit at a time.
 
-`kernels` runs each luma motion compensation kernel, portable, SSE2 or NEON, AVX2, and assembly,
-against its scalar twin at every block width on buffers exactly as long as the kernels'
-memory contract allows, each flush against an inaccessible guard page at its start and
-then its end, so any access a byte outside the contract faults: AddressSanitizer cannot
-instrument the assembly. On a CPU without AVX2 it checks the sets that CPU runs.
+`kernels` runs the generated luma motion compensation at every block width against its
+scalar twin, on buffers exactly as long as the block needs, each flush against an
+inaccessible guard page at its start and then its end, so any access a byte outside
+faults. On an x86-64 CPU with AVX2 it forces the generated SSE2 path, then runs the AVX2 one.
 
 Keep fixed inputs under `fuzz/regressions/<target>/` for replay in `just test`.
 

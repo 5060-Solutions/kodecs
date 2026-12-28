@@ -6,7 +6,7 @@ use crate::rng::Rng;
 #[test]
 fn blocks_match_the_interpolation() {
 	let mut rng = Rng::new(7);
-	let mc = mc::Kernels::detect();
+	let mc = mc::Kernels::Simd;
 	for (width, height) in [(16, 16), (32, 176), (208, 48)] {
 		let mut plane = Plane::new(width, height);
 		let mut halves = Halves::new(&plane, Kernels::detect());

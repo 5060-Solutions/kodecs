@@ -1,6 +1,23 @@
 [rs]
-targets = ["host", "asan", "wasm32", "armv7"]
+avx2 = true
 exports = [
+  "kodecs_h264::engine::impl-Context::new",
+  "kodecs_h264::engine::impl-Context::state",
+  "kodecs_h264::engine::impl-Engine-a::start",
+  "kodecs_h264::engine::impl-Engine-a::resume",
+  "kodecs_h264::engine::impl-Engine-a::consumed",
+  "kodecs_h264::engine::impl-Engine-a::offset",
+  "kodecs_h264::engine::impl-Engine-a::range",
+  "kodecs_h264::engine::impl-Engine-a::decision",
+  "kodecs_h264::engine::impl-Engine-a::bypass",
+  "kodecs_h264::engine::impl-Engine-a::terminate",
+  "kodecs_h264::engine::impl-Engine-a::exp_golomb",
+  "kodecs_h264::luma",
+  "kodecs_h264::chroma",
+  "kodecs_h264::chroma_pair",
+  "kodecs_h264::blend",
+  "kodecs_h264::scalar_luma",
+  "kodecs_h264::scalar_chroma",
   "kodecs_h264::dpb::impl-Core::new",
   "kodecs_h264::dpb::impl-Core::copy",
   "kodecs_h264::dpb::impl-Core::configure",
@@ -14,4 +31,7 @@ exports = [
   "kodecs_h264::dpb::impl-Core::store",
   "kodecs_h264::dpb::impl-Core::flush",
   "kodecs_h264::dpb::impl-Core::list",
+  "kodecs_h264::engine_cases::engine_cases",
+  "kodecs_h264::motion_cases::motion_cases",
 ]
+interpreted = ["kodecs_h264::engine_cases::engine_cases", "kodecs_h264::motion_cases::motion_cases"]

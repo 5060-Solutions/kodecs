@@ -2,7 +2,7 @@
 
 Rust codecs, media protocols and Linux device APIs. Each crate works independently of [MoQ](https://github.com/moq-dev/moq).
 
-- **H.264** — clean-room Rust under MIT or Apache-2.0. Decode as fragments of a NAL unit arrive, down to the last complete macroblock. Rattle proves the decoded picture buffer, and Verus proves parser bounds and motion compensation kernel contracts. The decoder matches [99/99 in-scope ITU-T H.264.1 streams](kodecs-h264-harness/tests/conformance.rs) bit for bit. In the same harness, OpenH264 [fails 43 streams](kodecs-h264-reference/tests/conformance.rs) and differs from FFmpeg on [9 of 10 High-profile 1080p captures](kodecs-h264-reference/tests/clips.rs).
+- **H.264** — clean-room Rust under MIT or Apache-2.0. Decode as fragments of a NAL unit arrive, down to the last complete macroblock. Rattle proves the decoded picture buffer, the CABAC engine's register transitions, and the motion compensation kernels. Verus proves parser bounds. The decoder matches [99/99 in-scope ITU-T H.264.1 streams](kodecs-h264-harness/tests/conformance.rs) bit for bit. In the same harness, OpenH264 [fails 43 streams](kodecs-h264-reference/tests/conformance.rs) and differs from FFmpeg on [9 of 10 High-profile 1080p captures](kodecs-h264-reference/tests/clips.rs).
 - **Opus** — a Rust port of scalar libopus 1.6.1. Only the [private Rattle translation](kodecs-opus/README.md#verification-and-scope) uses `unsafe`. The decoder matches it bit for bit on [12/12 RFC 8251 vectors](kodecs-opus-harness/tests/vectors.rs).
 - **Linux hardware** — build without system development headers. ALSA, PipeWire, VA-API and NVIDIA libraries load at runtime with `dlopen`. V4L2 uses kernel ioctls directly.
 

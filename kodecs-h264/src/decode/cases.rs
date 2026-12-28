@@ -1,0 +1,22 @@
+//! The generated Rust against what Rattle's interpreter answered for the same scripts.
+
+#[test]
+fn generated_matches_interpreter() {
+	for line in include_str!("../../mir/cases.txt").lines() {
+		// An empty script leaves its field empty.
+		let mut fields = line.split(' ');
+		let name = fields.next().unwrap();
+		let hex = fields.next().unwrap();
+		let want: u64 = fields.next().unwrap().parse().unwrap();
+		let script: Vec<u8> = (0..hex.len())
+			.step_by(2)
+			.map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+			.collect();
+		let got = match name {
+			"engine_cases" => crate::api::engine_cases(&script),
+			"motion_cases" => crate::api::motion_cases(&script),
+			_ => panic!("unknown function in {line}"),
+		};
+		assert_eq!(got, want, "{line}");
+	}
+}

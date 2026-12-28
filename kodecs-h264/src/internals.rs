@@ -5,16 +5,31 @@
 use core::fmt;
 
 use crate::Decoder;
+use crate::api::Block as Footprint;
 use crate::decode::cabac::{Cat, Engine};
 use crate::decode::cavlc::{self, Block};
 use crate::decode::deblock::Edge;
 use crate::decode::intra::{self, Edges};
-pub use crate::decode::mc::{Filter, Set};
+pub use crate::decode::mc::Kernels as Set;
 use crate::decode::mc::{Kernels, PAD, Plane, Write};
+pub use crate::decode::mc::{Vectors, with_vectors};
 use crate::decode::transform;
 use crate::encode::cavlc as write_cavlc;
 use crate::syntax::BitReader;
 use crate::syntax::write::BitWriter;
+
+/// Which luma samples a motion-compensation call computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+	/// Integer samples.
+	Copy,
+	/// Horizontal half samples.
+	H,
+	/// Vertical half samples.
+	V,
+	/// Center half samples.
+	Hv,
+}
 
 /// Slice macroblocks reconstructed so far, for the browser demo's partial-NAL graph.
 /// Returns zero before the header, after an error or for non-slice units.
@@ -22,12 +37,12 @@ pub fn macroblocks_decoded(unit: &crate::Decoding<'_>) -> usize {
 	unit.macroblocks_decoded()
 }
 
-/// Every kernel set, whether or not this CPU runs it.
-pub const SETS: [Set; 5] = [Set::Scalar, Set::Portable, Set::Baseline, Set::Intrinsics, Set::Asm];
+/// Both implementations of the Rattle sample equations.
+pub const SETS: [Set; 2] = [Set::Scalar, Set::Simd];
 
-/// A decoder that has seen no parameter sets, running `set`, or `None` where this CPU lacks it.
-pub fn decoder(set: Set) -> Option<Decoder> {
-	Kernels::new(set).map(Decoder::with_kernels)
+/// A decoder that has seen no parameter sets, running `set`.
+pub fn decoder(set: Set) -> Decoder {
+	Decoder::with_kernels(set)
 }
 
 /// A kernel with the input it runs on.
@@ -53,7 +68,7 @@ pub enum Kernel {
 	Average {
 		/// The kernel set.
 		set: Set,
-		/// 2 (chroma's), 4, 8, or 16.
+		/// 4, 8, or 16.
 		width: usize,
 	},
 	/// Chroma eighth-sample interpolation of square blocks `width` wide, Cb's and Cr's, by one `set`.
@@ -98,13 +113,8 @@ impl Kernel {
 	/// Every kernel, at every set this CPU runs.
 	pub fn all() -> Vec<Kernel> {
 		let mut all = vec![Kernel::ExpGolomb, Kernel::Cavlc, Kernel::Cabac];
-		for set in SETS.into_iter().filter(|&set| Kernels::new(set).is_some()) {
-			// The SIMD sets are 16 wide, running the baseline kernels on narrower blocks.
-			let widths: &[usize] = match set {
-				Set::Scalar | Set::Portable | Set::Baseline => &[16, 8, 4],
-				Set::Intrinsics | Set::Asm => &[16],
-			};
-			for &width in widths {
+		for set in SETS {
+			for width in [16, 8, 4] {
 				for filter in [Filter::H, Filter::V, Filter::Hv] {
 					all.push(Kernel::Luma { set, filter, width });
 				}
@@ -149,10 +159,7 @@ impl fmt::Display for Kernel {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		let set = |set: &Set| match set {
 			Set::Scalar => "scalar",
-			Set::Portable => "portable",
-			Set::Baseline => "baseline",
-			Set::Intrinsics => "intrinsics",
-			Set::Asm => "asm",
+			Set::Simd => "simd",
 		};
 		match self {
 			Kernel::ExpGolomb => write!(f, "exp_golomb"),
@@ -236,13 +243,12 @@ impl Rng {
 }
 
 impl Workload {
-	/// `kernel`'s input, or `None` where this CPU lacks its kernel set.
-	pub fn new(kernel: Kernel) -> Option<Self> {
-		let set = match kernel {
+	/// Build a reproducible input for `kernel`.
+	pub fn new(kernel: Kernel) -> Self {
+		let kernels = match kernel {
 			Kernel::Luma { set, .. } | Kernel::Average { set, .. } | Kernel::Chroma { set, .. } => set,
-			_ => Set::Portable,
+			_ => Set::Simd,
 		};
-		let kernels = Kernels::new(set)?;
 		let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
 		let mut bytes = Vec::new();
 		let mut values = Vec::new();
@@ -279,7 +285,7 @@ impl Workload {
 			Kernel::Transform { size } => {
 				values = (0..BLOCKS * size * size).map(|_| rng.below(512) as i32 - 256).collect();
 			}
-			Kernel::Average { .. } => bytes = (0..256).map(|_| rng.next() as u8).collect(),
+			Kernel::Average { .. } => bytes = (0..22 * 22).map(|_| rng.next() as u8).collect(),
 			Kernel::Deblock { .. } => input = rng.plane(144, 144, 12),
 			Kernel::Extend => input = rng.plane(EXTEND.0, EXTEND.1, 256),
 			Kernel::Luma { .. } | Kernel::Chroma { .. } | Kernel::Intra { .. } => {}
@@ -296,7 +302,7 @@ impl Workload {
 		// Fail here, not in the measurement, on an input the kernel refuses.
 		workload.run();
 		workload.reset();
-		Some(workload)
+		workload
 	}
 
 	/// Restores what [`run`](Self::run) wrote in place.
@@ -343,16 +349,21 @@ impl Workload {
 				for block in grid(16) {
 					// The footprint's top-left, two rows above and two columns left of the block.
 					let origin = at(block) - 2 * stride - 2;
-					self.kernels.filter(
-						filter,
-						Write::Put,
-						&mut self.scratch,
-						16,
-						&self.input.data,
-						origin,
-						stride,
-						[width, width],
-					);
+					let region = Footprint {
+						dst_stride: 16,
+						src_stride: stride,
+						at: origin,
+						width,
+						height: width,
+					};
+					let fraction = match filter {
+						Filter::Copy => [0, 0],
+						Filter::H => [2, 0],
+						Filter::V => [0, 2],
+						Filter::Hv => [2, 2],
+					};
+					self.kernels
+						.luma(Write::Put, &mut self.scratch, &self.input.data, region, fraction);
 					sum += u64::from(self.scratch[0]);
 				}
 				sum
@@ -362,7 +373,15 @@ impl Workload {
 				for block in grid(16) {
 					// `reset` undoes it in place.
 					let dst = &mut self.plane.data[at(block)..];
-					self.kernels.blend(dst, stride, &self.bytes, [width, width]);
+					// Integer prediction with averaging still checks the entire luma footprint.
+					let region = Footprint {
+						dst_stride: stride,
+						src_stride: 22,
+						at: 0,
+						width,
+						height: width,
+					};
+					self.kernels.luma(Write::Average, dst, &self.bytes, region, [0, 0]);
 					sum += u64::from(dst[0]);
 				}
 				sum

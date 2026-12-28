@@ -51,4 +51,3 @@ Shared rules for every child:
 - [syntax and transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md)
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md)
-- [CABAC and motion compensation](/quest/m2/kodecs-h264-cabac-mc-rattle.md)

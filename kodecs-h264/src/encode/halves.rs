@@ -50,7 +50,7 @@ impl Halves {
 			bands: std::iter::repeat_with(Band::default).take(bands).collect(),
 			next: AtomicUsize::new(0),
 			kernels,
-			mc: mc::Kernels::detect(),
+			mc: mc::Kernels::Simd,
 		}
 	}
 

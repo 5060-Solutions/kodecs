@@ -207,6 +207,8 @@ struct Cabac {
 	column: usize,
 	/// The engine, once started.
 	engine: Option<EngineState>,
+	/// Bit count after end_of_slice_flag consumed the engine.
+	end: Option<u64>,
 }
 
 impl Cursor {
@@ -222,6 +224,7 @@ impl Cursor {
 					1 + usize::from(init_idc)
 				},
 				engine: None,
+				end: None,
 			}),
 			None => Entropy::Cavlc(Cavlc {
 				pos: header_bits,
@@ -249,9 +252,7 @@ impl Cursor {
 				Some(false) => Ok(()),
 				_ => Err(Error::Range),
 			},
-			Entropy::Cabac(Cabac {
-				engine: Some(saved), ..
-			}) => Engine::resume(rbsp, saved.clone()).finish(),
+			Entropy::Cabac(Cabac { end: Some(bits), .. }) => Engine::finish(rbsp, *bits),
 			Entropy::Cabac(_) => Err(Error::Eof),
 		}
 	}
@@ -481,7 +482,7 @@ impl Slice<'_> {
 			}
 			*addr += 1;
 			if end {
-				state.engine = Some(e.save());
+				state.end = Some(e.consumed());
 				return Ok(Progress::Done);
 			}
 		}

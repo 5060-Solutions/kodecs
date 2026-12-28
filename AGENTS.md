@@ -24,8 +24,8 @@ On a non-proving host, copy the matching `*.rpkg.zst` and any `*.lines` files fr
 ## kodecs-h264
 
 - Clean room: work from the ITU-T H.264 spec, papers, and permissively licensed code such as OpenH264 and edge264, keeping any copied code's notice. Never read x264, FFmpeg, or other copyleft codec source while writing `kodecs-h264` code; benchmarking and testing against them is fine.
-- `unsafe` lives only in the wrappers around SIMD and assembly kernels. Each states the memory contract its kernel relies on, and tests force each kernel and compare it bit for bit with a scalar Rust twin.
-- Verus stays on its present surface: the parsers of untrusted bytes and motion compensation's kernel contracts. Reference picture management (`src/dpb.rt`) is proven in Rattle. Add no raw-pointer kernel contract outside `kodecs-h264/src/decode/mc.rs`. Conformance streams, fuzzing, and sanitizers check the rest.
+- `unsafe` lives only in the wrappers around handwritten SIMD kernels, each stating the memory contract its kernel relies on, and in the private runtime that `mir2rs` generates from the crate's Rattle program. Tests force each kernel, including both the SSE2 and AVX2 paths of the generated runtime, and compare it bit for bit with a scalar twin.
+- Verus stays on its present surface: the parsers of untrusted bytes and reference plane layout. Reference picture management (`src/dpb.rt`), the CABAC engine, and motion compensation are proven in Rattle. Add no raw-pointer kernel contract in Verus: prove a kernel in Rattle instead. Conformance streams, fuzzing, and sanitizers check the rest.
 - Decoder output matches the reference bit for bit. A stream outside the decoder's scope (progressive 8-bit 4:2:0 up to High profile) fails with an error, never a guess.
 
 # Upstreams & Downstreams

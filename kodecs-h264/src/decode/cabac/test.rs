@@ -1,4 +1,5 @@
 use super::*;
+use crate::decode::tables::{RANGE_LPS, TRANS_LPS, TRANS_MPS};
 
 /// The engine and residual syntax as the spec's flowcharts write them, a bit and a bin at a time.
 struct Spec<'a> {
@@ -178,10 +179,10 @@ fn next(state: &mut u64) -> u64 {
 
 /// The states agree, and the bits each has loaded are the stream's.
 fn assert_same(engine: &Engine, spec: &Spec) {
-	assert_eq!(engine.consumed(), spec.at);
+	assert_eq!(engine.consumed(), spec.at as u64);
 	let state = engine.save();
 	assert_eq!((state.offset, state.range), (spec.offset.into(), spec.range.into()));
-	assert_eq!(state.ctx.map(|ctx| ctx & !BIN), spec.ctx);
+	assert_eq!(state.ctx.map(|ctx| ctx.state()), spec.ctx);
 	assert_eq!(engine.check_eof().is_err(), spec.at > 8 * spec.data.len());
 }
 
@@ -204,11 +205,11 @@ fn matches_spec() {
 			assert!(Spec::new(&data, [0; CONTEXTS]).is_none());
 			continue;
 		};
-		let mut spec = Spec::new(&data, engine.ctx).expect("a valid start");
+		let mut spec = Spec::new(&data, engine.ctx.map(|ctx| ctx.state())).expect("a valid start");
 		if round % 2 == 0 {
 			// Any state is reachable, though these streams would rarely get to most.
 			let ctx = std::array::from_fn(|_| (next(&mut rng) % 126) as u8);
-			(engine.ctx, spec.ctx) = (ctx, ctx);
+			(engine.ctx, spec.ctx) = (ctx.map(Context::new), ctx);
 		}
 		while spec.at <= 8 * len + 64 {
 			assert_same(&engine, &spec);
@@ -221,13 +222,13 @@ fn matches_spec() {
 				assert_same(&engine, &spec);
 			}
 			match next(&mut rng) % 14 {
-				0 => assert_eq!(engine.arith.bypass(), spec.bypass()),
+				0 => assert_eq!(engine.arith.active().bypass(), spec.bypass()),
 				1 => {
 					let end = spec.terminate();
 					assert_eq!(engine.terminate(), end);
 					if end {
 						terminated += 1;
-						assert_eq!(engine.consumed(), spec.at);
+						assert_eq!(engine.consumed(), spec.at as u64);
 						break;
 					}
 				}
@@ -324,7 +325,7 @@ fn level_limits() {
 		(32769, false, false),
 		(32769, true, false),
 	] {
-		let (mut low, mut high) = (0, 510 << ALIGN);
+		let (mut low, mut high) = (0, 510 << (64 - 9));
 		while low < high {
 			let middle = low + (high - low) / 2;
 			if level(middle) < (abs, negative) {
@@ -336,7 +337,7 @@ fn level_limits() {
 		assert_eq!(level(low), (abs, negative));
 		let data = low.to_be_bytes();
 		let mut engine = Engine::new(&data, 0, 0, 26, false).expect("a valid start");
-		engine.ctx = ctx;
+		engine.ctx = ctx.map(Context::new);
 		let mut out = [0; 16];
 		assert!(engine.coded(Cat::LumaDc, 0));
 		let result = engine.residual(Cat::LumaDc, &mut out);
@@ -361,9 +362,9 @@ fn check_eof() {
 	let mut engine = Engine::new(&[0; 2], 0, 0, 26, false).unwrap();
 	for _ in 0..7 {
 		assert_eq!(engine.check_eof(), Ok(()));
-		engine.arith.bypass();
+		engine.arith.active().bypass();
 	}
 	assert_eq!(engine.check_eof(), Ok(()));
-	engine.arith.bypass();
+	engine.arith.active().bypass();
 	assert_eq!(engine.check_eof(), Err(Error::Eof));
 }

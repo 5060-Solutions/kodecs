@@ -1,0 +1,54 @@
+//! The weighted samples of two predictions.
+
+use crate::rows::{clipped, widened};
+use crate::{Block, Weights};
+use core::slice::chunk_at_mut;
+use std::simd::{LaneCount, SupportedLaneCount, prelude::*};
+
+/// A row of them, over the first prediction's samples. The weights' sum is what keeps the products' sum in 16 bits. The
+/// rounding term might not fit on top, so all but its last bit follows the shift.
+#[inline(always)]
+fn row<const W: usize>(
+    dst: &mut [u8],
+    to: usize,
+    other: &[u8],
+    from: usize,
+    weights: Weights,
+    first: Simd<i16, W>,
+    second: Simd<i16, W>,
+    shift: Simd<i16, W>,
+    offset: Simd<i16, W>,
+) where
+    LaneCount<W>: SupportedLaneCount,
+    requires { (to + W ≤ length dst.old) × (from + W ≤ length other.now) × specs.AreWeights weights }
+    requires { (first ≡ specs.lanes W (λ _. weights.w0)) × (second ≡ specs.lanes W (λ _. weights.w1)) }
+    requires { (shift ≡ specs.lanes W (λ _. pos weights.log_wd)) × (offset ≡ specs.lanes W (λ _. specs.offsets weights)) }
+    ensures length { length dst.new ≡ length dst.old }
+    ensures is { dst.new ≡ specs.mixed (specs.weigh weights) W dst.old other.now to from }
+{
+    let sums = widened(dst, to) * first + widened(other, from) * second;
+    let samples = clipped((((sums >> shift) + Simd::splat(1)) >> Simd::splat(1)) + offset);
+    let row: &mut [u8; W] = chunk_at_mut(dst, to);
+    *row = samples.to_array();
+}
+
+#[inline(always)]
+pub fn put<const W: usize>(dst: &mut [u8], other: &[u8], block: Block, weights: Weights)
+where
+    LaneCount<W>: SupportedLaneCount,
+    requires { (0 < block.height) × specs.Fits W 0 dst.old other.now block.dst_stride block.src_stride 0 block.at block.height }
+    requires { specs.AreWeights weights }
+    ensures { dst.new ≡ specs.blended (specs.weigh weights) W block.dst_stride block.src_stride block.height dst.old other.now 0 block.at }
+{
+    let Block { dst_stride, src_stride, at, width: _, height } = block;
+    let (first, second) = (Simd::splat(weights.w0), Simd::splat(weights.w1));
+    let shift = Simd::splat(weights.log_wd as i16);
+    let offset = Simd::splat((weights.o0 + weights.o1 + 1) >> 1);
+    let (mut from, mut to, mut left) = (at, 0, height);
+    'rows: while left > 0 {
+        row::<W>(dst, to, other, from, weights, first, second, shift, offset);
+        from += src_stride;
+        to += dst_stride;
+        left -= 1;
+    }
+}

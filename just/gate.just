@@ -529,10 +529,10 @@ miri-crates *crates:
 	done
 	exit "$failed"
 
-# Prove kodecs-h264's parsers, picture sizes, and kernel calls on Linux.
-# Pass Verus flags directly, e.g. `just verify --verify-module decode::mc --time`.
+# Prove kodecs-h264's parsers, picture sizes, and reference plane layout on Linux.
+# Pass Verus flags directly, e.g. `just verify --verify-module decode::picture --time`.
 [positional-arguments]
-[doc("Prove H.264 parser, picture size and kernel contracts with Verus.")]
+[doc("Prove H.264 parsers, picture sizes and reference plane layout with Verus.")]
 verify *args:
 	#!/usr/bin/env bash
 	set -euo pipefail

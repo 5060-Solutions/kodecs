@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use kodecs_h264::internals::{self, SETS, Set};
+use kodecs_h264::internals::{self, SETS, Set, Vectors};
 use kodecs_h264_harness::conformance::{self, Archive};
 use kodecs_h264_harness::kodecs::Kodecs;
 use kodecs_h264_harness::{Decoder, Error, Picture, Plane, Result, access_units, in_scope};
@@ -19,6 +19,23 @@ fn archive(name: &str) -> Archive {
 #[test]
 fn kodecs() {
 	assert_eq!(conformance::streams().len(), 99, "conformance.txt's streams");
+	assert!(internals::with_vectors(Vectors::Widest, every_way));
+}
+
+/// The SSE2 vectors that x86-64 CPUs without AVX2 run match every stream too. Apart from
+/// [`kodecs`], so that each has its own time limit.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn sse2() {
+	let forced = internals::with_vectors(Vectors::Sse2, || {
+		each_loaded(|archive, stream, reference| archive.check_loaded(stream, reference, &mut Kodecs::new()).map(drop));
+	});
+	if !forced {
+		println!("this CPU has no AVX2, so `kodecs` ran SSE2");
+	}
+}
+
+fn every_way() {
 	each_loaded(|archive, stream, reference| {
 		if !in_scope(stream) {
 			return Err(Error::Unsupported("outside `in_scope`".into()));
@@ -57,15 +74,11 @@ struct Sets {
 
 impl Sets {
 	fn new() -> Self {
-		let (sets, decoders): (Vec<_>, Vec<_>) = SETS
-			.into_iter()
-			.filter_map(|set| Some((set, Kodecs::from(internals::decoder(set)?))))
-			.unzip();
-		// Every CPU runs these two; the baseline set needs SSE2 or NEON, and the others x86_64 with AVX2.
-		assert!(sets.contains(&Set::Scalar) && sets.contains(&Set::Portable));
+		let decoders = SETS.map(|set| Kodecs::from(internals::decoder(set)));
+		assert_eq!(SETS, [Set::Scalar, Set::Simd]);
 		Self {
-			sets,
-			decoders,
+			sets: SETS.to_vec(),
+			decoders: Vec::from(decoders),
 			pictures: 0,
 		}
 	}

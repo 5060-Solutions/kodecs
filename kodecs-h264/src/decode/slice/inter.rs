@@ -108,6 +108,18 @@ impl Weights {
 	fn identity(&self, l: usize) -> bool {
 		self.w[l] == 1 << self.log_wd && self.o[l] == 0
 	}
+
+	/// Both lists' weights, as the kernels take them. A slice's are within -128..=128, and its offsets
+	/// within -128..=127.
+	fn both(&self) -> mc::Weights {
+		mc::Weights {
+			log_wd: self.log_wd as u8,
+			w0: self.w[0] as i16,
+			w1: self.w[1] as i16,
+			o0: self.o[0] as i16,
+			o1: self.o[1] as i16,
+		}
+	}
 }
 
 /// `MinPositive` (8-140).
@@ -624,7 +636,7 @@ impl<'a> Slice<'a> {
 		);
 		let other = [&other.0[..], &other.1[0], &other.1[1]];
 		for (((dst, other), &wt), (stride, [w, h])) in dst.into_iter().zip(other).zip(weights).zip(sizes) {
-			by_width!(weight2, w, dst, stride, other, h, wt);
+			self.kernels.blend(dst, stride, other, [w, h], wt.both());
 		}
 		Ok(())
 	}
@@ -644,6 +656,8 @@ fn samples(pic: &mut Picture, block: Block) -> ([&mut [u8]; 3], [usize; 2]) {
 
 /// Predicts `block`, displaced by the luma vector `mv`, from `pic` into `dst`: Y, Cb, and Cr, with rows
 /// `strides` apart.
+// Inlined, which keeps the slices out of memory: see `by_register` in `mc/interpolate.rs`.
+#[inline(always)]
 fn compensate(
 	kernels: &mc::Kernels,
 	write: Write,
@@ -705,7 +719,18 @@ pub(crate) fn chroma_padded(
 ) {
 	if inside(src, [x, y], [w, h], mv) {
 		let at = place(src, [x, y], mv);
-		mc::kernels::portable::chroma(Write::Put, dst, stride, &src.data, at, src.stride, [w, h], eighths(mv));
+		let block = crate::api::Block {
+			dst_stride: stride,
+			src_stride: src.stride,
+			at,
+			width: w,
+			height: h,
+		};
+		let [fx, fy] = eighths(mv);
+		assert!(
+			crate::api::chroma(dst, &src.data, block, fx, fy, Write::Put),
+			"invalid chroma block"
+		);
 	} else {
 		chroma(Write::Put, dst, stride, src, x, y, w, h, mv);
 	}
@@ -797,47 +822,21 @@ fn weight1<const W: usize>(data: &mut [u8], stride: usize, h: usize, wt: Weights
 	}
 }
 
-/// Two lists' weighted samples (8-220), list 0's in place over `h` rows of `W` from `data[0]`,
-/// `stride` apart, and list 1's in `other`, rows 16 apart.
-fn weight2<const W: usize>(data: &mut [u8], stride: usize, other: &[u8], h: usize, wt: Weights) {
-	// The weights, and their sum, are within -128..=128, which keeps the sum of products within 16
-	// bits. Its rounding might not fit, so it follows the shift, all but the last bit of it.
-	let [w0, w1] = wt.w.map(|w| w as i16);
-	let offset = ((wt.o[0] + wt.o[1] + 1) >> 1) as i16;
-	#[cfg(any(
-		all(target_arch = "aarch64", target_feature = "neon"),
-		all(target_arch = "x86_64", target_feature = "sse2")
-	))]
-	if W <= 8 {
-		// SAFETY: the target has the feature, by the `cfg`.
-		unsafe { mc::simd::weighted::<W>(data, stride, other, h, [w0, w1], wt.log_wd, offset) };
-		return;
-	}
-	for y in 0..h {
-		let row: &mut [u8; W] = (&mut data[y * stride..y * stride + W]).try_into().expect("W samples");
-		let other: &[u8; W] = other[16 * y..16 * y + W].try_into().expect("W samples");
-		// Every sample is read before any is written, which is what lets the compiler vectorize.
-		let mut out = [0; W];
-		for x in 0..W {
-			let sum = (i16::from(row[x]) * w0 + i16::from(other[x]) * w1) >> wt.log_wd;
-			out[x] = (((sum + 1) >> 1) + offset).clamp(0, 255) as u8;
-		}
-		*row = out;
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::decode::mc::Set;
+	use crate::decode::mc::Kernels;
 	use crate::rng::Rng;
 
 	/// Every kernel set's chroma, read straight from padded planes, matches [`chroma`]'s clipping, for
 	/// every block size and vectors inside, across, and past the padding.
 	#[test]
 	fn padded_chroma_matches_clipped() {
-		let sets = [Set::Scalar, Set::Portable, Set::Baseline, Set::Intrinsics, Set::Asm];
-		let kernels: Vec<_> = sets.into_iter().filter_map(mc::Kernels::new).collect();
+		mc::each_vectors(padded_chroma);
+	}
+
+	fn padded_chroma(vectors: mc::Vectors) {
+		let kernels = [Kernels::Scalar, Kernels::Simd];
 		let mut rng = Rng::new(4);
 		for _ in 0..5_000 {
 			let (width, height) = (8 + rng.below(24) as usize, 8 + rng.below(24) as usize);
@@ -862,7 +861,7 @@ mod tests {
 				chroma(Write::Put, want, 8, plane, x, y, w, h, mv);
 				let mut got = [0u8; 64];
 				chroma_padded(&mut got, 8, plane, x, y, w, h, mv);
-				assert_eq!(got, *want, "{w}x{h} at ({x}, {y}), mv {mv:?}");
+				assert_eq!(got, *want, "{vectors:?}, {w}x{h} at ({x}, {y}), mv {mv:?}");
 			}
 			// Averaged with what was there, `before`.
 			let before = [[(); 64]; 2].map(|v| v.map(|()| rng.next() as u8));
@@ -883,7 +882,10 @@ mod tests {
 					let mut got = before;
 					let dst = got.each_mut().map(|got| &mut got[..]);
 					chroma_planes(kernels, write, dst, 8, planes.each_ref(), [x, y], [w, h], mv);
-					assert_eq!(got, want, "{kernels:?}, {write:?}, {w}x{h} at ({x}, {y}), mv {mv:?}");
+					assert_eq!(
+						got, want,
+						"{vectors:?}, {kernels:?}, {write:?}, {w}x{h} at ({x}, {y}), mv {mv:?}"
+					);
 				}
 			}
 		}
@@ -893,6 +895,10 @@ mod tests {
 	/// extremes against each other at every sample, and the rest at random.
 	#[test]
 	fn weighted_samples_match_the_equations() {
+		mc::each_vectors(weighted_samples);
+	}
+
+	fn weighted_samples(vectors: mc::Vectors) {
 		let mut rng = Rng::new(9);
 		for round in 0..40_000 {
 			let extreme = round % 2 == 0;
@@ -931,14 +937,75 @@ mod tests {
 					let sum = p[i] * w[0] + q[i] * w[1] + (1 << log_wd);
 					((sum >> (log_wd + 1)) + ((o[0] + o[1] + 1) >> 1)).clamp(0, 255) as u8
 				});
-				let mut got = samples[0];
-				weight2::<16>(&mut got, 16, &samples[1], 1, wt);
-				assert_eq!(got, want, "{wt:?}, {samples:?}");
-				let mut got = samples[0];
-				weight2::<8>(&mut got, 16, &samples[1], 1, wt);
-				assert_eq!(got[..8], want[..8], "{wt:?}, {samples:?}");
-				assert_eq!(got[8..], samples[0][8..], "8 samples");
+				for kernels in [Kernels::Scalar, Kernels::Simd] {
+					for width in [16, 8, 4, 2] {
+						let mut got = samples[0];
+						kernels.blend(&mut got, 16, &samples[1], [width, 1], wt.both());
+						assert_eq!(
+							got[..width],
+							want[..width],
+							"{vectors:?}, {kernels:?}, {wt:?}, {samples:?}"
+						);
+						assert_eq!(
+							got[width..],
+							samples[0][width..],
+							"{vectors:?}, {kernels:?}, {width} samples"
+						);
+					}
+				}
 			}
 		}
+	}
+
+	/// Every width and height of weighted block reads and writes its own rows alone, at any stride,
+	/// and blocks or weights that the kernel refuses leave the first prediction as it was.
+	#[test]
+	fn weighted_blocks_keep_to_their_rows() {
+		mc::each_vectors(|vectors| {
+			let mut rng = Rng::new(11);
+			let wt = Weights {
+				log_wd: 5,
+				w: [-20, 84],
+				o: [3, -90],
+			};
+			for (width, height) in [16, 8, 4, 2].into_iter().flat_map(|w| (1..=16).map(move |h| (w, h))) {
+				let stride = width + rng.below(9) as usize;
+				let first: Vec<u8> = (0..(height - 1) * stride + width).map(|_| rng.next() as u8).collect();
+				let second: Vec<u8> = (0..(height - 1) * 16 + width).map(|_| rng.next() as u8).collect();
+				let [mut want, mut got] = [(); 2].map(|()| first.clone());
+				Kernels::Scalar.blend(&mut want, stride, &second, [width, height], wt.both());
+				Kernels::Simd.blend(&mut got, stride, &second, [width, height], wt.both());
+				assert_eq!(got, want, "{vectors:?}, {width}x{height}, {stride} apart");
+
+				let block = crate::api::Block {
+					dst_stride: stride,
+					src_stride: 16,
+					at: 0,
+					width,
+					height,
+				};
+				let end = second.len() - 1;
+				assert!(!crate::api::blend(&mut got, &second[..end], block, wt.both()));
+				let end = got.len() - 1;
+				assert!(!crate::api::blend(&mut got[..end], &second, block, wt.both()));
+				for (w0, w1, o0, log_wd) in [
+					(-129, 0, 0, 5),
+					(0, 129, 0, 5),
+					(65, 64, 0, 5),
+					(1, 1, 128, 5),
+					(1, 1, 0, 8),
+				] {
+					let weights = mc::Weights {
+						log_wd,
+						w0,
+						w1,
+						o0,
+						o1: 0,
+					};
+					assert!(!crate::api::blend(&mut got, &second, block, weights));
+				}
+				assert_eq!(got, want, "a refused block");
+			}
+		});
 	}
 }

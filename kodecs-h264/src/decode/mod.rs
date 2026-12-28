@@ -1,11 +1,11 @@
 //! The decoder for progressive 8-bit 4:2:0 streams up to High profile.
 //!
-//! Reference picture management is [`crate::dpb`]'s, proven in Rattle. Verus checks bounds in the
-//! CAVLC residual and macroblock parsers and picture sizing. It also proves that luma `filter` and `blend` calls through `mc::interpolate`
-//! meet their memory contracts. Tests compare the kernels with scalar twins, including the
-//! `unsafe` SIMD paths outside Verus in `Kernels::chroma`, `mc::simd::weighted`, `deblock.rs`,
-//! `deblock/strength.rs`, `transform.rs`, and `transform/simd.rs`. Fuzzing checks for panics
-//! on hostile input.
+//! Verus checks bounds in the CAVLC residual and macroblock parsers, picture sizing, and plane padding.
+//! Reference picture management is [`crate::dpb`]'s, proven in Rattle. Rattle also proves termination,
+//! safety and functional contracts on the MIR for CABAC arithmetic, luma and chroma interpolation, and
+//! bi-predictive weighting. The `mir2rs` translation and its private unsafe runtime are tested, as are
+//! the safe Rust callers, bitstream binarizations, picture-edge clamping, single-list weighting and
+//! reconstruction. Conformance streams check the complete decoder.
 
 #[cfg(not(verus_keep_ghost))]
 macro_rules! proof {
@@ -20,6 +20,8 @@ pub(crate) mod tables;
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod cabac;
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod cases;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod deblock;
 #[cfg(not(verus_keep_ghost))]
