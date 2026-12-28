@@ -1,0 +1,35 @@
+//! What a fragment leaves out of its samples (ISO/IEC 14496-12 §8.8): each value is that of the `trun` row, else of the
+//! `tfhd`, else of the movie's `trex`, else 0.
+
+use crate::metadata::Defaults;
+use crate::table::Sample;
+
+/// `sample_is_non_sync_sample`, or a `sample_depends_on` that says that the sample needs others. The flags may say
+/// nothing at all, which an encoder that flags only its other samples means as a sync sample.
+const NOT_SYNC: u32 = 0x0101_0000;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Values {
+    pub size: u32,
+    /// 0 if unknown.
+    pub duration: u32,
+    pub sync: bool,
+    pub composition: i64,
+}
+
+fn first(row: Option<u32>, fragment: Option<u32>, movie: Option<u32>) -> u32 {
+    row.or(fragment).or(movie).unwrap_or(0)
+}
+
+pub fn resolve(row: Sample, fragment: &Defaults, movie: &Option<Defaults>) -> Values {
+    let (duration, size, flags) = match movie {
+        Some(it) => (it.duration, it.size, it.flags),
+        None => (None, None, None),
+    };
+    Values {
+        size: first(row.size, fragment.size, size),
+        duration: first(row.duration, fragment.duration, duration),
+        sync: first(row.flags, fragment.flags, flags) & NOT_SYNC == 0,
+        composition: row.composition.unwrap_or(0),
+    }
+}

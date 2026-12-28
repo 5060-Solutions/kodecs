@@ -91,6 +91,7 @@ impl<'a> Init<'a> {
 				duration: track.media.duration,
 				handler: track.handler.into(),
 				entries: track.entries,
+				version: track.version,
 				chapter_tracks: track.chapters,
 			})
 		})
@@ -120,12 +121,13 @@ pub struct Track<'a> {
 	/// QuickTime chapter track IDs in file order, as big-endian words.
 	pub chapter_tracks: Option<&'a [u8]>,
 	entries: &'a [u8],
+	version: u8,
 }
 
 impl<'a> Track<'a> {
 	/// Codec descriptions in sample-description index order (first index is 1).
 	pub fn entries(self) -> impl Iterator<Item = Result<SampleEntry<'a>>> {
-		entries(self.entries)
+		entries(self.entries, self.version)
 	}
 }
 
@@ -157,7 +159,7 @@ pub struct Audio {
 }
 
 impl Audio {
-	/// Rate in Hz, preserving the fractional part of QuickTime sound v2.
+	/// Rate in Hz, from an ISO `srat` box if there is one. The fractional part of QuickTime sound v2 is kept.
 	pub fn sample_rate(self) -> f64 {
 		f64::from_bits(self.rate_bits)
 	}
@@ -193,10 +195,11 @@ pub struct Visual<'a> {
 	pub sv3d: Option<&'a [u8]>,
 }
 
-pub(crate) fn entries(data: &[u8]) -> impl Iterator<Item = Result<SampleEntry<'_>>> {
-	siblings(data, id(b"stsd"), None).map(|entry| {
+/// The entries of an `stsd` of this `version`.
+pub(crate) fn entries(data: &[u8], version: u8) -> impl Iterator<Item = Result<SampleEntry<'_>>> {
+	siblings(data, id(b"stsd"), None).map(move |entry| {
 		let entry = entry?;
-		let d = api::describe(entry.kind, entry.body).map_err(Error::fault)?;
+		let d = api::describe(entry.kind, entry.body, version).map_err(Error::fault)?;
 		Ok(SampleEntry {
 			kind: entry.kind.into(),
 			encoded: entry.encoded,
@@ -208,9 +211,11 @@ pub(crate) fn entries(data: &[u8]) -> impl Iterator<Item = Result<SampleEntry<'_
 					max_bitrate: e.max_bitrate,
 					avg_bitrate: e.avg_bitrate,
 				}),
-				rate_bits: a
-					.double_bits
-					.unwrap_or_else(|| (f64::from(a.fixed_rate) / 65536.0).to_bits()),
+				rate_bits: a.double_bits.unwrap_or_else(|| {
+					a.rate
+						.map_or_else(|| f64::from(a.fixed_rate) / 65536.0, f64::from)
+						.to_bits()
+				}),
 			}),
 			visual: d.visual.map(|v| Visual {
 				width: v.width,
@@ -256,7 +261,7 @@ impl Defaults {
 pub struct Fragment<'a> {
 	/// Movie fragment sequence number.
 	pub sequence: u32,
-	moof: &'a [u8],
+	pub(crate) moof: &'a [u8],
 }
 
 /// Header of one track fragment.

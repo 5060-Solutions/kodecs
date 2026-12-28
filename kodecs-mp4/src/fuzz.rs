@@ -10,7 +10,7 @@
 		clippy::arithmetic_side_effects
 	)
 )]
-use crate::{Fragment, Init, Result, api, boxes::id, inspect::entries, tables::*, writer};
+use crate::{Fragment, Init, Result, api, boxes::id, inspect::entries, mp4::Index, tables::*, writer};
 use std::num::NonZeroU32;
 
 /// Exercise typed traversal and raw framing separately, including truncated input.
@@ -26,17 +26,20 @@ pub fn metadata(data: &[u8]) {
 	}
 	let _ = api::esds(data);
 	let _ = api::audio_esds(data);
-	if let Ok(raw) = api::descriptions(data) {
+	if let Ok((version, raw)) = api::descriptions(data) {
 		let mut encoded = Vec::new();
-		for entry in entries(raw).flatten() {
+		for entry in entries(raw, version).flatten() {
 			let _ = writer::entry(&mut encoded, entry);
 		}
 	}
 	if let Ok(header) = api::header(data) {
-		let _ = api::describe(
-			header.kind,
-			data.get(usize::from(header.header_len)..).unwrap_or_default(),
-		);
+		for version in 0..2 {
+			let _ = api::describe(
+				header.kind,
+				data.get(usize::from(header.header_len)..).unwrap_or_default(),
+				version,
+			);
+		}
 		if let Some(n) = header.size {
 			let _ = writer::write_header(&mut Vec::new(), header.kind, n);
 		}
@@ -45,6 +48,26 @@ pub fn metadata(data: &[u8]) {
 		let _ = writer::nul_terminated(&mut Vec::new(), text);
 		let _ = writer::timing(&mut Vec::new(), id(b"mdhd"), NonZeroU32::MIN, None, Some(text));
 	}
+}
+
+/// Index a file, and check what the index promises of any input.
+pub fn index(data: &[u8]) {
+	let Ok(index) = Index::parse(data) else { return };
+	let mut count = 0usize;
+	for track in &index.tracks {
+		let _ = track.entry();
+		assert_ne!(track.timescale, 0);
+		assert!(track.samples.first().is_none_or(|sample| sample.keyframe));
+		for sample in &track.samples {
+			let range = usize::try_from(sample.offset).ok().and_then(|start| {
+				let end = start.checked_add(usize::try_from(sample.size).ok()?)?;
+				data.get(start..end)
+			});
+			assert!(range.is_some_and(|bytes| !bytes.is_empty()));
+		}
+		count = count.saturating_add(track.samples.len());
+	}
+	assert!(count <= data.len());
 }
 
 /// Never exhaust a count-only table. A single row suffices to exercise

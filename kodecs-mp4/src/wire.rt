@@ -6,6 +6,35 @@ pub enum Fault {
     ShortBody(u32),
     Invalid(u32),
     TooLarge(u32),
+    /// A box that a file may have, but not one that we read.
+    Unsupported(u32),
+    /// The sample tables disagree.
+    Table(Mismatch),
+    /// A track declares this many more samples than the file still has bytes for.
+    TooManySamples(u64),
+    /// The offset and the size of a sample that no `mdat` has whole.
+    OutsideMedia(u64, u32),
+    /// A fragment's data starts or ends where no file does.
+    DataOffset,
+    /// The track, the time of its fragment, and the last one, which that has to be after.
+    Rewind(u32, i64, i64),
+    /// A time that 64 bits don't hold.
+    Overflow,
+}
+
+/// What a track's sample tables disagree on.
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Mismatch {
+    NoChunks,
+    ChunkOrder,
+    /// Samples of another sample description than the first.
+    Description,
+    FewerInChunks,
+    MoreInChunks,
+    FewerDurations,
+    MoreDurations,
+    FewerCompositions,
+    SyncOrder,
 }
 
 #[derive(Clone, Copy, Drop)]

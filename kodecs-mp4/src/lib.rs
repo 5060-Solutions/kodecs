@@ -1,5 +1,5 @@
 //! Borrowed, sans-I/O ISO base media file format inspection.
-//! See [`Init`] and [`Fragment`]. Only the private generated runtime uses unsafe code.
+//! See [`Init`] and [`Fragment`] for metadata, and [`mp4::Index`] for a file's samples. Only the private generated runtime uses unsafe code.
 #![expect(
 	clippy::allow_attributes,
 	clippy::allow_attributes_without_reason,
@@ -12,6 +12,7 @@ mod error;
 #[doc(hidden)]
 pub mod fuzz;
 mod inspect;
+pub mod mp4;
 mod tables;
 #[cfg(test)]
 mod test;

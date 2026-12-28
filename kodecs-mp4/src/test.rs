@@ -91,7 +91,7 @@ fn table_layouts_are_versioned_and_lazy() {
 	);
 	assert_eq!(
 		CttsView::new(&pair).unwrap().iter().next().unwrap().unwrap(),
-		Fields::Composition(3, i64::from(max))
+		Fields::Composition(3, -1)
 	);
 	let signed = words(&[1 << 24, 1, 3, max]);
 	assert_eq!(
@@ -303,7 +303,7 @@ fn esds_exposes_codec_and_bitrates() {
 	] {
 		let data = esds((codec, max, avg), &descriptor(5, &[1, 2]), &[], &[]);
 		let bytes = boxed(b"mp4a", &[sound.clone(), boxed(b"esds", &data)].concat());
-		let entry = entries(&bytes).next().unwrap().unwrap();
+		let entry = entries(&bytes, 0).next().unwrap().unwrap();
 		assert_eq!(entry.config, Some([1, 2].as_slice()));
 		assert_eq!(
 			entry.audio.unwrap().esds,
@@ -315,7 +315,7 @@ fn esds_exposes_codec_and_bitrates() {
 		);
 	}
 	let bytes = boxed(b"mp4a", &sound);
-	let entry = entries(&bytes).next().unwrap().unwrap();
+	let entry = entries(&bytes, 0).next().unwrap().unwrap();
 	assert_eq!((entry.config, entry.audio.unwrap().esds), (None, None));
 }
 
@@ -330,14 +330,43 @@ fn quicktime_v2_uses_extended_channels_and_rate() {
 	data.extend_from_slice(&70000u32.to_be_bytes());
 	data.extend_from_slice(&[0; 20]);
 	let bytes = boxed(b"mp4a", &data);
-	let sound = entries(&bytes).next().unwrap().unwrap().audio.unwrap();
+	let sound = entries(&bytes, 0).next().unwrap().unwrap().audio.unwrap();
 	assert_eq!(sound.channels, 70000);
 	assert_eq!(sound.sample_rate(), 96000.25);
 	data[7] = 0;
-	assert!(api::describe(id(b"mp4a"), &data).is_err());
+	assert!(api::describe(id(b"mp4a"), &data, 0).is_err());
 	data[7] = 1;
 	data[9] = 3;
-	assert!(api::describe(id(b"mp4a"), &data).is_err());
+	assert!(api::describe(id(b"mp4a"), &data, 0).is_err());
+}
+
+/// FFmpeg writes a version 1 `stsd` for PCM above 65535 Hz. Its version 1 entries hold boxes where
+/// QuickTime's hold 16 bytes of fields.
+#[test]
+fn iso_v1_uses_the_sampling_rate_box() {
+	let mut data = vec![0; 28];
+	data[7] = 1;
+	data[9] = 1;
+	data[17] = 2;
+	data[24..28].copy_from_slice(&(48_000u32 << 16).to_be_bytes());
+	let rate = |table: u8, body: &[u8]| {
+		let bytes = boxed(b"mp4a", body);
+		let sound = entries(&bytes, table).next().unwrap()?.audio.unwrap();
+		assert_eq!(sound.channels, 2);
+		Ok::<_, Error>(sound.sample_rate())
+	};
+	assert_eq!(rate(1, &data), Ok(48_000.0));
+	assert!(rate(0, &data).is_err());
+	let srat = [data.clone(), boxed(b"srat", &words(&[0, 192_000]))].concat();
+	assert_eq!(rate(1, &srat), Ok(192_000.0));
+	// The same bytes are QuickTime's in a version 0 table, where a rate box means nothing.
+	assert_eq!(rate(0, &srat), Ok(48_000.0));
+	for bad in [words(&[1 << 24, 1]), words(&[0]), words(&[0, 1, 2])] {
+		assert!(rate(1, &[data.clone(), boxed(b"srat", &bad)].concat()).is_err());
+	}
+	let mut stsd = words(&[1 << 24, 1]);
+	stsd.extend(boxed(b"mp4a", &srat));
+	assert_eq!(api::descriptions(&stsd).unwrap().0, 1);
 }
 
 #[test]
@@ -399,7 +428,7 @@ fn seeded_sample_entry_round_trips() {
 		stsd.extend_from_slice(b"\0\0\0\x01dvh1");
 		stsd.extend_from_slice(&(16 + u64::try_from(n).unwrap()).to_be_bytes());
 		stsd.extend_from_slice(&bytes);
-		let before = entries(api::descriptions(&stsd).unwrap())
+		let before = entries(api::descriptions(&stsd).unwrap().1, 0)
 			.collect::<Result<Vec<_>>>()
 			.unwrap();
 		let v = before[0].visual.unwrap();
@@ -416,7 +445,7 @@ fn seeded_sample_entry_round_trips() {
 		}
 		assert_eq!(after, stsd);
 		assert_eq!(
-			entries(api::descriptions(&after).unwrap())
+			entries(api::descriptions(&after).unwrap().1, 0)
 				.collect::<Result<Vec<_>>>()
 				.unwrap(),
 			before
@@ -424,7 +453,7 @@ fn seeded_sample_entry_round_trips() {
 		after[7] = 4;
 		assert!(api::descriptions(&after).is_err());
 		after[7] = 3;
-		after[0] = 1;
+		after[0] = 2;
 		assert!(api::descriptions(&after).is_err());
 	}
 }
@@ -455,7 +484,7 @@ fn upstream_initialization_segments() {
 				let item = item.unwrap();
 				let mut out = Vec::new();
 				entry(&mut out, item).unwrap();
-				assert_eq!(entries(&out).next().unwrap().unwrap(), item);
+				assert_eq!(entries(&out, 0).next().unwrap().unwrap(), item);
 			}
 		}
 		for d in init.defaults() {

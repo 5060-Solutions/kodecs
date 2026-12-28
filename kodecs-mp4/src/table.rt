@@ -56,15 +56,22 @@ pub fn table(kind: u32, data: &[u8]) -> Result<Table<'_>, Fault> {
     Ok(Table { kind, count, width, version, flags, constant, data_offset, first_flags, rows: r.rest })
 }
 
-fn row<'a>(t: Table<'a>, index: u32) -> Result<Reader<'a>, Fault> {
+fn row<'a>(t: Table<'a>, index: u32) -> Result<Reader<'a>, Fault>
+    ensures { (it : _) → result ≡ Ok it → index < t.count }
+{
     if index >= t.count { return Err(Fault::Invalid(t.kind)); }
     let at = (index as u64) * (t.width as u64);
     if at > t.rows.len() as u64 { return Err(Fault::Truncated); }
     Ok(Reader { rest: t.rows.split_at(at as usize).1 })
 }
 
+fn signed(word: u32) -> i64 {
+    i32::from_be_bytes(word.to_be_bytes()) as i64
+}
+
+/// A run's version 0 has no sign. It is ISO's own, unlike a `ctts`.
 fn composition(version: u8, word: u32) -> i64 {
-    if version == 0 { word as i64 } else { i32::from_be_bytes(word.to_be_bytes()) as i64 }
+    if version == 0 { word as i64 } else { signed(word) }
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -87,7 +94,7 @@ pub fn sample(t: Table<'_>, index: u32) -> Result<Sample, Fault> {
 pub fn edit(t: Table<'_>, index: u32) -> Result<(u64, i64, i16, i16), Fault> {
     let mut r = row(t, index)?;
     let duration = r.time(t.version)?;
-    let media_time = if t.version == 1 { i64::from_be_bytes(r.long()?.to_be_bytes()) } else { i32::from_be_bytes(r.word()?.to_be_bytes()) as i64 };
+    let media_time = if t.version == 1 { i64::from_be_bytes(r.long()?.to_be_bytes()) } else { signed(r.word()?) };
     Ok((duration, media_time, i16::from_be_bytes(r.short()?.to_be_bytes()), i16::from_be_bytes(r.short()?.to_be_bytes())))
 }
 
@@ -100,11 +107,15 @@ pub enum Fields {
     Offset(u64),
 }
 
-pub fn fields(t: Table<'_>, index: u32) -> Result<Fields, Fault> {
+pub fn fields(t: Table<'_>, index: u32) -> Result<Fields, Fault>
+    ensures { (it : _) → result ≡ Ok it → index < t.count }
+{
     let mut r = row(t, index)?;
     match t.kind {
         STTS => Ok(Fields::Time(r.word()?, r.word()?)),
-        CTTS => Ok(Fields::Composition(r.word()?, composition(t.version, r.word()?))),
+        // QuickTime defined the only version it has as signed, and its files keep B-frames that way. ISO calls version 0
+        // unsigned, but no offset is 2^31 ticks long.
+        CTTS => Ok(Fields::Composition(r.word()?, signed(r.word()?))),
         STSC => Ok(Fields::Chunk(r.word()?, r.word()?, r.word()?)),
         STSZ if t.constant != 0 => Ok(Fields::Number(t.constant)),
         STSS | STSZ | STCO => Ok(Fields::Number(r.word()?)),

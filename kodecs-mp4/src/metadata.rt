@@ -43,12 +43,18 @@ pub fn language(code: &[u8]) -> Result<u16, Fault> {
 }
 
 pub fn timing(kind: u32, data: &[u8]) -> Result<Timing, Fault> {
+    let it = any_timing(kind, data)?;
+    if it.value == 0 { return Err(Fault::Invalid(kind)); }
+    Ok(it)
+}
+
+/// The same, but a timescale may be 0.
+pub fn any_timing(kind: u32, data: &[u8]) -> Result<Timing, Fault> {
     let mut r = Reader { rest: data };
     let (version, _) = r.full(kind, 1, if kind == TKHD { 15 } else { 0 })?;
     r.time(version)?;
     r.time(version)?;
     let value = r.word()?;
-    if value == 0 { return Err(Fault::Invalid(kind)); }
     if kind == TKHD { r.word()?; }
     let ticks = r.time(version)?;
     let unknown = if version == 0 { 0xffffffff } else { 0xffffffffffffffff };
@@ -119,15 +125,25 @@ pub struct Track<'a> {
     pub media: Timing,
     pub handler: u32,
     pub entries: &'a [u8],
+    /// Of the `stsd`.
+    pub version: u8,
+    pub minf: &'a [u8],
     pub stbl: &'a [u8],
     pub edits: Option<&'a [u8]>,
     pub chapters: Option<&'a [u8]>,
 }
 
 pub fn track(data: &[u8]) -> Result<Track<'_>, Fault> {
+    let it = any_track(data)?;
+    if it.media.value == 0 { return Err(Fault::Invalid(MDHD)); }
+    Ok(it)
+}
+
+/// The same, but the timescale may be 0, as some files have it for a track without media.
+pub fn any_track(data: &[u8]) -> Result<Track<'_>, Fault> {
     let id = timing(TKHD, required(data, Some(TRAK), TKHD)?)?.value;
     let mdia = required(data, Some(TRAK), MDIA)?;
-    let media = timing(MDHD, required(mdia, Some(MDIA), MDHD)?)?;
+    let media = any_timing(MDHD, required(mdia, Some(MDIA), MDHD)?)?;
     let mut h = Reader { rest: required(mdia, Some(MDIA), HDLR)? };
     h.full(HDLR, 0, 0)?;
     h.word()?;
@@ -136,14 +152,14 @@ pub fn track(data: &[u8]) -> Result<Track<'_>, Fault> {
     h.take(12)?;
     let minf = required(mdia, Some(MDIA), MINF)?;
     let stbl = required(minf, Some(MINF), STBL)?;
-    let entries = descriptions(required(stbl, Some(STBL), STSD)?)?;
+    let (version, entries) = descriptions(required(stbl, Some(STBL), STSD)?)?;
     let edits = if let Some(edts) = unique(data, Some(TRAK), 0x65647473)? {
         unique(edts, Some(0x65647473), 0x656c7374)?
     } else { None };
     let chapters = if let Some(tref) = unique(data, Some(TRAK), 0x74726566)? {
         unique(tref, Some(0x74726566), 0x63686170)?
     } else { None };
-    Ok(Track { id, media, handler, entries, stbl, edits, chapters })
+    Ok(Track { id, media, handler, entries, version, minf, stbl, edits, chapters })
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -163,11 +179,12 @@ pub fn defaults(kind: u32, data: &[u8]) -> Result<Defaults, Fault> {
     let (_, bits) = r.full(kind, 0, if kind == TFHD { 0x03003b } else { 0 })?;
     let id = r.word()?;
     let base = if bits & 1 != 0 { Some(r.long()?) } else { None };
-    let description = r.optional(kind == TREX || bits & 2 != 0)?;
+    // An index of 0 names no description, as some muxers write it.
+    let description = match r.optional(kind == TREX || bits & 2 != 0)? { Some(0) => None, it => it };
     let duration = r.optional(kind == TREX || bits & 8 != 0)?;
     let size = r.optional(kind == TREX || bits & 16 != 0)?;
     let flags = r.optional(kind == TREX || bits & 32 != 0)?;
-    if id == 0 || description == Some(0) || !r.rest.is_empty() { return Err(Fault::Invalid(kind)); }
+    if id == 0 || !r.rest.is_empty() { return Err(Fault::Invalid(kind)); }
     Ok(Defaults { id, description, duration, size, flags, base, moof_relative: bits & 0x020000 != 0 })
 }
 

@@ -16,6 +16,13 @@ libfuzzer-sys = "0.4"
 [workspace]
 
 [[bin]]
+name = "mp4_index"
+path = "fuzz_targets/mp4_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "mp4_metadata"
 path = "fuzz_targets/mp4_metadata.rs"
 test = false

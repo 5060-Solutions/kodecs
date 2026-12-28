@@ -10,7 +10,7 @@
 	)
 )]
 
-use crate::api::Fault;
+use crate::api::{Fault, Mismatch};
 
 /// Framing or metadata error. No transport errors are involved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +26,32 @@ pub enum Error {
 	TooLarge(FourCC),
 	/// Insufficient space for a buffered metadata write.
 	OutputOverflow,
+	/// A valid box that this crate does not read, such as `stz2`.
+	Unsupported(FourCC),
+	/// The sample tables of a track disagree.
+	InvalidSampleTable(&'static str),
+	/// The tracks declare more samples than the file has bytes. This is the count that exceeded them.
+	TooManyFileSamples(u64),
+	/// A sample does not lie within one `mdat`.
+	SampleOutsideMedia {
+		/// Where the sample starts in the file.
+		offset: u64,
+		/// The sample's size in bytes.
+		size: u32,
+	},
+	/// The data of a fragment starts or ends outside any possible file.
+	InvalidDataOffset,
+	/// A fragment starts no later than the last sample of its track decodes.
+	NonMonotonicDecodeTime {
+		/// Track ID.
+		track: u32,
+		/// When the fragment starts, in media ticks.
+		decode_time: i64,
+		/// The last decode time before it, in media ticks.
+		previous: i64,
+	},
+	/// A sample time does not fit 64 bits.
+	TimeOverflow,
 }
 
 /// Result of inspecting or encoding MP4 metadata.
@@ -38,6 +64,27 @@ impl Error {
 			Fault::ShortBody(kind) => Self::Truncated(kind.into()),
 			Fault::Invalid(kind) => Self::Invalid(kind.into()),
 			Fault::TooLarge(kind) => Self::TooLarge(kind.into()),
+			Fault::Unsupported(kind) => Self::Unsupported(kind.into()),
+			Fault::Table(reason) => Self::InvalidSampleTable(match reason {
+				Mismatch::NoChunks => "samples without chunk offsets",
+				Mismatch::ChunkOrder => "the sample-to-chunk rows are out of order",
+				Mismatch::Description => "samples name a sample description other than the first",
+				Mismatch::FewerInChunks => "the chunks hold fewer samples than the sizes list",
+				Mismatch::MoreInChunks => "the chunks hold more samples than the sizes list",
+				Mismatch::FewerDurations => "the durations list fewer samples than the sizes",
+				Mismatch::MoreDurations => "the durations list more samples than the sizes",
+				Mismatch::FewerCompositions => "the composition offsets list fewer samples than the sizes",
+				Mismatch::SyncOrder => "the sync samples are out of order",
+			}),
+			Fault::TooManySamples(count) => Self::TooManyFileSamples(count),
+			Fault::OutsideMedia(offset, size) => Self::SampleOutsideMedia { offset, size },
+			Fault::DataOffset => Self::InvalidDataOffset,
+			Fault::Rewind(track, decode_time, previous) => Self::NonMonotonicDecodeTime {
+				track,
+				decode_time,
+				previous,
+			},
+			Fault::Overflow => Self::TimeOverflow,
 		}
 	}
 }
@@ -50,6 +97,25 @@ impl core::fmt::Display for Error {
 			Self::Invalid(k) => write!(f, "invalid or missing MP4 box {k}"),
 			Self::TooLarge(k) => write!(f, "MP4 box {k} is too large"),
 			Self::OutputOverflow => f.write_str("MP4 output length overflow"),
+			Self::Unsupported(k) => write!(f, "unsupported MP4 box {k}"),
+			Self::InvalidSampleTable(reason) => write!(f, "invalid MP4 sample table: {reason}"),
+			Self::TooManyFileSamples(n) => write!(f, "a track declares {n} samples, more than the MP4 file holds"),
+			Self::SampleOutsideMedia { offset, size } => {
+				write!(
+					f,
+					"a sample of {size} bytes at byte {offset} lies outside the MP4 file's media"
+				)
+			}
+			Self::InvalidDataOffset => f.write_str("invalid MP4 fragment data offset"),
+			Self::NonMonotonicDecodeTime {
+				track,
+				decode_time,
+				previous,
+			} => write!(
+				f,
+				"track {track}: fragment decode time {decode_time} does not advance past {previous}"
+			),
+			Self::TimeOverflow => f.write_str("MP4 sample time overflow"),
 		}
 	}
 }

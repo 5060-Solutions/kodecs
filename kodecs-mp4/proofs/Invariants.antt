@@ -1,0 +1,38 @@
+-- What each loop keeps true, and why it ends.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kodecs_mp4.crate.given use
+    index-impl-Timeline-fragment-given, index-impl-Timeline-list-given, index-sample_end-given
+from RattleGenerated.Prelude use length, ⊤, ◌+◌, ◌-◌, ◌≤◌
+
+abbrev pub index-sample_end {𝓁} : index-sample_end-given {𝓁, _}
+index-sample_end = record {
+  search = λ now. (now.low ≤ now.high) × (now.high ≤ length now.media.spans.now);
+  search-measure = λ now. now.high - now.low;
+}
+
+-- The budget has paid for all of the samples that the tables list, and `index` of them were taken.
+abbrev pub index-impl-Timeline-list {𝓁} : index-impl-Timeline-list-given {𝓁, _}
+index-impl-Timeline-list = record {
+  chunks = λ now.
+    (now.self.old.sure ≤ length now.self.old.samples) × (now.index ≤ now.t.sizes.count)
+    × (length now.self.old.samples ≤ length now.args.self.old.samples + now.index);
+  rows = λ _. ⊤;
+  rows-measure = λ now. now.rows-end - now.i;
+  samples = λ now.
+    (now.self.old.sure ≤ length now.self.old.samples) × (now.index ≤ now.t.sizes.count)
+    × (length now.self.old.samples ≤ length now.args.self.old.samples + now.index);
+}
+
+abbrev pub index-impl-Timeline-fragment {𝓁} : index-impl-Timeline-fragment-given {𝓁, _}
+index-impl-Timeline-fragment = record {
+  runs = λ now.
+    (now.self.old.sure ≤ length now.self.old.samples)
+    × (length now.self.old.samples + now.budget.old.left ≤ length now.args.self.old.samples + now.args.budget.old.left);
+  samples = λ now.
+    (now.self.old.sure ≤ length now.self.old.samples)
+    × (length now.self.old.samples + (now.run.count - now.i) + now.budget.old.left
+        ≤ length now.args.self.old.samples + now.args.budget.old.left);
+}

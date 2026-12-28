@@ -77,5 +77,4 @@ broadcast/catalog/producer/consumer adapters) into `kodecs-mp4::fmp4::{Demux, Mu
 
 ## Related
 
-- [Extract MP4/fMP4 sample tables, edit lists, and seekable mp4::Index](/quest/m2/kodecs-mp4/index.md) - shares edit-list and sample timing helpers
 - [#540](https://github.com/moq-dev/kodecs/issues/540)

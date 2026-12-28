@@ -119,7 +119,6 @@ Implementation and evaluation:
 
 ## Required
 
-- [Extract MP4/fMP4 sample tables, edit lists, and seekable mp4::Index](/quest/m2/kodecs-mp4/index.md) - provides `mp4::Index` for round-trip verification and shared sample/edit helpers
 - [Extract streaming sans-IO fMP4/CMAF Demux and Mux](/quest/m2/kodecs-mp4/fmp4.md) - completes the `fmp4` engine required before running `moq-dev/moq`'s full evaluation
 
 ## Closes

@@ -88,9 +88,10 @@ pub fn audio_esds(children: &[u8]) -> Result<Option<Esds<'_>>, Fault> {
     }
 }
 
-pub fn descriptions(data: &[u8]) -> Result<&[u8], Fault> {
+/// The version of an `stsd`, and its entries.
+pub fn descriptions(data: &[u8]) -> Result<(u8, &[u8]), Fault> {
     let mut r = Reader { rest: data };
-    r.full(STSD, 0, 0)?;
+    let (version, _) = r.full(STSD, 1, 0)?;
     let mut count = r.word()?;
     let entries = r.rest;
     for _ in entries {
@@ -100,7 +101,7 @@ pub fn descriptions(data: &[u8]) -> Result<&[u8], Fault> {
         if r.rest.is_empty() { break; }
     }
     if count != 0 { return Err(Fault::Invalid(STSD)); }
-    Ok(entries)
+    Ok((version, entries))
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -108,6 +109,8 @@ pub struct Audio {
     pub channels: u32,
     pub fixed_rate: u32,
     pub double_bits: Option<u64>,
+    /// In whole Hz, which replaces the fixed one.
+    pub rate: Option<u32>,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -131,18 +134,30 @@ pub struct Description<'a> {
 
 const COLR: u32 = 0x636f6c72;
 const PASP: u32 = 0x70617370;
-const OPUS: u32 = 0x4f707573;
+pub const OPUS: u32 = 0x4f707573;
+const SRAT: u32 = 0x73726174;
 const FLAC: u32 = 0x664c6143;
 
-fn audio<'a>(kind: u32, mut r: Reader<'a>) -> Result<Description<'a>, Fault> {
+fn audio<'a>(kind: u32, mut r: Reader<'a>, table: u8) -> Result<Description<'a>, Fault> {
     let version = r.short()?;
     r.take(6)?;
     let mut channels = r.short()? as u32;
     r.take(6)?;
     let fixed_rate = r.word()?;
     let mut double_bits = None;
+    let mut rate = None;
     match version {
         0 => {}
+        // ISO/IEC 14496-12 §12.2.3: AudioSampleEntryV1 has no fields of its own, but a box for a rate above 16 bits.
+        1 if table == 1 => {
+            if let Some(data) = unique(r.rest, Some(kind), SRAT)? {
+                let mut s = Reader { rest: data };
+                s.full(SRAT, 0, 0)?;
+                rate = Some(s.word()?);
+                if !s.rest.is_empty() { return Err(Fault::Invalid(SRAT)); }
+            }
+        }
+        // QuickTime's
         1 => { r.take(16)?; }
         2 => {
             if r.word()? != 72 { return Err(Fault::Invalid(kind)); }
@@ -164,7 +179,7 @@ fn audio<'a>(kind: u32, mut r: Reader<'a>) -> Result<Description<'a>, Fault> {
             match esds { Some(it) => it.config, None => None }
         }
     };
-    Ok(Description { audio: Some(Audio { channels, fixed_rate, double_bits }), esds, visual: None, config })
+    Ok(Description { audio: Some(Audio { channels, fixed_rate, double_bits, rate }), esds, visual: None, config })
 }
 
 fn visual<'a>(kind: u32, mut r: Reader<'a>, codec: u32) -> Result<Description<'a>, Fault> {
@@ -208,24 +223,36 @@ fn visual<'a>(kind: u32, mut r: Reader<'a>, codec: u32) -> Result<Description<'a
     Ok(Description { audio: None, esds: None, visual: Some(video), config })
 }
 
+/// The box with the codec configuration, 0 if that depends on more than the entry's kind, or 1 for text, whose
+/// configuration is the rest of the entry.
+fn config_box(kind: u32) -> Option<u32> {
+    match kind {
+        0x61766331 | 0x61766333 => Some(0x61766343), // avc1, avc3 -> avcC
+        0x68657631 | 0x68766331 => Some(0x68766343), // hev1, hvc1 -> hvcC
+        0x61763031 => Some(0x61763143), // av01 -> av1C
+        0x76703038 | 0x76703039 => Some(0x76706343), // vp08, vp09 -> vpcC
+        MP4A | OPUS | FLAC => Some(0),
+        0x77767474 | 0x74783367 | 0x6d657478 | 0x73747070 => Some(1), // wvtt, tx3g, metx, stpp
+        _ => None,
+    }
+}
+
+/// Whether this is audio or video that `describe` knows.
+pub fn is_known_media(kind: u32) -> bool {
+    match config_box(kind) { Some(1) | None => false, Some(_) => true }
+}
+
 /// Branch on the entry header before reading any of the sample-entry prefix.
 /// Unknown entries (including private layouts) are opaque even when short.
-pub fn describe(kind: u32, data: &[u8]) -> Result<Description<'_>, Fault> {
+/// `table` is the version of the `stsd`.
+pub fn describe(kind: u32, data: &[u8], table: u8) -> Result<Description<'_>, Fault> {
     let opaque = Description { audio: None, esds: None, visual: None, config: None };
-    let codec = match kind {
-        0x61766331 | 0x61766333 => 0x61766343, // avc1, avc3 -> avcC
-        0x68657631 | 0x68766331 => 0x68766343, // hev1, hvc1 -> hvcC
-        0x61763031 => 0x61763143, // av01 -> av1C
-        0x76703038 | 0x76703039 => 0x76706343, // vp08, vp09 -> vpcC
-        MP4A | OPUS | FLAC => 0,
-        0x77767474 | 0x74783367 | 0x6d657478 | 0x73747070 => 1, // wvtt, tx3g, metx, stpp
-        _ => return Ok(opaque),
-    };
+    let Some(codec) = config_box(kind) else { return Ok(opaque) };
     let mut r = Reader { rest: data };
     r.take(6)?;
     if r.short()? == 0 { return Err(Fault::Invalid(kind)); }
     match codec {
-        0 => audio(kind, r),
+        0 => audio(kind, r, table),
         1 => Ok(Description { config: Some(r.rest), ..opaque }),
         _ => visual(kind, r, codec),
     }

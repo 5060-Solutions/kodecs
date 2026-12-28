@@ -1,0 +1,135 @@
+//! An edit list (ISO/IEC 14496-12 §8.6.6) as one shift of its track's samples.
+//!
+//! It covers what packagers write: empty edits that delay the track, then one that shows the media at its normal rate.
+//! Graduated from `moq_mux_core` in kixel-ai/rattle2.
+
+use crate::table::{ELST, Table, edit};
+use crate::wire::Fault;
+
+/// What one shift can't express of an edit list.
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Partial {
+    /// No edit shows the media.
+    NoMedia,
+    /// Another edit follows the one that does.
+    Splice,
+    /// The rate isn't 1.
+    Rate,
+    /// The movie has no timescale to convert its ticks from.
+    MovieTimescale,
+}
+
+/// The shift of a track's samples, in ticks of its media.
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Edit {
+    /// The media time that is shown first.
+    start: u64,
+    /// How long nothing is shown before.
+    delay: u64,
+    /// The media time where the presentation ends.
+    end: Option<u64>,
+    /// What this leaves out of the edit list. It then plays the media whole from the first edit's start.
+    partial: Option<Partial>,
+}
+
+/// `value * to / from`, rounded down.
+fn rescale(value: u64, from: u64, to: u64) -> Option<u64>
+    requires { 1 ≤ from }
+    ensures { elim result [ Some it ↦ it ≡ value * to / from | None ↦ 2 ^ 64 ≤ value * to / from ] }
+{
+    u64::try_from(value as u128 * to as u128 / from as u128).ok()
+}
+
+/// `value * to / from`, rounded up.
+fn rescale_up(value: u64, from: u64, to: u64) -> Option<u64>
+    requires { 1 ≤ from }
+    ensures {
+        let up = (value * to + from - 1) / from in elim result [ Some it ↦ it ≡ up | None ↦ 2 ^ 64 ≤ up ]
+    }
+{
+    u64::try_from((value as u128 * to as u128 + from as u128 - 1) / from as u128).ok()
+}
+
+impl Edit {
+    /// The edits of a movie of `movie` ticks a second, for media of `media` ticks.
+    ///
+    /// A decoder that is configured by an Opus track's `dOps` trims its `pre_skip` (at 48 kHz) by itself and shows the
+    /// first sample that it keeps at the packet's time. So the edit moves such a track only by its distance from that.
+    pub fn new(list: Option<Table<'_>>, movie: u32, media: u32, pre_skip: u16) -> Result<Edit, Fault> {
+        let whole = Edit { start: 0, delay: 0, end: None, partial: None };
+        let Some(list) = list else { return Ok(whole) };
+        let mut empty = 0u64;
+        for i in 0..list.count {
+            let (duration, media_time, rate, fraction) = edit(list, i)?;
+            if media_time == -1 {
+                empty = empty.checked_add(duration).ok_or(Fault::Overflow)?;
+                continue;
+            }
+            let Ok(start) = u64::try_from(media_time) else { return Err(Fault::Invalid(ELST)) };
+            let mut partial = None;
+            if list.count - i > 1 { partial = Some(Partial::Splice); }
+            if rate != 1 || fraction != 0 { partial = Some(Partial::Rate); }
+            let mut delay = 0;
+            if movie != 0 {
+                delay = rescale(empty, movie as u64, media as u64).ok_or(Fault::Overflow)?;
+            } else if empty != 0 {
+                partial = Some(Partial::MovieTimescale);
+            }
+            // A fragmented file gives an unknown duration as 0. One past the last tick ends nothing either. The end
+            // rounds up, so that a sample that starts before it is kept.
+            let end = if duration == 0 || movie == 0 || partial.is_some() {
+                None
+            } else {
+                match rescale_up(duration, movie as u64, media as u64) {
+                    Some(it) => start.checked_add(it),
+                    None => None,
+                }
+            };
+            // An edit that starts inside the skip delays the first sample that is kept by what is left of it.
+            let skip = pre_skip as u64 * media as u64 / 48_000;
+            return if start >= skip {
+                Ok(Edit { start: start - skip, delay, end, partial })
+            } else {
+                let delay = delay.checked_add(skip - start).ok_or(Fault::Overflow)?;
+                Ok(Edit { start: 0, delay, end, partial })
+            };
+        }
+        Ok(if list.count == 0 { whole } else { Edit { partial: Some(Partial::NoMedia), ..whole } })
+    }
+
+    pub fn partial(self) -> Option<Partial> {
+        self.partial
+    }
+
+    /// When the sample at this media time is shown, or `None` if it is before the edit.
+    pub fn present(self, at: u64) -> Result<Option<u64>, Fault>
+        ensures shown { (it : ℕ) → result ≡ Ok (Some it) → (self.start ≤ at) × (it + self.start ≡ at + self.delay) }
+        ensures cut { result ≡ Ok None → at < self.start }
+    {
+        if at < self.start { return Ok(None); }
+        match (at - self.start).checked_add(self.delay) {
+            Some(it) => Ok(Some(it)),
+            None => Err(Fault::Overflow),
+        }
+    }
+
+    /// When the sample that decodes at this media time does so, on the same timeline as `present`.
+    pub fn decode(self, at: i64) -> Result<i64, Fault>
+        ensures { (it : ℤ) → result ≡ Ok it → it ≡ (at -ℤ pos self.start) +ℤ pos self.delay }
+    {
+        match i64::try_from(at as i128 - self.start as i128 + self.delay as i128) {
+            Ok(it) => Ok(it),
+            Err(_) => Err(Fault::Overflow),
+        }
+    }
+
+    /// When the edit's start is shown.
+    pub fn delay(self) -> u64 {
+        self.delay
+    }
+
+    /// Whether a sample that is shown at this media time comes after the presentation.
+    pub fn is_past_end(self, at: u64) -> bool {
+        match self.end { Some(end) => at >= end, None => false }
+    }
+}

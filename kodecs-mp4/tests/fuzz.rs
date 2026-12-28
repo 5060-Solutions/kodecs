@@ -1,6 +1,10 @@
-//! Stable replay for both nightly targets and the count/box amplification
+//! Stable replay for the nightly targets and the count/box amplification
 //! cases from the fMP4 metadata pre-scanner.
-use kodecs_mp4::fuzz::{metadata, tables};
+#[expect(dead_code, reason = "tests/index.rs uses the rest")]
+mod common;
+
+use common::{Rng, random_file};
+use kodecs_mp4::fuzz::{index, metadata, tables};
 
 #[test]
 fn corpus() {
@@ -8,6 +12,9 @@ fn corpus() {
 		include_bytes!("data/h264.mp4").as_slice(),
 		include_bytes!("data/esds.mp4").as_slice(),
 		include_bytes!("data/flac.mp4").as_slice(),
+		include_bytes!("data/faststart.mp4").as_slice(),
+		include_bytes!("data/bframes.mp4").as_slice(),
+		include_bytes!("data/hybrid.mp4").as_slice(),
 		b"\0\0\0\0\xff\xff\xff\xff",
 		b"\0\0\0\0roll\xff\xff\xff\xff",
 		b"\0\0\0\0\x03\x80\x80\x80\x80\x00",
@@ -18,9 +25,14 @@ fn corpus() {
 	] {
 		metadata(data);
 		tables(data);
+		index(data);
 	}
 	let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("fuzz/regressions");
-	for (name, target) in [("mp4_metadata", metadata as fn(&[u8])), ("mp4_tables", tables)] {
+	for (name, target) in [
+		("mp4_metadata", metadata as fn(&[u8])),
+		("mp4_tables", tables),
+		("mp4_index", index),
+	] {
 		let dir = root.join(name);
 		if dir.try_exists().unwrap() {
 			for file in std::fs::read_dir(dir).unwrap() {
@@ -52,5 +64,29 @@ fn many_tiny_boxes_and_large_sample_counts() {
 		data.extend_from_slice(kind);
 		data.extend(body);
 		metadata(&data);
+	}
+}
+
+/// Counts, offsets, times and sizes past what the file or the arithmetic holds, anywhere in a file
+/// whose other tables agree. `fuzz::index` checks that no sample leaves the file and that there are
+/// no more of them than bytes.
+#[test]
+fn hostile_tables() {
+	const WORDS: [u32; 8] = [0, 1, 2, 0x7fff_ffff, 0x8000_0000, 0xffff_fff0, 0xffff_ffff, 0x0100_0000];
+	for seed in 1..=1_000 {
+		let mut rng = Rng(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(seed));
+		let (_, _, file) = random_file(&mut rng);
+		let media = usize::try_from(u32::from_be_bytes(file[..4].try_into().unwrap())).unwrap();
+		for _ in 0..8 {
+			let mut file = file.clone();
+			for _ in 0..=rng.below(3) {
+				let at = media + usize::try_from(rng.below(u32::try_from(file.len() - media - 3).unwrap())).unwrap();
+				let word = WORDS[usize::try_from(rng.below(8)).unwrap()];
+				file[at..at + 4].copy_from_slice(&word.to_be_bytes());
+			}
+			index(&file);
+			file.truncate(usize::try_from(rng.below(u32::try_from(file.len()).unwrap())).unwrap());
+			index(&file);
+		}
 	}
 }

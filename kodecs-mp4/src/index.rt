@@ -1,0 +1,694 @@
+//! Where each sample of a file lies, and when it decodes and is shown.
+//!
+//! Every sample lies in one `mdat`, and `budget` has one sample for each byte of the file, so no table can declare more
+//! work or memory than the file is long.
+
+use crate::edit::Edit;
+use crate::entry::{OPUS, STSD, describe, is_known_media};
+use crate::metadata::{Defaults, any_track};
+use crate::sample::resolve;
+use crate::table::{CO64, CTTS, Fields, STCO, STSC, STSS, STSZ, STTS, TRUN, Table, fields, sample, table};
+use crate::wire::{Fault, Mismatch, Reader, find, header, next_box, required, unique};
+
+const MOOV: u32 = 0x6d6f6f76;
+const MOOF: u32 = 0x6d6f6f66;
+const TRAF: u32 = 0x74726166;
+const STBL: u32 = 0x7374626c;
+const STZ2: u32 = 0x73747a32;
+const MINF: u32 = 0x6d696e66;
+const DINF: u32 = 0x64696e66;
+const DREF: u32 = 0x64726566;
+const DOPS: u32 = 0x644f7073;
+const VIDE: u32 = 0x76696465;
+const SOUN: u32 = 0x736f756e;
+
+/// The most samples from the last keyframe before an edit's start that open the presentation: 17 seconds at 60 fps.
+/// After more, it opens at the next keyframe.
+pub const MAX_LEAD_IN: usize = 1024;
+
+/// The most pictures past the edit's end that a picture before the end may still follow in decode order, which is as
+/// many as an H.264 or H.265 decoder reorders.
+const MAX_REORDERED: usize = 16;
+
+// ---- The file
+
+/// A box of the file itself. Its payload ends where the file does if that is cut short.
+#[derive(Clone, Copy, Drop)]
+pub struct Top {
+    pub kind: u32,
+    pub payload: u64,
+    pub end: u64,
+}
+
+/// Reads the box at `start` of a file of `len` bytes from its first 16 bytes, or fewer if the file ends before.
+///
+/// `None` ends the boxes: a few files have a stray line break there, which is no box. Only a `moov` or a `moof` has to be
+/// whole. The samples in the rest of an `mdat` that was cut short fail by themselves.
+pub fn top(head: &[u8], start: u64, len: u64) -> Result<Option<Top>, Fault>
+    ensures onwards { (it : _) → result ≡ Ok (Some it) → (start ≤ it.payload) × (it.payload ≤ it.end) × (it.end ≤ len) }
+{
+    let available = len.saturating_sub(start);
+    if available < 8 { return Ok(None); }
+    let mut r = Reader { rest: head };
+    let size = r.word()?;
+    let kind = r.word()?;
+    let whole = matches!(kind, MOOV | MOOF);
+    if size == 1 && available < 16 {
+        return if whole { Err(Fault::ShortBody(kind)) } else { Ok(None) };
+    }
+    let it = header(head)?;
+    let payload = start.checked_add(it.header_len as u64).ok_or(Fault::Overflow)?;
+    if payload > len { return Err(Fault::Truncated); }
+    let end = match it.size {
+        None => len,
+        Some(size) => match payload.checked_add(size) {
+            Some(end) if end <= len => end,
+            _ if whole => return Err(Fault::ShortBody(kind)),
+            _ => len,
+        },
+    };
+    Ok(Some(Top { kind, payload, end }))
+}
+
+/// From its first byte up to `end`.
+#[derive(Clone, Copy, Drop)]
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// What a file has room for: its length, and the payloads of its `mdat` boxes in order.
+#[derive(Clone, Copy, Drop)]
+pub struct Media<'a> {
+    pub len: u64,
+    pub spans: &'a [Span],
+}
+
+/// Where a sample ends that one `mdat` has whole. An empty one may lie anywhere in the file.
+fn sample_end(media: Media<'_>, offset: u64, size: u32) -> Result<u64, Fault>
+    ensures { (end : ℕ) → result ≡ Ok end → end ≡ offset + size }
+{
+    let outside = Fault::OutsideMedia(offset, size);
+    let end = offset.checked_add(size as u64).ok_or(outside)?;
+    if size == 0 {
+        return if end <= media.len { Ok(end) } else { Err(outside) };
+    }
+    // The first payload that ends after the offset.
+    let mut low = 0;
+    let mut high = media.spans.len();
+    'search: while low < high {
+        let middle = low + (high - low) / 2;
+        if media.spans[middle].end <= offset { low = middle + 1; } else { high = middle; }
+    }
+    if low < media.spans.len() && media.spans[low].start <= offset && end <= media.spans[low].end {
+        Ok(end)
+    } else {
+        Err(outside)
+    }
+}
+
+/// How many samples the tracks of a file may still list.
+#[derive(Drop)]
+pub struct Budget {
+    left: u64,
+}
+
+impl Budget {
+    /// One for each byte of a file of `len` bytes.
+    pub fn new(len: u64) -> Budget {
+        Budget { left: len }
+    }
+
+    fn charge(&mut self, count: u64) -> Result<(), Fault>
+        ensures taken { result ≡ Ok tt → self.new.left + count ≡ self.old.left }
+        ensures bounded { self.new.left ≤ self.old.left }
+    {
+        match self.left.checked_sub(count) {
+            Some(left) => { self.left = left; Ok(()) }
+            None => Err(Fault::TooManySamples(count)),
+        }
+    }
+}
+
+// ---- Tracks
+
+/// Why a track is left out.
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Skip {
+    /// It is neither audio nor video.
+    Handler,
+    /// Its media has no timescale.
+    Timescale,
+    /// It has several sample descriptions, or none.
+    Descriptions,
+    /// Its sample format is not one that we know. In old QuickTime sound, a size in the tables counts no bytes.
+    Codec,
+    /// Its media is in another file.
+    External,
+    /// 64 bits don't hold a time of its edit list.
+    EditList,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Declared<'a> {
+    pub id: u32,
+    pub timescale: u32,
+    pub handler: u32,
+    /// The first sample description, whole.
+    pub entry: &'a [u8],
+    /// Its four-character code.
+    pub kind: Option<u32>,
+    /// Of the `stsd`.
+    pub version: u8,
+    pub edit: Result<Edit, Skip>,
+    pub stbl: &'a [u8],
+}
+
+/// Whether data reference `index`, from 1, is another file, whose offsets would read this one's bytes. Its flag says so
+/// whatever its type, such as QuickTime's `alis`. One past the list is taken as this file.
+fn is_external(minf: &[u8], index: u16) -> Result<bool, Fault> {
+    let Some(dinf) = unique(minf, Some(MINF), DINF)? else { return Ok(false) };
+    let Some(dref) = unique(dinf, Some(DINF), DREF)? else { return Ok(false) };
+    let mut r = Reader { rest: dref };
+    r.word()?;
+    let count = r.word()?;
+    if index as u32 > count { return Ok(false); }
+    let mut rest = r.rest;
+    let mut flags = 1;
+    for _ in 0..index {
+        let Some(entry) = next_box(rest, Some(DREF))? else { return Err(Fault::Invalid(DREF)) };
+        flags = Reader { rest: entry.body }.word()?;
+        rest = entry.rest;
+    }
+    Ok(flags & 1 == 0)
+}
+
+/// The samples that an Opus decoder trims by itself.
+fn pre_skip(entry: &[u8], version: u8) -> Result<u16, Fault> {
+    let config = describe(OPUS, entry, version)?.config.ok_or(Fault::Invalid(DOPS))?;
+    let mut r = Reader { rest: config };
+    r.short()?;
+    r.short()
+}
+
+/// Reads a `trak` of a movie of `movie` ticks a second. Its sample tables are read by [`Timeline::list`].
+pub fn declare(trak: &[u8], movie: u32) -> Result<Declared<'_>, Fault> {
+    let it = any_track(trak)?;
+    let timescale = it.media.value;
+    let first = next_box(it.entries, Some(STSD))?;
+    let mut declared = Declared {
+        id: it.id, timescale, handler: it.handler, entry: &[], kind: None, version: it.version,
+        edit: Err(Skip::Handler), stbl: it.stbl,
+    };
+    if let Some(entry) = first {
+        declared.entry = entry.encoded;
+        declared.kind = Some(entry.kind);
+    }
+    if it.handler != VIDE && it.handler != SOUN { return Ok(declared); }
+    if timescale == 0 {
+        declared.edit = Err(Skip::Timescale);
+        return Ok(declared);
+    }
+    declared.edit = Err(Skip::Descriptions);
+    let Some(entry) = first else { return Ok(declared) };
+    if next_box(entry.rest, Some(STSD))?.is_some() { return Ok(declared); }
+    if !is_known_media(entry.kind) {
+        declared.edit = Err(Skip::Codec);
+        return Ok(declared);
+    }
+    let mut r = Reader { rest: entry.body };
+    r.take(6)?;
+    if is_external(it.minf, r.short()?)? {
+        declared.edit = Err(Skip::External);
+        return Ok(declared);
+    }
+    let skip = if entry.kind == OPUS { pre_skip(entry.body, it.version)? } else { 0 };
+    let list = match it.edits { Some(data) => Some(table(crate::table::ELST, data)?), None => None };
+    declared.edit = match Edit::new(list, movie, timescale, skip) {
+        Ok(edit) => Ok(edit),
+        Err(Fault::Overflow) => Err(Skip::EditList),
+        Err(fault) => return Err(fault),
+    };
+    Ok(declared)
+}
+
+// ---- Sample tables
+
+/// A run-length table: how many samples a row is for, and their value.
+fn run(t: Table<'_>, index: u32) -> Result<(u32, i64), Fault> {
+    match fields(t, index)? {
+        Fields::Time(count, delta) => Ok((count, delta as i64)),
+        Fields::Composition(count, offset) => Ok((count, offset)),
+        _ => Err(Fault::Invalid(t.kind)),
+    }
+}
+
+/// How many samples a run-length table is for.
+fn covered(t: Table<'_>) -> Result<u64, Fault> {
+    let mut total = 0u64;
+    for i in 0..t.count {
+        total = total.checked_add(run(t, i)?.0 as u64).ok_or(Fault::Overflow)?;
+    }
+    Ok(total)
+}
+
+/// The value of one sample after another.
+#[derive(Clone, Copy, Drop)]
+struct Runs<'a> {
+    table: Table<'a>,
+    next: u32,
+    left: u32,
+    value: i64,
+}
+
+impl<'a> Runs<'a> {
+    fn new(table: Table<'a>) -> Runs<'a> {
+        Runs { table, next: 0, left: 0, value: 0 }
+    }
+
+    fn pull(&mut self) -> Result<i64, Fault> {
+        for i in self.next..self.table.count {
+            if self.left > 0 { break; }
+            let (count, value) = run(self.table, i)?;
+            self.next = i + 1;
+            self.left = count;
+            self.value = value;
+        }
+        self.left = self.left.checked_sub(1).ok_or(Fault::Invalid(self.table.kind))?;
+        Ok(self.value)
+    }
+}
+
+/// The first chunk, from 1, that a row is for, and how many samples each has.
+fn chunk_run(t: Table<'_>, index: u32) -> Result<(u32, u32, u32), Fault> {
+    match fields(t, index)? {
+        Fields::Chunk(first, samples, description) => Ok((first, samples, description)),
+        _ => Err(Fault::Invalid(t.kind)),
+    }
+}
+
+/// How many samples `chunks` chunks have. A row is for all chunks up to the next one's first.
+fn mapped(t: Table<'_>, chunks: u32, is_empty: bool) -> Result<u64, Fault> {
+    let last = chunks as u64 + 1;
+    let mut total = 0u64;
+    let mut from = 0u32;
+    let mut each = 0u32;
+    for i in 0..t.count {
+        let (first, samples, description) = chunk_run(t, i)?;
+        if first <= from || (i == 0 && first != 1) { return Err(Fault::Table(Mismatch::ChunkOrder)); }
+        // The index may be 0, which names none. Without samples, it has nothing to describe.
+        if description > 1 && !is_empty { return Err(Fault::Table(Mismatch::Description)); }
+        let count = last.min(first as u64).saturating_sub(from as u64);
+        total = total.checked_add(times(count, each)?).ok_or(Fault::Overflow)?;
+        from = first;
+        each = samples;
+    }
+    let count = last.saturating_sub(from as u64);
+    total.checked_add(times(count, each)?).ok_or(Fault::Overflow)
+}
+
+fn times(count: u64, each: u32) -> Result<u64, Fault> {
+    count.checked_mul(each as u64).ok_or(Fault::Overflow)
+}
+
+/// The sync samples are listed by number, from 1, in order.
+fn check_sync(t: Table<'_>) -> Result<(), Fault> {
+    let mut last = 1;
+    for i in 0..t.count {
+        let number = number(t, i)?;
+        if number < last { return Err(Fault::Table(Mismatch::SyncOrder)); }
+        last = number;
+    }
+    Ok(())
+}
+
+fn number(t: Table<'_>, index: u32) -> Result<u32, Fault>
+    ensures { (it : _) → result ≡ Ok it → index < t.count }
+{
+    match fields(t, index)? {
+        Fields::Number(it) => Ok(it),
+        _ => Err(Fault::Invalid(t.kind)),
+    }
+}
+
+fn chunk_offset(t: Table<'_>, index: u32) -> Result<u64, Fault> {
+    match fields(t, index)? {
+        Fields::Number(it) => Ok(it as u64),
+        Fields::Offset(it) => Ok(it),
+        _ => Err(Fault::Invalid(t.kind)),
+    }
+}
+
+/// Which samples are sync samples, asked in order.
+#[derive(Clone, Copy, Drop)]
+struct Sync<'a> {
+    table: Table<'a>,
+    next: u32,
+}
+
+impl Sync<'_> {
+    fn has(&mut self, sample: u32) -> Result<bool, Fault> {
+        for i in self.next..self.table.count {
+            let listed = number(self.table, i)?;
+            if listed >= sample { return Ok(listed == sample); }
+            self.next = i + 1;
+        }
+        Ok(false)
+    }
+}
+
+fn optional<'a>(stbl: &'a [u8], kind: u32) -> Result<Option<Table<'a>>, Fault> {
+    match unique(stbl, Some(STBL), kind)? {
+        Some(data) => Ok(Some(table(kind, data)?)),
+        None => Ok(None),
+    }
+}
+
+/// The tables of a track, which agree on how many samples there are.
+#[derive(Clone, Copy, Drop)]
+struct Tables<'a> {
+    sizes: Table<'a>,
+    durations: Table<'a>,
+    compositions: Option<Table<'a>>,
+    chunks: Option<Table<'a>>,
+    map: Table<'a>,
+    sync: Option<Table<'a>>,
+}
+
+fn tables(stbl: &[u8]) -> Result<Tables<'_>, Fault> {
+    if unique(stbl, Some(STBL), STZ2)?.is_some() { return Err(Fault::Unsupported(STZ2)); }
+    let sizes = table(STSZ, required(stbl, Some(STBL), STSZ)?)?;
+    let durations = table(STTS, required(stbl, Some(STBL), STTS)?)?;
+    let map = table(STSC, required(stbl, Some(STBL), STSC)?)?;
+    let compositions = optional(stbl, CTTS)?;
+    let sync = optional(stbl, STSS)?;
+    let chunks = match (optional(stbl, STCO)?, optional(stbl, CO64)?) {
+        (Some(_), Some(_)) => return Err(Fault::Invalid(CO64)),
+        (Some(it), None) | (None, Some(it)) => Some(it),
+        (None, None) => None,
+    };
+    let count = sizes.count as u64;
+    let held = match chunks {
+        Some(it) => mapped(map, it.count, count == 0)?,
+        // A fragmented track's empty tables may leave the offsets out.
+        None if count == 0 => 0,
+        None => return Err(Fault::Table(Mismatch::NoChunks)),
+    };
+    if held < count { return Err(Fault::Table(Mismatch::FewerInChunks)); }
+    if held > count { return Err(Fault::Table(Mismatch::MoreInChunks)); }
+    let timed = covered(durations)?;
+    if timed < count { return Err(Fault::Table(Mismatch::FewerDurations)); }
+    if timed > count { return Err(Fault::Table(Mismatch::MoreDurations)); }
+    if let Some(it) = compositions {
+        // A sample past them would be shown as it decodes, and so a B-frame at the wrong time.
+        if covered(it)? < count { return Err(Fault::Table(Mismatch::FewerCompositions)); }
+    }
+    if let Some(it) = sync { check_sync(it)?; }
+    Ok(Tables { sizes, durations, compositions, chunks, map, sync })
+}
+
+// ---- The presentation
+
+/// One sample, on the timeline that its track's edit list makes.
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Shown {
+    pub offset: u64,
+    pub pts: u64,
+    pub dts: i64,
+    pub size: u32,
+    pub duration: u32,
+    pub sync: bool,
+}
+
+/// One sample as its tables list it.
+#[derive(Clone, Copy, Drop)]
+struct Raw {
+    offset: u64,
+    size: u32,
+    dts: i64,
+    composition: i64,
+    duration: u32,
+    sync: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+enum Phase {
+    /// Nothing is sure to be shown yet. The samples are those from the last keyframe before the edit's start, if any,
+    /// which is shown at this media time.
+    Waiting(Option<i64>),
+    /// The presentation opened at a keyframe that is shown at this media time.
+    Open(i64),
+    Ended,
+}
+
+/// The samples of one track so far, first those of its tables and then of each fragment.
+#[derive(Drop)]
+pub struct Timeline {
+    edit: Edit,
+    is_audio: bool,
+    phase: Phase,
+    samples: Vec<Shown>,
+    /// How many samples are sure to be shown. The others are only if one that decodes later is.
+    sure: usize,
+    /// Where the last sample ends, which a fragment without a `tfdt` goes on from.
+    next: i64,
+    /// When the last sample decodes, or the last fragment starts.
+    last: Option<i64>,
+    ghost within: { sure ≤ length samples },
+}
+
+impl Timeline {
+    pub fn new(edit: Edit, handler: u32) -> Timeline {
+        Timeline {
+            edit, is_audio: handler == SOUN, phase: Phase::Waiting(None), samples: Vec::new(), sure: 0, next: 0, last: None,
+        }
+    }
+
+    /// The samples that are shown, in decode order.
+    pub fn finish(self) -> Vec<Shown> {
+        let Timeline { mut samples, sure, .. } = self;
+        samples.truncate(sure);
+        samples
+    }
+
+    fn end(&mut self)
+        ensures { length self.new.samples ≤ length self.old.samples }
+    {
+        self.samples.truncate(self.sure);
+        self.phase = Phase::Ended;
+    }
+
+    /// Forgets the samples before the edit's start, and waits for a keyframe or goes on from one at this media time.
+    fn wait(&mut self, keyframe: Option<i64>)
+        ensures { length self.new.samples ≡ 0 }
+    {
+        self.sure = 0;
+        self.samples.clear();
+        self.phase = Phase::Waiting(keyframe);
+    }
+
+    /// Takes a sample that is shown, or one past the edit's end, which is only if a later one is shown.
+    fn show(&mut self, sample: Shown, is_past_end: bool)
+        ensures { length self.new.samples ≡ length self.old.samples + 1 }
+    {
+        self.samples.push(sample);
+        if !is_past_end { self.sure = self.samples.len(); }
+    }
+
+    /// Takes the next sample in decode order.
+    ///
+    /// A decoder starts at a keyframe. So the presentation opens at the first one that is shown at or after the edit's
+    /// start or, if a picture that isn't one comes first, at the last one before the start. What is shown before the
+    /// start is then shown at the start. A leading picture, which is shown before both the start and that keyframe,
+    /// needs pictures from before it, and is dropped. An empty sample has nothing to decode.
+    ///
+    /// A picture past the edit's end is kept if one that decodes after it is shown before the end, since that may need it.
+    fn place(&mut self, raw: Raw) -> Result<(), Fault>
+        ensures { length self.new.samples ≤ length self.old.samples + 1 }
+    {
+        let at = raw.dts.checked_add(raw.composition).ok_or(Fault::Overflow)?;
+        if raw.size == 0 { return Ok(()); }
+        if let Phase::Ended = self.phase { return Ok(()); }
+        // A time before 0 is before any edit.
+        let (shown, is_past_end) = match u64::try_from(at) {
+            Ok(at) => (self.edit.present(at)?, self.edit.is_past_end(at)),
+            Err(_) => (None, false),
+        };
+        let sync = raw.sync || self.is_audio;
+        let sample = Shown {
+            offset: raw.offset,
+            pts: shown.unwrap_or(self.edit.delay()),
+            dts: self.edit.decode(raw.dts)?,
+            size: raw.size,
+            duration: raw.duration,
+            sync,
+        };
+        match self.phase {
+            Phase::Waiting(before) if shown.is_none() => {
+                if sync {
+                    self.wait(Some(at));
+                    self.samples.push(sample);
+                } else if before.is_some() {
+                    if self.samples.len() < MAX_LEAD_IN { self.samples.push(sample); } else { self.wait(None); }
+                }
+            }
+            Phase::Waiting(before) => {
+                if sync { self.wait(None); }
+                let opening = if sync { Some(at) } else { before };
+                match opening {
+                    Some(opening) if !sync || !is_past_end => {
+                        // The lead-in is shown with its first picture, even one past the end.
+                        self.sure = self.samples.len();
+                        self.show(sample, is_past_end);
+                        self.phase = Phase::Open(opening);
+                    }
+                    _ => if is_past_end { self.end(); }
+                }
+            }
+            Phase::Open(opening) => {
+                if shown.is_none() && at < opening { return Ok(()); }
+                if is_past_end && self.samples.len() - self.sure >= MAX_REORDERED {
+                    self.end();
+                } else {
+                    self.show(sample, is_past_end);
+                }
+            }
+            Phase::Ended => {}
+        }
+        Ok(())
+    }
+
+    /// Takes a sample that lies in the file, and gives where it ends.
+    fn take(&mut self, raw: Raw, media: Media<'_>) -> Result<u64, Fault>
+        ensures { length self.new.samples ≤ length self.old.samples + 1 }
+    {
+        let end = sample_end(media, raw.offset, raw.size)?;
+        self.place(raw)?;
+        self.last = Some(raw.dts);
+        self.next = raw.dts.checked_add(raw.duration as i64).ok_or(Fault::Overflow)?;
+        Ok(end)
+    }
+
+    /// Takes the samples of the track's tables, in a `stbl`. Whatever they say, `budget` pays for each sample that is kept.
+    pub fn list(&mut self, stbl: &[u8], media: Media<'_>, budget: &mut Budget) -> Result<(), Fault>
+        ensures bounded { length self.new.samples + budget.new.left ≤ length self.old.samples + budget.old.left }
+    {
+        let t = tables(stbl)?;
+        budget.charge(t.sizes.count as u64)?;
+        let Some(chunks) = t.chunks else { return Ok(()) };
+        let mut durations = Runs::new(t.durations);
+        let mut compositions = match t.compositions { Some(it) => Some(Runs::new(it)), None => None };
+        let mut sync = match t.sync { Some(table) => Some(Sync { table, next: 0 }), None => None };
+        let mut row = 0u32;
+        let mut each = 0u32;
+        let mut index = 0u32;
+        'chunks: for chunk in 0..chunks.count {
+            let mut offset = chunk_offset(chunks, chunk)?;
+            'rows: for i in row..t.map.count {
+                let (first, samples, _) = chunk_run(t.map, i)?;
+                if first as u64 > chunk as u64 + 1 { break; }
+                each = samples;
+                row = i + 1;
+            }
+            'samples: for _ in 0..each {
+                let size = number(t.sizes, index)?;
+                index = index.checked_add(1).ok_or(Fault::Overflow)?;
+                let raw = Raw {
+                    offset,
+                    size,
+                    dts: self.next,
+                    composition: match &mut compositions { Some(it) => it.pull()?, None => 0 },
+                    duration: u32::try_from(durations.pull()?).map_err(|_| Fault::Invalid(STTS))?,
+                    // Without a table, all are sync samples.
+                    sync: match &mut sync { Some(it) => it.has(index)?, None => true },
+                };
+                offset = self.take(raw, media)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the samples of a `traf`, whose data offsets count from `base`, and gives where its data ends.
+    ///
+    /// One with a `tfdt` has to start after the last sample decodes, or two would decode at once. It may start before that
+    /// one ends, as in a live recording.
+    pub fn fragment(
+        &mut self,
+        traf: &[u8],
+        header: Defaults,
+        time: Option<u64>,
+        movie: Option<Defaults>,
+        base: u64,
+        media: Media<'_>,
+        budget: &mut Budget,
+    ) -> Result<u64, Fault>
+        ensures bounded { length self.new.samples + budget.new.left ≤ length self.old.samples + budget.old.left }
+    {
+        let description = match movie { Some(it) => it.description, None => None };
+        if header.description.or(description).unwrap_or(1) != 1 { return Err(Fault::Table(Mismatch::Description)); }
+        if let Some(time) = time {
+            let Ok(time) = i64::try_from(time) else { return Err(Fault::Overflow) };
+            if let Some(last) = self.last {
+                if time <= last { return Err(Fault::Rewind(header.id, time, last)); }
+            }
+            self.next = time;
+            self.last = Some(time);
+        }
+        let mut offset = base;
+        let mut rest = traf;
+        'runs: for _ in traf {
+            let Some(child) = find(rest, Some(TRAF), TRUN)? else { break };
+            rest = child.rest;
+            let run = table(TRUN, child.body)?;
+            budget.charge(run.count as u64)?;
+            if let Some(by) = run.data_offset { offset = moved(base, by)?; }
+            'samples: for i in 0..run.count {
+                let it = resolve(sample(run, i)?, &header, &movie);
+                let raw = Raw {
+                    offset,
+                    size: it.size,
+                    dts: self.next,
+                    composition: it.composition,
+                    duration: it.duration,
+                    sync: it.sync,
+                };
+                offset = self.take(raw, media)?;
+            }
+        }
+        Ok(offset)
+    }
+}
+
+fn moved(base: u64, by: i32) -> Result<u64, Fault> {
+    match u64::try_from(base as i128 + by as i128) { Ok(it) => Ok(it), Err(_) => Err(Fault::DataOffset) }
+}
+
+/// What the data offsets of a `traf` count from. `start` is where its `moof` does, and `after` where the data of the one
+/// before it ends, which is `start` for the first.
+pub fn fragment_base(header: Defaults, start: u64, after: u64) -> u64 {
+    match header.base { Some(it) => it, None => if header.moof_relative { start } else { after } }
+}
+
+/// Where the data of a `traf` ends whose track is left out. This walks only rows that have a size, so that a count alone
+/// costs nothing.
+pub fn fragment_end(traf: &[u8], header: Defaults, movie: Option<Defaults>, base: u64) -> Result<u64, Fault> {
+    let mut offset = base;
+    let mut rest = traf;
+    for _ in traf {
+        let Some(child) = find(rest, Some(TRAF), TRUN)? else { break };
+        rest = child.rest;
+        let run = table(TRUN, child.body)?;
+        if let Some(by) = run.data_offset { offset = moved(base, by)?; }
+        if run.count == 0 { continue; }
+        let first = resolve(sample(run, 0)?, &header, &movie);
+        if run.flags & 0x200 == 0 {
+            offset = offset.checked_add(times(run.count as u64, first.size)?).ok_or(Fault::DataOffset)?;
+            continue;
+        }
+        for i in 0..run.count {
+            let size = resolve(sample(run, i)?, &header, &movie).size;
+            offset = offset.checked_add(size as u64).ok_or(Fault::DataOffset)?;
+        }
+    }
+    Ok(offset)
+}
