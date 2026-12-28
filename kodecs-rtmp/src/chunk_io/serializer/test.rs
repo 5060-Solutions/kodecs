@@ -151,6 +151,56 @@ fn type_zero_followed_by_equal_delta_uses_type_two_once() {
 	);
 }
 
+/// Timestamps are only ordered within half a 32-bit cycle, so a delta of exactly half is ambiguous.
+#[test]
+fn half_cycle_delta_uses_full_header_with_extended_timestamp() {
+	let mut serializer = ChunkSerializer::new();
+	let mut deserializer = ChunkDeserializer::new();
+	#[rustfmt::skip]
+	let cases = [
+		(1, 1, &[4, 0, 0, 1, 0, 0, 1, 9, 1, 0, 0, 0, 1][..]),
+		(0x8000_0001, 2, &[4, 255, 255, 255, 0, 0, 1, 9, 1, 0, 0, 0, 128, 0, 0, 1, 2]),
+	];
+	for (timestamp, value, expected) in cases {
+		let message = MessagePayload {
+			timestamp: RtmpTimestamp::new(timestamp),
+			type_id: 9,
+			message_stream_id: 1,
+			data: Bytes::from(vec![value]),
+		};
+		let packet = serializer.serialize(&message, false).unwrap();
+		assert_eq!(packet, expected, "timestamp {timestamp}");
+		assert_eq!(deserializer.get_next_message(&packet).unwrap(), Some(message));
+	}
+}
+
+/// After a type 0 at timestamp 0, a zero delta repeats its timestamp field, so type 3 suffices. A nonzero delta needs
+/// one type 2 first. Each chunk stream decides on its own.
+#[test]
+fn zero_delta_after_type_zero_uses_type_three_when_interleaved() {
+	let mut serializer = ChunkSerializer::new();
+	let mut deserializer = ChunkDeserializer::new();
+	#[rustfmt::skip]
+	let cases = [
+		(20, 18, 1, &[0x03, 0, 0, 20, 0, 0, 1, 18, 1, 0, 0, 0, 1][..]),
+		(0, 9, 1, &[0x04, 0, 0, 0, 0, 0, 1, 9, 1, 0, 0, 0, 1]),
+		(0, 9, 2, &[0xc4, 2]),
+		(40, 18, 2, &[0x83, 0, 0, 20, 2]),
+		(60, 18, 3, &[0xc3, 3]),
+	];
+	for (timestamp, type_id, value, expected) in cases {
+		let message = MessagePayload {
+			timestamp: RtmpTimestamp::new(timestamp),
+			type_id,
+			message_stream_id: 1,
+			data: Bytes::from(vec![value]),
+		};
+		let packet = serializer.serialize(&message, false).unwrap();
+		assert_eq!(packet, expected, "type {type_id} at timestamp {timestamp}");
+		assert_eq!(deserializer.get_next_message(&packet).unwrap(), Some(message));
+	}
+}
+
 #[test]
 fn message_split_extended_timestamp() {
 	let mut payload = Vec::new();
