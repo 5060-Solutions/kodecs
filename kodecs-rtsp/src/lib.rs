@@ -9,6 +9,9 @@ pub use auth::Credentials;
 #[forbid(unsafe_code)]
 mod client;
 pub use client::*;
+#[forbid(unsafe_code)]
+mod media;
+pub use media::*;
 
 #[cfg(test)]
 #[forbid(unsafe_code)]

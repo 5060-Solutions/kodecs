@@ -1,0 +1,196 @@
+//! RFC 3550 sections 5 and 6. One selected source per TCP channel pair.
+use crate::audio::{Audio, opus};
+use crate::video::Video;
+use crate::wire::{Error, MAX_BYTES};
+
+#[derive(Clone, Copy, Drop)]
+pub enum Format {
+    Avc,
+    Hevc,
+    Aac { samples: u32, lbr: bool },
+    Opus,
+}
+
+#[derive(Drop)]
+pub struct Output {
+    pub report: Option<Report>,
+    pub previous: Option<Unit>,
+    pub units: Vec<Unit>,
+}
+
+#[derive(Drop)]
+pub struct Unit {
+    pub data: Vec<u8>,
+    pub timestamp: i64,
+    pub loss: u64,
+    pub random_access: bool,
+    pub samples: Option<u32>,
+    pub parameters: Vec<Parameter>,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Kind { Vps, Sps, Pps }
+
+#[derive(Drop)]
+pub struct Parameter {
+    pub kind: Kind,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Report {
+    pub ntp: u64,
+    pub timestamp: i64,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Clock {
+    source: u32,
+    next: u16,
+    raw: u32,
+    extended: i64,
+}
+
+impl Clock {
+    // The nearest signed displacement, including a step back in display order.
+    // Sender reports are observations only and must never advance this clock.
+    fn extend(&self, raw: u32) -> Result<i64, Error> {
+        self.extended.checked_add(i32::from_be_bytes(raw.wrapping_sub(self.raw).to_be_bytes()) as i64).ok_or(Error::Limit)
+    }
+}
+
+#[derive(Drop)]
+pub struct Receiver {
+    pt: u8,
+    format: Format,
+    limit: usize,
+    clock: Option<Clock>,
+    early: Option<(u32, u64, u32)>,
+    ignored: u64,
+    loss: u64,
+    video: Video,
+    audio: Audio,
+}
+
+fn unpad(data: &[u8], flags: u8, error: Error) -> Result<&[u8], Error> {
+    if flags & 32 == 0 { return Ok(data); }
+    let &n = data.last().ok_or(error)?;
+    if n == 0 { return Err(error); }
+    data.get(..data.len().checked_sub(n as usize).ok_or(error)?).ok_or(error)
+}
+
+impl Receiver {
+    pub fn new(pt: u8, format: Format, limit: usize) -> Self {
+        Receiver { pt, format, limit, clock: None, early: None, ignored: 0, loss: 0,
+            video: Video::new(), audio: Audio::new() }
+    }
+
+    pub fn ignored(&self) -> u64 { self.ignored }
+
+    pub fn rtp(&mut self, data: &[u8]) -> Result<Option<Output>, Error> {
+        if data.len() > MAX_BYTES { return Err(Error::Limit); }
+        let &[flags, typ, a, b, c, d, e, f, g, h, i, j, ref rest @ ..] = data else { return Err(Error::Rtp) };
+        if flags >> 6 != 2 { return Err(Error::Rtp); }
+        let seq = u16::from_be_bytes([a,b]);
+        let raw = u32::from_be_bytes([c,d,e,f]);
+        let source = u32::from_be_bytes([g,h,i,j]);
+        let mut body = rest.get(usize::from(flags & 15) * 4..).ok_or(Error::Rtp)?;
+        if flags & 16 != 0 {
+            let &[_, _, x, y, ref tail @ ..] = body else { return Err(Error::Rtp) };
+            body = tail.get(usize::from(u16::from_be_bytes([x,y])) * 4..).ok_or(Error::Rtp)?;
+        }
+        let payload = unpad(body, flags, Error::Rtp)?;
+        let selected = typ & 127 == self.pt;
+        let mut out = Vec::new();
+        let mut report = None;
+        if !selected {
+            self.ignored = self.ignored.checked_add(1).ok_or(Error::Limit)?;
+            // RTX on another SSRC has its own sequence space. Telephone events
+            // on the same one consume sequence numbers but never clock ticks.
+            if self.clock.map(|v| v.source) != Some(source) { return Ok(None); }
+        }
+        let mut clock = self.clock.unwrap_or(Clock { source, next: seq, raw, extended: 0 });
+        if clock.source != source { return Err(Error::Rtp); }
+        let missing = seq.wrapping_sub(clock.next);
+        // Exact replay is harmless. Anything further back is ambiguous
+        // on ordered TCP and could hide a source restart indefinitely.
+        if missing == 65535 { return Ok(None); }
+        if missing >= 32768 { return Err(Error::Rtp); }
+        clock.next = seq.wrapping_add(1);
+        self.loss = self.loss.checked_add(missing as u64).ok_or(Error::Limit)?;
+        if missing != 0 {
+            self.video.damage();
+            self.audio.damage();
+        }
+        if !selected {
+            self.clock = Some(clock);
+            return Ok(None);
+        }
+        let at = clock.extend(raw)?;
+        clock.extended = at;
+        clock.raw = raw;
+        self.clock = Some(clock);
+        if let Some((id, ntp, stamp)) = self.early.take() {
+            if id == source { report = Some(Report { ntp, timestamp: clock.extend(stamp)? }); }
+        }
+        let marker = typ & 128 != 0;
+        let mut previous = None;
+        match self.format {
+            Format::Avc | Format::Hevc => {
+                let hevc = matches!(self.format, Format::Hevc);
+                previous = self.video.boundary(at)?;
+                if let Some(unit) = self.video.push(hevc, at, marker, payload, self.limit)? {
+                    out.push(unit);
+                }
+            }
+            Format::Opus => out.push(opus(payload, at, self.limit)?),
+            Format::Aac { samples, lbr } => {
+                out = self.audio.aac(payload, at, marker, samples, lbr, self.limit)?;
+            }
+        }
+        if let Some(unit) = previous.as_mut().or(out.first_mut()) {
+            unit.loss = self.loss;
+            self.loss = 0;
+        }
+        Ok(Some(Output { report, previous, units: out }))
+    }
+
+    pub fn rtcp(&mut self, data: &[u8]) -> Result<Vec<Report>, Error> {
+        if data.len() > MAX_BYTES { return Err(Error::Limit); }
+        if data.is_empty() { return Err(Error::Rtcp); }
+        let mut reports = Vec::new();
+        let mut rest = data;
+        // Each sub-packet consumes at least its own header. Check every length,
+        // even after the SR, before handing the compound packet to the caller.
+        for _ in data {
+            if rest.is_empty() { break; }
+            let &[flags, pt, a, b, ref tail @ ..] = rest else { return Err(Error::Rtcp) };
+            if flags >> 6 != 2 { return Err(Error::Rtcp); }
+            let size = usize::from(u16::from_be_bytes([a,b])) * 4;
+            let (body, next) = tail.split_at_checked(size).ok_or(Error::Rtcp)?;
+            rest = next;
+            if flags & 32 != 0 && !next.is_empty() { return Err(Error::Rtcp); }
+            let bytes = unpad(body, flags, Error::Rtcp)?;
+            if bytes.len() % 4 != 0 { return Err(Error::Rtcp); }
+            let blocks = usize::from(flags & 31) * 24;
+            if pt == 201 && bytes.len() < 4 + blocks { return Err(Error::Rtcp); }
+            if pt != 200 { continue; }
+            if bytes.len() < 24 + blocks { return Err(Error::Rtcp); }
+            let &[a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,..] = bytes else { return Err(Error::Rtcp) };
+            let id = u32::from_be_bytes([a,b,c,d]);
+            let ntp = u64::from_be_bytes([e,f,g,h,i,j,k,l]);
+            let stamp = u32::from_be_bytes([m,n,o,p]);
+            if let Some(clock) = self.clock {
+                if id == clock.source {
+                    reports.push(Report { ntp, timestamp: clock.extend(stamp)? });
+                }
+            } else {
+                // Bound pre-roll to one mapping until a selected RTP packet
+                // establishes time zero and identifies its sender.
+                self.early = Some((id, ntp, stamp));
+            }
+        }
+        Ok(reports)
+    }
+}

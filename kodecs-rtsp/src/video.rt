@@ -1,0 +1,223 @@
+//! RFC 6184 single NAL, STAP-A, FU-A and RFC 7798 single NAL, AP, FU.
+//! Decode order only. A packet boundary never implicitly completes a NAL or AU.
+use crate::rtp::{Kind, Parameter, Unit};
+use crate::wire::Error;
+
+#[derive(Drop)]
+pub struct Video {
+    data: Vec<u8>,
+    parameters: Vec<Parameter>,
+    time: Option<i64>,
+    damaged: bool,
+    fragment: Option<(u8, u8, usize)>,
+    random_access: bool,
+    picture: bool,
+}
+
+fn header(hevc: bool, data: &[u8]) -> Result<(u8, u8, u8, &[u8]), Error> {
+    let (&a, tail) = data.split_first().ok_or(Error::Payload)?;
+    if a & 128 != 0 { return Err(Error::Payload); }
+    if hevc {
+        let (&b, rest) = tail.split_first().ok_or(Error::Payload)?;
+        if b & 7 == 0 { return Err(Error::Payload); }
+        Ok((a, b, a >> 1, rest))
+    } else {
+        Ok((a, 0, a & 31, tail))
+    }
+}
+
+// A zero recovery_frame_cnt has the one-bit Exp-Golomb code '1'.
+// Walk complete SEI messages after removing emulation prevention bytes,
+// since both size and type refer to RBSP bytes (H.264 D.1.7).
+fn recovery(body: &[u8]) -> bool {
+    let mut zeros = 0u8;
+    let mut field = 0usize;
+    let mut kind = None;
+    let mut remaining = 0usize;
+    let mut check = false;
+    for &byte in body {
+        if zeros == 2 && byte == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if byte == 0 { zeros.saturating_add(1) } else { 0 };
+        if remaining > 0 {
+            if check && byte & 128 != 0 { return true; }
+            remaining -= 1;
+            continue;
+        }
+        field = field.saturating_add(byte as usize);
+        if byte == 255 { continue; }
+        if let Some(ty) = kind {
+            check = ty == 6 && field == 1;
+            remaining = field;
+            kind = None;
+        } else { kind = Some(field); }
+        field = 0;
+    }
+    false
+}
+
+// Return the first Annex-B delimiter, preferring the four-byte form so its
+// leading zero does not remain attached to the preceding NAL.
+fn start_code(data: &[u8]) -> Option<(usize, usize)> {
+    for offset in 0..data.len() {
+        let Some(rest) = data.get(offset..) else { break };
+        if let &[0,0,0,1,..] = rest { return Some((offset, 4)); }
+        if let &[0,0,1,..] = rest { return Some((offset, 3)); }
+    }
+    None
+}
+
+impl Video {
+    pub fn new() -> Self {
+        Video { data: Vec::new(), parameters: Vec::new(), time: None, damaged: false,
+            fragment: None, random_access: false, picture: false }
+    }
+
+    pub fn damage(&mut self) {
+        if self.time.is_some() { self.damaged = true; }
+    }
+
+    fn append(&mut self, limit: usize, data: &[u8]) -> Result<(), Error> {
+        if data.len() > limit.saturating_sub(self.data.len()) { return Err(Error::Limit); }
+        self.data.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn start(&mut self, hevc: bool, a: u8, b: u8, body: &[u8], limit: usize) -> Result<usize, Error> {
+        if self.fragment.is_some() { return Err(Error::Payload); }
+        self.append(limit, &[0,0,0,1])?;
+        let start = self.data.len();
+        self.append(limit, &[a])?;
+        if hevc { self.append(limit, &[b])?; }
+        self.append(limit, body)?;
+        Ok(start)
+    }
+
+    fn complete_one(&mut self, hevc: bool, start: usize, end: usize) -> Result<(), Error> {
+        let nal = self.data.get(start..end).ok_or(Error::Payload)?;
+        let (_, _, ty, body) = header(hevc, nal)?;
+        let terminal = if hevc { ty == 36 || ty == 37 } else { ty == 10 || ty == 11 };
+        if body.is_empty() && !terminal { return Err(Error::Payload); }
+        let (slice, kind) = if hevc {
+            if ty >= 48 { return Err(Error::Payload); }
+            self.random_access |= (16..=21).contains(&ty);
+            (ty < 32, match ty { 32 => Some(Kind::Vps), 33 => Some(Kind::Sps), 34 => Some(Kind::Pps), _ => None })
+        } else {
+            if ty == 0 || ty >= 24 { return Err(Error::Payload); }
+            self.random_access |= ty == 5 || ty == 6 && recovery(body);
+            ((1..=5).contains(&ty), match ty { 7 => Some(Kind::Sps), 8 => Some(Kind::Pps), _ => None })
+        };
+        if slice && !self.picture {
+            // In decode order the first VCL starts with first_mb_in_slice
+            // ue(0) or first_slice_segment_in_pic_flag = 1. Partitions B
+            // and C cannot start a picture. Do not publish a joined suffix.
+            let &first = body.first().ok_or(Error::Payload)?;
+            if first & 128 == 0 || !hevc && (ty == 3 || ty == 4) { self.damaged = true; }
+            self.picture = true;
+        }
+        if let Some(kind) = kind {
+            self.parameters.push(Parameter { kind, start, end });
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self, hevc: bool, start: usize) -> Result<(), Error> {
+        let end = self.data.len();
+        if hevc {
+            return self.complete_one(hevc, start, end);
+        }
+        let header_end = start.checked_add(1).ok_or(Error::Payload)?;
+        let mut nal_start = start;
+        let mut search = header_end;
+        while let Some((offset, length)) = start_code(self.data.get(search..end).ok_or(Error::Payload)?) {
+            let delimiter = search.checked_add(offset).ok_or(Error::Payload)?;
+            self.complete_one(hevc, nal_start, delimiter)?;
+            nal_start = delimiter.checked_add(length).ok_or(Error::Payload)?;
+            search = nal_start.checked_add(1).ok_or(Error::Payload)?;
+            if search > end { return Err(Error::Payload); }
+        }
+        self.complete_one(hevc, nal_start, end)
+    }
+
+    fn nal(&mut self, hevc: bool, a: u8, b: u8, body: &[u8], limit: usize) -> Result<(), Error> {
+        let start = self.start(hevc, a, b, body, limit)?;
+        self.complete(hevc, start)
+    }
+
+    fn aggregate(&mut self, hevc: bool, payload: &[u8], limit: usize) -> Result<(), Error> {
+        let mut rest = payload;
+        let mut count = 0usize;
+        for _ in payload {
+            if rest.is_empty() { break; }
+            let &[a, b, ref tail @ ..] = rest else { return Err(Error::Payload) };
+            let (nal, next) = tail.split_at_checked(u16::from_be_bytes([a,b]) as usize).ok_or(Error::Payload)?;
+            let (first, second, _, body) = header(hevc, nal)?;
+            self.nal(hevc, first, second, body, limit)?;
+            rest = next;
+            count = count.saturating_add(1);
+        }
+        if count == 0 || hevc && count < 2 { return Err(Error::Payload); }
+        Ok(())
+    }
+
+    // A marker or a new timestamp ends a picture. A prefix without a
+    // picture (some cameras mark SPS and PPS separately) belongs to the
+    // following picture. Never flush through a gap or an unfinished FU.
+    fn finish(&mut self, at: i64) -> Result<Option<Unit>, Error> {
+        if self.damaged {
+            *self = Video::new();
+            return Ok(None);
+        }
+        if self.fragment.is_some() { return Err(Error::Payload); }
+        self.time = None;
+        if !self.picture { return Ok(None); }
+        let unit = std::mem::replace(self, Video::new());
+        Ok(Some(Unit { data: unit.data, timestamp: at, loss: 0, random_access: unit.random_access,
+            samples: None, parameters: unit.parameters }))
+    }
+
+    pub fn boundary(&mut self, at: i64) -> Result<Option<Unit>, Error> {
+        if let Some(previous) = self.time {
+            if previous != at { return self.finish(previous); }
+        }
+        Ok(None)
+    }
+
+    pub fn push(&mut self, hevc: bool, at: i64, marker: bool, payload: &[u8], limit: usize) -> Result<Option<Unit>, Error> {
+        self.time = Some(at);
+        if !self.damaged {
+            let (a, b, ty, rest) = header(hevc, payload)?;
+            if ty == (if hevc { 48 } else { 24 }) {
+                self.aggregate(hevc, rest, limit)?;
+            } else if ty == (if hevc { 49 } else { 28 }) {
+                let (&fu, body) = rest.split_first().ok_or(Error::Payload)?;
+                let start = fu & 128 != 0;
+                let end = fu & 64 != 0;
+                if marker && !end { return Err(Error::Payload); }
+                let first = if hevc { (a & 1) | ((fu & 63) << 1) } else { (a & 96) | (fu & 31) };
+                if start {
+                    let offset = self.start(hevc, first, b, body, limit)?;
+                    self.fragment = Some((first,b,offset));
+                    if end {
+                        self.fragment = None;
+                        self.complete(hevc, offset)?;
+                    }
+                } else if let Some((_,_,offset)) = self.fragment {
+                    self.append(limit, body)?;
+                    if end {
+                        self.fragment = None;
+                        self.complete(hevc, offset)?;
+                    }
+                } else if !self.picture {
+                    // Joining mid-FU cannot yield even a suffix of a picture.
+                    self.damaged = true;
+                } else { return Err(Error::Payload); }
+            } else {
+                self.nal(hevc, a, b, rest, limit)?;
+            }
+        }
+        if marker { self.finish(at) } else { Ok(None) }
+    }
+}

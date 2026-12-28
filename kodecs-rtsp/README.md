@@ -28,8 +28,77 @@ events print only their scheme and authority. Transmitted request bytes are plai
 and callers must avoid logging them because they can contain an `Authorization`
 header.
 
-The native Rattle modules in `src/wire.rt`, `src/auth.rt`, `src/sdp.rt`, and
-`src/session.rt` are proven to terminate and never panic on host, ASan, Wasm, and
+## Receiving media
+
+Create one `Depacketizer` for each stream selected by `Event::Setup`. Route
+`Event::Frame` payloads by the returned channel pair, even if the camera chose
+different channels from the request. Pass the caller's receive time to
+`rtp`. Process `Batch::report` before its frames, and process every sender
+report returned by `rtcp`.
+
+```rust
+use kodecs_rtsp::{Depacketizer, Error, Stream};
+
+fn receiver(stream: &Stream, frame_budget: usize) -> Result<Depacketizer<std::time::Instant>, Error> {
+    Depacketizer::new(stream, frame_budget)
+}
+# let description = kodecs_rtsp::Description::parse("rtsp://cam/live",
+#     b"v=0\nm=audio 0 RTP/AVP 96\na=rtpmap:96 opus/48000/2\n")?;
+# let mut receiver = receiver(&description.streams[0], 65535)?;
+# let packet = &[128,96,0,1,0,0,0,1,0,0,0,1,248,255,254];
+# let received = std::time::Instant::now();
+for frame in receiver.rtp(received, packet)?.frames {
+    // An unmarked video picture can finish on the following packet.
+    assert!(frame.received <= received);
+#   assert_eq!(frame.received, received);
+    // Use frame.timestamp in the stream's clock and frame.loss for recovery.
+}
+# Ok::<(), Error>(())
+```
+
+Each channel pair has one selected SSRC. Other payload types count toward
+`ignored()`. On that SSRC they consume sequence numbers. The receiver assumes
+ordered TCP delivery, ignores repeats of the last sequence number, rejects
+backwards jumps by the 16-bit half-range rule and counts forward gaps on the
+next output. A gap inside an unfinished picture or audio fragment discards it.
+The receiver also discards a picture that starts on a continuation slice.
+A gap between pictures might hide a parameter update. Treat a loss-marked
+picture as suspect and wait for a clean random access point if required.
+
+Time zero is the first selected RTP timestamp. Each step is the nearest signed
+32-bit displacement from the last packet, including B-frame steps and jumps.
+A sender report pairs its unmodified Q32.32 NTP clock with an extended RTP
+timestamp without moving that timeline. Before the first packet, the latest
+report is held until the sender and origin are known.
+
+- H.264 single NAL, STAP-A and FU-A and H.265 single NAL, AP and FU yield
+  Annex-B pictures delimited by markers or timestamp changes. H.264 uses the
+  same receiver for modes 0 and 1 (RFC 6184 §7.1), including when a camera
+  omits the mode or sends fragments despite declaring single NAL mode.
+  Parameter sets stay in place and are also returned as slices in wire order.
+  Random access means AVC IDR or zero-count recovery SEI, or HEVC BLA, IDR or
+  CRA. The first slice must start the picture (no arbitrary slice order).
+  Embedded H.264 Annex-B start codes are split and validated as separate NALs.
+  Single-fragment FUs are accepted. Empty FUs add no payload bytes while their
+  Start, End and marker semantics remain in force. The first fragment's
+  reconstructed header is retained.
+- MPEG-4 generic AAC-hbr and AAC-lbr support multiple access units.
+  Only AAC-hbr permits fragments.
+  `Codec::Aac` supplies the AudioSpecificConfig. Frames carry 1024 or 960 samples
+  for Main, LC, SSR or LTP with an indexed sampling rate matching the RTP clock.
+- Opus passes through one packet per payload with its duration at 48 kHz.
+  Interleaved codec modes are skipped during SDP selection.
+
+The caller limits each assembled access unit in bytes, including start codes.
+Packet input is limited by the RTSP interleaved length field. Metadata scales
+with the number of NAL units in a picture or audio headers in a packet. No
+reorder queue or clock history grows with session length. Discard the receiver
+on error.
+
+## Verification
+
+The native Rattle modules for wire framing, authentication, SDP, sessions,
+RTP/RTCP, audio and video are proven to terminate and never panic on host, ASan, Wasm, and
 ARMv7 targets. Protocol behavior and resource limits are tested, not proven, and
 hashing, Base64, allocation, and the safe API shell remain Rust. Peer-controlled
 headers, body lengths, stream count, parameter sets, and staging bytes all have explicit

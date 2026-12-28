@@ -3,5 +3,16 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
 from native.List use elements
+from Rattle.kodecs_rtsp.crate.needs use
+  video-impl-Video-complete-loop-self-init-goal,
+  video-impl-Video-complete-loop-self-preserved-goal,
+  video-impl-Video-complete-loop-self-smaller-goal
 
 pub ruleset default_tactic = (auto, elements)
+
+pub video-impl-Video-complete-loop-self-init {𝓁} : video-impl-Video-complete-loop-self-init-goal {𝓁}
+video-impl-Video-complete-loop-self-init known = grind_qf
+pub video-impl-Video-complete-loop-self-preserved {𝓁} : video-impl-Video-complete-loop-self-preserved-goal {𝓁}
+video-impl-Video-complete-loop-self-preserved known = grind_qf
+pub video-impl-Video-complete-loop-self-smaller {𝓁} : video-impl-Video-complete-loop-self-smaller-goal {𝓁}
+video-impl-Video-complete-loop-self-smaller known = grind_qf

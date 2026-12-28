@@ -1,0 +1,144 @@
+//! RFC 3640 AAC-hbr / AAC-lbr without interleaving, and RFC 7587 Opus.
+use crate::rtp::Unit;
+use crate::wire::Error;
+
+fn unit(data: Vec<u8>, timestamp: i64, samples: u32) -> Unit {
+    Unit { data, timestamp, loss: 0, random_access: true, samples: Some(samples), parameters: Vec::new() }
+}
+
+#[derive(Drop)]
+pub struct Audio {
+    data: Vec<u8>,
+    partial: Option<(i64, usize)>,
+    damaged: bool,
+    may_be_tail: bool,
+}
+
+impl Audio {
+    pub fn new() -> Self {
+        Audio { data: Vec::new(), partial: None, damaged: false, may_be_tail: true }
+    }
+
+    pub fn damage(&mut self) {
+        self.may_be_tail = true;
+        if self.partial.is_some() { self.damaged = true; }
+    }
+
+    pub fn aac(&mut self, payload: &[u8], at: i64, marker: bool, samples: u32, lbr: bool, limit: usize) -> Result<Vec<Unit>, Error> {
+        let mut out = Vec::new();
+        if let Some((time, _)) = self.partial {
+            if self.damaged {
+                if time == at {
+                    if marker {
+                        *self = Audio::new();
+                        self.may_be_tail = false;
+                    }
+                    return Ok(out);
+                }
+                *self = Audio::new();
+            } else if time != at { return Err(Error::Payload); }
+        }
+        let &[a, b, ref rest @ ..] = payload else { return Err(Error::Payload) };
+        let bits = u16::from_be_bytes([a,b]) as usize;
+        let width = if lbr { 8usize } else { 16usize };
+        if bits == 0 || bits % width != 0 { return Err(Error::Payload); }
+        let (mut headers, mut data) = rest.split_at_checked(bits / 8).ok_or(Error::Payload)?;
+        let mut time = at;
+        for _ in 0..bits / width {
+            let (&high, tail) = headers.split_first().ok_or(Error::Payload)?;
+            let size = if lbr {
+                if high & 3 != 0 { return Err(Error::Payload); }
+                headers = tail;
+                (high >> 2) as usize
+            } else {
+                let (&low, more) = tail.split_first().ok_or(Error::Payload)?;
+                if low & 7 != 0 { return Err(Error::Payload); }
+                headers = more;
+                (u16::from_be_bytes([high,low]) >> 3) as usize
+            };
+            if size > limit { return Err(Error::Limit); }
+            if size == 0 || data.is_empty() { return Err(Error::Payload); }
+            if self.partial.is_some() || size > data.len() {
+                // RFC 3640 section 3.3.5 forbids fragmenting an AAC-lbr AU.
+                if lbr || bits != width { return Err(Error::Payload); }
+                if let Some((_, total)) = self.partial {
+                    if total != size { return Err(Error::Payload); }
+                }
+                let n = self.data.len().checked_add(data.len()).ok_or(Error::Limit)?;
+                // Joining or losing the start can leave a short final fragment.
+                if marker && n < size && self.may_be_tail {
+                    *self = Audio::new();
+                    self.may_be_tail = false;
+                    return Ok(out);
+                }
+                if n > size || marker != (n == size) { return Err(Error::Payload); }
+                self.data.extend_from_slice(data);
+                if marker {
+                    self.may_be_tail = false;
+                    self.partial = None;
+                    out.push(unit(std::mem::take(&mut self.data), time, samples));
+                } else { self.partial = Some((time, size)); }
+                return Ok(out);
+            }
+            let (bytes, more) = data.split_at_checked(size).ok_or(Error::Payload)?;
+            out.push(unit(bytes.to_vec(), time, samples));
+            data = more;
+            if !headers.is_empty() { time = time.checked_add(samples as i64).ok_or(Error::Limit)?; }
+        }
+        if !data.is_empty() || !marker { return Err(Error::Payload); }
+        self.may_be_tail = false;
+        Ok(out)
+    }
+}
+
+// RFC 6716 sections 3.1 and 3.2. Validate framing without interpreting the coded audio.
+pub fn opus(payload: &[u8], at: i64, limit: usize) -> Result<Unit, Error> {
+    if payload.len() > limit { return Err(Error::Limit); }
+    let (&toc, mut data) = payload.split_first().ok_or(Error::Payload)?;
+    let config = toc >> 3;
+    let duration = if config < 12 {
+        match config & 3 { 0 => 480, 1 => 960, 2 => 1920, _ => 2880 }
+    } else if config < 16 {
+        if config & 1 == 0 { 480 } else { 960 }
+    } else {
+        match config & 3 { 0 => 120, 1 => 240, 2 => 480, _ => 960 }
+    };
+    let (count, vbr) = match toc & 3 {
+        0 => (1u8, false),
+        1 => (2, false),
+        2 => (2, true),
+        _ => {
+            let (&code, tail) = data.split_first().ok_or(Error::Payload)?;
+            data = tail;
+            if code & 64 != 0 {
+                for _ in payload {
+                    let (&n, tail) = data.split_first().ok_or(Error::Payload)?;
+                    let pad = if n == 255 { 254 } else { n as usize };
+                    data = tail.get(..tail.len().checked_sub(pad).ok_or(Error::Payload)?).ok_or(Error::Payload)?;
+                    if n != 255 { break; }
+                }
+            }
+            (code & 63, code & 128 != 0)
+        }
+    };
+    let samples = (count as u32).checked_mul(duration).ok_or(Error::Payload)?;
+    if count == 0 || samples > 5760 { return Err(Error::Payload); }
+    if vbr {
+        let mut used = 0usize;
+        for _ in 1..count {
+            let (&n, tail) = data.split_first().ok_or(Error::Payload)?;
+            data = tail;
+            let mut len = n as usize;
+            if n >= 252 {
+                let (&extra, tail) = data.split_first().ok_or(Error::Payload)?;
+                len += 4 * (extra as usize);
+                data = tail;
+            }
+            used = used.checked_add(len).ok_or(Error::Payload)?;
+        }
+        if data.len().checked_sub(used).ok_or(Error::Payload)? > 1275 { return Err(Error::Payload); }
+    } else if data.len() % (count as usize) != 0 || data.len() / (count as usize) > 1275 {
+        return Err(Error::Payload);
+    }
+    Ok(unit(payload.to_vec(), at, samples))
+}

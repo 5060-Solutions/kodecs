@@ -221,6 +221,40 @@ fn config(text: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+// AAC-hbr and AAC-lbr have fixed AU header layouts (RFC 3640 sections
+// 3.3.6 and 3.3.5). Accept omitted defaults but never interpret a different
+// layout as this one. The same check supplies the depacketizer's clock step.
+pub fn aac_format(fmtp: &str, config: &[u8], rate: u32) -> Option<crate::rtp::Format> {
+    let mode = param(fmtp, "mode").unwrap_or("AAC-hbr");
+    let lbr = mode.eq_ignore_ascii_case("AAC-lbr");
+    if !lbr && !mode.eq_ignore_ascii_case("AAC-hbr") { return None; }
+    let size = if lbr { "6" } else { "13" };
+    let index = if lbr { "2" } else { "3" };
+    if param(fmtp, "sizeLength").unwrap_or(size) != size ||
+        param(fmtp, "indexLength").unwrap_or(index) != index ||
+        param(fmtp, "indexDeltaLength").unwrap_or(index) != index ||
+        param(fmtp, "streamtype").unwrap_or("5") != "5" { return None; }
+    for key in ["ctsDeltaLength", "dtsDeltaLength", "randomAccessIndication",
+        "streamStateIndication", "auxiliaryDataSizeLength", "maxDisplacement",
+        "de-interleaveBufferSize", "constantSize"] {
+        if param(fmtp, key).unwrap_or("0") != "0" { return None; }
+    }
+    let &[a, b, ..] = config else { return None };
+    // ISO 14496-3 AudioSpecificConfig + GASpecificConfig (Main, LC, SSR, LTP).
+    if !(1..=4).contains(&(a >> 3)) { return None; }
+    let hz = match ((a & 7) << 1) | (b >> 7) {
+        0 => 96000, 1 => 88200, 2 => 64000, 3 => 48000, 4 => 44100,
+        5 => 32000, 6 => 24000, 7 => 22050, 8 => 16000, 9 => 12000,
+        10 => 11025, 11 => 8000, 12 => 7350, _ => return None,
+    };
+    if rate != hz { return None; }
+    let samples = if b & 4 == 0 { 1024 } else { 960 };
+    if let Some(value) = param(fmtp, "constantDuration") {
+        if decimal(value)? != samples { return None; }
+    }
+    Some(crate::rtp::Format::Aac { samples, lbr })
+}
+
 // Unsupported also when a parameter the decoder needs is missing or wrong.
 // Optional hints that do not parse read as absent.
 fn codec(m: &Media) -> Result<Codec, Error> {
@@ -228,16 +262,24 @@ fn codec(m: &Media) -> Result<Codec, Error> {
     let fmtp = m.fmtp.as_str();
     if m.media.eq_ignore_ascii_case("video") && m.clock_rate == 90000 {
         if name.eq_ignore_ascii_case("H264") {
+            // RFC 6184 section 7.1 gives both modes the same receiver.
+            if !matches!(param(fmtp, "packetization-mode"), None | Some("0") | Some("1")) {
+                return Ok(Codec::Unsupported);
+            }
             return Ok(Codec::H264(sets(fmtp, "sprop-parameter-sets")?));
         }
         if name.eq_ignore_ascii_case("H265") || name.eq_ignore_ascii_case("HEVC") {
+            if param(fmtp, "sprop-max-don-diff").unwrap_or("0") != "0" ||
+                !param(fmtp, "tx-mode").unwrap_or("SRST").eq_ignore_ascii_case("SRST") {
+                return Ok(Codec::Unsupported);
+            }
             return Ok(Codec::H265 { vps: sets(fmtp, "sprop-vps")?,
                 sps: sets(fmtp, "sprop-sps")?, pps: sets(fmtp, "sprop-pps")? });
         }
     } else if m.media.eq_ignore_ascii_case("audio") {
         if name.eq_ignore_ascii_case("mpeg4-generic") && m.clock_rate != 0 {
             if let Some(bytes) = config(param(fmtp, "config").unwrap_or("")) {
-                return Ok(Codec::Aac(bytes));
+                if aac_format(fmtp, &bytes, m.clock_rate).is_some() { return Ok(Codec::Aac(bytes)); }
             }
         }
         if name.eq_ignore_ascii_case("opus") && m.clock_rate == 48000 && m.channels == Some(2) {

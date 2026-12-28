@@ -45,6 +45,9 @@ impl fmt::Display for Error {
 			Self::Challenge => f.write_str("unusable RTSP credentials or authentication challenge"),
 			Self::Limit => f.write_str("RTSP resource limit exceeded"),
 			Self::State => f.write_str("invalid RTSP session state"),
+			Self::Rtp => f.write_str("invalid RTP packet or source"),
+			Self::Rtcp => f.write_str("invalid RTCP packet"),
+			Self::Payload => f.write_str("invalid or unsupported RTP payload"),
 		}
 	}
 }

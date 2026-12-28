@@ -1,8 +1,13 @@
 [rs]
 targets = ["host", "asan", "wasm32", "armv7"]
 exports = [
+  "kodecs_rtsp::rtp::impl-Receiver::new",
+  "kodecs_rtsp::rtp::impl-Receiver::rtp",
+  "kodecs_rtsp::rtp::impl-Receiver::rtcp",
+  "kodecs_rtsp::rtp::impl-Receiver::ignored",
   "kodecs_rtsp::auth::challenge",
   "kodecs_rtsp::sdp::describe",
+  "kodecs_rtsp::sdp::aac_format",
   "kodecs_rtsp::sdp::content_base",
   "kodecs_rtsp::session::impl-Driver::new",
   "kodecs_rtsp::session::impl-Driver::request",

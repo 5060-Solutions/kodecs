@@ -32,4 +32,46 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "rtp"
+path = "fuzz_targets/rtp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtcp"
+path = "fuzz_targets/rtcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtp_h264"
+path = "fuzz_targets/rtp_h264.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtp_h265"
+path = "fuzz_targets/rtp_h265.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtp_aac"
+path = "fuzz_targets/rtp_aac.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtp_opus"
+path = "fuzz_targets/rtp_opus.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

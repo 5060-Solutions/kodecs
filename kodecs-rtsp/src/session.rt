@@ -347,19 +347,27 @@ impl Driver {
 
     pub fn receive(&mut self, now: u64, data: &[u8]) -> Result<(usize, Signal), Error> {
         if self.phase == Phase::Closed { return Ok((data.len(), Signal::More)); }
+        let mut resume = 0usize;
         for (index, &byte) in data.iter().enumerate() {
+            if index < resume { continue; }
             let used = index.checked_add(1).ok_or(Error::Limit)?;
             if let Some((channel, size)) = self.frame {
-                if self.packet.len() >= MAX_BYTES { return Err(Error::Limit); }
-                self.packet.push(byte);
-                if self.packet.len() == size {
-                    self.frame = None;
-                    let payload = std::mem::take(&mut self.packet);
-                    // Some cameras also send the streams that were never set up.
-                    let Some(stream) = self.stream(channel) else { continue; };
-                    return Ok((used, Signal::Frame { stream, channel, payload }));
+                // An interleaved body is opaque. Copy through its declared
+                // boundary at once, leaving a coalesced next message untouched.
+                let need = size.checked_sub(self.packet.len()).ok_or(Error::Channel)?;
+                let tail = data.get(index..).ok_or(Error::Channel)?;
+                if need == 0 || size > MAX_BYTES { return Err(Error::Channel); }
+                if tail.len() < need {
+                    self.packet.extend_from_slice(tail);
+                    return Ok((data.len(), Signal::More));
                 }
-                continue;
+                self.packet.extend_from_slice(&tail[..need]);
+                self.frame = None;
+                let end = index.checked_add(need).ok_or(Error::Limit)?;
+                let payload = std::mem::take(&mut self.packet);
+                // Some cameras also send streams that were never set up.
+                let Some(stream) = self.stream(channel) else { resume = end; continue; };
+                return Ok((end, Signal::Frame { stream, channel, payload }));
             }
             if !self.packet.is_empty() {
                 if self.packet.len() > 1 || self.message.is_empty() || self.splices(byte) {
