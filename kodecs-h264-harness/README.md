@@ -13,10 +13,13 @@ encoders against their own reconstruction, for kodecs-h264. Unpublished.
 - `conformance::Archive::check` decodes a stream through any `Decoder` and fails on the first
   picture that differs from the stream's reference output or whose id differs from
   `order.txt`'s, or on a wrong picture count.
-- `tests/conformance.rs`, part of `just test`, checks that every stream stays `in_scope` and
-  that kodecs-h264 decodes it bit for bit against its reference output, with SSE2 vectors forced
-  too on an x86-64 CPU with AVX2. It also checks that
-  the comparison catches a changed sample, a missing picture, zeroed ids, and two swapped ids.
+- `tests/conformance.rs` runs one test per stream in `conformance.txt`. It checks that the
+  stream stays `in_scope` and matches the reference bit for bit with scalar and SIMD kernels,
+  seven-byte packets, and a reorder depth hint. All checks share the same unpacked bytes.
+  It also checks that the comparison catches a changed sample, a missing picture, zeroed ids,
+  and two swapped ids.
+- On x86-64 CPUs with AVX2, `tests/sse2.rs` checks each stream with SSE2 forced. This runs
+  in a separate process because vector selection applies to every decoder in the process.
 - `benches/kernels.rs` times each of kodecs-h264's decoder kernels alone at every kernel set the
   CPU runs (`just bench -- -p kodecs-h264-harness --bench kernels`).
 - `benches/parser.rs` times `Parser` reading the slice header of a 1080p and a 4K IDR picture

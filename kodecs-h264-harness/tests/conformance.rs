@@ -1,9 +1,7 @@
 //! kodecs-h264's decoder against every conformance stream, and the comparison itself, checked
 //! by tampering with what it is given.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-use kodecs_h264::internals::{self, SETS, Set, Vectors};
+use kodecs_h264::internals::{self, SETS, Set};
 use kodecs_h264_harness::conformance::{self, Archive};
 use kodecs_h264_harness::kodecs::Kodecs;
 use kodecs_h264_harness::{Decoder, Error, Picture, Plane, Result, access_units, in_scope};
@@ -13,38 +11,26 @@ fn archive(name: &str) -> Archive {
 	Archive::open(stream).unwrap_or_else(|err| panic!("{name}: {err}"))
 }
 
-/// kodecs-h264 matches every conformance stream bit for bit, with every kernel set this CPU runs.
-/// Every stream `conformance.txt` lists stays `in_scope`, so narrowing it, or the
-/// `Sps::check_decoder_scope` it calls, fails here rather than excusing a stream's failure.
 #[test]
-fn kodecs() {
+fn stream_count() {
 	assert_eq!(conformance::streams().len(), 99, "conformance.txt's streams");
-	assert!(internals::with_vectors(Vectors::Widest, every_way));
 }
 
-/// The SSE2 vectors that x86-64 CPUs without AVX2 run match every stream too. Apart from
-/// [`kodecs`], so that each has its own time limit.
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn sse2() {
-	let forced = internals::with_vectors(Vectors::Sse2, || {
-		each_loaded(|archive, stream, reference| archive.check_loaded(stream, reference, &mut Kodecs::new()).map(drop));
-	});
-	if !forced {
-		println!("this CPU has no AVX2, so `kodecs` ran SSE2");
-	}
-}
+// This binary always uses the widest vectors. Forcing SSE2 changes the whole process,
+// so that check runs in its own binary.
+mod kodecs {
+	use super::*;
 
-fn every_way() {
-	each_loaded(|archive, stream, reference| {
-		if !in_scope(stream) {
-			return Err(Error::Unsupported("outside `in_scope`".into()));
-		}
-		archive.check_loaded(stream, reference, &mut Sets::new()).map(drop)?;
-		archive
-			.check_loaded(stream, reference, &mut Kodecs::packets(7))
-			.map(drop)?;
+	include!(concat!(env!("OUT_DIR"), "/streams.rs"));
 
+	fn check(name: &str) {
+		let archive = archive(name);
+		let stream = archive.bitstream().unwrap();
+		let reference = archive.reference().unwrap();
+		// Narrowing the decoder's scope must fail here, never excuse a stream's failure.
+		assert!(in_scope(&stream), "{name} is outside `in_scope`");
+
+		// Each picture waits for those decoded before it and output after it.
 		let order = archive.stream.order();
 		let depth = (0..order.len())
 			.map(|at| order[at..].iter().filter(|&&id| id < order[at]).count())
@@ -52,14 +38,27 @@ fn every_way() {
 			.unwrap_or(0);
 		let mut config = kodecs_h264::decode::Config::default();
 		config.reorder = Some(u8::try_from(depth).expect("a depth of at most 16"));
-		archive
-			.check_loaded(
-				stream,
-				reference,
-				&mut Kodecs::from(kodecs_h264::Decoder::with_config(config)),
-			)
-			.map(drop)
-	});
+
+		// A single large stream can dominate the suite. Run the independent decodes
+		// alongside the lockstep kernel pair, sharing the unpacked bytes.
+		let decode = |mode: &str, decoder: &mut dyn Decoder| {
+			archive
+				.check_loaded(&stream, &reference, decoder)
+				.unwrap_or_else(|err| panic!("{name} ({mode}): {err}"));
+		};
+		std::thread::scope(|scope| {
+			// Seven-byte packets split most macroblocks and slice headers. The split
+			// fuzz target covers other splits.
+			scope.spawn(|| decode("packets", &mut Kodecs::packets(7)));
+			scope.spawn(|| {
+				decode(
+					"reorder hint",
+					&mut Kodecs::from(kodecs_h264::Decoder::with_config(config)),
+				)
+			});
+			decode("kernels", &mut Sets::new());
+		});
+	}
 }
 
 /// kodecs-h264's decoder at every kernel set this CPU runs, fed alike in lockstep, so one
@@ -142,9 +141,6 @@ impl Decoder for Sets {
 	}
 }
 
-/// kodecs-h264's decoder fed each access unit in 7-byte pieces, as packets off a network arrive,
-/// which split most macroblocks and slice headers, decodes every stream it decodes whole bit for
-/// bit. The `split` fuzz target covers other splits.
 /// BA1_FT_C, whose pictures hold several slices each, decodes the same as the base layer of an
 /// SVC stream: with a prefix unit before each slice and an extension slice after it, it splits
 /// strictly into as many access units, and kodecs-h264 outputs the same pictures.
@@ -194,36 +190,6 @@ fn layered() {
 		want.0
 	);
 	assert_eq!(decode(&layered), want);
-}
-
-/// Opens and unpacks each archive once, then checks every decoder against the same bytes.
-fn each_loaded(check: impl Fn(&Archive, &[u8], &[u8]) -> Result<()> + Sync) {
-	let streams = conformance::streams();
-	let next = AtomicUsize::new(0);
-	let workers = std::thread::available_parallelism().map_or(1, usize::from);
-	let mut failed: Vec<String> = std::thread::scope(|scope| {
-		let workers: Vec<_> = (0..workers)
-			.map(|_| {
-				scope.spawn(|| {
-					let mut failed = Vec::new();
-					while let Some(&stream) = streams.get(next.fetch_add(1, Ordering::Relaxed)) {
-						let result = Archive::open(stream).and_then(|archive| {
-							let bitstream = archive.bitstream()?;
-							let reference = archive.reference()?;
-							check(&archive, &bitstream, &reference)
-						});
-						if let Err(err) = result {
-							failed.push(format!("{}: {err}", stream.name));
-						}
-					}
-					failed
-				})
-			})
-			.collect();
-		workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect()
-	});
-	failed.sort();
-	assert!(failed.is_empty(), "{} streams:\n{}", failed.len(), failed.join("\n"));
 }
 
 /// A picture's id, size, and planes, packed.
