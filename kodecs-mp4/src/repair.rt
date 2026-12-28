@@ -1,0 +1,245 @@
+//! Range-driven crash recovery. Never scan payloads for box signatures.
+//! A complete fragment commits the track updates immediately preceding it.
+use crate::chapter::{Finish, Mark, recover};
+use crate::record::{Recording, Moment, Window, bounded, file_type, SLOT, FREE, FTYP, MOOV, WIND};
+use crate::stream::{Limits, MDAT, MOOF};
+use crate::wire::{Fault, Reader, header};
+
+#[derive(Clone, Copy, Drop)]
+struct Atom {
+    kind: u32,
+    start: u64,
+    body: u64,
+    end: u64,
+}
+
+// A recording never writes a size of zero. A partially written header
+// (including a zero-filled sector) does not commit a fragment.
+fn atom(data: &[u8], start: u64, limit: u64) -> Option<Atom> {
+    let h = header(data).ok()?;
+    let body = start.checked_add(h.header_len as u64)?;
+    let end = body.checked_add(h.size?)?;
+    if end > limit { return None; }
+    Some(Atom { kind: h.kind, start, body, end })
+}
+
+#[derive(Clone, Copy, Drop)]
+enum Step {
+    Type,
+    Brands,
+    Slot,
+    Init,
+    Movie,
+    Next,
+    Inner(u64),
+    Description,
+    Window,
+    Media(Atom, Option<u64>),
+    Fragment(Atom, Atom),
+    AfterText,
+    Terminal,
+    Trailer,
+    Done,
+}
+
+#[derive(Drop)]
+pub struct Recovery {
+    file: Recording,
+    eof: u64,
+    slot: Vec<u8>,
+    pending: Vec<Vec<u8>>,
+    step: Step,
+    start: u64,
+    end: u64,
+    trailer: Vec<u8>,
+    initial: bool,
+}
+
+impl Recovery {
+    pub fn new(eof: u64, limits: Limits) -> Self {
+        Self {
+            file: Recording::empty(limits), eof, slot: Vec::new(), pending: Vec::new(),
+            step: Step::Type, start: 0, end: eof.min(16), trailer: Vec::new(), initial: true,
+        }
+    }
+
+    pub fn range(&self) -> Option<(u64, u64)> {
+        if self.start == self.end || matches!(self.step, Step::Done) { None } else { Some((self.start, self.end)) }
+    }
+
+    fn request(&mut self, step: Step, start: u64, end: u64) -> Result<(), Fault> {
+        if start >= end || end > self.eof { return Err(Fault::Truncated); }
+        self.step = step;
+        self.start = start;
+        self.end = end;
+        Ok(())
+    }
+
+    fn body(&mut self, step: Step, a: Atom) -> Result<(), Fault> {
+        bounded(a.kind, a.end.saturating_sub(a.body), self.file.limits)?;
+        self.request(step, a.body, a.end)
+    }
+
+    fn head(&mut self, step: Step, start: u64, limit: u64) -> Result<(), Fault> {
+        self.request(step, start, limit.min(start.saturating_add(16)))
+    }
+
+    fn next(&mut self, at: u64) -> Result<(), Fault> {
+        if at == self.eof { self.step = Step::Done; return Ok(()); }
+        self.head(Step::Next, at, self.eof)
+    }
+
+    fn trailer(&mut self) -> Result<(), Fault> {
+        self.step = Step::Done;
+        // A complete trailer is the plain index plus two copies of up to
+        // 255 titles, each at most 255 bytes. Each adds 9 bytes in chpl,
+        // 14 in mdat and at most 12 in stts/stsz. The fixed track, edit,
+        // reference and box headers together fit in 1024 bytes.
+        let plain = self.file.finish(Vec::new())?;
+        let max = (plain.tail.len() as u64).saturating_add(255 * (2 * 255 + 35) + 1024);
+        if self.eof.saturating_sub(self.file.end) <= max {
+            self.request(Step::Trailer, self.file.end, self.eof)?;
+        }
+        Ok(())
+    }
+
+    fn terminal(&mut self, end: u64) -> Result<(), Fault> {
+        if end == self.eof { return self.trailer(); }
+        self.head(Step::Terminal, end, self.eof)
+    }
+
+    fn fragment(&mut self, moof: Atom, wrapper: Option<u64>) -> Result<(), Fault> {
+        let limit = wrapper.unwrap_or(self.eof);
+        if moof.end == limit && wrapper.is_none() { self.step = Step::Done; return Ok(()); }
+        self.head(Step::Media(moof, wrapper), moof.end, limit)
+    }
+
+    pub fn push(&mut self, data: &[u8]) -> Result<(), Fault> {
+        if self.end.checked_sub(self.start) != Some(data.len() as u64) { return Err(Fault::Truncated); }
+        match self.step {
+            Step::Type => {
+                let a = atom(data, 0, self.eof).ok_or(Fault::Truncated)?;
+                if a.kind != FTYP { return Err(Fault::Invalid(FTYP)); }
+                self.file.reserved = a.end;
+                self.body(Step::Brands, a)
+            }
+            Step::Brands => {
+                file_type(data)?;
+                self.request(Step::Slot, self.end, self.end.checked_add(16).ok_or(Fault::Overflow)?)
+            }
+            Step::Slot => {
+                self.slot = data.to_vec();
+                self.head(Step::Init, self.end, self.eof)
+            }
+            Step::Init => {
+                let a = atom(data, self.start, self.eof).ok_or(Fault::Truncated)?;
+                if a.kind != MOOV { return Err(Fault::Invalid(MOOV)); }
+                self.body(Step::Movie, a)
+            }
+            Step::Movie => {
+                self.file.describe(data, true)?;
+                self.file.end = self.end;
+                self.next(self.end)
+            }
+            Step::Next => {
+                let Some(a) = atom(data, self.start, self.eof) else { self.step = Step::Done; return Ok(()) };
+                match a.kind {
+                    MOOF => self.fragment(a, None),
+                    FREE => self.head(Step::Inner(a.end), a.body, a.end),
+                    MDAT if a.end < self.eof => self.head(Step::AfterText, a.end, self.eof),
+                    MDAT => { self.step = Step::Done; Ok(()) }
+                    MOOV => self.terminal(a.end),
+                    _ => Err(Fault::Invalid(a.kind)),
+                }
+            }
+            Step::Inner(end) => {
+                let a = atom(data, self.start, end).ok_or(Fault::Invalid(FREE))?;
+                match a.kind {
+                    WIND if self.initial && a.end == end && a.end.saturating_sub(a.body) == 32 => {
+                        self.request(Step::Window, a.body, a.end)
+                    }
+                    MOOV if a.end == end => self.body(Step::Description, a),
+                    MOOF => self.fragment(a, Some(end)),
+                    _ => Err(Fault::Invalid(FREE)),
+                }
+            }
+            Step::Window => {
+                let mut r = Reader { rest: data };
+                let start = Moment { ticks: r.long()?, scale: r.long()? };
+                let end = Moment { ticks: r.long()?, scale: r.long()? };
+                let w = Window { start, end };
+                w.validate()?;
+                self.file.window = Some(w);
+                self.initial = false;
+                self.file.end = self.end;
+                self.next(self.end)
+            }
+            Step::Description => {
+                Recording::empty(self.file.limits).describe(data, false)?;
+                self.pending.push(data.to_vec());
+                self.initial = false;
+                self.next(self.end)
+            }
+            Step::Media(moof, wrapper) => {
+                let Some(a) = atom(data, self.start, wrapper.unwrap_or(self.eof)) else {
+                    if wrapper.is_some() { return Err(Fault::Invalid(FREE)); }
+                    self.step = Step::Done;
+                    return Ok(());
+                };
+                if a.kind != MDAT || wrapper.is_some_and(|end| end != a.end) { return Err(Fault::Invalid(MDAT)); }
+                self.body(Step::Fragment(moof, a), moof)
+            }
+            Step::Fragment(moof, mdat) => {
+                for movie in self.pending.iter() { self.file.describe(movie.as_slice(), false)?; }
+                self.pending.clear();
+                self.initial = false;
+                self.file.record(data, moof.start, mdat.body, mdat.end.saturating_sub(mdat.body))?;
+                self.next(mdat.end)
+            }
+            Step::AfterText => {
+                let Some(a) = atom(data, self.start, self.eof) else { self.step = Step::Done; return Ok(()) };
+                if a.kind != MOOV { return Err(Fault::Invalid(a.kind)); }
+                self.terminal(a.end)
+            }
+            Step::Terminal => {
+                if atom(data, self.start, self.eof).is_some() { return Err(Fault::Invalid(MOOV)); }
+                self.step = Step::Done;
+                Ok(())
+            }
+            Step::Trailer => {
+                self.trailer = data.to_vec();
+                self.step = Step::Done;
+                Ok(())
+            }
+            Step::Done => Err(Fault::Truncated),
+        }
+    }
+
+    pub fn finish(&self, marks: Vec<Mark<'_>>) -> Result<Option<Finish>, Fault> {
+        if !matches!(self.step, Step::Done) { return Err(Fault::Truncated); }
+        let preserve = marks.is_empty();
+        let mut plan = self.file.finish(marks)?;
+        // Either source may have reached disk independently for every byte.
+        for (i, b) in self.slot.iter().enumerate() {
+            if SLOT.get(i) != Some(b) {
+                if plan.mdat.get(i) != Some(b) { return Err(Fault::Invalid(FREE)); }
+                if i < 8 { plan.reopen = true; }
+            }
+        }
+        plan.kept = self.trailer == plan.tail;
+        if !plan.kept && preserve && !self.trailer.is_empty() {
+            // A pre-shift recording has signed ctts and times its last
+            // picture by its own decode delta. Accept only an exact rebuild.
+            for legacy in [false, true] {
+                let Ok(m) = self.file.movie(legacy) else { continue };
+                if let Ok(placed) = recover(self.trailer.as_slice(), self.file.scale, m.duration) {
+                    if let Ok(tail) = self.file.trailer(&m, placed.as_slice()) {
+                        if tail == self.trailer { plan.kept = true; plan.tail = tail; break; }
+                    }
+                }
+            }
+        }
+        if plan.kept && self.slot == plan.mdat { return Ok(None); }
+        Ok(Some(plan))
+    }
+}

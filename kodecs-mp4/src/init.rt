@@ -1,6 +1,6 @@
 //! Minimal CMAF initialization synthesis. Codec records remain opaque sample
 //! entry bytes supplied by the caller.
-use crate::metadata::{write_timing, MDHD, MVHD, TKHD};
+use crate::metadata::{write_timing, Layout, PLAIN, MDHD, MVHD, TKHD};
 use crate::stream::Values;
 use crate::wire::{write_header, Fault};
 use std::collections::BTreeMap;
@@ -44,39 +44,22 @@ pub struct InitTrack<'a> {
     pub media_start: Option<u64>,
 }
 
-fn put(out: &mut Vec<u8>, value: u32) { out.extend_from_slice(&value.to_be_bytes()); }
-fn put_long(out: &mut Vec<u8>, value: u64) { out.extend_from_slice(&value.to_be_bytes()); }
+pub fn put(out: &mut Vec<u8>, value: u32) { out.extend_from_slice(&value.to_be_bytes()); }
+pub fn put_long(out: &mut Vec<u8>, value: u64) { out.extend_from_slice(&value.to_be_bytes()); }
 
-fn add(out: &mut Vec<u8>, kind: u32, body: &[u8]) -> Result<(), Fault> {
+pub fn add(out: &mut Vec<u8>, kind: u32, body: &[u8]) -> Result<(), Fault> {
     out.extend_from_slice(write_header(kind, body.len() as u64)?.as_slice());
     out.extend_from_slice(body);
     Ok(())
 }
 
-fn movie_header(scale: u32, next: u32) -> Result<Vec<u8>, Fault> {
-    let mut out = Vec::new();
-    put(&mut out, 0x01000000);
-    put_long(&mut out, 0);
-    put_long(&mut out, 0);
-    put(&mut out, scale);
-    put_long(&mut out, u64::MAX);
-    put(&mut out, 0x00010000);
-    put(&mut out, 0x01000000);
-    put_long(&mut out, 0);
-    for value in [0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000] { put(&mut out, value); }
-    for _ in 0..6 { put(&mut out, 0); }
-    put(&mut out, next);
-    Ok(out)
-}
-
 fn track_header(track: InitTrack<'_>) -> Result<Vec<u8>, Fault> {
-    let mut out = write_timing(TKHD, track.id, None, b"und")?;
-    out.truncate(48);
-    put(&mut out, if track.kind == 0 { 0 } else { 0x01000000 });
-    for value in [0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000] { put(&mut out, value); }
-    put(&mut out, (track.width as u32) << 16);
-    put(&mut out, (track.height as u32) << 16);
-    Ok(out)
+    write_timing(TKHD, track.id, None, b"und", Layout {
+        volume: if track.kind == 1 { 0x0100 } else { 0 },
+        width: (track.width as u32) << 16,
+        height: (track.height as u32) << 16,
+        ..PLAIN
+    })
 }
 
 fn sample_tables(track: InitTrack<'_>) -> Result<Vec<u8>, Fault> {
@@ -93,7 +76,7 @@ fn sample_tables(track: InitTrack<'_>) -> Result<Vec<u8>, Fault> {
     Ok(out)
 }
 
-fn track_body(track: InitTrack<'_>) -> Result<Vec<u8>, Fault> {
+pub fn track_body(track: InitTrack<'_>) -> Result<Vec<u8>, Fault> {
     let mut refs = Vec::new();
     put(&mut refs, 0);
     put(&mut refs, 1);
@@ -124,7 +107,7 @@ fn track_body(track: InitTrack<'_>) -> Result<Vec<u8>, Fault> {
     });
     handler.extend_from_slice(&[0; 13]);
     let mut media = Vec::new();
-    add(&mut media, MDHD, write_timing(MDHD, track.timescale, Some(0), b"und")?.as_slice())?;
+    add(&mut media, MDHD, write_timing(MDHD, track.timescale, Some(0), b"und", PLAIN)?.as_slice())?;
     add(&mut media, HDLR, handler.as_slice())?;
     add(&mut media, MINF, minf.as_slice())?;
     let mut out = Vec::new();
@@ -157,7 +140,7 @@ pub fn init(brands: &[u8], tracks: Vec<InitTrack<'_>>) -> Result<Vec<u8>, Fault>
     }
     let next = largest.checked_add(1).ok_or(Fault::TooLarge(TRAK))?;
     let mut movie = Vec::new();
-    add(&mut movie, MVHD, movie_header(first.timescale, next)?.as_slice())?;
+    add(&mut movie, MVHD, write_timing(MVHD, first.timescale, None, b"und", Layout { next, ..PLAIN })?.as_slice())?;
     let mut mvex = Vec::new();
     for track in tracks.iter() {
         let mut trex = Vec::new();

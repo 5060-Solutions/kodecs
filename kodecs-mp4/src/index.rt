@@ -166,7 +166,7 @@ pub struct Declared<'a> {
 
 /// Whether data reference `index`, from 1, is another file, whose offsets would read this one's bytes. Its flag says so
 /// whatever its type, such as QuickTime's `alis`. One past the list is taken as this file.
-fn is_external(minf: &[u8], index: u16) -> Result<bool, Fault> {
+pub fn is_external(minf: &[u8], index: u16) -> Result<bool, Fault> {
     let Some(dinf) = unique(minf, Some(MINF), DINF)? else { return Ok(false) };
     let Some(dref) = unique(dinf, Some(DINF), DREF)? else { return Ok(false) };
     let mut r = Reader { rest: dref };
@@ -184,7 +184,7 @@ fn is_external(minf: &[u8], index: u16) -> Result<bool, Fault> {
 }
 
 /// The samples that an Opus decoder trims by itself.
-fn pre_skip(entry: &[u8], version: u8) -> Result<u16, Fault> {
+pub fn pre_skip(entry: &[u8], version: u8) -> Result<u16, Fault> {
     let config = describe(OPUS, entry, version)?.config.ok_or(Fault::Invalid(DOPS))?;
     let mut r = Reader { rest: config };
     r.short()?;

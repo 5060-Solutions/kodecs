@@ -1,5 +1,15 @@
-//! Borrowed, sans-I/O ISO base media file format inspection.
-//! See [`Init`] and [`Fragment`] for metadata, and [`mp4::Index`] for a file's samples. Only the private generated runtime uses unsafe code.
+//! Record, recover, stream and index ISO base media files without performing I/O.
+//!
+//! Use [fmp4::Mux] and [fmp4::Demux] for fragments, [mp4::Writer] and
+//! [mp4::Repair] for recordings, and [mp4::Index] or [mp4::Indexer] for playback.
+//! [Init] and [Fragment] inspect borrowed metadata. Codec records stay opaque.
+//!
+//! Rattle proves termination and freedom from panics for the native MIR against
+//! its 64-bit `core` and `alloc` model. This excludes the `mir2rs` translation,
+//! its isolated generated runtime (the only unsafe code), and the Rust adapters.
+//! Tests, fuzzing and differential comparisons exercise those separately. The
+//! proofs do not establish format conformance or the durability of caller I/O.
+#![warn(missing_docs)]
 #![expect(
 	clippy::allow_attributes,
 	clippy::allow_attributes_without_reason,
@@ -25,3 +35,7 @@ mod writer;
 
 pub use error::{Error, FourCC, Result};
 pub use inspect::{Audio, Defaults, Esds, Fragment, FragmentTrack, Init, SampleEntry, Track, Visual};
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

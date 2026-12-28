@@ -49,3 +49,10 @@ path = "fuzz_targets/fmp4_roundtrip.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "mp4_repair"
+path = "fuzz_targets/mp4_repair.rs"
+test = false
+doc = false
+bench = false

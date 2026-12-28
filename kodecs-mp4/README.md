@@ -1,79 +1,147 @@
 # kodecs-mp4
 
-Borrowed, sans-I/O inspection of ISO base media files and fragmented MP4.
-Pass complete boxes to `Init::parse` or `Fragment::parse`. Parsing checks
-the outer framing and header. Iterate `tracks()` and each track’s `entries()`
-to check their fields. Errors are returned at the level being inspected.
+Record a seekable MP4, recover an interrupted recording, or stream fragmented
+MP4 (fMP4/CMAF). The API is sans-I/O. You own the input, output, seeks and
+durability. Box layouts are private. The crate transports codec configuration
+bytes and compressed samples without decoding them.
+
+Run `cargo run -p kodecs-mp4 --example record -- silence.mp4` in the workspace
+to mux and demux Opus packets, write a chapter, and read the recording back.
+
+## Stream fragments
+
+Give `Mux` the same budgets as the reader. Times are integral media ticks.
+The first output slice holds the `moof` and `mdat` header. Subsequent slices
+borrow the samples. A run has one field layout. ISO BMFF forbids setting both
+first-sample flags and per-sample flags in a `trun`.
+
+```rust
+use kodecs_mp4::fmp4::{Demux, Event, Input, Limits, Mux, Run};
+
+let limits = Limits { metadata: 4096, samples: 50, media: 4096 };
+let packet = [0xf8, 0xff, 0xfe];
+let sample = Input::new(&packet, 960, 0, 0)?;
+let mut fragment = Vec::new();
+let end = Mux::new(limits).fragment(Run::new(1, 1, 0), &[sample], |b| {
+    fragment.extend_from_slice(b);
+})?;
+assert_eq!(end, 960);
+
+let mut reader = Demux::with_limits(limits);
+let mut payload = Vec::new();
+for bytes in fragment.chunks(2) {
+    reader.push(bytes, |event| match event {
+        Event::Start(sample) => assert_eq!(sample.size, 3),
+        Event::Data(span) => payload.extend_from_slice(span),
+        Event::End => assert_eq!(payload, packet),
+        _ => {}
+    })?;
+}
+reader.finish()?;
+assert_eq!(payload, packet);
+# Ok::<(), kodecs_mp4::Error>(())
+```
+
+Feed an initialization segment first when samples depend on track defaults
+or edits. Each sample has one `Start`, one or more borrowed `Data` spans, and
+one `End`. A single input chunk can cross several samples. Finish at EOF to
+catch truncation. Discard the reader on error, even if it already sent events.
+
+## Record and index
+
+Start with `ftyp` and a fragmented `moov` from `Mux::init` or another packager.
+Use clear media only. Recording and repair cannot preserve encryption records
+or sample auxiliary data.
+The header reserves 16 bytes and leaves the fragmented movie playable.
+Append each returned prefix and the **unchanged** fragment. For large
+recordings pass only the `moof` and finite `mdat` header to `Writer::fragment`,
+then stream exactly the declared payload to the file. The writer stores
+sample metadata, never the payload. Its final index uses 64-bit chunk offsets
+(`co64`) even when the file is small.
+
+```rust
+use kodecs_mp4::{
+    fmp4::Limits,
+    mp4::{Index, Operation, Writer},
+};
+use std::io::{Read, Seek, SeekFrom, Write};
+
+// A single fragment in memory for this example. Use one writer per file.
+fn record(file: &mut std::fs::File, init: &[u8], fragment: &[u8])
+    -> Result<Index, Box<dyn std::error::Error>>
+{
+    let limits = Limits { metadata: 2 << 20, samples: 131_072, media: u64::MAX };
+    let (mut writer, header) = Writer::new(init, limits, None)?;
+    file.write_all(&header)?;
+    file.write_all(&writer.fragment(fragment, &[])?)?;
+    file.write_all(fragment)?;
+    for op in writer.finish(&[])?.operations() {
+        match op {
+            Operation::Truncate(len) => file.set_len(len)?,
+            Operation::Write(offset, bytes) => {
+                file.seek(SeekFrom::Start(offset))?;
+                file.write_all(bytes)?;
+            }
+            Operation::Sync => file.sync_all()?,
+            _ => return Err("unsupported operation".into()),
+        }
+    }
+    // For a small file only. Use Indexer for a large file.
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Index::parse(&bytes)?)
+}
+```
+
+Open a new, empty file for reading and writing, without append mode. Complete
+the operations in order. The trailer must be durable before switching the
+reserved box to an extended-size `mdat`. A finish writes chapters as both a
+Nero `chpl` list and QuickTime text samples referenced by `tref/chap`.
+
+To recover a recording, start `mp4::Repair` with its length and the same
+limits. Supply each `next_range()` to `push`, then call `finish(&[])` to keep
+verified chapters. Apply the returned operations as above. `None` means the
+file already matches. Use `mp4::Indexer` the same way to index large files
+without reading the media. Check requested metadata lengths against your
+memory budget before allocating. Both operations need a stable snapshot.
+
+## Inspect codec records
+
+`Init` and `Fragment` validate the header first and check individual tracks
+and entries during iteration. For `mp4a`, `entry.config` contains raw
+`esds` DecoderSpecificInfo bytes. Only object type indication `0x40`
+identifies an MPEG-4 AudioSpecificConfig.
 
 ```rust
 use kodecs_mp4::{Init, Result};
 
-fn inspect(bytes: &[u8]) -> Result<()> {
-    for track in Init::parse(bytes)?.tracks() {
-        let track = track?;
-        for entry in track.entries() {
+fn inspect(init: &[u8]) -> Result<()> {
+    for track in Init::parse(init)?.tracks() {
+        for entry in track?.entries() {
             let entry = entry?;
-            println!("{} uses {}", track.id, entry.kind);
-            // entry.config borrows the original codec configuration.
+            let esds = entry.audio.and_then(|a| a.esds);
+            if esds.is_some_and(|d| d.object_type_indication == 0x40) {
+                println!("AudioSpecificConfig: {:?}", entry.config);
+            }
         }
     }
     Ok(())
 }
 ```
 
-`mp4::Index` lists where every audio and video sample of a plain or fragmented
-file lies, and when it decodes and presents after the track’s edit list.
-`Index::parse` takes a file in memory. `mp4::Indexer` asks for one byte range at
-a time, only for box headers and metadata, so a large or remote file is never
-read whole:
+## Verification and provenance
 
-```rust
-use kodecs_mp4::{Result, mp4::Index};
+Rattle proves termination and panic freedom of the native MIR against a
+64-bit model of `core` and `alloc`. Tests and differential fuzzing cover the
+generated Rust, its isolated runtime, and the Rust adapters separately.
+Git builds use the workspace Nix shell and snek. Packaged builds use plain Cargo.
 
-fn first_keyframe_after(file: &[u8], seconds: u64) -> Result<Option<u64>> {
-    let index = Index::parse(file)?;
-    let Some(track) = index.tracks.first() else { return Ok(None) };
-    let start = seconds * u64::from(track.timescale);
-    let mut samples = track.samples.iter();
-    Ok(samples.find(|it| it.keyframe && it.pts >= start).map(|it| it.offset))
-}
-```
-
-The fMP4 cursor follows fixed container paths. Unknown boxes are skipped
-without copying. `fmp4::Demux` validates every declared sample range before it
-emits borrowed media slices, and `fmp4::Mux` settles all metadata before it
-calls the output sink. `fmp4::Mux::init` synthesizes a bounded CMAF init from
-opaque sample-entry bodies. Sample tables are validated by extent and read one
-row at a time. No input count controls an allocation. Metadata, samples, and
-media budgets are explicit in `fmp4::Limits`.
-
-```rust
-use kodecs_mp4::{fmp4::{Demux, Event, Limits}, Result};
-
-fn read(bytes: &[u8]) -> Result<()> {
-    let mut demux = Demux::with_limits(Limits { metadata: 2 * 1024 * 1024, samples: 131_072, media: 64 * 1024 * 1024 });
-    demux.push(bytes, |event| match event {
-        Event::Data(_) | Event::Start(_) | Event::End | Event::Init(_) | Event::Fragment(_) => {},
-        _ => {},
-    })?;
-    demux.finish()
-}
-```
-
-The internal cursor follows fixed container paths. Unknown boxes are skipped
-without copying. Sample tables are validated by extent and read one row at a
-time. No input count controls an allocation: an index holds at most one sample
-per byte of the file, each inside an `mdat`.
-
-Rattle proves termination and panic freedom of the native MIR, including the
-index sample bound. Tests exercise the generated Rust and its safe adapters
-separately, compare indexes with moq-mux and a simpler model, and replay the
-fMP4 demux and round-trip fuzz targets. Git builds use the workspace Nix shell
-and snek. Packaged builds use plain Cargo.
-
-Field layouts and test fixtures are adapted from
+Field layouts and fixtures are adapted from
 [mp4-atom v0.18.0](https://github.com/kixelated/mp4-atom/tree/v0.18.0),
 copyright 2024 Luke Curley, under MIT OR Apache-2.0. Both license texts are
-included in this package. `faststart.mp4`, `bframes.mp4` and `hybrid.mp4` come
-from [moq-mux](https://github.com/moq-dev/moq/tree/3e41ecec56/rs/moq-mux) under
-the same licenses.
+included. The recording and repair algorithms follow
+[moq-mux](https://github.com/moq-dev/moq/tree/a37df1a8b4/rs/moq-mux)
+under the same licenses. Its legacy chapter test produced
+`legacy-chapters.mp4`. The `faststart.mp4`, `bframes.mp4` and `hybrid.mp4`
+fixtures come from moq-mux at `3e41ecec56`.

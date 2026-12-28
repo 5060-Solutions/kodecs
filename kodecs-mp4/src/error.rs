@@ -153,7 +153,7 @@ impl From<FourCC> for u32 {
 impl core::fmt::Display for FourCC {
 	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 		for byte in self.as_bytes() {
-			let ch = if byte.is_ascii_graphic() {
+			let ch = if byte.is_ascii_graphic() || byte == b' ' {
 				byte as char
 			} else {
 				'\u{FFFD}'

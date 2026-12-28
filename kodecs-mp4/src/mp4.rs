@@ -455,3 +455,6 @@ impl Indexer {
 		Ok(())
 	}
 }
+
+mod recording;
+pub use recording::{Chapter, Finish, Operation, Repair, Time, Writer};

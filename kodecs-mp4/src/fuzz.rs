@@ -230,3 +230,42 @@ fn read_fragment(data: &[u8]) -> crate::Result<Vec<(crate::fmp4::Sample, Vec<u8>
 	demux.finish()?;
 	Ok(samples)
 }
+
+/// Recover arbitrary recordings. A successful repair must be a fixed point.
+pub fn repair(data: &[u8]) {
+	use crate::mp4::{Finish, Operation, Repair};
+	use std::io::{Cursor, Write};
+	fn recover(bytes: &[u8]) -> Result<Option<Finish>> {
+		let len = bytes.len() as u64;
+		let mut reader = Repair::new(
+			len,
+			crate::fmp4::Limits {
+				metadata: bytes.len(),
+				samples: len,
+				media: len,
+			},
+		);
+		while let Some(range) = reader.next_range() {
+			let range = range.start as usize..range.end as usize;
+			assert!(!range.is_empty());
+			let part = bytes.get(range);
+			assert!(part.is_some());
+			reader.push(part.unwrap_or_default())?;
+		}
+		reader.finish(&[])
+	}
+	let Ok(Some(plan)) = recover(data) else { return };
+	let mut file = Cursor::new(data.to_vec());
+	for op in plan.operations() {
+		match op {
+			Operation::Truncate(n) => file.get_mut().truncate(n as usize),
+			Operation::Write(at, bytes) => {
+				assert!(at <= file.get_ref().len() as u64);
+				file.set_position(at);
+				assert!(file.write_all(bytes).is_ok());
+			}
+			Operation::Sync => {}
+		}
+	}
+	assert!(matches!(recover(file.get_ref()), Ok(None)));
+}

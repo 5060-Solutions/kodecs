@@ -25,12 +25,19 @@ pub use init::{InitTrack, TrackKind};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Signal {
+	/// Continue with the next input bytes.
 	More,
+	/// A complete movie header is available.
 	Init,
+	/// A complete movie fragment header is available.
 	Fragment,
+	/// Bytes from exactly one sample.
 	Data {
+		/// Metadata on the first span of the sample.
 		sample: Option<Sample>,
+		/// Number of sample bytes consumed.
 		bytes: usize,
+		/// Whether this span completes the sample.
 		end: bool,
 	},
 }
@@ -42,16 +49,19 @@ pub struct Stream {
 }
 
 impl Stream {
+	/// Start reading with explicit limits.
 	pub fn new(limits: Limits) -> Self {
 		Self {
 			inner: api::Stream::new(limits.into()),
 		}
 	}
 
+	/// Borrow the most recent movie or fragment body before stepping again.
 	pub fn metadata(&self) -> &[u8] {
 		self.inner.metadata()
 	}
 
+	/// Consume a prefix and return its length and any resulting signal.
 	pub fn step(&mut self, input: &[u8]) -> Result<(usize, Signal)> {
 		let (used, signal) = self.inner.step(input).map_err(Error::fault)?;
 		let signal = match signal {
@@ -67,6 +77,7 @@ impl Stream {
 		Ok((used, signal))
 	}
 
+	/// Reject any partial box or sample at end of input.
 	pub fn finish(&self) -> Result<()> {
 		self.inner.finish().map_err(Error::fault)
 	}

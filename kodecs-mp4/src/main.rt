@@ -13,6 +13,10 @@ pub mod stream;
 pub mod mux;
 pub mod text;
 pub mod init;
+pub mod record;
+pub mod movie;
+pub mod chapter;
+pub mod repair;
 
 fn main() -> u8 {
     match wire::header(b"\0\0\0\x08free") {

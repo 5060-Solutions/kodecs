@@ -77,10 +77,21 @@ pub fn any_timing(kind: u32, data: &[u8]) -> Result<Timing, Fault> {
 
 /// Construct version 1 headers so even 0xffffffff remains a known duration.
 /// ISO/IEC 14496-12 §§8.2–8.4: unity rate, volume and transformation matrix.
-pub fn write_timing(kind: u32, value: u32, duration: Option<u64>, code: &[u8]) -> Result<Vec<u8>, Fault> {
+#[derive(Clone, Copy, Drop)]
+pub struct Layout {
+    pub volume: u16,
+    pub width: u32,
+    pub height: u32,
+    pub flags: u32,
+    pub next: u32,
+}
+
+pub const PLAIN: Layout = Layout { volume: 0, width: 0, height: 0, flags: 3, next: u32::MAX };
+
+pub fn write_timing(kind: u32, value: u32, duration: Option<u64>, code: &[u8], layout: Layout) -> Result<Vec<u8>, Fault> {
     if value == 0 || duration == Some(0xffffffffffffffff) { return Err(Fault::Invalid(kind)); }
     let mut out = Vec::new();
-    let flags = if kind == TKHD { 0x01000003u32 } else { 0x01000000u32 };
+    let flags = if kind == TKHD { 0x01000000u32 | layout.flags } else { 0x01000000u32 };
     out.extend_from_slice(&flags.to_be_bytes());
     out.extend_from_slice(&[0u8; 16]);
     out.extend_from_slice(&value.to_be_bytes());
@@ -92,7 +103,11 @@ pub fn write_timing(kind: u32, value: u32, duration: Option<u64>, code: &[u8]) -
             out.extend_from_slice(&[0u8; 2]);
             return Ok(out);
         }
-        TKHD => { out.extend_from_slice(&[0u8; 16]); }
+        TKHD => {
+            out.extend_from_slice(&[0u8; 12]);
+            out.extend_from_slice(&layout.volume.to_be_bytes());
+            out.extend_from_slice(&[0u8; 2]);
+        }
         MVHD => {
             out.extend_from_slice(&0x00010000u32.to_be_bytes());
             out.extend_from_slice(&0x0100u16.to_be_bytes());
@@ -105,9 +120,10 @@ pub fn write_timing(kind: u32, value: u32, duration: Option<u64>, code: &[u8]) -
     }
     if kind == MVHD {
         out.extend_from_slice(&[0u8; 24]);
-        out.extend_from_slice(&0xffffffffu32.to_be_bytes());
+        out.extend_from_slice(&layout.next.to_be_bytes());
     } else {
-        out.extend_from_slice(&[0u8; 8]);
+        out.extend_from_slice(&layout.width.to_be_bytes());
+        out.extend_from_slice(&layout.height.to_be_bytes());
     }
     Ok(out)
 }

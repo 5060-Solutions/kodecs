@@ -49,8 +49,20 @@ pub(crate) fn timing(
 	duration: Option<u64>,
 	language: Option<&str>,
 ) -> Result<()> {
-	let body =
-		api::write_timing(kind, value.get(), duration, language.unwrap_or("und").as_bytes()).map_err(Error::fault)?;
+	let body = api::write_timing(
+		kind,
+		value.get(),
+		duration,
+		language.unwrap_or("und").as_bytes(),
+		api::Layout {
+			volume: 0,
+			width: 0,
+			height: 0,
+			flags: 3,
+			next: u32::MAX,
+		},
+	)
+	.map_err(Error::fault)?;
 	append(out, kind, &body)
 }
 

@@ -1,121 +1,46 @@
-# [M] Extract MP4 Writer, run moq [patch.crates-io] evaluation, and publish on keep
+# [M] Close the MP4 adapter gaps and repeat the pre-publish evaluation
 
 ## Goal
 
-`kodecs-mp4` writes regular MP4 recordings (including >4 GiB files, chapters,
-and unfinished-recording repair) and passes `[patch.crates-io]` keep/drop
-evaluation in `moq-dev/moq` before publishing `kodecs-mp4` to crates.io.
-
-Non-goals: landing the uncommitted `[patch.crates-io]` / local path override in
-`moq-dev/moq`; publishing `kodecs-mp4` to crates.io without a keep verdict from
-`moq-dev/moq`'s evaluation.
+Keep `kodecs-mp4` unpublished until the uncommitted `[patch.crates-io]`
+evaluation in `moq-dev/moq` can remove the container's `mp4-atom` readers and
+metadata preflight while preserving the public API, wire bytes and resource
+bounds. The recording writer, repair, chapter formats, large-file support,
+examples and offline archive are covered by [#761](https://github.com/moq-dev/kodecs/pull/761).
 
 ## Plan
 
-Settled (2026-12-25, maintainer, `/quest-import` + brainstorm on
-[#540](https://github.com/moq-dev/kodecs/issues/540)):
+Decided 2026-12-28 (afk, /quest-afk): Drop the trial at
+[moq a37df1a](https://github.com/moq-dev/moq/commit/a37df1a8b442906363663532a07ad53accdad6c5)
+and retain the first-release gate. The writer passed the downstream recording
+tests, including legacy chapter repair. The wider swap changed the HLS
+packaging digest, rejected durationless runs used by the producer and lost
+error distinctions. The MoQ quest already allows pre-publication evaluation.
 
-- ✅ Split `kodecs-mp4` into four quests (`box-core`, `index`, `fmp4`, `writer`)
-  and evaluate via an uncommitted `[patch.crates-io]` override against
-  `moq-dev/moq` before publishing to crates.io only on `moq`'s keep verdict
-  (rejected: planning only the box core first; dropping
-  [#540](https://github.com/moq-dev/kodecs/issues/540); publishing before
-  `moq`'s verdict).
-
-Settled (2026-12-25, maintainer, `/quest-plan` — delegated after `mp4-atom`
-v0.18.0 safety, API, and DX audit):
-
-- ✅ Follow `kodecs`'s `dx-and-demos` docs and packaging conventions inside
-  `writer.md` ahead of publish—crate-level `//!` rustdoc + clean
-  `kodecs-mp4/README.md` compiled via `ReadmeDoctests`, runnable `examples/`,
-  one-line export docs, `#[doc(hidden)] pub mod fuzz`, complete crates.io
-  metadata + `exclude`, and updating root `README.md` + root `llms.txt` on
-  publish—without adding a separate per-crate `llms.txt` or a no-op
-  `[package.metadata.docs.rs]` with `all-features = true` (rejected:
-  `#![doc = include_str!("../README.md")]` which breaks GitHub/crates.io
-  rendering; per-crate `kodecs-mp4/llms.txt`; adding a 5th docs-only blocking
-  quest).
-
-Implementation and evaluation:
-
-- **Regular MP4 writer**: implement pure regular MP4 recording writing, both
-  chapter representations (Nero `chpl` box in `moov` and the QuickTime chapter
-  text track referenced via `tref`/`chap`, which AVFoundation reads and repair
-  validates), and unfinished-recording repair as proven `#![total]` /
-  `#![never_panics]` native Rattle `.rt` modules behind `kodecs-mp4`'s thin
-  Rust shell (extracting the semantics from `moq-dev/moq`'s
-  `rs/moq-mux/src/container/mp4.rs` and `rs/moq-mux/src/container/mp4/import.rs`,
-  ~2,980 non-test LOC minus MoQ adapters, into `kodecs-mp4::mp4::Writer`).
-  Exercise `box-core`'s >4 GiB extended-size box headers and streaming `mdat`
-  layout so large recordings never buffer whole files or overflow 32-bit box
-  sizes. The internal `timing` constructor zeroes every `tkhd` volume and
-  dimension, so pass them in and store volume `0x0100` for audio tracks.
-- **Writer verification**: prove the `.rt` modules via `snek` on x86-64 or ARM64 Linux,
-  add unit and property tests covering both chapter representations (`chpl` and
-  `tref`/`chap` text track), unfinished-recording repair, `co64` chunk offsets,
-  and >4 GiB layout/header transitions, round-tripping recorded outputs through
-  `mp4::Index`, and verify the packed `.crate` archive builds and passes tests
-  offline with plain `cargo` and no `snek`.
-- **Cold-start docs, examples, and crates.io/`docs.rs` polish**:
-  - Put crate-level rustdoc in `kodecs-mp4/src/lib.rs` (`//!`)—explicitly
-    stating what Rattle proves about MIR (64-bit `core`/`alloc`) versus what is
-    tested only (`mir2rs`, its isolated generated runtime, thin Rust shell, and
-    fuzz/differential suites)—with one plain doc line on every public export and
-    zero `ignore` doc blocks (passing `RUSTDOCFLAGS="-D warnings" cargo doc` and
-    `just lint`).
-  - Write a clean GitHub/crates.io `kodecs-mp4/README.md` covering positioning,
-    explicit non-goals (private boxes, raw codec config bytes, sans-IO),
-    quick-start snippets (`fmp4::Demux`, `fmp4::Mux`, `mp4::Index`,
-    `mp4::Writer`), and cold-start invariants/traps (streaming `mdat` event
-    lifecycle, `trun` flag exclusivity, >4 GiB `Writer` flow, `esds` raw
-    DecoderSpecificInfo bytes, an `AudioSpecificConfig` only for object type
-    `0x40`), and compile/run every README snippet via
-    `#[cfg(doctest)] #[doc = include_str!("../README.md")] struct ReadmeDoctests;`
-    in `src/lib.rs`.
-  - Add a self-contained runnable example under `kodecs-mp4/examples/`
-    exercising end-to-end fMP4 `Mux -> Demux` and regular MP4 `Writer -> Index`
-    round-trips (verified by `cargo run -p kodecs-mp4 --example ...` and
-    `just ci`).
-  - Complete `kodecs-mp4/Cargo.toml` crates.io metadata (`readme = "README.md"`,
-    `keywords`, `categories = ["multimedia", "parser-implementations", "encoding"]`,
-    `authors`, `exclude` pruning local `clippy.toml` and non-library files;
-    omit `[package.metadata.docs.rs]` unless default-off feature gates need
-    `doc_cfg`, never setting `all-features = true` so `fuzz` stays off
-    `docs.rs`). Verify `cargo sort --workspace --check`,
-    `cargo package -p kodecs-mp4 --list --allow-dirty`, and that unpacking the
-    materialized `.crate` builds and passes tests offline with plain `cargo`
-    and no `snek`.
-- **Downstream `[patch.crates-io]` keep/drop evaluation**: run `moq-dev/moq`'s
-  evaluation (`quest/0.24/kodecs-mp4.md`) via an uncommitted local
-  `[patch.crates-io]` / path override:
-  - Rewire `moq-mux/src/container/{fmp4,mp4,isobmff}` (and `hang`/`moq-hls`
-    init inspection helpers where applicable) onto `kodecs-mp4`, removing
-    `mp4-atom` usage from those modules.
-  - Delete `moq-mux/src/container/fmp4/metadata.rs`.
-  - Measure the remaining `mp4-atom` dependency surface in `moq-mux`
-    (`rs/moq-mux/src/codec/{h264,h265,av1,vp8,vp9}` and
-    `rs/moq-mux/src/container/mkv/import.rs`); do not block this evaluation on
-    deleting the `mp4-atom` crate dependency from `moq-mux/Cargo.toml`.
-  - Compare before/after non-test LOC, compile time, `moq-mux` / `moq-hls` /
-    `moq-cli` test and fuzz parity, and `just bench` (`containers`, `export`).
-  - Note: `moq-dev/moq`'s `quest/0.24/kodecs-mp4.md` `## Waiting` item currently
-    blocks on a published crates.io release and needs rewording in `moq` to
-    allow `[patch.crates-io]` evaluation ahead of publish.
-- **Publish only on keep verdict**: once `moq-dev/moq`'s evaluation produces a
-  keep verdict, follow `.release-plz.toml`'s first-release procedure—keep
-  `release = false` in `.release-plz.toml` while landing `writer`, have the
-  maintainer manually publish `kodecs-mp4` from the landed tree with a
-  short-lived token, tag that commit `kodecs-mp4-v<version>`, configure
-  crates.io Trusted Publishing (`moq-dev/kodecs`, workflow `release.yml`,
-  environment `publish`), then remove the `release = false` entry from
-  `.release-plz.toml`, and add `kodecs-mp4` to root `README.md` and root `llms.txt`
-  (keeping `just lint`'s `llms.txt` check green). Mark the public structs and `Error`
-  `#[non_exhaustive]` where later fields or variants are likely, and print the
-  space in types such as `raw ` from `FourCC`'s `Display`, before that first publish. On a drop verdict, stop before publishing and report findings.
+1. Preserve limited-memory, forward-only fast-start import and the metadata
+   needed to reauthor individual tracks, including transforms and codec
+   entries. Keep Rattle box layouts private. Bridge `trex` defaults without
+   synthesizing a dummy init. Cover the producer's open-GOP case, `tfhd`
+   description selection, sample counts, base offsets, empty samples and
+   short media with differential fixtures. Keep malformed-input checks.
+2. Repeat [moq's evaluation](https://github.com/moq-dev/moq/blob/main/quest/0.24/kodecs-mp4.md)
+   in a local patch that never lands. Rewire `moq-mux`'s `container/{fmp4,mp4,isobmff}`
+   and init inspection in its consumers. Remove `fmp4/metadata.rs` once no
+   untrusted input reaches the recursive atom decoder. Account for remaining
+   `mp4-atom` callers in catalog, rotation, codecs and MKV separately.
+   Compare non-test LOC, incremental builds, mux/HLS/CLI tests, fuzz targets
+   and the `containers` and `export` benchmarks. On drop, report the findings
+   and stop before publication.
+3. Only on keep, land with `release = false`. Follow the first-release steps in
+   `.release-plz.toml`. The maintainer publishes from the landed tree with a
+   short-lived token, tags `kodecs-mp4-v<version>` and configures Trusted
+   Publishing for `moq-dev/kodecs`, `release.yml`, environment `publish`.
+   Then remove the exclusion and list the crate in root `README.md` and
+   `llms.txt`.
 
 ## Hosts
 
-- linux - `just ci` and Rattle proof checks run on Linux
+- linux - Rattle proofs and the merge gate
 
 ## Closes
 

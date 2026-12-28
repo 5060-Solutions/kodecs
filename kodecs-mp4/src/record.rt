@@ -1,0 +1,342 @@
+//! Hybrid recording, as in moq-mux. The growing file is fragmented. At close
+//! one extended mdat hides the init and all fragments, without moving a sample.
+use crate::entry::{OPUS, STSD};
+use crate::init::{add, put_long};
+use crate::metadata::{MVHD, TKHD, Defaults, defaults, fragment_track, timing, track, sequence};
+use crate::sample::resolve;
+use crate::stream::{Limits, MDAT, MOOF};
+use crate::table::{table, sample, TRUN};
+use crate::wire::{Fault, Reader, find, header, next_box, required, write_header};
+use std::collections::BTreeMap;
+
+pub const FTYP: u32 = 0x66747970;
+pub const FREE: u32 = 0x66726565;
+pub const WIND: u32 = 0x77696e64;
+pub const MOOV: u32 = 0x6d6f6f76;
+pub const TRAK: u32 = 0x7472616b;
+pub const SLOT: &[u8] = b"\0\0\0\x10free\0\0\0\0\0\0\0\0";
+const MVEX: u32 = 0x6d766578;
+const TREX: u32 = 0x74726578;
+const MFHD: u32 = 0x6d666864;
+const TRAF: u32 = 0x74726166;
+const STBL: u32 = 0x7374626c;
+const PSSH: u32 = 0x70737368;
+const SENC: u32 = 0x73656e63;
+const SAIZ: u32 = 0x7361697a;
+const SAIO: u32 = 0x7361696f;
+
+// The final sample tables have no auxiliary data or offsets. Hiding a
+// fragment that carried them would lose the information needed to play it.
+fn no_auxiliary_data(parent: u32, body: &[u8]) -> Result<(), Fault> {
+    let mut rest = body;
+    for _ in body {
+        let Some(child) = next_box(rest, Some(parent))? else { break };
+        if matches!(child.kind, SENC | SAIZ | SAIO) { return Err(Fault::Unsupported(child.kind)); }
+        rest = child.rest;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Moment {
+    pub ticks: u64,
+    pub scale: u64,
+}
+
+impl Moment {
+    pub fn before(self, other: Moment) -> bool {
+        (self.ticks as u128) * (other.scale as u128) < (other.ticks as u128) * (self.scale as u128)
+    }
+
+    pub fn rounded(self, scale: u32) -> Result<u64, Fault> {
+        let n = (self.ticks as u128) * (scale as u128) + (self.scale as u128) / 2;
+        u64::try_from(n.checked_div(self.scale as u128).ok_or(Fault::Invalid(WIND))?).map_err(|_| Fault::Overflow)
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Window {
+    pub start: Moment,
+    pub end: Moment,
+}
+
+impl Window {
+    pub fn validate(self) -> Result<(), Fault> {
+        if self.start.scale == 0 || self.end.scale == 0 || !self.start.before(self.end) {
+            return Err(Fault::Invalid(WIND));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Frame {
+    pub size: u32,
+    pub sync: bool,
+    pub delta: u32,
+    pub cts: i64,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Block {
+    pub offset: u64,
+    pub count: u32,
+}
+
+#[derive(Drop)]
+pub struct Samples {
+    pub frames: Vec<Frame>,
+    pub chunks: Vec<Block>,
+}
+
+impl Samples {
+    pub fn new() -> Self { Self { frames: Vec::new(), chunks: Vec::new() } }
+}
+
+#[derive(Drop)]
+pub struct Recorded {
+    pub id: u32,
+    pub scale: u32,
+    pub handler: u32,
+    pub enabled: bool,
+    pub priming: u64,
+    pub trak: Vec<u8>,
+    pub data: Samples,
+    pub first: u64,
+    pub clock: u64,
+    pub earliest: i128,
+    pub latest: i128,
+    // Older files ended at max(pts + decode delta), even across stalls.
+    pub legacy_end: i128,
+    pub shift: u64,
+    initial: bool,
+    defaults: Defaults,
+}
+
+impl Recorded {
+    // A fragment may anchor its decode clock at a reordered picture. Keep
+    // presentation times, advancing over forward gaps only at sync samples.
+    fn push(&mut self, written: u64, value: crate::sample::Values) -> Result<(), Fault> {
+        let pts = (written as i128) + (value.composition as i128);
+        self.legacy_end = self.legacy_end.max(pts.checked_add(value.duration as i128).ok_or(Fault::Overflow)?);
+        let time = if let Some(last) = self.data.frames.last_mut() {
+            self.earliest = self.earliest.min(pts);
+            self.latest = self.latest.max(pts);
+            let gap = if value.sync { written.saturating_sub(self.clock) } else { 0 };
+            last.delta = last.delta.checked_add(u32::try_from(gap).map_err(|_| Fault::Overflow)?).ok_or(Fault::Overflow)?;
+            self.clock.checked_add(gap).ok_or(Fault::Overflow)?
+        } else {
+            self.first = written;
+            self.earliest = pts;
+            self.latest = pts;
+            written
+        };
+        self.clock = time.checked_add(value.duration as u64).ok_or(Fault::Overflow)?;
+        let cts = i64::try_from(pts.checked_sub(time as i128).ok_or(Fault::Overflow)?).map_err(|_| Fault::Overflow)?;
+        self.shift = self.shift.max(cts.min(0).unsigned_abs());
+        self.data.frames.push(Frame { size: value.size, sync: value.sync, delta: value.duration, cts });
+        Ok(())
+    }
+}
+
+#[derive(Drop)]
+pub struct Recording {
+    pub limits: Limits,
+    pub reserved: u64,
+    pub end: u64,
+    pub scale: u32,
+    pub window: Option<Window>,
+    pub tracks: Vec<Recorded>,
+    ids: BTreeMap<u32, usize>,
+}
+
+pub fn bounded(kind: u32, size: u64, limits: Limits) -> Result<(), Fault> {
+    let max = if kind == MDAT { limits.media } else { limits.metadata };
+    if size > max { return Err(Fault::TooLarge(kind)); }
+    Ok(())
+}
+
+pub fn file_type(body: &[u8]) -> Result<(), Fault> {
+    if body.len() < 8 || body.len() % 4 != 0 { return Err(Fault::Invalid(FTYP)); }
+    Ok(())
+}
+
+impl Recording {
+    pub fn empty(limits: Limits) -> Self {
+        Self { limits, reserved: 0, end: 0, scale: 0, window: None, tracks: Vec::new(), ids: BTreeMap::new() }
+    }
+
+    pub fn start(init: &[u8], limits: Limits, window: Option<Window>) -> Result<(Self, Vec<u8>), Fault> {
+        let ftyp = next_box(init, Some(FTYP))?.ok_or(Fault::Truncated)?;
+        if ftyp.kind != FTYP { return Err(Fault::Invalid(FTYP)); }
+        bounded(FTYP, ftyp.body.len() as u64, limits)?;
+        file_type(ftyp.body)?;
+        let moov = next_box(ftyp.rest, Some(MOOV))?.ok_or(Fault::Truncated)?;
+        if moov.kind != MOOV || !moov.rest.is_empty() { return Err(Fault::Invalid(MOOV)); }
+        let mut recording = Self::empty(limits);
+        recording.describe(moov.body, true)?;
+        recording.reserved = ftyp.encoded.len() as u64;
+        recording.window = window;
+        let mut out = ftyp.encoded.to_vec();
+        out.extend_from_slice(SLOT);
+        out.extend_from_slice(moov.encoded);
+        if let Some(w) = window {
+            w.validate()?;
+            let mut times = Vec::new();
+            for t in [w.start, w.end] { put_long(&mut times, t.ticks); put_long(&mut times, t.scale); }
+            let mut wind = Vec::new();
+            add(&mut wind, WIND, times.as_slice())?;
+            add(&mut out, FREE, wind.as_slice())?;
+        }
+        recording.end = out.len() as u64;
+        Ok((recording, out))
+    }
+
+    pub fn describe(&mut self, movie: &[u8], initial: bool) -> Result<(), Fault> {
+        bounded(MOOV, movie.len() as u64, self.limits)?;
+        if find(movie, Some(MOOV), PSSH)?.is_some() { return Err(Fault::Unsupported(PSSH)); }
+        let scale = timing(MVHD, required(movie, Some(MOOV), MVHD)?)?.value;
+        if initial { self.scale = scale; }
+        let mvex = required(movie, Some(MOOV), MVEX)?;
+        let mut values = BTreeMap::new();
+        let mut rest = mvex;
+        for _ in mvex {
+            let Some(child) = find(rest, Some(MVEX), TREX)? else { break };
+            rest = child.rest;
+            let d = defaults(TREX, child.body)?;
+            if values.insert(d.id, d).is_some() { return Err(Fault::Invalid(TREX)); }
+        }
+        let mut seen = BTreeMap::new();
+        rest = movie;
+        for _ in movie {
+            let Some(child) = find(rest, Some(MOOV), TRAK)? else { break };
+            rest = child.rest;
+            let t = track(child.body)?;
+            if t.chapters.is_some() { return Err(Fault::Unsupported(TRAK)); }
+            if seen.insert(t.id, true).is_some() { return Err(Fault::Invalid(TRAK)); }
+            let d = *values.get(&t.id).ok_or(Fault::Invalid(TREX))?;
+            let entry = next_box(t.entries, Some(STSD))?.ok_or(Fault::Invalid(STSD))?;
+            if !entry.rest.is_empty() || d.description.unwrap_or(1) != 1 { return Err(Fault::Unsupported(STSD)); }
+            // Encrypted audio, video, text, subtitles and metadata.
+            if matches!(entry.kind, 0x656e6361 | 0x656e6376 | 0x656e6374 | 0x656e6373 | 0x656e636d) {
+                return Err(Fault::Unsupported(entry.kind));
+            }
+            no_auxiliary_data(STBL, t.stbl)?;
+            // Retain opaque codec bytes, but never carry malformed sample
+            // entry or descriptor framing into the rebuilt movie.
+            crate::entry::describe(entry.kind, entry.body, t.version)?;
+            let mut reader = Reader { rest: entry.body };
+            reader.take(6)?;
+            let reference = reader.short()?;
+            if reference == 0 || crate::index::is_external(t.minf, reference)? { return Err(Fault::Invalid(STSD)); }
+            let priming = if entry.kind == OPUS {
+                (crate::index::pre_skip(entry.body, t.version)? as u64) * (t.media.value as u64) / 48000
+            } else { 0 };
+            let mut tkhd = Reader { rest: required(child.body, Some(TRAK), TKHD)? };
+            let enabled = tkhd.word()? & 1 != 0;
+            if let Some(i) = self.ids.get(&t.id) {
+                let old = self.tracks.get_mut(*i).ok_or(Fault::Invalid(TRAK))?;
+                if t.media.value != old.scale || t.handler != old.handler { return Err(Fault::Invalid(TRAK)); }
+                old.trak = child.body.to_vec();
+                old.defaults = d;
+                old.priming = priming;
+                old.enabled = enabled;
+            } else {
+                self.ids.insert(t.id, self.tracks.len());
+                self.tracks.push(Recorded {
+                    id: t.id, scale: t.media.value, handler: t.handler, enabled, priming,
+                    trak: child.body.to_vec(), data: Samples::new(), first: 0, clock: 0,
+                    earliest: 0, latest: 0, legacy_end: 0, shift: 0, initial, defaults: d,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    // The prefix contains any new descriptions and, for late tracks, a
+    // wrapper hiding the entire fragment from players of the growing file.
+    pub fn append(&mut self, fragment: &[u8], updates: &[u8]) -> Result<Vec<u8>, Fault> {
+        let mut prefix = Vec::new();
+        let mut rest = updates;
+        for _ in updates {
+            if rest.is_empty() { break; }
+            let child = next_box(rest, Some(FREE))?.ok_or(Fault::Invalid(FREE))?;
+            rest = child.rest;
+            if child.kind != MOOV { return Err(Fault::Invalid(MOOV)); }
+            self.describe(child.body, false)?;
+            add(&mut prefix, FREE, child.encoded)?;
+        }
+        let moof = next_box(fragment, Some(MOOF))?.ok_or(Fault::Truncated)?;
+        if moof.kind != MOOF { return Err(Fault::Invalid(MOOF)); }
+        bounded(MOOF, moof.body.len() as u64, self.limits)?;
+        let h = header(moof.rest)?;
+        if h.kind != MDAT { return Err(Fault::Invalid(MDAT)); }
+        let payload = h.size.ok_or(Fault::Invalid(MDAT))?;
+        let start = (moof.encoded.len() as u64).checked_add(h.header_len as u64).ok_or(Fault::Overflow)?;
+        let length = start.checked_add(payload).ok_or(Fault::Overflow)?;
+        if fragment.len() as u64 != start && fragment.len() as u64 != length { return Err(Fault::Invalid(MDAT)); }
+        let mut late = false;
+        rest = moof.body;
+        for _ in moof.body {
+            let Some(traf) = find(rest, Some(MOOF), TRAF)? else { break };
+            rest = traf.rest;
+            let (d, _) = fragment_track(traf.body)?;
+            let i = *self.ids.get(&d.id).ok_or(Fault::Invalid(TRAK))?;
+            if !self.tracks.get(i).ok_or(Fault::Invalid(TRAK))?.initial { late = true; }
+        }
+        if late { prefix.extend_from_slice(write_header(FREE, length)?.as_slice()); }
+        let at = self.end.checked_add(prefix.len() as u64).ok_or(Fault::Overflow)?;
+        let body = at.checked_add(start).ok_or(Fault::Overflow)?;
+        self.record(moof.body, at, body, payload)?;
+        Ok(prefix)
+    }
+
+    pub fn record(&mut self, moof: &[u8], at: u64, body: u64, payload: u64) -> Result<(), Fault> {
+        bounded(MOOF, moof.len() as u64, self.limits)?;
+        bounded(MDAT, payload, self.limits)?;
+        if find(moof, Some(MOOF), PSSH)?.is_some() { return Err(Fault::Unsupported(PSSH)); }
+        sequence(required(moof, Some(MOOF), MFHD)?)?;
+        let end = body.checked_add(payload).ok_or(Fault::Overflow)?;
+        let mut budget = self.limits.samples.min(end.saturating_sub(at));
+        let mut rest = moof;
+        let mut seen = false;
+        for _ in moof {
+            let Some(traf) = find(rest, Some(MOOF), TRAF)? else { break };
+            rest = traf.rest;
+            no_auxiliary_data(TRAF, traf.body)?;
+            let (d, time) = fragment_track(traf.body)?;
+            // Without default-base-is-moof a later traf inherits the end of
+            // the preceding track data. This writer requires moof offsets.
+            if seen && !d.moof_relative { return Err(Fault::Unsupported(TRAF)); }
+            seen = true;
+            let i = *self.ids.get(&d.id).ok_or(Fault::Invalid(TRAK))?;
+            let t = self.tracks.get_mut(i).ok_or(Fault::Invalid(TRAK))?;
+            if d.base.is_some() || d.description.unwrap_or(1) != 1 { return Err(Fault::Unsupported(TRAF)); }
+            let mut dts = time.ok_or(Fault::Invalid(TRAF))?;
+            let mut runs = traf.body;
+            for _ in traf.body {
+                let Some(run) = find(runs, Some(TRAF), TRUN)? else { break };
+                runs = run.rest;
+                let view = table(TRUN, run.body)?;
+                if view.count == 0 { continue; }
+                if d.empty { return Err(Fault::Invalid(TRAF)); }
+                budget = budget.checked_sub(view.count as u64).ok_or(Fault::TooLarge(TRUN))?;
+                let rel = view.data_offset.ok_or(Fault::Invalid(TRUN))?;
+                let offset = at.checked_add_signed(rel as i64).ok_or(Fault::DataOffset)?;
+                if offset < body || offset > end { return Err(Fault::DataOffset); }
+                let mut pos = offset;
+                for n in 0..view.count {
+                    let v = resolve(sample(view, n)?, &d, &Some(t.defaults));
+                    pos = pos.checked_add(v.size as u64).ok_or(Fault::DataOffset)?;
+                    if pos > end { return Err(Fault::OutsideMedia(offset, v.size)); }
+                    t.push(dts, v)?;
+                    dts = dts.checked_add(v.duration as u64).ok_or(Fault::Overflow)?;
+                }
+                t.data.chunks.push(Block { offset, count: view.count });
+            }
+        }
+        if !seen { return Err(Fault::Invalid(MOOF)); }
+        self.end = end;
+        Ok(())
+    }
+}

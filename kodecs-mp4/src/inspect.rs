@@ -17,6 +17,7 @@ use crate::{
 
 /// Movie header and borrowed track descriptions.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Init<'a> {
 	/// Movie ticks per second.
 	pub timescale: u32,
@@ -112,6 +113,7 @@ impl<'a> Init<'a> {
 
 /// The media fields of one track.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Track<'a> {
 	/// Nonzero track ID.
 	pub id: u32,
@@ -136,6 +138,7 @@ impl<'a> Track<'a> {
 
 /// A sample entry. Unrecognized codecs retain their complete original bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SampleEntry<'a> {
 	/// Sample format, such as `avc1`.
 	pub kind: FourCC,
@@ -153,6 +156,7 @@ pub struct SampleEntry<'a> {
 
 /// Audio fields common to sound descriptions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Audio {
 	/// Channel count, including the QuickTime v2 override.
 	pub channels: u32,
@@ -170,6 +174,7 @@ impl Audio {
 
 /// Codec and bitrates from an MPEG-4 decoder config descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Esds {
 	/// Codec of the stream, such as `0x40` for MPEG-4 audio or `0x6b` for MP3.
 	pub object_type_indication: u8,
@@ -181,6 +186,7 @@ pub struct Esds {
 
 /// Video dimensions and optional opaque metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Visual<'a> {
 	/// Encoded width.
 	pub width: u16,
@@ -261,6 +267,7 @@ impl Defaults {
 
 /// Header of a single movie fragment.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Fragment<'a> {
 	/// Movie fragment sequence number.
 	pub sequence: u32,
@@ -269,6 +276,7 @@ pub struct Fragment<'a> {
 
 /// Header of one track fragment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FragmentTrack {
 	/// Defaults overriding those of the initialization segment.
 	pub defaults: Defaults,
