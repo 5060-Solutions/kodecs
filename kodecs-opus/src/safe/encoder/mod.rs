@@ -20,8 +20,8 @@ use super::celt::math::{max, min, sqrt};
 use super::celt::{self, Bitrate, SilkInfo, WINDOW, exp2};
 use super::config::{Bandwidth, Mode, SampleRate};
 use super::range;
-use super::silk::encoder::{self as silk, Prefill, SignalType};
-use super::silk::fixed::{lin2log, log2lin, smlawb, smulbb, smulww};
+use super::silk::{self, Prefill, SignalType};
+use crate::api::{lin2log, log2lin, smlawb, smulbb, smulww};
 
 /// What an [`Encoder`] tunes for, fixed when it is created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,7 +202,7 @@ pub struct Encoder {
 	bitrate_bps: i32,
 	/// The tonality analysis's percent chance of speech, kept over silence.
 	voice_ratio: Option<i32>,
-	silk_mode: silk::Control,
+	silk_mode: silk::SilkEncoderControl,
 	analysis: Tonality,
 	silk: silk::Encoder,
 	celt: celt::Encoder,
@@ -236,18 +236,7 @@ impl Encoder {
 			user_bitrate: None,
 			bitrate_bps: 3000 + fs * channels as i32,
 			voice_ratio: None,
-			silk_mode: silk::Control {
-				api_channels: channels,
-				internal_channels: channels,
-				api_sample_rate: fs,
-				max_internal_sample_rate: 16000,
-				min_internal_sample_rate: 8000,
-				desired_internal_sample_rate: 16000,
-				payload_size_ms: 20,
-				bit_rate: 25000,
-				complexity: COMPLEXITY,
-				..silk::Control::default()
-			},
+			silk_mode: silk::SilkEncoderControl::new(channels, fs, COMPLEXITY),
 			analysis: Tonality::new(fs)?,
 			silk: silk::Encoder::new()?,
 			celt,
@@ -1720,8 +1709,7 @@ mod tests {
 		assert!(encoder.encode_float(&pcm, &mut packet).unwrap() > 1);
 		assert!(encoder.state.mode == Mode::Silk);
 
-		// The next packet carries this packet's redundant frame.
-		encoder.silk.corrupt_redundant_frame();
+		encoder.silk.corrupt_next_packet();
 		assert_eq!(encoder.encode_float(&pcm, &mut packet), Err(Error::Internal));
 		assert!(encoder.state.mode == Mode::Silk);
 	}

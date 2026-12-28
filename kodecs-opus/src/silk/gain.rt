@@ -1,0 +1,101 @@
+//! Gain quantization, uniform on a log scale, from silk/gain_quant.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::MAX_NB_SUBFR;
+use super::fixed::{limit, lin2log, log2lin, low8, smulwb};
+
+pub const N_LEVELS_QGAIN: i32 = 64;
+pub const MIN_DELTA_GAIN_QUANT: i32 = -4;
+pub const MAX_DELTA_GAIN_QUANT: i32 = 36;
+/// `((MIN_QGAIN_DB * 128) / 6 + 16 * 128)`, for a minimum of 2 dB.
+pub const GAIN_OFFSET: i32 = 2090;
+/// `INV_SCALE_Q16`, for 64 levels from 2 to 88 dB.
+const GAIN_INV_SCALE_Q16: i32 = 1_907_825;
+
+/// The gain in Q16 of a level.
+#[inline]
+pub fn of_level(level: i8) -> i32 {
+    log2lin(smulwb(GAIN_INV_SCALE_Q16, level as i32).saturating_add(GAIN_OFFSET).min(3967))
+}
+
+/// The first `count` gains of a frame, tracking the level of the one before.
+pub fn dequantize(indices: &[i8; MAX_NB_SUBFR], count: usize, previous: &mut i8, conditional: bool) -> [i32; MAX_NB_SUBFR]
+    requires { count ≤ 4 }
+{
+    let mut gains_q16 = [0i32; MAX_NB_SUBFR];
+    for k in 0..count {
+        let level = *previous as i32;
+        let index = indices[k] as i32;
+        let level = if k == 0 && !conditional {
+            // The index may not fall more than 16 steps (about 21.8 dB).
+            index.max(level - 16)
+        } else {
+            let delta = index + MIN_DELTA_GAIN_QUANT;
+            // Large increases take double steps, so the top level stays reachable.
+            let threshold = 2 * MAX_DELTA_GAIN_QUANT - N_LEVELS_QGAIN + level;
+            level + if delta > threshold { delta * 2 - threshold } else { delta }
+        };
+        *previous = level.clamp(0, N_LEVELS_QGAIN - 1) as i8;
+        gains_q16[k] = of_level(*previous);
+    }
+    gains_q16
+}
+
+/// `SCALE_Q16`, for 64 levels from 2 to 88 dB.
+const GAIN_SCALE_Q16: i32 = 2251;
+
+/// Quantizes the first `count` gains in `gains_q16` (in place, to the dequantized gains) and gives their indices,
+/// tracking the level of the one before.
+pub fn quantize(
+    gains_q16: &mut [i32; MAX_NB_SUBFR],
+    count: usize,
+    previous: &mut i8,
+    conditional: bool,
+) -> [i8; MAX_NB_SUBFR]
+    requires { count ≤ 4 }
+{
+    let mut indices = [0i8; MAX_NB_SUBFR];
+    for k in 0..count {
+        let prev = *previous as i32;
+        // Convert to log scale, scale, floor().
+        let mut level = low8(smulwb(GAIN_SCALE_Q16, lin2log(gains_q16[k]).wrapping_sub(GAIN_OFFSET))) as i32;
+        // Round towards the previous quantized gain (hysteresis).
+        if level < prev {
+            level += 1;
+        }
+        let level = level.clamp(0, N_LEVELS_QGAIN - 1);
+        let (index, next) = if k == 0 && !conditional {
+            // Full index.
+            let level = limit(level, prev + MIN_DELTA_GAIN_QUANT, N_LEVELS_QGAIN - 1);
+            (level, level)
+        } else {
+            // Large increases take double steps, so the top level stays reachable.
+            let threshold = 2 * MAX_DELTA_GAIN_QUANT - N_LEVELS_QGAIN + prev;
+            let delta = level - prev;
+            let delta = if delta > threshold { threshold + ((delta - threshold + 1) >> 1) } else { delta };
+            let delta = delta.clamp(MIN_DELTA_GAIN_QUANT, MAX_DELTA_GAIN_QUANT);
+            let next = if delta > threshold {
+                (prev + delta * 2 - threshold).min(N_LEVELS_QGAIN - 1)
+            } else {
+                prev + delta
+            };
+            // Shift to make nonnegative.
+            (delta - MIN_DELTA_GAIN_QUANT, next)
+        };
+        indices[k] = low8(index);
+        *previous = low8(next);
+        gains_q16[k] = of_level(*previous);
+    }
+    indices
+}
+
+/// A unique identifier of the first `count` gain indices.
+pub fn id(indices: &[i8; MAX_NB_SUBFR], count: usize) -> i32
+    requires { count ≤ 4 }
+{
+    let mut id = 0i32;
+    for k in 0..count {
+        id = (id << 8).wrapping_add(indices[k] as i32);
+    }
+    id
+}

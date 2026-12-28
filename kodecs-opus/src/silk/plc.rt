@@ -1,0 +1,309 @@
+//! Packet loss concealment, from silk/PLC.c, without the deep PLC.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::channel::FrameControl;
+use super::fixed::{
+    add_sat32, clz32, inverse32_varq, low16, lshift_sat32, rand, rshift_round, sat16, smlawb, smulbb, smulwb, smulww,
+    sqrt_approx, sum_sqr_shift,
+};
+use super::layout::Layout;
+use super::lpc;
+use super::{
+    LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_LTP_MEM_LENGTH, MAX_NB_SUBFR, MAX_SUB_FRAME_LENGTH, part, part_mut,
+    put,
+};
+
+/// `SILK_FIX_CONST(0.99, 16)`: the bandwidth expansion of concealed LPC.
+const BWE_COEF_Q16: i32 = 64881;
+/// 0.7 in Q14.
+const V_PITCH_GAIN_START_MIN_Q14: i32 = 11469;
+/// 0.95 in Q14.
+const V_PITCH_GAIN_START_MAX_Q14: i32 = 15565;
+const RAND_BUF_SIZE: usize = 128;
+/// 2^30 for an 8 dB LPC gain, which is 2^3.
+const INV_LPC_GAIN_HIGH_Q30: i32 = 1 << 27;
+/// 2^30 for a 24 dB LPC gain, which is 2^8.
+const INV_LPC_GAIN_LOW_Q30: i32 = 1 << 22;
+/// 0.01 in Q16.
+const PITCH_DRIFT_FAC_Q16: i32 = 655;
+
+/// Attenuation per lost frame, for the first and later ones.
+const HARM_ATT_Q15: [i32; 2] = [32440, 31130];
+const RAND_ATTENUATE_V_Q15: [i32; 2] = [31130, 26214];
+const RAND_ATTENUATE_UV_Q15: [i32; 2] = [32440, 29491];
+
+/// What concealment remembers of the last good frame.
+#[derive(Clone, Copy, Drop)]
+pub struct State {
+    pitch_l_q8: i32,
+    ltp_coef_q14: [i16; LTP_ORDER],
+    prev_lpc_q12: [i16; MAX_LPC_ORDER],
+    last_frame_lost: bool,
+    rand_seed: i32,
+    pub rand_scale_q14: i16,
+    conc_energy: i32,
+    conc_energy_shift: u32,
+    prev_ltp_scale_q14: i16,
+    pub prev_gain_q16: [i32; 2],
+    /// Where the last two subframes of the excitation start.
+    subframes: [usize; 2],
+    subfr_length: usize,
+}
+
+pub const NEW: State = State {
+    pitch_l_q8: 0,
+    ltp_coef_q14: [0; LTP_ORDER],
+    prev_lpc_q12: [0; MAX_LPC_ORDER],
+    last_frame_lost: false,
+    rand_seed: 0,
+    rand_scale_q14: 0,
+    conc_energy: 0,
+    conc_energy_shift: 0,
+    prev_ltp_scale_q14: 0,
+    prev_gain_q16: [65536; 2],
+    subframes: [0, 20],
+    subfr_length: 20,
+};
+
+/// The decoder's own state that concealment reads.
+#[derive(Clone, Copy, Drop)]
+pub struct Past<'a> {
+    pub exc_q14: &'a [i32; MAX_FRAME_LENGTH],
+    pub out_buf: &'a [i16; 480],
+    pub loss_cnt: i32,
+    pub was_voiced: bool,
+    pub first_frame_after_reset: bool,
+}
+
+impl State {
+    /// Starts afresh at another rate.
+    pub fn reset(&mut self, layout: Layout) {
+        self.pitch_l_q8 = (layout.frame as u32 * 128).cast_signed();
+        self.prev_gain_q16 = [65536; 2];
+        self.subframes = [0, 20];
+        self.subfr_length = 20;
+    }
+
+    /// Remembers a good frame.
+    pub fn update(&mut self, layout: Layout, control: &FrameControl, voiced: bool) {
+        let last = layout.nb_subfr - 1;
+        self.ltp_coef_q14 = [0; LTP_ORDER];
+        if voiced {
+            // The last subframes holding a pitch pulse; take the strongest's lag.
+            let mut ltp_gain_q14 = 0i32;
+            for j in 0..layout.nb_subfr {
+                if (j * layout.subfr) as i64 >= control.pitch_l[last] as i64 {
+                    break;
+                }
+                let k = last - j;
+                let mut gain = 0i32;
+                for tap in 0..LTP_ORDER {
+                    gain = gain.wrapping_add(control.ltp_coef_q14[k][tap] as i32);
+                }
+                if gain > ltp_gain_q14 {
+                    ltp_gain_q14 = gain;
+                    self.pitch_l_q8 = control.pitch_l[k] << 8;
+                }
+            }
+
+            // Limit the LTP coefficients.
+            let center = low16(ltp_gain_q14) as i32;
+            self.ltp_coef_q14[LTP_ORDER / 2] = if ltp_gain_q14 < V_PITCH_GAIN_START_MIN_Q14 {
+                let scale_q10 = (V_PITCH_GAIN_START_MIN_Q14 << 10) / ltp_gain_q14.max(1);
+                low16(smulbb(center, scale_q10) >> 10)
+            } else if ltp_gain_q14 > V_PITCH_GAIN_START_MAX_Q14 {
+                let scale_q14 = (V_PITCH_GAIN_START_MAX_Q14 << 14) / ltp_gain_q14.max(1);
+                low16(smulbb(center, scale_q14) >> 14)
+            } else {
+                low16(center)
+            };
+        } else {
+            self.pitch_l_q8 = (layout.max_lag() as u32 * 256).cast_signed();
+        }
+
+        for k in 0..layout.order {
+            self.prev_lpc_q12[k] = control.pred_coef_q12[1][k];
+        }
+        self.prev_ltp_scale_q14 = low16(control.ltp_scale_q14);
+        self.prev_gain_q16 = [control.gains_q16[last - 1], control.gains_q16[last]];
+        self.subframes = [layout.start(last - 1), layout.start(last)];
+        self.subfr_length = layout.subfr;
+    }
+
+    /// Conceals a lost frame, and gives its pitch lag.
+    pub fn conceal(
+        &mut self,
+        layout: Layout,
+        past: Past<'_>,
+        slpc_q14: &mut [i32; MAX_LPC_ORDER],
+        frame: &mut [i16; MAX_FRAME_LENGTH],
+    ) -> i32 {
+        let Layout { order, ltp_mem, subfr, .. } = layout;
+        let prev_gain_q10 = [self.prev_gain_q16[0] >> 6, self.prev_gain_q16[1] >> 6];
+        if past.first_frame_after_reset {
+            self.prev_lpc_q12 = [0; MAX_LPC_ORDER];
+        }
+        let noise_q14 = self.noise(layout, past.exc_q14, prev_gain_q10);
+
+        let mut rand_scale_q14 = self.rand_scale_q14;
+        let attenuation = if past.loss_cnt > 0 { 1 } else { 0 };
+        let harm_gain_q15 = HARM_ATT_Q15[attenuation];
+        let mut rand_gain_q15 =
+            if past.was_voiced { RAND_ATTENUATE_V_Q15[attenuation] } else { RAND_ATTENUATE_UV_Q15[attenuation] };
+
+        lpc::bwexpander(&mut self.prev_lpc_q12, order, BWE_COEF_Q16);
+        let a_q12 = self.prev_lpc_q12;
+
+        if past.loss_cnt == 0 {
+            rand_scale_q14 = 1 << 14;
+            if past.was_voiced {
+                // Less noise for voiced frames.
+                for tap in 0..LTP_ORDER {
+                    rand_scale_q14 = rand_scale_q14.wrapping_sub(self.ltp_coef_q14[tap]);
+                }
+                rand_scale_q14 = rand_scale_q14.max(3277);
+                rand_scale_q14 = low16(smulbb(rand_scale_q14 as i32, self.prev_ltp_scale_q14 as i32) >> 14);
+            } else {
+                // Less noise for unvoiced frames with a high LPC gain.
+                let inv_gain_q30 = lpc::inverse_pred_gain(&a_q12, order);
+                let down_scale_q30 = inv_gain_q30.min(INV_LPC_GAIN_HIGH_Q30).max(INV_LPC_GAIN_LOW_Q30) << 3;
+                rand_gain_q15 = smulwb(down_scale_q30, rand_gain_q15) >> 14;
+            }
+        }
+
+        let mut seed = self.rand_seed;
+        let lag = self.lag(layout);
+
+        // Rewhiten the LTP state.
+        let mut s_ltp = [0i16; MAX_LTP_MEM_LENGTH];
+        let mut s_ltp_q14 = [0i32; MAX_LTP_MEM_LENGTH + MAX_FRAME_LENGTH];
+        let start = ltp_mem - lag - order - LTP_ORDER / 2;
+        lpc::analysis_filter(part_mut(&mut s_ltp, start, ltp_mem), part(past.out_buf, start, ltp_mem), &a_q12, order);
+        let inv_gain_q30 = inverse32_varq(self.prev_gain_q16[1], 46).min(i32::MAX >> 1);
+        for i in start + order..ltp_mem {
+            s_ltp_q14[i] = smulwb(inv_gain_q30, s_ltp[i] as i32);
+        }
+
+        // Long-term synthesis.
+        let mut b_q14 = self.ltp_coef_q14;
+        for k in 0..layout.nb_subfr {
+            let at = ltp_mem + layout.start(k);
+            let lag = self.lag(layout);
+            for i in 0..subfr {
+                let center = at + i - lag + LTP_ORDER / 2;
+                // Starting at 2 avoids a bias, as silk_SMLAWB rounds toward minus infinity.
+                let mut pred_q12 = 2;
+                for j in 0..LTP_ORDER {
+                    pred_q12 = smlawb(pred_q12, s_ltp_q14[center - j], b_q14[j] as i32);
+                }
+                seed = rand(seed);
+                let noise = noise_q14[(seed.cast_unsigned() >> 25) as usize];
+                s_ltp_q14[at + i] = smlawb(pred_q12, noise, rand_scale_q14 as i32) << 2;
+            }
+            // Fade the LTP and excitation gains.
+            for j in 0..LTP_ORDER {
+                b_q14[j] = low16(smulbb(harm_gain_q15, b_q14[j] as i32) >> 15);
+            }
+            rand_scale_q14 = low16(smulbb(rand_scale_q14 as i32, rand_gain_q15) >> 15);
+            // Slowly increase the pitch lag.
+            let pitch = self.pitch_l_q8;
+            self.pitch_l_q8 =
+                smlawb(pitch, pitch, PITCH_DRIFT_FAC_Q16).min((layout.max_lag() as u32 * 256).cast_signed());
+        }
+        self.ltp_coef_q14 = b_q14;
+
+        // LPC synthesis, in place over the LTP output.
+        put(&mut s_ltp_q14, ltp_mem - MAX_LPC_ORDER, slpc_q14);
+        for i in 0..layout.frame {
+            let mut pred_q10 = (order as u32 >> 1).cast_signed();
+            for j in 0..order {
+                pred_q10 = smlawb(pred_q10, s_ltp_q14[ltp_mem + i - 1 - j], a_q12[j] as i32);
+            }
+            let s = add_sat32(s_ltp_q14[ltp_mem + i], lshift_sat32(pred_q10, 4));
+            s_ltp_q14[ltp_mem + i] = s;
+            frame[i] = sat16(rshift_round(smulww(s, prev_gain_q10[1]), 8));
+        }
+        *slpc_q14 = core::slice::copy_chunk_at::<i32, MAX_LPC_ORDER>(&s_ltp_q14, ltp_mem + layout.frame - MAX_LPC_ORDER);
+
+        self.rand_seed = seed;
+        self.rand_scale_q14 = rand_scale_q14;
+        (self.lag(layout) as u32).cast_signed()
+    }
+
+    fn lag(&self, layout: Layout) -> usize
+        ensures { (2 ≤ result) × (result ≤ 18 * layout.khz) }
+    {
+        layout.lag(rshift_round(self.pitch_l_q8, 8))
+    }
+
+    /// The excitation to take noise from: the end of the last frame's last two subframes, or of the one before them if
+    /// that has less energy.
+    fn noise(
+        &self,
+        layout: Layout,
+        exc_q14: &[i32; MAX_FRAME_LENGTH],
+        prev_gain_q10: [i32; 2],
+    ) -> [i32; RAND_BUF_SIZE] {
+        let energy = |k: usize| -> (i32, u32)
+            requires { k < 2 }
+            ensures { result.1 < 32 }
+        {
+            let start = layout.start(layout.nb_subfr - 2 + k);
+            let mut exc = [0i16; MAX_SUB_FRAME_LENGTH];
+            for i in 0..layout.subfr {
+                exc[i] = sat16(smulww(exc_q14[start + i], prev_gain_q10[k]) >> 8);
+            }
+            sum_sqr_shift(exc.split_at(layout.subfr).0)
+        };
+        let (energy1, shift1) = energy(0);
+        let (energy2, shift2) = energy(1);
+        let subframe = if energy1 >> shift2 < energy2 >> shift1 { self.subframes[0] } else { self.subframes[1] };
+        let end = subframe.saturating_add(self.subfr_length);
+        // The state's subframes are always inside of a frame.
+        core::slice::copy_chunk_at::<i32, RAND_BUF_SIZE>(
+            exc_q14,
+            end.saturating_sub(RAND_BUF_SIZE).min(MAX_FRAME_LENGTH - RAND_BUF_SIZE),
+        )
+    }
+
+    /// Smooths the energy from concealed frames into the next good one.
+    pub fn glue_frames(&mut self, frame: &mut [i16], lost: bool)
+        requires { 0 < length frame.old }
+    {
+        if !lost && !self.last_frame_lost {
+            return;
+        }
+        let (mut energy, shift) = sum_sqr_shift(frame);
+        self.last_frame_lost = lost;
+        if lost {
+            (self.conc_energy, self.conc_energy_shift) = (energy, shift);
+            return;
+        }
+        let conc_shift = self.conc_energy_shift & 31;
+        let mut conc_energy = self.conc_energy;
+        if shift > conc_shift {
+            conc_energy >>= shift - conc_shift;
+        } else if shift < conc_shift {
+            energy >>= conc_shift - shift;
+        }
+        // Fade in the energy difference.
+        if energy > conc_energy {
+            let zeros = (clz32(conc_energy) - 1).clamp(0, 31);
+            conc_energy <<= zeros;
+            energy >>= (24 - zeros).max(0);
+            let frac_q24 = conc_energy / energy.max(1);
+            let mut gain_q16 = sqrt_approx(frac_q24) << 4;
+            // Four times steeper, so onsets after DTX are not missed.
+            let len = (frame.len().min(MAX_FRAME_LENGTH) as u32).cast_signed();
+            let slope_q16 = (65536i32.wrapping_sub(gain_q16) / len) << 2;
+            for i in 0..frame.len() {
+                frame[i] = low16(smulwb(gain_q16, frame[i] as i32));
+                gain_q16 = gain_q16.wrapping_add(slope_q16);
+                if gain_q16 > 65536 {
+                    break;
+                }
+            }
+        }
+        self.conc_energy = conc_energy;
+    }
+}

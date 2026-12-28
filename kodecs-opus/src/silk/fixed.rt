@@ -1,0 +1,296 @@
+//! SILK's fixed-point primitives, from silk/macros.h, SigProc_FIX.h, Inlines.h, log2lin.c, lin2log.c, and
+//! sum_sqr_shift.c, as 64-bit targets compile them.
+//!
+//! Where C may wrap (its `_ovflw` macros, its 64-bit products narrowed to 32 bits, and `silk_SMLABB`), these wrap too.
+//! The variable-Q divisions clamp an `i32::MIN` operand to `-i32::MAX` and saturate a zero divisor, where C is undefined
+//! or traps.
+
+/// The low 32 bits, as C's cast to `opus_int32`.
+#[inline(always)]
+pub fn low32(a: i64) -> i32 {
+    ((a.cast_unsigned() & 0xffff_ffff) as u32).cast_signed()
+}
+
+/// The low 16 bits, as C's cast to `opus_int16`.
+#[inline(always)]
+pub fn low16(a: i32) -> i16 {
+    ((a.cast_unsigned() & 0xffff) as u16).cast_signed()
+}
+
+/// The low 8 bits, as C's cast to `opus_int8`.
+#[inline(always)]
+pub fn low8(a: i32) -> i8 {
+    ((a.cast_unsigned() & 0xff) as u8).cast_signed()
+}
+
+/// `(a * (b as i16)) >> 16`.
+#[inline(always)]
+pub fn smulwb(a: i32, b: i32) -> i32 {
+    low32((a as i64 * low16(b) as i64) >> 16)
+}
+
+/// `a + ((b * (c as i16)) >> 16)`.
+#[inline(always)]
+pub fn smlawb(a: i32, b: i32, c: i32) -> i32 {
+    low32(a as i64 + ((b as i64 * low16(c) as i64) >> 16))
+}
+
+/// `(a * b) >> 16`.
+#[inline(always)]
+pub fn smulww(a: i32, b: i32) -> i32 {
+    low32((a as i64 * b as i64) >> 16)
+}
+
+/// `a + ((b * c) >> 16)`.
+#[inline(always)]
+pub fn smlaww(a: i32, b: i32, c: i32) -> i32 {
+    low32(a as i64 + ((b as i64 * c as i64) >> 16))
+}
+
+/// The product of the low 16 bits of each.
+#[inline(always)]
+pub fn smulbb(a: i32, b: i32) -> i32 {
+    low16(a) as i32 * low16(b) as i32
+}
+
+/// `a` plus the product of the low 16 bits of `b` and `c`, wrapping.
+#[inline(always)]
+pub fn smlabb(a: i32, b: i32, c: i32) -> i32 {
+    a.wrapping_add(smulbb(b, c))
+}
+
+/// The product of the high 16 bits of each, which always fits.
+#[inline(always)]
+pub fn smultt(a: i32, b: i32) -> i32 {
+    (a >> 16) * (b >> 16)
+}
+
+/// The high 32 bits of the 64-bit product.
+#[inline(always)]
+pub fn smmul(a: i32, b: i32) -> i32 {
+    low32((a as i64 * b as i64) >> 32)
+}
+
+/// `a + ((b * (c >> 16)) >> 16)`.
+#[inline(always)]
+pub fn smlawt(a: i32, b: i32, c: i32) -> i32 {
+    low32(a as i64 + ((b as i64 * (c >> 16) as i64) >> 16))
+}
+
+/// Shift right by `shift` (1 to 32), rounding half up. It can't overflow: the shift leaves room for the rounding bit.
+#[inline(always)]
+pub fn rshift_round(a: i32, shift: u32) -> i32
+    requires { (1 ≤ shift) × (shift ≤ 32) }
+{
+    if shift == 1 { (a >> 1) + (a & 1) } else { ((a >> (shift - 1)) + 1) >> 1 }
+}
+
+/// [`rshift_round`] for 64 bits.
+#[inline(always)]
+pub fn rshift_round64(a: i64, shift: u32) -> i64
+    requires { (1 ≤ shift) × (shift ≤ 64) }
+{
+    if shift == 1 { (a >> 1) + (a & 1) } else { ((a >> (shift - 1)) + 1) >> 1 }
+}
+
+/// Clamp to 16 bits.
+#[inline(always)]
+pub fn sat16(a: i32) -> i16 {
+    a.clamp(-32768, 32767) as i16
+}
+
+/// Shift left, saturating the input first so the result can't wrap.
+#[inline(always)]
+pub fn lshift_sat32(a: i32, shift: u32) -> i32
+    requires { shift < 32 }
+{
+    if a > i32::MAX >> shift {
+        (i32::MAX >> shift) << shift
+    } else if a < i32::MIN >> shift {
+        i32::MIN
+    } else {
+        a << shift
+    }
+}
+
+/// SILK's linear congruential generator.
+#[inline(always)]
+pub fn rand(seed: i32) -> i32 {
+    907_633_515_i32.wrapping_add(seed.wrapping_mul(196_314_165))
+}
+
+/// Leading zeros of the 32-bit pattern.
+#[inline(always)]
+pub fn clz32(a: i32) -> i32
+    ensures { (pos 0 ≤ℤ result) × (result ≤ℤ pos 32) }
+{
+    a.cast_unsigned().leading_zeros() as i32
+}
+
+/// Leading zeros, and the 7 bits after the leading one.
+#[inline(always)]
+fn clz_frac(a: i32) -> (i32, i32) {
+    let zeros = a.cast_unsigned().leading_zeros();
+    // By `24 - zeros`, or by as many less the other way.
+    let bits = a.cast_unsigned().rotate_right((56 - zeros) & 31);
+    (zeros as i32, (bits & 0x7f) as i32)
+}
+
+/// An approximate square root, within 10% for results above 15.
+pub fn sqrt_approx(x: i32) -> i32 {
+    if x <= 0 {
+        return 0;
+    }
+    let (zeros, frac) = clz_frac(x);
+    let y = if zeros & 1 != 0 { 32768 } else { 46214 };
+    let y = y >> ((zeros.cast_unsigned() >> 1) & 31);
+    smlawb(y, y, smulbb(213, frac))
+}
+
+/// `a`, which isn't 0, shifted left until only its sign is above its highest digit, and by how much.
+#[inline(always)]
+fn normalized(a: i32) -> (i32, i32) {
+    // `i32::MIN` has no headroom.
+    let a = a.max(-i32::MAX);
+    let headroom = a.unsigned_abs().leading_zeros().saturating_sub(1).min(31);
+    (a << headroom, headroom as i32)
+}
+
+/// The inverse of a number that [`normalized`] gave, with 14 bits of precision.
+#[inline(always)]
+fn inverse(norm: i32) -> i32 {
+    let high = norm >> 16;
+    // Never 0, as `norm` is at least 2^30 or at most -2^30.
+    if high == 0 || high == -1 { 0 } else { (i32::MAX >> 2) / high }
+}
+
+/// `a * 2^-shift`, saturating to the left and 0 from 32 to the right.
+#[inline(always)]
+fn scaled(a: i32, shift: i32) -> i32 {
+    if shift <= 0 {
+        // A shift by 31 already saturates anything but 0.
+        lshift_sat32(a, shift.unsigned_abs().min(31))
+    } else if shift < 32 {
+        a >> shift
+    } else {
+        0
+    }
+}
+
+/// Approximately `(a << q) / b`, saturating when `b` is 0.
+#[inline]
+pub fn div32_varq(a: i32, b: i32, q: i32) -> i32 {
+    if b == 0 {
+        return if a > 0 {
+            i32::MAX
+        } else if a < 0 {
+            i32::MIN
+        } else {
+            0
+        };
+    }
+    let (a_norm, a_headroom) = normalized(a);
+    let (b_norm, b_headroom) = normalized(b);
+    let b_inv = inverse(b_norm);
+    let result = smulwb(a_norm, b_inv);
+    // The residual is small, so it may wrap on the way.
+    let a_norm = a_norm.wrapping_sub(smmul(b_norm, result) << 3);
+    let result = smlawb(result, a_norm, b_inv);
+    scaled(result, 29i32.wrapping_add(a_headroom).wrapping_sub(b_headroom).wrapping_sub(q))
+}
+
+/// Approximately `(1 << q) / b`, for a positive `q`, saturating when `b` is 0.
+#[inline]
+pub fn inverse32_varq(b: i32, q: i32) -> i32 {
+    if b == 0 {
+        return i32::MAX;
+    }
+    let (b_norm, b_headroom) = normalized(b);
+    let b_inv = inverse(b_norm);
+    let result = b_inv << 16;
+    let err = (1i32 << 29).wrapping_sub(smulwb(b_norm, b_inv)) << 3;
+    let result = smlaww(result, err, b_inv);
+    scaled(result, 61i32.wrapping_sub(b_headroom).wrapping_sub(q))
+}
+
+/// Approximately `2^(x / 128)`.
+pub fn log2lin(x: i32) -> i32 {
+    if x < 0 {
+        return 0;
+    }
+    if x >= 3967 {
+        return i32::MAX;
+    }
+    let out = 1i32 << (x >> 7);
+    let frac = x & 0x7f;
+    let parabola = smlawb(frac, smulbb(frac, 128 - frac), -174);
+    if x < 2048 {
+        out.wrapping_add(out.wrapping_mul(parabola) >> 7)
+    } else {
+        out.wrapping_add((out >> 7).wrapping_mul(parabola))
+    }
+}
+
+/// Approximately `128 * log2(x)`.
+pub fn lin2log(x: i32) -> i32 {
+    let (zeros, frac) = clz_frac(x);
+    smlawb(frac, frac.wrapping_mul(128i32.wrapping_sub(frac)), 179).wrapping_add(31i32.wrapping_sub(zeros) << 7)
+}
+
+/// The energy of pairs of samples, each shifted right, from `start` on.
+#[inline]
+fn shifted_energy(x: &[i16], shift: u32, start: i32) -> i32
+    requires { shift < 32 }
+{
+    let mut energy = start.cast_unsigned();
+    let mut at = 0;
+    'pairs: while x.len() - at >= 2 {
+        let (a, b) = (x[at] as i32, x[at + 1] as i32);
+        let square = (a * a).wrapping_add(b * b);
+        energy = energy.wrapping_add(square.cast_unsigned() >> shift);
+        at += 2;
+    }
+    if at < x.len() {
+        let a = x[at] as i32;
+        energy = energy.wrapping_add((a * a).cast_unsigned() >> shift);
+    }
+    energy.cast_signed()
+}
+
+/// The energy of `x`, shifted right to fit 32 bits with two bits of headroom, and the shift.
+pub fn sum_sqr_shift(x: &[i16]) -> (i32, u32)
+    ensures { result.1 < 32 }
+{
+    let len = low32((x.len() as u64 & 0x7fff_ffff).cast_signed());
+    // A first pass with the largest shift the length could need, conservatively rounded.
+    let shift = (31 - clz32(len)).clamp(0, 31);
+    let energy = shifted_energy(x, shift.cast_unsigned(), len);
+    let shift = (shift + 3 - clz32(energy)).clamp(0, 31).cast_unsigned();
+    (shifted_energy(x, shift, 0), shift)
+}
+
+/// Clamp `a` between two limits given in either order.
+#[inline(always)]
+pub fn limit(a: i32, limit1: i32, limit2: i32) -> i32 {
+    let (low, high) = if limit1 > limit2 { (limit2, limit1) } else { (limit1, limit2) };
+    if a < low {
+        low
+    } else if a > high {
+        high
+    } else {
+        a
+    }
+}
+
+/// `a + b`, saturating.
+#[inline(always)]
+pub fn add_sat32(a: i32, b: i32) -> i32 {
+    a.saturating_add(b)
+}
+
+/// `silk_ADD_POS_SAT32`: `a + b`, saturating when the sum's sign bit is set, as it is for any negative sum.
+#[inline(always)]
+pub fn add_pos_sat32(a: i32, b: i32) -> i32 {
+    let sum = a.wrapping_add(b);
+    if sum < 0 { i32::MAX } else { sum }
+}

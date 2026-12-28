@@ -89,7 +89,7 @@ pub(super) fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
 ///
 /// Each lag sums its products in order from the first, as libopus's kernel does, so computing
 /// several lags at once changes no result.
-pub(in crate::safe) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32]) {
+pub(super) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32]) {
 	let (eights, rest) = xcorr.as_chunks_mut::<8>();
 	for (block, out) in eights.iter_mut().enumerate() {
 		*out = lags(x, &y[block * 8..]);

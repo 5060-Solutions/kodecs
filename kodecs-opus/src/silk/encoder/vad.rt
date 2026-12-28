@@ -1,0 +1,266 @@
+//! Voice activity detection, from silk/VAD.c, ana_filt_bank_1.c, and sigm_Q15.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::VAD_N_BANDS;
+use crate::silk::fixed::{
+    add_pos_sat32, lin2log, low16, rshift_round, sat16, smlabb, smlawb, smulwb, smulww, sqrt_approx,
+};
+use crate::silk::layout::Layout;
+use crate::silk::stereo::Frame;
+use crate::silk::{MAX_FRAME_LENGTH, MAX_NB_SUBFR, part, part_mut};
+
+/// `VAD_INTERNAL_SUBFRAMES`.
+const INTERNAL_SUBFRAMES: usize = 4;
+/// `VAD_NOISE_LEVEL_SMOOTH_COEF_Q16`.
+const NOISE_LEVEL_SMOOTH_COEF_Q16: i32 = 1024;
+/// `VAD_NEGATIVE_OFFSET_Q5`: the sigmoid is 0 at -128.
+const NEGATIVE_OFFSET_Q5: i32 = 128;
+/// `VAD_SNR_FACTOR_Q16`.
+const SNR_FACTOR_Q16: i32 = 45000;
+/// `VAD_SNR_SMOOTH_COEF_Q18`.
+const SNR_SMOOTH_COEF_Q18: i32 = 4096;
+/// The highest noise level, which keeps 7 bits of headroom.
+const MAX_NOISE_LEVEL: i32 = 0x00ff_ffff;
+/// Weights of each band's SNR in the tilt measure.
+const TILT_WEIGHTS: [i32; VAD_N_BANDS] = [30000, 6000, -12000, -12000];
+/// `VAD_NOISE_LEVELS_BIAS`, approximately pink noise: inversely proportional to frequency.
+const NOISE_LEVEL_BIAS: [i32; VAD_N_BANDS] = [50, 25, 16, 12];
+
+/// What the detector remembers between frames.
+#[derive(Clone, Copy, Drop)]
+pub struct State {
+    filter_banks: [[i32; 2]; 3],
+    /// Each band's energy in the last frame's look-ahead subframe.
+    look_ahead_energy: [i32; VAD_N_BANDS],
+    energy_ratio_smth_q8: [i32; VAD_N_BANDS],
+    high_pass: i16,
+    noise_level: [i32; VAD_N_BANDS],
+    inv_noise_level: [i32; VAD_N_BANDS],
+    counter: i32,
+}
+
+pub const NEW: State = State {
+    filter_banks: [[0; 2]; 3],
+    look_ahead_energy: [0; VAD_N_BANDS],
+    // 20 dB SNR.
+    energy_ratio_smth_q8: [100 * 256; VAD_N_BANDS],
+    high_pass: 0,
+    noise_level: [5000, 2500, 1600, 1200],
+    inv_noise_level: [429_496, 858_993, 1_342_177, 1_789_569],
+    counter: 15,
+};
+
+/// What [`State::analyze`] measures of a frame.
+#[derive(Clone, Copy, Drop)]
+pub struct Activity {
+    pub speech_activity_q8: i32,
+    pub input_tilt_q15: i32,
+    pub input_quality_bands_q15: [i32; VAD_N_BANDS],
+}
+
+impl State {
+    /// The speech activity of the frame that starts at the second sample of `input`.
+    pub fn analyze(&mut self, input: &Frame, layout: Layout) -> Activity {
+        let frame = layout.frame;
+        let long = layout.nb_subfr == MAX_NB_SUBFR;
+
+        // Split into four bands: 0-1, 1-2, 2-4, and 4-8 kHz at 16 kHz.
+        let mut low = [0i16; MAX_FRAME_LENGTH / 2];
+        let mut low2 = [0i16; MAX_FRAME_LENGTH / 4];
+        let mut x0 = [0i16; MAX_FRAME_LENGTH / 8];
+        let mut x1 = [0i16; MAX_FRAME_LENGTH / 8];
+        let mut x2 = [0i16; MAX_FRAME_LENGTH / 4];
+        let mut x3 = [0i16; MAX_FRAME_LENGTH / 2];
+        split_bands(part(input, 1, 1 + frame), &mut self.filter_banks[0], &mut low, &mut x3);
+        split_bands(part(&low, 0, frame / 2), &mut self.filter_banks[1], &mut low2, &mut x2);
+        split_bands(part(&low2, 0, frame / 4), &mut self.filter_banks[2], &mut x0, &mut x1);
+
+        // High-pass the lowest band with a differentiator.
+        let mut previous = self.high_pass;
+        for i in 0..frame / 8 {
+            let halved = x0[i] >> 1;
+            x0[i] = halved.wrapping_sub(previous);
+            previous = halved;
+        }
+        self.high_pass = previous;
+
+        // The energy in each band.
+        let energy = [
+            self.band_energy(0, part(&x0, 0, frame / 8)),
+            self.band_energy(1, part(&x1, 0, frame / 8)),
+            self.band_energy(2, part(&x2, 0, frame / 4)),
+            self.band_energy(3, part(&x3, 0, frame / 2)),
+        ];
+        self.update_noise_levels(&energy);
+
+        // The signal-plus-noise to noise ratio.
+        let mut sum_squared = 0i32;
+        let mut input_tilt = 0i32;
+        let mut speech_power = 0i32;
+        let mut energy_ratio_q8 = [0i32; VAD_N_BANDS];
+        for b in 0..VAD_N_BANDS {
+            let noise = self.noise_level[b].clamp(0, MAX_NOISE_LEVEL);
+            let speech = energy[b].wrapping_sub(noise);
+            // Higher bands weigh more.
+            speech_power = speech_power.wrapping_add((speech >> 4).wrapping_mul(b as i32 + 1));
+            if speech > 0 {
+                // Divide with enough resolution.
+                energy_ratio_q8[b] = if energy[b].cast_unsigned() & 0xff80_0000 == 0 {
+                    (energy[b] << 8) / (noise + 1)
+                } else {
+                    energy[b] / ((noise >> 8) + 1)
+                };
+                let mut snr_q7 = lin2log(energy_ratio_q8[b]).wrapping_sub(8 * 128);
+                // Q14.
+                sum_squared = smlabb(sum_squared, snr_q7, snr_q7);
+                if speech < 1 << 20 {
+                    // Scale the SNR down for small subband speech energies.
+                    snr_q7 = smulwb(sqrt_approx(speech) << 6, snr_q7);
+                }
+                input_tilt = smlawb(input_tilt, TILT_WEIGHTS[b], snr_q7);
+            } else {
+                energy_ratio_q8[b] = 256;
+            }
+        }
+        // The mean of squares, in Q14, and its root in dB, in Q7.
+        let snr_db_q7 = low16(sqrt_approx(sum_squared / VAD_N_BANDS as i32).wrapping_mul(3));
+
+        // Speech probability.
+        let mut activity_q15 = sigmoid_q15(smulwb(SNR_FACTOR_Q16, snr_db_q7 as i32).wrapping_sub(NEGATIVE_OFFSET_Q5));
+        let input_tilt_q15 = sigmoid_q15(input_tilt).wrapping_sub(16384) << 1;
+
+        // Scale the speech probability by the power.
+        if long {
+            speech_power >>= 1;
+        }
+        if speech_power <= 0 {
+            activity_q15 >>= 1;
+        } else if speech_power < 16384 {
+            activity_q15 = smulwb(sqrt_approx(speech_power << 16).wrapping_add(32768), activity_q15);
+        }
+
+        // Smooth each band's energy to noise ratio, and its quality.
+        let mut smooth_coef_q16 = smulwb(SNR_SMOOTH_COEF_Q18, smulwb(activity_q15, activity_q15));
+        if !long {
+            smooth_coef_q16 >>= 1;
+        }
+        let mut input_quality_bands_q15 = [0i32; VAD_N_BANDS];
+        for b in 0..VAD_N_BANDS {
+            let smooth = self.energy_ratio_smth_q8[b];
+            let smooth = smlawb(smooth, energy_ratio_q8[b].wrapping_sub(smooth), smooth_coef_q16);
+            self.energy_ratio_smth_q8[b] = smooth;
+            let snr_q7 = lin2log(smooth).wrapping_sub(8 * 128).wrapping_mul(3);
+            // sigmoid(0.25 * (SNR_dB - 16))
+            input_quality_bands_q15[b] = sigmoid_q15(snr_q7.wrapping_sub(16 * 128) >> 4);
+        }
+        Activity {
+            speech_activity_q8: (activity_q15 >> 7).min(255),
+            input_tilt_q15,
+            input_quality_bands_q15,
+        }
+    }
+
+    /// The energy of band `b`, from the last frame's look-ahead subframe on.
+    fn band_energy(&mut self, b: usize, band: &[i16]) -> i32
+        requires { b < 4 }
+    {
+        let length = band.len() / INTERNAL_SUBFRAMES;
+        let mut energy = self.look_ahead_energy[b];
+        let mut last = 0;
+        for s in 0..INTERNAL_SUBFRAMES {
+            let mut sum = 0i32;
+            for i in 0..length {
+                let x = band[s * length + i] as i32 >> 3;
+                sum = smlabb(sum, x, x);
+            }
+            // The last subframe is the look-ahead.
+            energy = add_pos_sat32(energy, if s < INTERNAL_SUBFRAMES - 1 { sum } else { sum >> 1 });
+            last = sum;
+        }
+        self.look_ahead_energy[b] = last;
+        energy
+    }
+
+    /// Updates the noise level estimates from the band energies.
+    fn update_noise_levels(&mut self, energy: &[i32; VAD_N_BANDS]) {
+        // Smooth faster for the first 20 seconds.
+        let min_coef = if self.counter < 1000 {
+            let counter = self.counter.max(0);
+            self.counter = counter + 1;
+            32767 / ((counter >> 4) + 1)
+        } else {
+            0
+        };
+        for b in 0..VAD_N_BANDS {
+            let level = self.noise_level[b];
+            let total = add_pos_sat32(energy[b], NOISE_LEVEL_BIAS[b]).max(1);
+            let inv_total = i32::MAX / total;
+
+            // Update less when the subband energy is high.
+            let coef = if total > level << 3 {
+                NOISE_LEVEL_SMOOTH_COEF_Q16 >> 3
+            } else if total < level {
+                NOISE_LEVEL_SMOOTH_COEF_Q16
+            } else {
+                smulwb(smulww(inv_total, level), NOISE_LEVEL_SMOOTH_COEF_Q16 << 1)
+            };
+
+            // Smooth the inverse energies, then invert again.
+            let inverse = self.inv_noise_level[b];
+            let inverse = smlawb(inverse, inv_total.wrapping_sub(inverse), coef.max(min_coef));
+            self.inv_noise_level[b] = inverse;
+            self.noise_level[b] = (i32::MAX / inverse.max(1)).min(MAX_NOISE_LEVEL);
+        }
+    }
+}
+
+/// Splits `input` into decimated low and high bands with first-order allpass filters.
+fn split_bands(input: &[i16], state: &mut [i32; 2], low: &mut [i16], high: &mut [i16])
+    requires { (length input.now ≤ 2 * length low.old) × (length input.now ≤ 2 * length high.old) }
+    ensures { (length low.new ≡ length low.old) × (length high.new ≡ length high.old) }
+{
+    const A_FB1_20: i32 = 5394 << 1;
+    // `(opus_int16)(20623 << 1)`.
+    const A_FB1_21: i32 = -24290;
+    let [mut s0, mut s1] = *state;
+    for i in 0..input.len() / 2 {
+        // The allpass section for the even sample, in Q10.
+        let even = input[2 * i] as i32 * 1024;
+        let y = even.wrapping_sub(s0);
+        let x = smlawb(y, y, A_FB1_21);
+        let out1 = s0.wrapping_add(x);
+        s0 = even.wrapping_add(x);
+
+        // The allpass section for the odd sample.
+        let odd = input[2 * i + 1] as i32 * 1024;
+        let y = odd.wrapping_sub(s1);
+        let x = smulwb(y, A_FB1_20);
+        let out2 = s1.wrapping_add(x);
+        s1 = odd.wrapping_add(x);
+
+        low[i] = sat16(rshift_round(out2.wrapping_add(out1), 11));
+        high[i] = sat16(rshift_round(out2.wrapping_sub(out1), 11));
+    }
+    *state = [s0, s1];
+}
+
+/// An approximate sigmoid of a Q5 input, in Q15.
+fn sigmoid_q15(x_q5: i32) -> i32 {
+    const SLOPE_Q10: [i32; 6] = [237, 153, 73, 30, 12, 7];
+    const POS_Q15: [i32; 6] = [16384, 23955, 28861, 31213, 32178, 32548];
+    const NEG_Q15: [i32; 6] = [16384, 8812, 3906, 1554, 589, 219];
+    if x_q5 <= -6 * 32 {
+        0
+    } else if x_q5 >= 6 * 32 {
+        32767
+    } else if x_q5 < 0 {
+        // Linear interpolation of the table.
+        let size = (-x_q5).cast_unsigned();
+        let index = (size / 32) as usize;
+        NEG_Q15[index].wrapping_sub(SLOPE_Q10[index].wrapping_mul((size % 32).cast_signed()))
+    } else {
+        let size = x_q5.cast_unsigned();
+        let index = (size / 32) as usize;
+        POS_Q15[index].wrapping_add(SLOPE_Q10[index].wrapping_mul((size % 32).cast_signed()))
+    }
+}

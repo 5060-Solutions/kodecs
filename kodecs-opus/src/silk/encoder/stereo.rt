@@ -1,0 +1,336 @@
+//! Mid/side stereo encoding, from silk/stereo_LR_to_MS.c, stereo_find_predictor.c, stereo_quant_pred.c, and
+//! stereo_encode_pred.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::{LA_SHAPE_MS, Sink, code};
+use crate::silk::fixed::{
+    div32_varq, limit, low8, low16, rshift_round, sat16, smlabb, smlawb, smulbb, smulwb, sqrt_approx, sum_sqr_shift,
+};
+use crate::silk::layout::Layout;
+use crate::silk::stereo::{Frame, level_q13};
+use crate::silk::tables::{
+    STEREO_ONLY_CODE_MID_ICDF, STEREO_PRED_JOINT_ICDF, STEREO_PRED_QUANT_Q13, UNIFORM3_ICDF, UNIFORM5_ICDF,
+};
+use crate::silk::{MAX_FRAME_LENGTH, MAX_FRAMES_PER_PACKET, part};
+
+/// `STEREO_QUANT_SUB_STEPS`: levels between two table entries.
+const QUANT_SUB_STEPS: usize = 5;
+/// `STEREO_INTERP_LEN_MS`: how long the predictors and width take to change from the previous frame's.
+const INTERP_LEN_MS: usize = 8;
+/// `SILK_FIX_CONST(STEREO_RATIO_SMOOTH_COEF, 16)`, for 20 ms frames.
+const RATIO_SMOOTH_COEF_Q16: i32 = 655;
+/// `SILK_FIX_CONST(STEREO_RATIO_SMOOTH_COEF / 2, 16)`, for 10 ms frames.
+const RATIO_SMOOTH_COEF_10_MS_Q16: i32 = 328;
+
+/// Both predictors' indices.
+pub type PredictorIndices = [[i8; 3]; 2];
+
+/// The left/right to mid/side conversion's state.
+#[derive(Clone, Copy, Drop)]
+pub struct State {
+    pub pred_prev_q13: [i16; 2],
+    pub mid: [i16; 2],
+    pub side: [i16; 2],
+    /// The smoothed norms of the mid and residual signals, below and then above the crossover.
+    pub amplitudes: [[i32; 2]; 2],
+    pub smth_width_q14: i16,
+    pub width_prev_q14: i16,
+    pub silent_side_len: i16,
+    pub pred_ix: [PredictorIndices; MAX_FRAMES_PER_PACKET],
+    /// Each frame's flag that only the mid channel is coded.
+    pub mid_only: [bool; MAX_FRAMES_PER_PACKET],
+}
+
+pub const NEW: State = State {
+    pred_prev_q13: [0; 2],
+    mid: [0; 2],
+    side: [0; 2],
+    amplitudes: [[0; 2]; 2],
+    smth_width_q14: 0,
+    width_prev_q14: 0,
+    silent_side_len: 0,
+    pred_ix: [[[0; 3]; 2]; MAX_FRAMES_PER_PACKET],
+    mid_only: [false; MAX_FRAMES_PER_PACKET],
+};
+
+/// A signal, split into its smooth part and the rest.
+#[derive(Clone, Copy, Drop)]
+struct Split {
+    low: [i16; MAX_FRAME_LENGTH],
+    high: [i16; MAX_FRAME_LENGTH],
+}
+
+fn split(signal: &Frame, length: usize) -> Split
+    requires { length ≤ 320 }
+{
+    let mut low = [0i16; MAX_FRAME_LENGTH];
+    let mut high = [0i16; MAX_FRAME_LENGTH];
+    for n in 0..length {
+        let center = signal[n + 1] as i32;
+        let sum = rshift_round(signal[n] as i32 + signal[n + 2] as i32 + center * 2, 2);
+        low[n] = low16(sum);
+        high[n] = low16(center.wrapping_sub(sum));
+    }
+    Split { low, high }
+}
+
+impl State {
+    /// Converts frame `frame` of the packet from left and right in `x1` and `x2` to mid and side in place, and splits
+    /// `total_rate_bps` between them.
+    pub fn from_left_right(
+        &mut self,
+        x1: &mut Frame,
+        x2: &mut Frame,
+        frame: usize,
+        total_rate_bps: i32,
+        prev_speech_act_q8: i32,
+        to_mono: bool,
+        layout: Layout,
+    ) -> [i32; 2]
+        requires { frame < 3 }
+    {
+        let length = layout.frame;
+        let khz = (layout.khz as u32).cast_signed();
+        // `x1` becomes the mid signal in place.
+        let mut side = [0i16; MAX_FRAME_LENGTH + 2];
+        for n in 0..length + 2 {
+            let (left, right) = (x1[n] as i32, x2[n] as i32);
+            x1[n] = low16(rshift_round(left + right, 1));
+            side[n] = sat16(rshift_round(left - right, 1));
+        }
+
+        // Buffering.
+        let ([mid0, mid1], [side0, side1]) = (self.mid, self.side);
+        (x1[0], x1[1]) = (mid0, mid1);
+        (side[0], side[1]) = (side0, side1);
+        self.mid = [x1[length], x1[length + 1]];
+        self.side = [side[length], side[length + 1]];
+
+        // Find energies and predictors.
+        let is_10_ms_frame = layout.nb_subfr == 2;
+        let smooth_coef_q16 = if is_10_ms_frame { RATIO_SMOOTH_COEF_10_MS_Q16 } else { RATIO_SMOOTH_COEF_Q16 };
+        let smooth_coef_q16 = smulwb(smulbb(prev_speech_act_q8, prev_speech_act_q8), smooth_coef_q16);
+        let mids = split(x1, length);
+        let sides = split(&side, length);
+        let (low_ratio_q14, low_pred_q13) = find_predictor(
+            part(&mids.low, 0, length),
+            part(&sides.low, 0, length),
+            &mut self.amplitudes[0],
+            smooth_coef_q16,
+        );
+        let (high_ratio_q14, high_pred_q13) = find_predictor(
+            part(&mids.high, 0, length),
+            part(&sides.high, 0, length),
+            &mut self.amplitudes[1],
+            smooth_coef_q16,
+        );
+        let pred_q13 = [low_pred_q13, high_pred_q13];
+        // The ratio of the norms of the residual and mid signals.
+        let frac_q16 = smlabb(high_ratio_q14, low_ratio_q14, 3).min(1 << 16);
+
+        // Split the bitrate between mid and side, possibly reducing the stereo width.
+        // Subtract the approximate rate of the stereo parameters.
+        let total_rate_bps = total_rate_bps.wrapping_sub(if is_10_ms_frame { 1200 } else { 600 }).max(1);
+        let min_mid_rate_bps = smlabb(2000, khz, 600);
+        // By default, 8 parts for mid and 5 + 3 * frac for side.
+        let frac_3_q16 = frac_q16.wrapping_mul(3);
+        let mut mid_rate = div32_varq(total_rate_bps, frac_3_q16.wrapping_add((8 + 5) << 16), 16 + 3);
+        let mut side_rate;
+        let mut width_q14 = 1 << 14;
+        if mid_rate < min_mid_rate_bps {
+            mid_rate = min_mid_rate_bps;
+            side_rate = total_rate_bps.wrapping_sub(mid_rate);
+            // width = 4 * (2 * side_rate - min_rate) / ((1 + 3 * frac) * min_rate)
+            let width = div32_varq(
+                (side_rate << 1).wrapping_sub(min_mid_rate_bps),
+                smulwb(frac_3_q16.wrapping_add(1 << 16), min_mid_rate_bps),
+                14 + 2,
+            );
+            width_q14 = limit(width, 0, 1 << 14);
+        } else {
+            side_rate = total_rate_bps.wrapping_sub(mid_rate);
+        }
+
+        // Smoother.
+        let smooth_q14 = self.smth_width_q14 as i32;
+        self.smth_width_q14 = low16(smlawb(smooth_q14, width_q14.wrapping_sub(smooth_q14), smooth_coef_q16));
+        let smooth_q14 = self.smth_width_q14 as i32;
+
+        // At very low bitrates or for nearly amplitude panned input, code panned mono.
+        let scaled = [smulbb(smooth_q14, low_pred_q13) >> 14, smulbb(smooth_q14, high_pred_q13) >> 14];
+        let power = smulwb(frac_q16, smooth_q14);
+        let rate_8 = total_rate_bps.wrapping_mul(8);
+        let mut mid_only = false;
+        let (pred_q13, width_q14) = if to_mono {
+            // The last frame before a stereo to mono switch: collapse the width.
+            (quantize(&mut self.pred_ix[frame], [0; 2]), 0)
+        } else if self.width_prev_q14 == 0 && (rate_8 < min_mid_rate_bps.wrapping_mul(13) || power < 819) {
+            // Panned mono, the previous frame having zero width already.
+            let _ = quantize(&mut self.pred_ix[frame], scaled);
+            mid_rate = total_rate_bps;
+            side_rate = 0;
+            mid_only = true;
+            ([0; 2], 0)
+        } else if self.width_prev_q14 != 0 && (rate_8 < min_mid_rate_bps.wrapping_mul(11) || power < 328) {
+            // A transition to zero width.
+            let _ = quantize(&mut self.pred_ix[frame], scaled);
+            ([0; 2], 0)
+        } else if smooth_q14 > 15565 {
+            // Full width.
+            (quantize(&mut self.pred_ix[frame], pred_q13), 1 << 14)
+        } else {
+            // Reduced width.
+            (quantize(&mut self.pred_ix[frame], scaled), smooth_q14)
+        };
+
+        // Keep coding the side channel until its tapered output has been sent.
+        if mid_only {
+            let ms = (length as u32).cast_signed() - (INTERP_LEN_MS as u32).cast_signed() * khz;
+            self.silent_side_len = low16(self.silent_side_len as i32 + ms);
+            if (self.silent_side_len as i32) < (LA_SHAPE_MS as u32).cast_signed() * khz {
+                mid_only = false;
+            } else {
+                // Limited to avoid wrapping.
+                self.silent_side_len = 10000;
+            }
+        } else {
+            self.silent_side_len = 0;
+        }
+        self.mid_only[frame] = mid_only;
+
+        if !mid_only && side_rate < 1 {
+            side_rate = 1;
+            mid_rate = total_rate_bps.wrapping_sub(1).max(1);
+        }
+
+        self.predict_side(x1, &side, x2, pred_q13, width_q14, layout);
+        [mid_rate, side_rate]
+    }
+
+    /// Writes what the mid channel doesn't predict of the side channel, moving to the new predictors and width.
+    fn predict_side(
+        &mut self,
+        mid: &Frame,
+        side: &Frame,
+        out: &mut Frame,
+        pred_q13: [i32; 2],
+        width_q14: i32,
+        layout: Layout,
+    ) {
+        let interp_len = INTERP_LEN_MS * layout.khz;
+        let [prev0, prev1] = self.pred_prev_q13;
+        let (prev0, prev1) = (prev0 as i32, prev1 as i32);
+        let [next0, next1] = pred_q13;
+        let width_prev_q14 = self.width_prev_q14 as i32;
+        let mut pred0_q13 = -prev0;
+        let mut pred1_q13 = -prev1;
+        let mut width_q24 = width_prev_q14 * 1024;
+        let denom_q16 = 65536 / (interp_len as u32).cast_signed();
+        let delta0_q13 = rshift_round(smulbb(next0.wrapping_sub(prev0), denom_q16), 16);
+        let delta1_q13 = rshift_round(smulbb(next1.wrapping_sub(prev1), denom_q16), 16);
+        let delta_width_q24 = smulwb(width_q14.wrapping_sub(width_prev_q14), denom_q16) << 10;
+        for n in 0..layout.frame {
+            if n < interp_len {
+                pred0_q13 = pred0_q13.wrapping_sub(delta0_q13);
+                pred1_q13 = pred1_q13.wrapping_sub(delta1_q13);
+                width_q24 = width_q24.wrapping_add(delta_width_q24);
+            } else if n == interp_len {
+                pred0_q13 = next0.wrapping_neg();
+                pred1_q13 = next1.wrapping_neg();
+                width_q24 = width_q14 << 10;
+            }
+            let center = mid[n + 1] as i32;
+            // Q11, then Q8.
+            let sum = (mid[n] as i32 + mid[n + 2] as i32 + center * 2) << 9;
+            let sum = smlawb(smulwb(width_q24, side[n + 1] as i32), sum, pred0_q13);
+            let sum = smlawb(sum, center * 2048, pred1_q13);
+            out[n + 1] = sat16(rshift_round(sum, 8));
+        }
+        self.pred_prev_q13 = [low16(next0), low16(next1)];
+        self.width_prev_q14 = low16(width_q14);
+    }
+}
+
+/// The least-squares predictor of `y` from `x` in Q13, after the ratio of the smoothed residual and basis norms in Q14,
+/// updating those norms.
+fn find_predictor(x: &[i16], y: &[i16], amplitudes: &mut [i32; 2], smooth_coef_q16: i32) -> (i32, i32)
+    requires { length x.now ≡ length y.now }
+{
+    let (energy_x, scale_x) = sum_sqr_shift(x);
+    let (energy_y, scale_y) = sum_sqr_shift(y);
+    // Make it even.
+    let half = (scale_x.max(scale_y) + 1) / 2;
+    let scale = 2 * half;
+    let energy_y = energy_y >> (scale - scale_y).min(31);
+    let energy_x = (energy_x >> (scale - scale_x).min(31)).max(1);
+    let shift = scale.min(31);
+    let mut corr = 0i32;
+    for i in 0..x.len() {
+        corr = corr.wrapping_add(smulbb(x[i] as i32, y[i] as i32) >> shift);
+    }
+    let pred_q13 = limit(div32_varq(corr, energy_x, 13), -(1 << 14), 1 << 14);
+    let pred2_q10 = smulwb(pred_q13, pred_q13);
+
+    // Faster updates for signals with large predictors.
+    let smooth_coef_q16 = smooth_coef_q16.max(pred2_q10.saturating_abs());
+
+    // Smoothed mid and residual norms.
+    let [mid, residual] = *amplitudes;
+    let mid = smlawb(mid, (sqrt_approx(energy_x) << half).wrapping_sub(mid), smooth_coef_q16);
+    // The residual energy is energy_y - 2 * pred * corr + pred^2 * energy_x.
+    let energy = energy_y.wrapping_sub(smulwb(corr, pred_q13) << (3 + 1));
+    let energy = energy.wrapping_add(smulwb(energy_x, pred2_q10) << 6);
+    let residual = smlawb(residual, (sqrt_approx(energy) << half).wrapping_sub(residual), smooth_coef_q16);
+    *amplitudes = [mid, residual];
+
+    (limit(div32_varq(residual, mid.max(1), 14), 0, 32767), pred_q13)
+}
+
+/// Quantizes both predictors, then subtracts the second from the first as the decoder applies them.
+fn quantize(indices: &mut PredictorIndices, pred_q13: [i32; 2]) -> [i32; 2] {
+    let [first, second] = pred_q13;
+    let (low_ix, low_q13) = nearest_level(first);
+    let (high_ix, high_q13) = nearest_level(second);
+    *indices = [low_ix, high_ix];
+    [low_q13.wrapping_sub(high_q13), high_q13]
+}
+
+/// The level nearest to a predictor, and its three indices: brute force, until the error grows.
+fn nearest_level(pred_q13: i32) -> ([i8; 3], i32) {
+    let mut least_q13 = i32::MAX;
+    let mut nearest_q13 = 0;
+    let (mut entry, mut sub_step) = (0, 0);
+    for i in 0..STEREO_PRED_QUANT_Q13.len() - 1 {
+        let mut grew = false;
+        for j in 0..QUANT_SUB_STEPS {
+            let level = level_q13(i, j as i32);
+            let error_q13 = pred_q13.wrapping_sub(level).saturating_abs();
+            if error_q13 >= least_q13 {
+                grew = true;
+                break;
+            }
+            least_q13 = error_q13;
+            nearest_q13 = level;
+            (entry, sub_step) = (i as i32, j as i32);
+        }
+        if grew {
+            break;
+        }
+    }
+    ([low8(entry % 3), low8(sub_step), low8(entry / 3)], nearest_q13)
+}
+
+/// Encodes a frame's predictor indices.
+pub fn encode_pred(sink: &mut Sink<'_>, indices: &PredictorIndices) {
+    let joint = 5 * indices[0][2] as i32 + indices[1][2] as i32;
+    sink.symbol(code(joint), &STEREO_PRED_JOINT_ICDF);
+    for n in 0..2 {
+        sink.symbol(code(indices[n][0] as i32), &UNIFORM3_ICDF);
+        sink.symbol(code(indices[n][1] as i32), &UNIFORM5_ICDF);
+    }
+}
+
+/// Encodes whether only the mid channel is coded.
+pub fn encode_mid_only(sink: &mut Sink<'_>, mid_only: bool) {
+    sink.symbol(if mid_only { 1 } else { 0 }, &STEREO_ONLY_CODE_MID_ICDF);
+}

@@ -1,0 +1,196 @@
+//! Linear prediction filters, from silk/LPC_inv_pred_gain.c, LPC_analysis_filter.c, LPC_fit.c, bwexpander.c, and
+//! bwexpander_32.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::MAX_LPC_ORDER;
+use super::fixed::{
+    clz32, inverse32_varq, low16, low32, rshift_round, rshift_round64, sat16, smlabb, smmul, smulbb, smulww,
+};
+
+/// `SILK_FIX_CONST(0.99975, 24)`.
+const A_LIMIT: i32 = 16_773_022;
+/// `SILK_FIX_CONST(1.0 / MAX_PREDICTION_POWER_GAIN, 30)`, for a gain of 1e4.
+const MIN_INV_GAIN_Q30: i32 = 107_374;
+
+/// The inverse prediction gain of the first `order` of `a_q12` in Q30, or 0 when the filter is unstable.
+pub fn inverse_pred_gain(a_q12: &[i16; MAX_LPC_ORDER], order: usize) -> i32
+    requires { (0 < order) × (order ≤ 16) }
+{
+    let mut a_qa = [0i32; MAX_LPC_ORDER];
+    let mut dc_response = 0i32;
+    for k in 0..order {
+        let coef = a_q12[k] as i32;
+        dc_response = dc_response.wrapping_add(coef);
+        a_qa[k] = coef << 12;
+    }
+    // An unstable DC response needs no further work.
+    if dc_response >= 4096 {
+        return 0;
+    }
+    inverse_pred_gain_qa(&mut a_qa, order)
+}
+
+/// The reflection coefficient of `a` in Q31 is `-a / 2^24`. Gives it, and 1 minus its square in Q30.
+#[inline]
+fn reflection(a: i32) -> (i32, i32) {
+    let rc_q31 = (a << 7).wrapping_neg();
+    (rc_q31, (1i32 << 30).wrapping_sub(smmul(rc_q31, rc_q31)))
+}
+
+/// One coefficient of the next lower order, or none if it doesn't fit.
+#[inline]
+fn step_down(x: i32, y: i32, rc_q31: i32, rc_mult2: i32, mult2_q: u32) -> Option<i32>
+    requires { (1 ≤ mult2_q) × (mult2_q ≤ 32) }
+{
+    let product = low32(rshift_round64(y as i64 * rc_q31 as i64, 31));
+    let scaled = x.saturating_sub(product) as i64 * rc_mult2 as i64;
+    i32::try_from(rshift_round64(scaled, mult2_q)).ok()
+}
+
+/// As [`inverse_pred_gain`], for coefficients in Q24, which it overwrites.
+fn inverse_pred_gain_qa(a: &mut [i32; MAX_LPC_ORDER], order: usize) -> i32
+    requires { (0 < order) × (order ≤ 16) }
+{
+    let mut inv_gain_q30 = 1i32 << 30;
+    for step in 0..order {
+        let k = order - 1 - step;
+        if a[k] > A_LIMIT || a[k] < -A_LIMIT {
+            return 0;
+        }
+        let (rc_q31, rc_mult1_q30) = reflection(a[k]);
+        inv_gain_q30 = smmul(inv_gain_q30, rc_mult1_q30) << 2;
+        if inv_gain_q30 < MIN_INV_GAIN_Q30 {
+            return 0;
+        }
+        if k == 0 {
+            break;
+        }
+        // From 1 on, as `rc_mult1_q30` is over 0 if the gain is.
+        let mult2_q = (32 - clz32(rc_mult1_q30.wrapping_abs())).max(1);
+        let rc_mult2 = inverse32_varq(rc_mult1_q30, mult2_q + 30);
+        for n in 0..(k + 1) >> 1 {
+            let (first, last) = (a[n], a[k - n - 1]);
+            let Some(first_next) = step_down(first, last, rc_q31, rc_mult2, mult2_q.cast_unsigned()) else { return 0 };
+            a[n] = first_next;
+            let Some(last_next) = step_down(last, first, rc_q31, rc_mult2, mult2_q.cast_unsigned()) else { return 0 };
+            a[k - n - 1] = last_next;
+        }
+    }
+    inv_gain_q30
+}
+
+/// Filters `input` by the prediction error filter of `order` into `out`, zeroing its first `order`.
+#[inline]
+pub fn analysis_filter(out: &mut [i16], input: &[i16], b_q12: &[i16; MAX_LPC_ORDER], order: usize)
+    requires { (length out.old ≡ length input.now) × (order ≤ 16) × (order ≤ length input.now) }
+    ensures { length out.new ≡ length out.old }
+{
+    // The orders of SILK, which the compiler can unroll.
+    if order == 16 {
+        filter::<16>(out, input, b_q12);
+    } else if order == 10 {
+        filter::<10>(out, input, b_q12);
+    } else if order == 6 {
+        filter::<6>(out, input, b_q12);
+    } else {
+        for ix in order..input.len() {
+            let mut sum_q12 = 0i32;
+            for j in 0..order {
+                sum_q12 = smlabb(sum_q12, input[ix - 1 - j] as i32, b_q12[j] as i32);
+            }
+            out[ix] = residual(input[ix], sum_q12);
+        }
+        out.split_at_mut(order).0.fill(0);
+    }
+}
+
+#[inline(always)]
+fn residual(x: i16, prediction_q12: i32) -> i16 {
+    // Two wraps can cancel each other; only invalid streams wrap at all.
+    sat16(rshift_round((x as i32 * 4096).wrapping_sub(prediction_q12), 12))
+}
+
+fn filter<const ORDER: usize>(out: &mut [i16], input: &[i16], b_q12: &[i16; MAX_LPC_ORDER])
+    requires { (length out.old ≡ length input.now) × (ORDER ≤ 16) × (ORDER ≤ length input.now) }
+    ensures { length out.new ≡ length out.old }
+{
+    let b: [i16; ORDER] = core::slice::copy_chunk_at::<i16, ORDER>(b_q12, 0);
+    for ix in ORDER..input.len() {
+        let past: [i16; ORDER] = core::slice::copy_chunk_at::<i16, ORDER>(input, ix - ORDER);
+        let mut sum_q12 = 0i32;
+        for j in 0..ORDER {
+            sum_q12 = sum_q12.wrapping_add(past[ORDER - 1 - j] as i32 * b[j] as i32);
+        }
+        out[ix] = residual(input[ix], sum_q12);
+    }
+    out.split_at_mut(ORDER).0.fill(0);
+}
+
+/// The first `order` of `a_qin` in Q`q_in` as 16-bit coefficients in Q12, bandwidth expanding it so none wraps.
+pub fn fit(a_q12: &mut [i16; MAX_LPC_ORDER], a_qin: &mut [i32; MAX_LPC_ORDER], order: usize, q_in: u32)
+    requires { (0 < order) × (order ≤ 16) × (13 ≤ q_in) × (q_in ≤ 31) }
+{
+    let shift = q_in - 12;
+    for _ in 0..10 {
+        let mut max_abs = 0;
+        let mut index = 0i32;
+        for k in 0..order {
+            let abs = a_qin[k].wrapping_abs();
+            if abs > max_abs {
+                max_abs = abs;
+                index = k as i32;
+            }
+        }
+        let max_abs = rshift_round(max_abs, shift);
+        if max_abs <= 32767 {
+            for k in 0..order {
+                a_q12[k] = low16(rshift_round(a_qin[k], shift));
+            }
+            return;
+        }
+        // (i32::MAX >> 14) + i16::MAX.
+        let max_abs = max_abs.min(163_838);
+        // SILK_FIX_CONST(0.999, 16).
+        let excess = max_abs.wrapping_sub(32767) << 14;
+        // At least 2^13, as `max_abs` is over 2^15.
+        let scale = (max_abs.wrapping_mul(index.wrapping_add(1)) >> 2).max(1);
+        bwexpander_32(a_qin, order, 65470i32.wrapping_sub(excess / scale));
+    }
+    // Out of iterations: clip.
+    for k in 0..order {
+        let clipped = sat16(rshift_round(a_qin[k], shift));
+        a_q12[k] = clipped;
+        a_qin[k] = (clipped as i32) << shift;
+    }
+}
+
+/// The next power of a chirp. Rounding rather than `silk_SMULWB`, whose bias can make the filter unstable.
+#[inline]
+fn next_chirp(chirp_q16: i32, minus_one_q16: i32) -> i32 {
+    chirp_q16.wrapping_add(rshift_round(chirp_q16.wrapping_mul(minus_one_q16), 16))
+}
+
+/// Chirps (bandwidth expands) the first `order` of 16-bit AR coefficients.
+pub fn bwexpander(ar: &mut [i16; MAX_LPC_ORDER], order: usize, chirp_q16: i32)
+    requires { order ≤ 16 }
+{
+    let minus_one_q16 = chirp_q16.wrapping_sub(65536);
+    let mut chirp_q16 = chirp_q16;
+    for k in 0..order {
+        ar[k] = low16(rshift_round(chirp_q16.wrapping_mul(ar[k] as i32), 16));
+        chirp_q16 = next_chirp(chirp_q16, minus_one_q16);
+    }
+}
+
+/// Chirps (bandwidth expands) the first `order` of 32-bit AR coefficients.
+pub fn bwexpander_32(ar: &mut [i32], order: usize, chirp_q16: i32)
+    requires { order ≤ length ar.old }
+    ensures { length ar.new ≡ length ar.old }
+{
+    let minus_one_q16 = chirp_q16.wrapping_sub(65536);
+    let mut chirp_q16 = chirp_q16;
+    for k in 0..order {
+        ar[k] = smulww(chirp_q16, ar[k]);
+        chirp_q16 = next_chirp(chirp_q16, minus_one_q16);
+    }
+}

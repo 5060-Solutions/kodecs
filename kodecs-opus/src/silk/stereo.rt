@@ -1,0 +1,104 @@
+//! Mid/side stereo decoding, from silk/stereo_decode_pred.c and stereo_MS_to_LR.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::fixed::{low16, rshift_round, sat16, smlabb, smlawb, smulbb, smulwb};
+use super::tables::*;
+use super::{MAX_FRAME_LENGTH, Rate, symbol};
+use crate::decoder::Decoder as Range;
+
+/// `SILK_FIX_CONST(0.5 / STEREO_QUANT_SUB_STEPS, 16)`.
+pub const HALF_SUB_STEP_Q16: i32 = 6554;
+
+/// A frame after two samples of history.
+pub type Frame = [i16; MAX_FRAME_LENGTH + 2];
+
+/// The mid/side to left/right conversion state.
+#[derive(Clone, Copy, Drop)]
+pub struct Stereo {
+    pub pred_prev_q13: [i16; 2],
+    pub mid: [i16; 2],
+    pub side: [i16; 2],
+}
+
+pub const NEW: Stereo = Stereo { pred_prev_q13: [0; 2], mid: [0; 2], side: [0; 2] };
+
+/// The level that a predictor's three indices stand for, in Q13.
+#[inline]
+pub fn level_q13(entry: usize, sub_step: i32) -> i32
+    requires { entry < 15 }
+{
+    let low_q13 = STEREO_PRED_QUANT_Q13[entry] as i32;
+    let step_q13 = smulwb(STEREO_PRED_QUANT_Q13[entry + 1] as i32 - low_q13, HALF_SUB_STEP_Q16);
+    smlabb(low_q13, step_q13, (sub_step << 1).wrapping_add(1))
+}
+
+/// The mid/side predictors.
+pub fn decode_pred(range: &mut Range<'_>) -> [i32; 2] {
+    let joint = symbol(range, &STEREO_PRED_JOINT_ICDF);
+    let mid = decode_level(range, joint / 5);
+    let side = decode_level(range, joint % 5);
+    // Subtracting the second from the first helps when applying them.
+    [mid.wrapping_sub(side), side]
+}
+
+#[inline]
+fn decode_level(range: &mut Range<'_>, high: usize) -> i32
+    requires { high < 5 }
+{
+    let low = symbol(range, &UNIFORM3_ICDF);
+    let sub_step = symbol(range, &UNIFORM5_ICDF);
+    level_q13(low + 3 * high, sub_step as i32)
+}
+
+/// Whether only the mid channel is coded.
+pub fn decode_mid_only(range: &mut Range<'_>) -> bool {
+    symbol(range, &STEREO_ONLY_CODE_MID_ICDF) != 0
+}
+
+/// Mid/side to left/right in place.
+pub fn ms_to_lr(
+    state: &mut Stereo,
+    mid: &mut Frame,
+    side: &mut Frame,
+    pred_q13: [i32; 2],
+    rate: Rate,
+    frame_length: usize,
+)
+    requires { frame_length ≤ 320 }
+{
+    let [mid0, mid1] = state.mid;
+    let [side0, side1] = state.side;
+    (mid[0], mid[1]) = (mid0, mid1);
+    (side[0], side[1]) = (side0, side1);
+    state.mid = [mid[frame_length], mid[frame_length + 1]];
+    state.side = [side[frame_length], side[frame_length + 1]];
+
+    // Interpolate the predictors for 8 ms, adding the prediction to the side channel.
+    let interp_len = 8 * rate.khz();
+    let [prev0, prev1] = state.pred_prev_q13;
+    let (mut pred0_q13, mut pred1_q13) = (prev0 as i32, prev1 as i32);
+    let denom_q16 = 65536 / interp_len as i32;
+    let delta0_q13 = rshift_round(smulbb(pred_q13[0].wrapping_sub(pred0_q13), denom_q16), 16);
+    let delta1_q13 = rshift_round(smulbb(pred_q13[1].wrapping_sub(pred1_q13), denom_q16), 16);
+    for n in 0..frame_length {
+        if n < interp_len {
+            pred0_q13 = pred0_q13.wrapping_add(delta0_q13);
+            pred1_q13 = pred1_q13.wrapping_add(delta1_q13);
+        } else if n == interp_len {
+            pred0_q13 = pred_q13[0];
+            pred1_q13 = pred_q13[1];
+        }
+        let middle = mid[n + 1] as i32;
+        let sum = (mid[n] as i32 + mid[n + 2] as i32 + middle * 2) << 9;
+        let sum = smlawb(side[n + 1] as i32 * 256, sum, pred0_q13);
+        let sum = smlawb(sum, middle * 2048, pred1_q13);
+        side[n + 1] = sat16(rshift_round(sum, 8));
+    }
+    state.pred_prev_q13 = [low16(pred_q13[0]), low16(pred_q13[1])];
+
+    for n in 1..frame_length + 1 {
+        let (m, s) = (mid[n] as i32, side[n] as i32);
+        mid[n] = sat16(m + s);
+        side[n] = sat16(m - s);
+    }
+}

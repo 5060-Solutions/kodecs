@@ -1,0 +1,178 @@
+//! SILK, RFC 6716's linear prediction codec, from libopus's silk/. See LICENSE.
+//! Copyright (c) 2006-2011 Skype Limited.
+//!
+//! Every index is proved to be in bounds, no operation to overflow or panic, and every function to end. Where C may
+//! wrap, these wrap, so that a hostile packet decodes to noise. That the samples are libopus's is only tested.
+
+pub mod channel;
+pub mod cng;
+pub mod synthesis;
+pub mod decoder;
+pub mod encoder;
+pub mod fixed;
+pub mod gain;
+pub mod layout;
+pub mod lpc;
+pub mod nlsf;
+pub mod plc;
+pub mod pulses;
+pub mod resampler;
+pub mod stereo;
+pub mod tables;
+
+use crate::decoder::Decoder as Range;
+
+pub const MAX_NB_SUBFR: usize = 4;
+pub const MAX_LPC_ORDER: usize = 16;
+pub const LTP_ORDER: usize = 5;
+pub const MAX_FRAMES_PER_PACKET: usize = 3;
+/// 20 ms at 16 kHz.
+pub const MAX_FRAME_LENGTH: usize = 320;
+/// 5 ms at 16 kHz.
+pub const MAX_SUB_FRAME_LENGTH: usize = 80;
+/// 20 ms of long-term prediction history at 16 kHz.
+pub const MAX_LTP_MEM_LENGTH: usize = 320;
+
+/// SILK's internal sample rate.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Rate {
+    Khz8,
+    Khz12,
+    Khz16,
+}
+
+impl Rate {
+    #[inline]
+    pub fn khz(self) -> usize
+        ensures { (result ≡ 8) ⊎ (result ≡ 12) ⊎ (result ≡ 16) }
+    {
+        match self {
+            Rate::Khz8 => 8,
+            Rate::Khz12 => 12,
+            Rate::Khz16 => 16,
+        }
+    }
+
+    pub fn hz(self) -> i32 {
+        match self {
+            Rate::Khz8 => 8000,
+            Rate::Khz12 => 12000,
+            Rate::Khz16 => 16000,
+        }
+    }
+
+    #[inline]
+    pub fn lpc_order(self) -> usize
+        ensures { (result ≡ 10) ⊎ (result ≡ 16) }
+    {
+        match self {
+            Rate::Khz16 => 16,
+            _ => 10,
+        }
+    }
+}
+
+/// What a frame codes.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum SignalType {
+    Inactive,
+    Unvoiced,
+    Voiced,
+}
+
+impl SignalType {
+    /// Whether the frame is voiced, as an index into tables split that way.
+    #[inline]
+    pub fn voiced_index(self) -> usize
+        ensures { result < 2 }
+    {
+        match self {
+            SignalType::Voiced => 1,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub fn index(self) -> usize
+        ensures { result < 3 }
+    {
+        match self {
+            SignalType::Inactive => 0,
+            SignalType::Unvoiced => 1,
+            SignalType::Voiced => 2,
+        }
+    }
+
+    #[inline]
+    pub fn is_voiced(self) -> bool {
+        self.voiced_index() == 1
+    }
+}
+
+/// How a frame's parameters depend on the previous frame's.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Coding {
+    Independent,
+    IndependentNoLtpScaling,
+    Conditional,
+}
+
+impl Coding {
+    #[inline]
+    pub fn is_conditional(self) -> bool {
+        match self {
+            Coding::Conditional => true,
+            _ => false,
+        }
+    }
+}
+
+/// The next symbol of a table for 8 bits, all of which end in 0.
+#[inline]
+pub fn symbol(range: &mut Range<'_>, table: &[u8]) -> usize
+    requires { 0 < length table.now }
+    ensures { result < length table.now }
+{
+    match range.icdf(table, 8) {
+        Some(symbol) => symbol,
+        None => 0,
+    }
+}
+
+/// The table from an entry on, or its last entry if there are fewer.
+#[inline]
+pub fn tail(table: &[u8], at: usize) -> &[u8]
+    requires { 0 < length table.now }
+    ensures { (0 < length result.now) × (length result.now ≤ length table.now) }
+{
+    table.split_at(at.min(table.len() - 1)).1
+}
+
+/// Writes `from` into `to` from `at` on.
+#[inline]
+pub fn put<T: Copy>(to: &mut [T], at: usize, from: &[T])
+    requires { at + length from.now ≤ length to.old }
+    ensures { length to.new ≡ length to.old }
+{
+    for i in 0..from.len() {
+        to[at + i] = from[i];
+    }
+}
+
+/// The items from `start` until `end`.
+#[inline(always)]
+pub fn part<T>(from: &[T], start: usize, end: usize) -> &[T]
+    requires { (start ≤ end) × (end ≤ length from.now) }
+    ensures { length result.now ≡ end - start }
+{
+    from.split_at(end).0.split_at(start).1
+}
+
+/// As [`part`], to write to.
+#[inline(always)]
+pub fn part_mut<T>(from: &mut [T], start: usize, end: usize) -> &mut [T]
+    requires { (start ≤ end) × (end ≤ length from.old) }
+    ensures { (length result.old ≡ end - start) × (length from.new ≡ length from.old) }
+{
+    from.split_at_mut(end).0.split_at_mut(start).1
+}

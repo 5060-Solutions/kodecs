@@ -1,0 +1,422 @@
+//! One channel's encoder state and configuration, from silk/control_codec.c, control_SNR.c, control_audio_bandwidth.c,
+//! init_encoder.c, HP_variable_cutoff.c, and silk/float's encoder state.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::dsp::{self, Sample, ZERO};
+use super::filters::{self, LowPass, TRANSITION_FRAMES};
+use super::indices::Previous;
+use super::{LA_SHAPE_MS, SilkEncoderControl, VAD_N_BANDS, nsq, vad};
+use crate::silk::channel::{Indices, NO_INDICES};
+use crate::silk::fixed::{lin2log, smlawb, smulbb, smulwb};
+use crate::silk::layout::Layout;
+use crate::silk::resampler::{ApiRate, Resampler};
+use crate::silk::stereo::Frame;
+use crate::silk::{MAX_FRAME_LENGTH, MAX_FRAMES_PER_PACKET, MAX_LPC_ORDER, Rate, SignalType, part, part_mut};
+
+/// 20 ms of input history, the frame, and the shaping look-ahead.
+pub const X_BUF_LENGTH: usize = 2 * MAX_FRAME_LENGTH + LA_SHAPE_MS * 16;
+/// The history and the shaping look-ahead at 48 kHz.
+const MAX_API_BUF_SAMPLES: usize = (2 * 20 + LA_SHAPE_MS) * 48;
+
+const VARIABLE_HP_MIN_CUTOFF_HZ: i32 = 60;
+const VARIABLE_HP_MAX_CUTOFF_HZ: i32 = 100;
+/// `SILK_FIX_CONST( VARIABLE_HP_MAX_DELTA_FREQ, 7 )`, for 0.4.
+const VARIABLE_HP_MAX_DELTA_FREQ_Q7: i32 = 51;
+/// `SILK_FIX_CONST( VARIABLE_HP_SMTH_COEF1, 16 )`, for 0.1.
+const VARIABLE_HP_SMTH_COEF1_Q16: i32 = 6554;
+/// `SILK_FIX_CONST( 0.2, 16 )`.
+const LOSS_TO_GAIN_INCREASE_Q16: i32 = 13107;
+
+/// SNR targets divided by 21 per 400 bps above 4 kb/s, for 8 kHz.
+static TARGET_RATE_NB_21: [u8; 107] = [
+    0, 15, 39, 52, 61, 68, 74, 79, 84, 88, 92, 95, 99, 102, 105, 108, 111, 114, 117, 119, 122, 124, 126, 129, 131, 133,
+    135, 137, 139, 142, 143, 145, 147, 149, 151, 153, 155, 157, 158, 160, 162, 163, 165, 167, 168, 170, 171, 173, 174,
+    176, 177, 179, 180, 182, 183, 185, 186, 187, 189, 190, 192, 193, 194, 196, 197, 199, 200, 201, 203, 204, 205, 207,
+    208, 209, 211, 212, 213, 215, 216, 217, 219, 220, 221, 223, 224, 225, 227, 228, 230, 231, 232, 234, 235, 236, 238,
+    239, 241, 242, 243, 245, 246, 248, 249, 250, 252, 253, 255,
+];
+
+/// SNR targets divided by 21 per 400 bps above 4 kb/s, for 12 kHz.
+static TARGET_RATE_MB_21: [u8; 155] = [
+    0, 0, 28, 43, 52, 59, 65, 70, 74, 78, 81, 85, 87, 90, 93, 95, 98, 100, 102, 105, 107, 109, 111, 113, 115, 116, 118,
+    120, 122, 123, 125, 127, 128, 130, 131, 133, 134, 136, 137, 138, 140, 141, 143, 144, 145, 147, 148, 149, 151, 152,
+    153, 154, 156, 157, 158, 159, 160, 162, 163, 164, 165, 166, 167, 168, 169, 171, 172, 173, 174, 175, 176, 177, 178,
+    179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200,
+    201, 202, 203, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 214, 215, 216, 217, 218, 219, 220, 221,
+    222, 223, 224, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 236, 237, 238, 239, 240, 241, 242,
+    243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255,
+];
+
+/// SNR targets divided by 21 per 400 bps above 4 kb/s, for 16 kHz.
+static TARGET_RATE_WB_21: [u8; 191] = [
+    0, 0, 0, 8, 29, 41, 49, 56, 62, 66, 70, 74, 77, 80, 83, 86, 88, 91, 93, 95, 97, 99, 101, 103, 105, 107, 108, 110,
+    112, 113, 115, 116, 118, 119, 121, 122, 123, 125, 126, 127, 129, 130, 131, 132, 134, 135, 136, 137, 138, 140, 141,
+    142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 156, 157, 158, 159, 159, 160, 161, 162, 163, 164,
+    165, 166, 167, 168, 169, 170, 171, 171, 172, 173, 174, 175, 176, 177, 177, 178, 179, 180, 181, 181, 182, 183, 184,
+    185, 185, 186, 187, 188, 189, 189, 190, 191, 192, 192, 193, 194, 195, 195, 196, 197, 198, 198, 199, 200, 200, 201,
+    202, 203, 203, 204, 205, 206, 206, 207, 208, 209, 209, 210, 211, 211, 212, 213, 214, 214, 215, 216, 216, 217, 218,
+    219, 219, 220, 221, 221, 222, 223, 224, 224, 225, 226, 226, 227, 228, 229, 229, 230, 231, 232, 232, 233, 234, 234,
+    235, 236, 237, 237, 238, 239, 240, 240, 241, 242, 243, 243, 244, 245, 246, 246, 247, 248, 249, 249, 250, 251, 252,
+    253, 255,
+];
+
+/// `silk_shape_state_FLP`.
+#[derive(Clone, Copy, Drop)]
+pub struct ShapeState {
+    pub last_gain_index: i8,
+    pub harm_shape_gain_smth: Sample,
+    pub tilt_smth: Sample,
+}
+
+const NO_SHAPE: ShapeState = ShapeState { last_gain_index: 0, harm_shape_gain_smth: ZERO, tilt_smth: ZERO };
+
+/// One channel's encoder state: `silk_encoder_state_FLP`.
+#[derive(Clone, Copy, Drop)]
+pub struct Channel {
+    /// The internal rate, once configured.
+    pub rate: Option<Rate>,
+    /// Whether frames are 10 ms rather than 20 ms.
+    pub short: bool,
+    /// 10, 20, 40, or 60, once configured.
+    pub packet_size_ms: i32,
+    /// 0 to 10.
+    pub complexity: i32,
+    /// The smoothed log pitch frequency that the Opus layer's high-pass filter follows.
+    pub variable_hp_smth1_q15: i32,
+    pub lp: LowPass,
+    pub vad: vad::State,
+    pub nsq: nsq::QuantizerState,
+    pub prev_nlsf_q15: [i16; MAX_LPC_ORDER],
+    pub speech_activity_q8: i32,
+    pub lbrr_prev_last_gain_index: i8,
+    pub prev_signal_type: SignalType,
+    pub prev_lag: i32,
+    /// The API rate that `resampler` converts from.
+    pub api_rate: Option<ApiRate>,
+    pub packet_loss_perc: i32,
+    pub frame_counter: i32,
+    pub sum_log_gain_q7: i32,
+    pub first_frame_after_reset: bool,
+    pub controlled_since_last_payload: bool,
+    pub use_cbr: bool,
+    pub prefill: bool,
+    pub input_quality_bands_q15: [i32; VAD_N_BANDS],
+    pub input_tilt_q15: i32,
+    pub snr_db_q7: i32,
+    pub vad_flags: [bool; MAX_FRAMES_PER_PACKET],
+    pub lbrr_flag: bool,
+    pub lbrr_flags: [bool; MAX_FRAMES_PER_PACKET],
+    pub indices: Indices,
+    pub pulses: [i8; MAX_FRAME_LENGTH],
+    /// The resampled input, after two samples of history.
+    pub input_buf: Frame,
+    pub input_buf_ix: usize,
+    pub n_frames_encoded: usize,
+    pub ec_prev: Previous,
+    pub resampler: Resampler,
+    pub in_dtx: bool,
+    pub no_speech_counter: i32,
+    pub lbrr_enabled: bool,
+    pub lbrr_gain_increases: i32,
+    pub indices_lbrr: [Indices; MAX_FRAMES_PER_PACKET],
+    pub pulses_lbrr: [[i8; MAX_FRAME_LENGTH]; MAX_FRAMES_PER_PACKET],
+    pub shape: ShapeState,
+    /// Input history, the frame, and look-ahead, for pitch and noise shape analysis.
+    pub x_buf: [Sample; X_BUF_LENGTH],
+    /// The pitch estimator's normalized correlation.
+    pub ltp_corr: Sample,
+}
+
+/// `silk_init_encoder`: a channel that has encoded nothing yet.
+pub fn new() -> Channel {
+    Channel {
+        rate: None,
+        short: false,
+        packet_size_ms: 0,
+        complexity: 0,
+        variable_hp_smth1_q15: lin2log(VARIABLE_HP_MIN_CUTOFF_HZ << 16).wrapping_sub(16 << 7) << 8,
+        lp: filters::NEW,
+        vad: vad::NEW,
+        nsq: nsq::ZEROED,
+        prev_nlsf_q15: [0; MAX_LPC_ORDER],
+        speech_activity_q8: 0,
+        lbrr_prev_last_gain_index: 0,
+        prev_signal_type: SignalType::Inactive,
+        prev_lag: 0,
+        api_rate: None,
+        packet_loss_perc: 0,
+        frame_counter: 0,
+        sum_log_gain_q7: 0,
+        // Deactivates NLSF interpolation and pitch prediction.
+        first_frame_after_reset: true,
+        controlled_since_last_payload: false,
+        use_cbr: false,
+        prefill: false,
+        input_quality_bands_q15: [0; VAD_N_BANDS],
+        input_tilt_q15: 0,
+        snr_db_q7: 0,
+        vad_flags: [false; MAX_FRAMES_PER_PACKET],
+        lbrr_flag: false,
+        lbrr_flags: [false; MAX_FRAMES_PER_PACKET],
+        indices: NO_INDICES,
+        pulses: [0; MAX_FRAME_LENGTH],
+        input_buf: [0; MAX_FRAME_LENGTH + 2],
+        input_buf_ix: 0,
+        n_frames_encoded: 0,
+        ec_prev: Previous { voiced: false, lag_index: 0 },
+        // Replaced once the rates are known.
+        resampler: Resampler::for_encoder(ApiRate::Khz16, Rate::Khz16),
+        in_dtx: false,
+        no_speech_counter: 0,
+        lbrr_enabled: false,
+        lbrr_gain_increases: 0,
+        indices_lbrr: [NO_INDICES; MAX_FRAMES_PER_PACKET],
+        pulses_lbrr: [[0; MAX_FRAME_LENGTH]; MAX_FRAMES_PER_PACKET],
+        shape: NO_SHAPE,
+        x_buf: [ZERO; X_BUF_LENGTH],
+        ltp_corr: ZERO,
+    }
+}
+
+/// The highest internal rate up to `hz`, or the lowest one.
+fn rate_up_to(hz: i32) -> Rate {
+    if hz >= 16000 {
+        Rate::Khz16
+    } else if hz >= 12000 {
+        Rate::Khz12
+    } else {
+        Rate::Khz8
+    }
+}
+
+impl Channel {
+    /// The frame's index in its packet, which it only cuts if no packet has it.
+    #[inline]
+    pub fn frame_index(&self) -> usize
+        ensures { result < 3 }
+    {
+        self.n_frames_encoded.min(MAX_FRAMES_PER_PACKET - 1)
+    }
+
+    /// `silk_control_encoder`: applies `control`, fully only at the start of a packet, and gives the internal rate.
+    pub fn configure(
+        &mut self,
+        control: &mut SilkEncoderControl,
+        api_rate: ApiRate,
+        allow_bandwidth_switch: bool,
+        force_rate: Option<Rate>,
+    ) -> Rate {
+        self.use_cbr = control.use_cbr;
+        if self.controlled_since_last_payload && !self.prefill {
+            if let Some(rate) = self.rate {
+                // The API rate may have changed in the middle of a packet.
+                self.set_up_resampler(rate, api_rate);
+                return rate;
+            }
+        }
+
+        // No frames of this packet are coded yet.
+        let chosen = self.choose_rate(control, api_rate, allow_bandwidth_switch);
+        let rate = match force_rate {
+            Some(rate) => rate,
+            None => chosen,
+        };
+        self.set_up_resampler(rate, api_rate);
+        self.set_rate(rate, control.payload_size_ms);
+        self.complexity = control.complexity;
+        self.packet_loss_perc = control.packet_loss_percentage;
+
+        // `silk_setup_LBRR`: whether this packet codes redundancy, and how much coarser.
+        if control.lbrr_coded {
+            self.lbrr_gain_increases = if self.lbrr_enabled {
+                7i32.wrapping_sub(smulwb(self.packet_loss_perc, LOSS_TO_GAIN_INCREASE_Q16)).max(3)
+            } else {
+                // The previous packet had no redundancy, so it was coded at a higher rate.
+                7
+            };
+        }
+        self.lbrr_enabled = control.lbrr_coded;
+        self.controlled_since_last_payload = true;
+        rate
+    }
+
+    /// `silk_setup_resamplers`: prepares the input resampler, carrying the buffered analysis history over a rate change.
+    fn set_up_resampler(&mut self, rate: Rate, api_rate: ApiRate) {
+        let Some(old_rate) = self.rate else {
+            self.resampler = Resampler::for_encoder(api_rate, rate);
+            self.api_rate = Some(api_rate);
+            return;
+        };
+        if old_rate == rate && self.api_rate == Some(api_rate) {
+            return;
+        }
+        let length_ms = (if self.short { 20 } else { 40 }) + LA_SHAPE_MS;
+        let old_samples = length_ms * old_rate.khz();
+        let api_samples = length_ms * api_rate.khz();
+        let new_samples = length_ms * rate.khz();
+        let mut history = [0i16; X_BUF_LENGTH];
+        dsp::float2short(&mut history, part(&self.x_buf, 0, old_samples));
+
+        // Resample the history up to the API rate, then down to the new internal rate.
+        let mut up = Resampler::for_decoder(old_rate, api_rate);
+        let mut at_api_rate = [0i16; MAX_API_BUF_SAMPLES];
+        up.process(part_mut(&mut at_api_rate, 0, api_samples), part(&history, 0, old_samples));
+        self.resampler = Resampler::for_encoder(api_rate, rate);
+        self.resampler.process(part_mut(&mut history, 0, new_samples), part(&at_api_rate, 0, api_samples));
+        dsp::short2float(&mut self.x_buf, part(&history, 0, new_samples));
+        self.api_rate = Some(api_rate);
+    }
+
+    /// `silk_setup_fs`: sets the packet size and internal rate, resetting the state that the rate shapes when it changes.
+    fn set_rate(&mut self, rate: Rate, packet_size_ms: i32) {
+        self.packet_size_ms = packet_size_ms;
+        self.short = packet_size_ms <= 10;
+        if self.rate == Some(rate) {
+            return;
+        }
+        self.restart();
+        self.input_buf_ix = 0;
+        self.n_frames_encoded = 0;
+        self.rate = Some(rate);
+    }
+
+    /// Forgets the signal, as when its rate changes, or when the side channel resumes after frames without it.
+    pub fn restart(&mut self) {
+        self.shape = ShapeState { last_gain_index: 10, ..NO_SHAPE };
+        self.nsq = nsq::RESET;
+        self.prev_nlsf_q15 = [0; MAX_LPC_ORDER];
+        self.lp.state = [0; 2];
+        self.prev_lag = 100;
+        self.first_frame_after_reset = true;
+        self.prev_signal_type = SignalType::Inactive;
+    }
+
+    /// `silk_control_audio_bandwidth`: the internal rate, stepping the bandwidth switching state machine.
+    fn choose_rate(
+        &mut self,
+        control: &mut SilkEncoderControl,
+        api_rate: ApiRate,
+        allow_bandwidth_switch: bool,
+    ) -> Rate {
+        let api_hz = (api_rate.khz() as i32) * 1000;
+        let desired_hz = control.desired_internal_sample_rate;
+        // A bandwidth switching reset remembers the rate before it.
+        let known = match self.rate {
+            Some(rate) => Some(rate),
+            None => self.lp.saved_rate,
+        };
+        let Some(rate) = known else {
+            // Just initialized.
+            return rate_up_to(desired_hz.min(api_hz));
+        };
+        let hz = rate.hz();
+        if hz > api_hz || hz > control.max_internal_sample_rate || hz < control.min_internal_sample_rate {
+            // Never above the API rate or the maximum, nor below the minimum.
+            return rate_up_to(api_hz.min(control.max_internal_sample_rate).max(control.min_internal_sample_rate));
+        }
+
+        let lp = &mut self.lp;
+        if lp.frame >= TRANSITION_FRAMES {
+            // The transition is over.
+            lp.mode = 0;
+        }
+        if !allow_bandwidth_switch && !control.opus_can_switch {
+            return rate;
+        }
+        if hz > desired_hz {
+            // Switch down.
+            if lp.mode == 0 {
+                lp.frame = TRANSITION_FRAMES;
+                lp.state = [0; 2];
+            }
+            if control.opus_can_switch {
+                lp.mode = 0;
+                return if rate == Rate::Khz16 { Rate::Khz12 } else { Rate::Khz8 };
+            }
+            if lp.frame <= 0 {
+                control.switch_ready = true;
+                control.make_room();
+            } else {
+                // Down, at double speed.
+                lp.mode = -2;
+            }
+        } else if hz < desired_hz {
+            // Switch up.
+            if control.opus_can_switch {
+                lp.frame = 0;
+                lp.state = [0; 2];
+                lp.mode = 1;
+                return if rate == Rate::Khz8 { Rate::Khz12 } else { Rate::Khz16 };
+            }
+            if lp.mode == 0 {
+                control.switch_ready = true;
+                control.make_room();
+            } else {
+                lp.mode = 1;
+            }
+        } else if lp.mode < 0 {
+            lp.mode = 1;
+        }
+        rate
+    }
+
+    /// `silk_control_SNR`: sets the quantizer's SNR for a target rate.
+    pub fn target(&mut self, target_rate_bps: i32, layout: Layout) {
+        let mut rate_bps = target_rate_bps;
+        if layout.nb_subfr == 2 {
+            rate_bps = rate_bps.wrapping_sub(if layout.khz == 16 { 2001 } else { 2000 });
+        }
+        let table: &[u8] = match layout.khz {
+            8 => &TARGET_RATE_NB_21,
+            12 => &TARGET_RATE_MB_21,
+            _ => &TARGET_RATE_WB_21,
+        };
+        let id = rate_bps.wrapping_add(200) / 400 - 10;
+        self.snr_db_q7 = if id <= 0 {
+            0
+        } else {
+            table[(id.cast_unsigned() as usize).min(table.len() - 1)] as i32 * 21
+        };
+    }
+
+    /// `silk_HP_variable_cutoff`: tracks the low end of the pitch range, for the Opus layer's high-pass filter.
+    pub fn track_pitch(&mut self, layout: Layout) {
+        if !self.prev_signal_type.is_voiced() {
+            return;
+        }
+        // The difference in the log domain.
+        let khz = (layout.khz as u32).cast_signed();
+        let pitch_freq_hz_q16 = ((khz * 1000) << 16) / self.prev_lag.max(1);
+        let pitch_freq_log_q7 = lin2log(pitch_freq_hz_q16).wrapping_sub(16 << 7);
+
+        // Adjust by quality.
+        let quality_q15 = self.input_quality_bands_q15[0];
+        let above_q7 = pitch_freq_log_q7.wrapping_sub(lin2log(VARIABLE_HP_MIN_CUTOFF_HZ << 16).wrapping_sub(16 << 7));
+        let weight = smulwb(quality_q15.wrapping_neg() << 2, quality_q15);
+        let pitch_freq_log_q7 = smlawb(pitch_freq_log_q7, weight, above_q7);
+
+        let mut delta_freq_q7 = pitch_freq_log_q7.wrapping_sub(self.variable_hp_smth1_q15 >> 8);
+        if delta_freq_q7 < 0 {
+            // Smooth less when falling, to track close to the minimum.
+            delta_freq_q7 = delta_freq_q7.wrapping_mul(3);
+        }
+        // Limit the impact of pitch estimation outliers.
+        let delta_freq_q7 = delta_freq_q7.clamp(-VARIABLE_HP_MAX_DELTA_FREQ_Q7, VARIABLE_HP_MAX_DELTA_FREQ_Q7);
+        self.variable_hp_smth1_q15 = smlawb(
+            self.variable_hp_smth1_q15,
+            smulbb(self.speech_activity_q8, delta_freq_q7),
+            VARIABLE_HP_SMTH_COEF1_Q16,
+        )
+        .max(lin2log(VARIABLE_HP_MIN_CUTOFF_HZ) << 8)
+        .min(lin2log(VARIABLE_HP_MAX_CUTOFF_HZ) << 8);
+    }
+
+    /// `silk_resampler`: resamples `input` into the input buffer, after the samples that it already holds.
+    pub fn resample(&mut self, layout: Layout, api_rate: ApiRate, input: &[i16])
+        requires { length input.now ≤ 960 }
+    {
+        let start = self.input_buf_ix.min(MAX_FRAME_LENGTH) + 2;
+        let samples = (input.len() * layout.khz / api_rate.khz()).min(MAX_FRAME_LENGTH + 2 - start);
+        self.resampler.process(part_mut(&mut self.input_buf, start, start + samples), input);
+    }
+}

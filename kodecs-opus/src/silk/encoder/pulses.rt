@@ -1,0 +1,204 @@
+//! Excitation pulse encoding, from silk/encode_pulses.c, shell_coder.c, and code_signs.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::Sink;
+use crate::silk::layout::Layout;
+use crate::silk::pulses::{MAX_NB_SHELL_BLOCKS, N_RATE_LEVELS, SHELL_CODEC_FRAME_LENGTH, SILK_MAX_PULSES};
+use crate::silk::tables::*;
+use crate::silk::{MAX_FRAME_LENGTH, SignalType, tail};
+
+/// `silk_pulses_per_block_BITS_Q5`: the cost of each block pulse count, per rate level.
+static PULSES_PER_BLOCK_BITS_Q5: [[u8; SILK_MAX_PULSES + 2]; N_RATE_LEVELS - 1] = [
+    [31, 57, 107, 160, 205, 205, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+    [69, 47, 67, 111, 166, 205, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+    [82, 74, 79, 95, 109, 128, 145, 160, 173, 205, 205, 205, 224, 255, 255, 224, 255, 224],
+    [125, 74, 59, 69, 97, 141, 182, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+    [173, 115, 85, 73, 76, 92, 115, 145, 173, 205, 224, 224, 255, 255, 255, 255, 255, 255],
+    [166, 134, 113, 102, 101, 102, 107, 118, 125, 138, 145, 155, 166, 182, 192, 192, 205, 150],
+    [224, 182, 134, 101, 83, 79, 85, 97, 120, 145, 173, 205, 224, 255, 255, 255, 255, 255],
+    [255, 224, 192, 150, 120, 101, 92, 89, 93, 102, 118, 134, 160, 182, 192, 224, 224, 224],
+    [255, 224, 224, 182, 155, 134, 118, 109, 104, 102, 106, 111, 118, 131, 145, 160, 173, 131],
+];
+
+/// `silk_rate_levels_BITS_Q5`: the cost of each rate level, unvoiced then voiced.
+static RATE_LEVELS_BITS_Q5: [[u8; N_RATE_LEVELS - 1]; 2] =
+    [[131, 74, 141, 79, 80, 138, 95, 104, 134], [95, 99, 91, 125, 93, 76, 123, 115, 123]];
+
+/// One block's pulses, their amplitudes halved until every level of the shell tree fits.
+#[derive(Clone, Copy, Drop)]
+struct Block {
+    amplitudes: [u32; SHELL_CODEC_FRAME_LENGTH],
+    count: usize,
+    halvings: u32,
+    ghost codable: { (count ≤ 16) × (halvings ≤ 8) },
+}
+
+/// Encodes a frame's pulses in whole shell blocks, zeroing in `pulses` what the last one has past the frame.
+pub fn encode(
+    sink: &mut Sink<'_>,
+    signal_type: SignalType,
+    quant_offset_type: usize,
+    pulses: &mut [i8; MAX_FRAME_LENGTH],
+    layout: Layout,
+) {
+    // 10 ms at 12 kHz is 7.5 blocks, rounded up.
+    let count = (layout.frame + 15) / 16;
+    for i in layout.frame..count * 16 {
+        pulses[i] = 0;
+    }
+
+    let mut blocks = [Block { amplitudes: [0; SHELL_CODEC_FRAME_LENGTH], count: 0, halvings: 0 }; MAX_NB_SHELL_BLOCKS];
+    for i in 0..count {
+        blocks[i] = shell_block(core::slice::copy_chunk_at::<i8, 16>(pulses, 16 * i));
+    }
+
+    // The rate level that codes the block counts in the fewest bits.
+    let voiced = signal_type.voiced_index();
+    let mut min_bits_q5 = u32::MAX;
+    let mut rate_level = 0;
+    for level in 0..N_RATE_LEVELS - 1 {
+        let bits_q5 = rate_level_bits(level, voiced, blocks.split_at(count).0);
+        if bits_q5 < min_bits_q5 {
+            min_bits_q5 = bits_q5;
+            rate_level = level;
+        }
+    }
+    let rate_level = rate_level.min(N_RATE_LEVELS - 2);
+    sink.symbol(rate_level, &RATE_LEVELS_ICDF[voiced]);
+
+    // The block counts, each halving escaped with the count SILK_MAX_PULSES + 1.
+    for i in 0..count {
+        let block = blocks[i];
+        for n in 0..block.halvings {
+            let level = if n == 0 { rate_level } else { N_RATE_LEVELS - 1 };
+            sink.symbol(SILK_MAX_PULSES + 1, &PULSES_PER_BLOCK_ICDF[level]);
+        }
+        let level = if block.halvings == 0 { rate_level } else { N_RATE_LEVELS - 1 };
+        sink.symbol(block.count, &PULSES_PER_BLOCK_ICDF[level]);
+    }
+
+    for i in 0..count {
+        if blocks[i].count > 0 {
+            encode_shell(sink, &blocks[i].amplitudes);
+        }
+    }
+
+    // The low bits that the halvings dropped, most significant first.
+    for i in 0..count {
+        let halvings = blocks[i].halvings;
+        if halvings == 0 {
+            continue;
+        }
+        for k in 0..SHELL_CODEC_FRAME_LENGTH {
+            // An amplitude of 128 has no low bits, as C narrows it to 8 bits.
+            let amplitude = pulses[16 * i + k].unsigned_abs() as usize;
+            for bit in 0..halvings {
+                sink.symbol((amplitude >> (halvings - 1 - bit)) & 1, &LSB_ICDF);
+            }
+        }
+    }
+
+    // The sign of each nonzero pulse.
+    let signs = 7 * ((quant_offset_type & 1) + 2 * signal_type.index());
+    for i in 0..(layout.frame + 8) / 16 {
+        let block = blocks[i].count;
+        if block == 0 {
+            continue;
+        }
+        let icdf = [SIGN_ICDF[signs + block.min(6)], 0];
+        for k in 0..SHELL_CODEC_FRAME_LENGTH {
+            let pulse = pulses[16 * i + k];
+            if pulse != 0 {
+                sink.symbol(if pulse > 0 { 1 } else { 0 }, &icdf);
+            }
+        }
+    }
+}
+
+fn rate_level_bits(level: usize, voiced: usize, blocks: &[Block]) -> u32
+    requires { (level < 9) × (voiced < 2) }
+{
+    let costs = &PULSES_PER_BLOCK_BITS_Q5[level];
+    let mut bits_q5 = RATE_LEVELS_BITS_Q5[voiced][level] as u32;
+    for i in 0..blocks.len() {
+        let symbol = if blocks[i].halvings > 0 { SILK_MAX_PULSES + 1 } else { blocks[i].count };
+        bits_q5 = bits_q5.wrapping_add(costs[symbol] as u32);
+    }
+    bits_q5
+}
+
+fn shell_block(pulses: [i8; SHELL_CODEC_FRAME_LENGTH]) -> Block {
+    let mut amplitudes = [0u32; SHELL_CODEC_FRAME_LENGTH];
+    for i in 0..SHELL_CODEC_FRAME_LENGTH {
+        amplitudes[i] = pulses[i].unsigned_abs() as u32;
+    }
+    // Eight halvings leave nothing of 8 bits.
+    for halvings in 0..8 {
+        if let Some(count) = tree_count(&amplitudes) {
+            return Block { amplitudes, count: count.min(SILK_MAX_PULSES), halvings };
+        }
+        for i in 0..SHELL_CODEC_FRAME_LENGTH {
+            amplitudes[i] >>= 1;
+        }
+    }
+    Block { amplitudes, count: 0, halvings: 8 }
+}
+
+/// The block's pulse count, or `None` if any level of the shell tree has more than its codebook.
+#[inline]
+fn tree_count(amplitudes: &[u32; SHELL_CODEC_FRAME_LENGTH]) -> Option<usize> {
+    let ones = halve::<16, 8>(amplitudes);
+    let twos = halve::<8, 4>(&ones);
+    let fours = halve::<4, 2>(&twos);
+    let total = fours[0].wrapping_add(fours[1]);
+    // `silk_max_pulses_table`.
+    if over(&ones, 8) || over(&twos, 10) || over(&fours, 12) || total > 16 { None } else { Some(total as usize) }
+}
+
+#[inline]
+fn over(counts: &[u32], most: u32) -> bool {
+    let mut any = false;
+    for i in 0..counts.len() {
+        any |= counts[i] > most;
+    }
+    any
+}
+
+/// The next level of the shell tree: each pair's sum.
+#[inline]
+fn halve<const N: usize, const HALF: usize>(counts: &[u32; N]) -> [u32; HALF]
+    requires { 2 * HALF ≤ N }
+{
+    let mut sums = [0u32; HALF];
+    for k in 0..HALF {
+        sums[k] = counts[2 * k].wrapping_add(counts[2 * k + 1]);
+    }
+    sums
+}
+
+/// Encodes one block as a binary tree, each parent's children depth first.
+fn encode_shell(sink: &mut Sink<'_>, leaves: &[u32; SHELL_CODEC_FRAME_LENGTH]) {
+    let ones = halve::<16, 8>(leaves);
+    let twos = halve::<8, 4>(&ones);
+    let fours = halve::<4, 2>(&twos);
+    encode_split(sink, fours[0], fours[0].wrapping_add(fours[1]), &SHELL_CODE_TABLE3);
+    for four in 0..2 {
+        encode_split(sink, twos[2 * four], fours[four], &SHELL_CODE_TABLE2);
+        for two in 2 * four..2 * four + 2 {
+            encode_split(sink, ones[2 * two], twos[two], &SHELL_CODE_TABLE1);
+            for one in 2 * two..2 * two + 2 {
+                encode_split(sink, leaves[2 * one], ones[one], &SHELL_CODE_TABLE0);
+            }
+        }
+    }
+}
+
+/// Codes how a parent's pulses split, as its first child's.
+fn encode_split(sink: &mut Sink<'_>, child: u32, parent: u32, table: &[u8])
+    requires { 0 < length table.now }
+{
+    if parent > 0 {
+        let offset = SHELL_CODE_TABLE_OFFSETS[parent.min(16) as usize] as usize;
+        sink.symbol(child as usize, tail(table, offset));
+    }
+}

@@ -1,0 +1,124 @@
+//! Excitation pulse decoding, from silk/decode_pulses.c, shell_coder.c, and code_signs.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::fixed::low16;
+use super::tables::*;
+use super::{MAX_FRAME_LENGTH, SignalType, symbol, tail};
+use crate::decoder::Decoder as Range;
+
+pub const SHELL_CODEC_FRAME_LENGTH: usize = 16;
+pub const MAX_NB_SHELL_BLOCKS: usize = MAX_FRAME_LENGTH / SHELL_CODEC_FRAME_LENGTH;
+pub const N_RATE_LEVELS: usize = 10;
+pub const SILK_MAX_PULSES: usize = 16;
+
+/// Decodes a frame's signed pulses into `pulses`, in blocks of 16 covering `frame_length`.
+pub fn decode(
+    range: &mut Range<'_>,
+    pulses: &mut [i16; MAX_FRAME_LENGTH],
+    signal_type: SignalType,
+    quant_offset_type: usize,
+    frame_length: usize,
+)
+    requires { (quant_offset_type < 2) × (frame_length ≤ 320) }
+{
+    let rate_level = symbol(range, &RATE_LEVELS_ICDF[signal_type.voiced_index()]);
+    // 10 ms at 12 kHz is 7.5 blocks, rounded up.
+    let blocks = (frame_length + 15) / 16;
+
+    // The pulse count of each block, with an escape to code low bits separately.
+    let mut sums = [0u8; MAX_NB_SHELL_BLOCKS];
+    let mut lshifts = [0u8; MAX_NB_SHELL_BLOCKS];
+    for block in 0..blocks {
+        (sums[block], lshifts[block]) = pulse_count(range, rate_level);
+    }
+
+    for block in 0..blocks {
+        let out = core::slice::chunk_at_mut::<i16, 16>(pulses, 16 * block);
+        *out = if sums[block] > 0 { shell_decode(range, sums[block].min(16)) } else { [0; 16] };
+    }
+
+    // Low bits.
+    for block in 0..blocks {
+        if lshifts[block] == 0 {
+            continue;
+        }
+        for i in 0..16 {
+            let mut abs = pulses[16 * block + i] as i32;
+            for _ in 0..lshifts[block] {
+                abs = (abs << 1).wrapping_add(symbol(range, &LSB_ICDF) as i32);
+            }
+            pulses[16 * block + i] = low16(abs);
+        }
+    }
+
+    // The sign of each nonzero pulse.
+    let signs = 7 * (quant_offset_type + 2 * signal_type.index());
+    for block in 0..(frame_length + 8) / 16 {
+        if sums[block] == 0 && lshifts[block] == 0 {
+            continue;
+        }
+        let icdf = [SIGN_ICDF[signs + sums[block].min(6) as usize], 0];
+        for i in 0..16 {
+            let pulse = pulses[16 * block + i];
+            if pulse > 0 && symbol(range, &icdf) == 0 {
+                pulses[16 * block + i] = pulse.wrapping_neg();
+            }
+        }
+    }
+}
+
+/// How many pulses a block has, and how many low bits each of them has besides.
+#[inline]
+fn pulse_count(range: &mut Range<'_>, rate_level: usize) -> (u8, u8)
+    requires { rate_level < 10 }
+{
+    let mut sum = symbol(range, &PULSES_PER_BLOCK_ICDF[rate_level]);
+    let mut lshift = 0u8;
+    'escapes: while sum == SILK_MAX_PULSES + 1 && lshift < 10 {
+        lshift += 1;
+        // After 10 low bits, the shifted table no longer allows the escape.
+        let skip = if lshift == 10 { 1 } else { 0 };
+        sum = symbol(range, tail(&PULSES_PER_BLOCK_ICDF[N_RATE_LEVELS - 1], skip));
+    }
+    (sum.min(SILK_MAX_PULSES) as u8, lshift)
+}
+
+/// How many of `total` pulses are in the first half.
+#[inline]
+fn split(range: &mut Range<'_>, total: u8, table: &[u8; 152]) -> [u8; 2]
+    requires { total ≤ 16 }
+{
+    if total == 0 {
+        return [0, 0];
+    }
+    let at = SHELL_CODE_TABLE_OFFSETS[total as usize] as usize;
+    // Each part of the table has an entry for each count up to its total.
+    let first = symbol(range, tail(table, at)).min(total as usize) as u8;
+    [first, total - first]
+}
+
+/// The pulses of a quarter of a block, of which it has `total`.
+#[inline]
+fn quarter(range: &mut Range<'_>, total: u8) -> [u8; 4] {
+    let [a, b] = split(range, total.min(16), &SHELL_CODE_TABLE1);
+    let [p, q] = split(range, a.min(16), &SHELL_CODE_TABLE0);
+    let [r, s] = split(range, b.min(16), &SHELL_CODE_TABLE0);
+    [p, q, r, s]
+}
+
+/// One block of 16 pulse amplitudes summing to `total`, as a binary tree.
+fn shell_decode(range: &mut Range<'_>, total: u8) -> [i16; 16]
+    requires { total ≤ 16 }
+{
+    let [left, right] = split(range, total, &SHELL_CODE_TABLE3);
+    let [a, b] = split(range, left.min(16), &SHELL_CODE_TABLE2);
+    let (a, b) = (quarter(range, a), quarter(range, b));
+    let [c, d] = split(range, right.min(16), &SHELL_CODE_TABLE2);
+    let (c, d) = (quarter(range, c), quarter(range, d));
+    [
+        a[0] as i16, a[1] as i16, a[2] as i16, a[3] as i16,
+        b[0] as i16, b[1] as i16, b[2] as i16, b[3] as i16,
+        c[0] as i16, c[1] as i16, c[2] as i16, c[3] as i16,
+        d[0] as i16, d[1] as i16, d[2] as i16, d[3] as i16,
+    ]
+}

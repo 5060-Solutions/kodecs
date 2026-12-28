@@ -1,0 +1,191 @@
+//! LTP gain quantization, from silk/quant_LTP_gains.c, VQ_WMat_EC.c, and silk/float/wrappers_FLP.c's
+//! `silk_quant_LTP_gains_FLP`.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::dsp::{Sample, ZERO, f, float2int, real};
+use crate::silk::fixed::{add_pos_sat32, lin2log, log2lin, smlawb, smulbb};
+use crate::silk::layout::Layout;
+use crate::silk::tables::{LTP_GAIN_VQ_0, LTP_GAIN_VQ_1, LTP_GAIN_VQ_2};
+use crate::silk::{LTP_ORDER, MAX_NB_SUBFR};
+
+/// `NB_LTP_CBKS`.
+const NB_LTP_CBKS: usize = 3;
+/// `SILK_FIX_CONST(MAX_SUM_LOG_GAIN_DB / 6.0, 7)`: 250 dB.
+const MAX_SUM_LOG_GAIN_Q7: i32 = 5333;
+/// `SILK_FIX_CONST(0.4, 7)`: a safety margin for pitch gain control, for factors such as state rescaling and rewhitening.
+const GAIN_SAFETY_Q7: i32 = 51;
+
+/// `silk_LTP_gain_BITS_Q5_ptrs`: the code length of each codebook vector.
+static GAIN_BITS_0_Q5: [u8; 8] = [15, 131, 138, 138, 155, 155, 173, 173];
+static GAIN_BITS_1_Q5: [u8; 16] = [69, 93, 115, 118, 131, 138, 141, 138, 150, 150, 155, 150, 155, 160, 166, 160];
+static GAIN_BITS_2_Q5: [u8; 32] = [
+    131, 128, 134, 141, 141, 141, 145, 145, 145, 150, 155, 155, 155, 155, 160, 160, 160, 160, 166, 166, 173, 173, 182,
+    192, 182, 192, 192, 192, 205, 192, 205, 224,
+];
+
+/// `silk_LTP_vq_gain_ptrs_Q7`: the maximum frequency response of each codebook vector's taps.
+static VQ_GAIN_0_Q7: [u8; 8] = [46, 2, 90, 87, 93, 91, 82, 98];
+static VQ_GAIN_1_Q7: [u8; 16] = [109, 120, 118, 12, 113, 115, 117, 119, 99, 59, 87, 111, 63, 111, 112, 80];
+static VQ_GAIN_2_Q7: [u8; 32] = [
+    126, 124, 125, 124, 129, 121, 126, 23, 132, 127, 127, 127, 126, 127, 122, 133, 130, 134, 101, 118, 119, 145, 126,
+    86, 124, 120, 123, 119, 170, 173, 107, 109,
+];
+
+/// A codebook of LTP coefficients.
+#[derive(Clone, Copy, Drop)]
+struct Codebook {
+    vectors_q7: &'static [[i8; LTP_ORDER]],
+    gains_q7: &'static [u8],
+    bits_q5: &'static [u8],
+    ghost some: { 0 < length vectors_q7.now },
+    ghost gains: { length vectors_q7.now ≡ length gains_q7.now },
+    ghost bits: { length vectors_q7.now ≡ length bits_q5.now },
+}
+
+/// The codebooks, from lowest to highest rate.
+fn codebook(index: usize) -> Codebook {
+    match index {
+        0 => Codebook { vectors_q7: &LTP_GAIN_VQ_0, gains_q7: &VQ_GAIN_0_Q7, bits_q5: &GAIN_BITS_0_Q5 },
+        1 => Codebook { vectors_q7: &LTP_GAIN_VQ_1, gains_q7: &VQ_GAIN_1_Q7, bits_q5: &GAIN_BITS_1_Q5 },
+        _ => Codebook { vectors_q7: &LTP_GAIN_VQ_2, gains_q7: &VQ_GAIN_2_Q7, bits_q5: &GAIN_BITS_2_Q5 },
+    }
+}
+
+/// The correlations of each subframe: the matrix `XX` and the vector `xX`.
+pub type Matrices = [[[Sample; LTP_ORDER]; LTP_ORDER]; MAX_NB_SUBFR];
+pub type Vectors = [[Sample; LTP_ORDER]; MAX_NB_SUBFR];
+
+/// What [`quantize`] chose.
+#[derive(Clone, Copy, Drop)]
+pub struct Quantized {
+    pub coef: [[Sample; LTP_ORDER]; MAX_NB_SUBFR],
+    /// Each subframe's codebook index.
+    pub indices: [u8; MAX_NB_SUBFR],
+    /// The codebook: 0 to 2.
+    pub periodicity: usize,
+    /// The LTP prediction gain in dB.
+    pub pred_gain_db: Sample,
+}
+
+/// `silk_quant_LTP_gains_FLP`: chooses the codebook and each subframe's vector with the lowest rate-distortion cost,
+/// given the correlations that `find_ltp` measured, tracking the cumulative gain `sum_log_gain_q7`.
+pub fn quantize(sum_log_gain_q7: &mut i32, xx: &Matrices, x_x: &Vectors, layout: Layout) -> Quantized {
+    let q17 = f(131072.0);
+    let nb_subfr = layout.nb_subfr;
+    let mut xx_q17 = [[[0i32; LTP_ORDER]; LTP_ORDER]; MAX_NB_SUBFR];
+    let mut x_x_q17 = [[0i32; LTP_ORDER]; MAX_NB_SUBFR];
+    for k in 0..nb_subfr {
+        for row in 0..LTP_ORDER {
+            x_x_q17[k][row] = float2int(x_x[k][row] * q17);
+            for col in 0..LTP_ORDER {
+                xx_q17[k][row][col] = float2int(xx[k][row][col] * q17);
+            }
+        }
+    }
+
+    let mut indices = [0u8; MAX_NB_SUBFR];
+    let mut periodicity = 0;
+    let mut res_nrg_q15 = 0i32;
+    let mut min_rate_dist_q7 = i32::MAX;
+    let mut best_sum_log_gain_q7 = 0;
+    // C leaves this uninitialized until a codebook vector qualifies, and it carries over between subframes and codebooks.
+    let mut gain_q7 = 0;
+    for k in 0..NB_LTP_CBKS {
+        let codebook = codebook(k);
+        let mut chosen = [0u8; MAX_NB_SUBFR];
+        res_nrg_q15 = 0;
+        let mut rate_dist_q7 = 0;
+        let mut sum_log_gain = *sum_log_gain_q7;
+        for j in 0..nb_subfr {
+            let headroom_q7 = (MAX_SUM_LOG_GAIN_Q7 + (7 << 7)).wrapping_sub(sum_log_gain);
+            let max_gain_q7 = log2lin(headroom_q7).wrapping_sub(GAIN_SAFETY_Q7);
+            let choice = choose(codebook, gain_q7, &xx_q17[j], &x_x_q17[j], layout, max_gain_q7);
+            gain_q7 = choice.gain_q7;
+            chosen[j] = choice.index;
+            res_nrg_q15 = add_pos_sat32(res_nrg_q15, choice.res_nrg_q15);
+            rate_dist_q7 = add_pos_sat32(rate_dist_q7, choice.rate_dist_q8);
+            let log_gain_q7 = lin2log(gain_q7.wrapping_add(GAIN_SAFETY_Q7)).wrapping_sub(7 << 7);
+            sum_log_gain = sum_log_gain.wrapping_add(log_gain_q7).max(0);
+        }
+        if rate_dist_q7 <= min_rate_dist_q7 {
+            min_rate_dist_q7 = rate_dist_q7;
+            periodicity = k;
+            indices = chosen;
+            best_sum_log_gain_q7 = sum_log_gain;
+        }
+    }
+    *sum_log_gain_q7 = best_sum_log_gain_q7;
+
+    let mut coef = [[ZERO; LTP_ORDER]; MAX_NB_SUBFR];
+    let vectors_q7 = codebook(periodicity).vectors_q7;
+    for k in 0..nb_subfr {
+        let vector_q7 = vectors_q7[(indices[k] as usize).min(vectors_q7.len() - 1)];
+        for i in 0..LTP_ORDER {
+            coef[k][i] = real(vector_q7[i] as i32 * 128) * f(1.0 / 16384.0);
+        }
+    }
+
+    // C reports the residual energy of the last codebook that it tried, not of the one that it chose.
+    let res_nrg_q15 = if nb_subfr == 2 { res_nrg_q15 >> 1 } else { res_nrg_q15 >> 2 };
+    let pred_gain_db_q7 = smulbb(-3, lin2log(res_nrg_q15).wrapping_sub(15 << 7));
+    Quantized { coef, indices, periodicity, pred_gain_db: real(pred_gain_db_q7) * f(1.0 / 128.0) }
+}
+
+/// What [`choose`] chose for a subframe.
+#[derive(Clone, Copy, Drop)]
+struct Choice {
+    index: u8,
+    gain_q7: i32,
+    res_nrg_q15: i32,
+    rate_dist_q8: i32,
+}
+
+/// `silk_VQ_WMat_EC`: the entropy-constrained, matrix-weighted VQ of one subframe's 5 taps, with the gain `gain_q7` if no
+/// vector qualifies.
+///
+/// The products and sums wrap as C's do when its correlations are extreme.
+fn choose(
+    codebook: Codebook,
+    gain_q7: i32,
+    xx_q17: &[[i32; LTP_ORDER]; LTP_ORDER],
+    x_x_q17: &[i32; LTP_ORDER],
+    layout: Layout,
+    max_gain_q7: i32,
+) -> Choice {
+    // If things go really bad, the index is at least safe.
+    let mut choice = Choice { index: 0, gain_q7, res_nrg_q15: i32::MAX, rate_dist_q8: i32::MAX };
+    let subfr = (layout.subfr as u32).cast_signed();
+    for k in 0..codebook.vectors_q7.len().min(32) {
+        let vector_q7 = codebook.vectors_q7[k];
+        let vector_gain_q7 = codebook.gains_q7[k] as i32;
+        // The quantization error 1 - 2 * xX * cb + cb' * XX * cb, plus SILK_FIX_CONST(0.001, 15).
+        let mut error_q15 = 32801i32;
+        // Each row of the symmetric XX, its upper triangle doubled.
+        for row in 0..LTP_ORDER {
+            let mut sum_q24 = (x_x_q17[row] << 7).wrapping_neg();
+            for col in row + 1..LTP_ORDER {
+                sum_q24 = sum_q24.wrapping_add(xx_q17[row][col].wrapping_mul(vector_q7[col] as i32));
+            }
+            sum_q24 = (sum_q24 << 1).wrapping_add(xx_q17[row][row].wrapping_mul(vector_q7[row] as i32));
+            error_q15 = smlawb(error_q15, sum_q24, vector_q7[row] as i32);
+        }
+
+        if error_q15 >= 0 {
+            // A penalty for too large a gain.
+            let error_q15 = error_q15.wrapping_add(vector_gain_q7.wrapping_sub(max_gain_q7).max(0) << 11);
+            // Translate residual energy to bits using the high-rate assumption (6 dB is 1 bit per sample).
+            let bits_res_q8 = smulbb(subfr, lin2log(error_q15).wrapping_sub(15 << 7));
+            // Halving the code length component seems to slightly improve quality.
+            let bits_q8 = bits_res_q8.wrapping_add((codebook.bits_q5[k] as i32) << (3 - 1));
+            if bits_q8 <= choice.rate_dist_q8 {
+                choice = Choice {
+                    index: k as u8,
+                    gain_q7: vector_gain_q7,
+                    res_nrg_q15: error_q15,
+                    rate_dist_q8: bits_q8,
+                };
+            }
+        }
+    }
+    choice
+}

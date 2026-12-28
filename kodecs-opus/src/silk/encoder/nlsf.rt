@@ -1,0 +1,552 @@
+//! NLSF analysis and quantization, from silk/A2NLSF.c, NLSF_encode.c, NLSF_del_dec_quant.c, NLSF_VQ.c,
+//! NLSF_VQ_weights_laroia.c, process_NLSFs.c, interpolate.c, and the NLSF wrappers in silk/float/wrappers_FLP.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::Effort;
+use super::dsp::{Sample, ZERO, f, float2int, real};
+use crate::silk::fixed::{div32_varq, lin2log, low8, low16, rshift_round, smlabb, smlawb, smlaww, smulbb};
+use crate::silk::layout::Layout;
+use crate::silk::nlsf::{self, Codebook, NLSF_QUANT_LEVEL_ADJUST_Q10, QUANT_MAX_AMPLITUDE, VECTORS};
+use crate::silk::tables::LSF_COS_TAB_Q12;
+use crate::silk::{MAX_LPC_ORDER, SignalType, lpc, part};
+
+/// Binary divisions per root in [`Search::root`].
+const BIN_DIV_STEPS_A2NLSF: u32 = 3;
+/// Bandwidth expansions that [`from_lpc`] tries before giving up.
+const MAX_ITERATIONS_A2NLSF: u32 = 16;
+/// The widest residual index that the trellis quantizer considers.
+const EXT: i32 = 10;
+/// The trellis quantizer's states.
+const STATES: usize = 4;
+
+type Nlsfs = [i16; MAX_LPC_ORDER];
+
+/// `silk_NLSF2A_FLP`: prediction coefficients from NLSFs in Q15.
+pub fn to_lpc(nlsf_q15: &Nlsfs, order: usize) -> [Sample; MAX_LPC_ORDER]
+    requires { (order ≡ 10) ⊎ (order ≡ 16) }
+{
+    let a_q12 = nlsf::to_lpc(nlsf_q15, order);
+    let mut a = [ZERO; MAX_LPC_ORDER];
+    for i in 0..order {
+        a[i] = real(a_q12[i] as i32) * f(1.0 / 4096.0);
+    }
+    a
+}
+
+/// `silk_interpolate`: `x0 + (x1 - x0) * factor_q2 / 4`.
+pub fn interpolate(x0: &Nlsfs, x1: &Nlsfs, factor_q2: i32, order: usize) -> Nlsfs
+    requires { order ≤ 16 }
+{
+    let mut out = [0i16; MAX_LPC_ORDER];
+    for i in 0..order {
+        let from = x0[i] as i32;
+        out[i] = low16(from.wrapping_add(smulbb(x1[i] as i32 - from, factor_q2) >> 2));
+    }
+    out
+}
+
+/// What [`quantize`] chose.
+#[derive(Clone, Copy, Drop)]
+pub struct Quantized {
+    pub indices: [i8; MAX_LPC_ORDER + 1],
+    pub nlsf_q15: Nlsfs,
+    /// The prediction coefficients for each half of the frame.
+    pub pred_coef: [[Sample; MAX_LPC_ORDER]; 2],
+}
+
+/// `silk_process_NLSFs_FLP`: limits, stabilizes, and quantizes the NLSFs.
+pub fn quantize(
+    layout: Layout,
+    effort: Effort,
+    signal_type: SignalType,
+    factor_q2: i32,
+    speech_activity_q8: i32,
+    nlsf_q15: Nlsfs,
+    prev_nlsf_q15: &Nlsfs,
+) -> Quantized {
+    let order = layout.order;
+    // NLSF_mu = 0.003 - 0.0015 * speech_activity, in SILK_FIX_CONST(0.003, 20) and SILK_FIX_CONST(-0.001, 28).
+    let mut mu_q20 = smlawb(3146, -268_434, speech_activity_q8);
+    if layout.nb_subfr == 2 {
+        // 1.5 times larger for 10 ms packets.
+        mu_q20 = mu_q20.wrapping_add(mu_q20 >> 1);
+    }
+
+    let mut weights = weights_laroia(&nlsf_q15, order);
+    // Weigh in the first half's interpolated NLSFs too.
+    let interpolated = effort.interpolate_nlsfs && factor_q2 < 4;
+    if interpolated {
+        let first = interpolate(prev_nlsf_q15, &nlsf_q15, factor_q2, order);
+        let first_weights = weights_laroia(&first, order);
+        let factor_q15 = smulbb(factor_q2, factor_q2) << 11;
+        for i in 0..order {
+            let half = weights[i] as i32 >> 1;
+            weights[i] = low16(half + (smulbb(first_weights[i] as i32, factor_q15) >> 16));
+        }
+    }
+
+    let codebook = nlsf::codebook(layout.khz == 16);
+    let indices = encode(codebook, nlsf_q15, &weights, mu_q20, effort.nlsf_survivors, signal_type);
+    let nlsf_q15 = codebook.decode(&indices);
+
+    let own = to_lpc(&nlsf_q15, order);
+    let first = if interpolated {
+        to_lpc(&interpolate(prev_nlsf_q15, &nlsf_q15, factor_q2, order), order)
+    } else {
+        own
+    };
+    Quantized { indices, nlsf_q15, pred_coef: [first, own] }
+}
+
+/// `silk_NLSF_encode`: the indices of the NLSFs, with weights in Q2.
+fn encode(
+    codebook: Codebook,
+    mut nlsf_q15: Nlsfs,
+    weights: &Nlsfs,
+    mu_q20: i32,
+    survivors: usize,
+    signal_type: SignalType,
+) -> [i8; MAX_LPC_ORDER + 1]
+    requires { (1 ≤ survivors) × (survivors ≤ 16) }
+{
+    let order = codebook.order;
+    nlsf::stabilize(&mut nlsf_q15, order, codebook.delta_min_q15);
+
+    // First stage: VQ.
+    let mut errors_q24 = [0i32; VECTORS];
+    for v in 0..VECTORS {
+        errors_q24[v] = vector_error(codebook, v, &nlsf_q15);
+    }
+    let mut nearest = [0usize; VECTORS];
+    sort_least(&mut errors_q24, &mut nearest, survivors);
+
+    let at = VECTORS * signal_type.voiced_index();
+    let icdf = part(codebook.cb1_icdf, at, at + VECTORS);
+    let mut least_q25 = i32::MAX;
+    let mut indices = [0i8; MAX_LPC_ORDER + 1];
+    for s in 0..survivors {
+        let vector = nearest[s].min(VECTORS - 1);
+        // The residual after the first stage.
+        let (base_q8, base_weights_q9) = codebook.vector(vector);
+        let mut residual_q10 = [0i16; MAX_LPC_ORDER];
+        let mut weights_q5 = [0i16; MAX_LPC_ORDER];
+        for i in 0..order {
+            let base_q15 = base_q8[i] as i32 * 128;
+            let weight_q9 = base_weights_q9[i] as i32;
+            residual_q10[i] = low16(smulbb(nlsf_q15[i] as i32 - base_q15, weight_q9) >> 14);
+            weights_q5[i] = low16(div32_varq(weights[i] as i32, smulbb(weight_q9, weight_q9), 21));
+        }
+        let (residuals, cost_q25) = quantize_residual(codebook, vector, &residual_q10, &weights_q5, mu_q20);
+
+        // Add the first stage's rate.
+        let before = if vector == 0 { 256 } else { icdf[vector - 1] as i32 };
+        let bits_q7 = (8i32 << 7).wrapping_sub(lin2log(before - icdf[vector] as i32));
+        let cost_q25 = smlabb(cost_q25, bits_q7, mu_q20 >> 2);
+        // The first of the least costs, as C's sort keeps it.
+        if s == 0 || cost_q25 < least_q25 {
+            least_q25 = cost_q25;
+            indices[0] = vector as i8;
+            for i in 0..order {
+                indices[i + 1] = residuals[i];
+            }
+        }
+    }
+    indices
+}
+
+/// `silk_NLSF_VQ`: the weighted predictive error against a first-stage vector.
+fn vector_error(codebook: Codebook, vector: usize, nlsf_q15: &Nlsfs) -> i32
+    requires { vector < 32 }
+{
+    let (base_q8, weights_q9) = codebook.vector(vector);
+    let mut sum_q24 = 0i32;
+    let mut pred_q24 = 0i32;
+    for step in 0..codebook.order {
+        let i = codebook.order - 1 - step;
+        let diff_q15 = nlsf_q15[i] as i32 - base_q8[i] as i32 * 128;
+        let diff_q24 = smulbb(diff_q15, weights_q9[i] as i32);
+        sum_q24 = sum_q24.wrapping_add(diff_q24.wrapping_sub(pred_q24 >> 1).saturating_abs());
+        pred_q24 = diff_q24;
+    }
+    sum_q24
+}
+
+/// `silk_NLSF_VQ_weights_laroia`: Laroia's low-complexity weights in Q2.
+///
+/// R. Laroia, N. Phamdo and N. Farvardin, "Robust and Efficient Quantization of Speech LSP Parameters Using Structured
+/// Vector Quantization", Proc. IEEE ICASSP, pp. 641-644, 1991.
+fn weights_laroia(nlsf_q15: &Nlsfs, order: usize) -> Nlsfs
+    requires { (1 ≤ order) × (order ≤ 16) }
+{
+    let mut weights = [0i16; MAX_LPC_ORDER];
+    // Each weight is the sum of the inverse gaps on both sides.
+    let mut before = (1 << 17) / (nlsf_q15[0] as i32).max(1);
+    for k in 0..order {
+        let next = if k + 1 < order { nlsf_q15[k + 1] as i32 } else { 1 << 15 };
+        let after = (1 << 17) / (next - nlsf_q15[k] as i32).max(1);
+        weights[k] = low16(before.wrapping_add(after).min(32767));
+        before = after;
+    }
+    weights
+}
+
+/// The reconstructions in Q10 of the residual index from -10 to 9, and of the one above it.
+fn reconstructions(index: i32, step_q16: i32) -> (i32, i32)
+    requires { (pos 0 ≤ℤ index +ℤ pos 10) × (index ≤ℤ pos 9) }
+{
+    let level = |index: i32| -> i32
+        requires { (pos 0 ≤ℤ index +ℤ pos 10) × (index ≤ℤ pos 10) }
+    {
+        let level_q10 = index * 1024;
+        let level_q10 = if index > 0 {
+            level_q10 - NLSF_QUANT_LEVEL_ADJUST_Q10
+        } else if index < 0 {
+            level_q10 + NLSF_QUANT_LEVEL_ADJUST_Q10
+        } else {
+            0
+        };
+        smulbb(level_q10, step_q16) >> 16
+    };
+    (level(index), level(index + 1))
+}
+
+/// The states of the trellis, the second half those that take the index above.
+#[derive(Clone, Copy, Drop)]
+struct Trellis {
+    residuals: [[i8; MAX_LPC_ORDER]; STATES],
+    out_q10: [i16; 2 * STATES],
+    cost_q25: [i32; 2 * STATES],
+}
+
+/// `silk_NLSF_del_dec_quant`: trellis-quantizes the residual, and gives the rate-distortion in Q25.
+fn quantize_residual(
+    codebook: Codebook,
+    vector: usize,
+    x_q10: &Nlsfs,
+    weights_q5: &Nlsfs,
+    mu_q20: i32,
+) -> ([i8; MAX_LPC_ORDER], i32)
+    requires { vector < 32 }
+{
+    let order = codebook.order;
+    let mut trellis =
+        Trellis { residuals: [[0; MAX_LPC_ORDER]; STATES], out_q10: [0; 2 * STATES], cost_q25: [0; 2 * STATES] };
+    for step in 0..order {
+        let i = order - 1 - step;
+        // The states double until there are four.
+        let states = if step == 0 { 1 } else if step == 1 { 2 } else { STATES };
+        let entropy = codebook.entropy(vector, i);
+        let at = entropy.at();
+        let rates_q5 = core::slice::copy_chunk_at::<u8, 9>(codebook.ec_rates_q5, at);
+        let input_q10 = x_q10[i] as i32;
+        let weight = weights_q5[i] as i32;
+        for j in 0..states {
+            let pred_q10 = smulbb(entropy.pred_q8 as i32, trellis.out_q10[j] as i32) >> 8;
+            let residual_q10 = input_q10.wrapping_sub(pred_q10);
+            let index = (smulbb(codebook.inv_quant_step_q6, residual_q10) >> 16).clamp(-EXT, EXT - 1);
+            trellis.residuals[j][i] = index as i8;
+
+            // The outputs of the index and the one above it, and their rate-distortions.
+            let (level0_q10, level1_q10) = reconstructions(index, codebook.quant_step_q16);
+            let out0_q10 = low16(level0_q10.wrapping_add(pred_q10));
+            let out1_q10 = low16(level1_q10.wrapping_add(pred_q10));
+            trellis.out_q10[j] = out0_q10;
+            trellis.out_q10[j + states] = out1_q10;
+            let cost_q25 = trellis.cost_q25[j];
+            let cost = |out_q10: i16, rate_q5: i32| {
+                let diff_q10 = input_q10.wrapping_sub(out_q10 as i32);
+                smlabb(cost_q25.wrapping_add(smulbb(diff_q10, diff_q10).wrapping_mul(weight)), mu_q20, rate_q5)
+            };
+            trellis.cost_q25[j] = cost(out0_q10, rate_q5(&rates_q5, index));
+            trellis.cost_q25[j + states] = cost(out1_q10, rate_q5(&rates_q5, index + 1));
+        }
+
+        if states < STATES {
+            for j in 0..states {
+                trellis.residuals[j + states][i] = trellis.residuals[j][i].wrapping_add(1);
+            }
+            for j in 2 * states..STATES {
+                trellis.residuals[j][i] = trellis.residuals[j - 2 * states][i];
+            }
+        } else {
+            trellis.prune(i);
+        }
+    }
+
+    // Pick the winner.
+    let mut winner = 0;
+    let mut least_q25 = i32::MAX;
+    for j in 0..2 * STATES {
+        if least_q25 > trellis.cost_q25[j] {
+            least_q25 = trellis.cost_q25[j];
+            winner = j;
+        }
+    }
+    let mut residuals = trellis.residuals[winner % STATES];
+    if winner >= STATES {
+        residuals[0] = residuals[0].wrapping_add(1);
+    }
+    (residuals, least_q25)
+}
+
+/// What an index from -10 to 10 costs, in Q5.
+#[inline]
+fn rate_q5(rates_q5: &[u8; 9], index: i32) -> i32
+    requires { (pos 0 ≤ℤ index +ℤ pos 10) × (index ≤ℤ pos 10) }
+{
+    let size = index.abs();
+    if size < QUANT_MAX_AMPLITUDE {
+        rates_q5[(index + QUANT_MAX_AMPLITUDE).cast_unsigned() as usize] as i32
+    } else {
+        // Each step past the codebook costs 43.
+        280 + 43 * (size - QUANT_MAX_AMPLITUDE)
+    }
+}
+
+impl Trellis {
+    /// Keeps the four best of the eight states, after deciding coefficient `i`.
+    fn prune(&mut self, i: usize)
+        requires { i < 16 }
+    {
+        // Sort the lower and upper halves pairwise. A state's origin is its index before.
+        let mut origin = [0usize; STATES];
+        let mut least_q25 = [0i32; STATES];
+        let mut most_q25 = [0i32; STATES];
+        for j in 0..STATES {
+            let (low, high) = (self.cost_q25[j], self.cost_q25[j + STATES]);
+            if low > high {
+                (least_q25[j], most_q25[j]) = (high, low);
+                (self.cost_q25[j], self.cost_q25[j + STATES]) = (high, low);
+                (self.out_q10[j], self.out_q10[j + STATES]) = (self.out_q10[j + STATES], self.out_q10[j]);
+                origin[j] = j + STATES;
+            } else {
+                (least_q25[j], most_q25[j]) = (low, high);
+                origin[j] = j;
+            }
+        }
+        // Replace the winning half's worst with the losing half's best while that improves it. Each takes one of the
+        // four in the losing half.
+        for _ in 0..STATES {
+            let mut min_max_q25 = i32::MAX;
+            let mut max_min_q25 = 0;
+            let mut best = 0;
+            let mut worst = 0;
+            for j in 0..STATES {
+                if min_max_q25 > most_q25[j] {
+                    min_max_q25 = most_q25[j];
+                    best = j;
+                }
+                if max_min_q25 < least_q25[j] {
+                    max_min_q25 = least_q25[j];
+                    worst = j;
+                }
+            }
+            if min_max_q25 >= max_min_q25 {
+                break;
+            }
+            let (best, worst) = (best % STATES, worst % STATES);
+            origin[worst] = origin[best] ^ STATES;
+            self.cost_q25[worst] = self.cost_q25[best + STATES];
+            self.out_q10[worst] = self.out_q10[best + STATES];
+            least_q25[worst] = 0;
+            most_q25[best] = i32::MAX;
+            self.residuals[worst] = self.residuals[best];
+        }
+        // States from the upper half took the index above.
+        for j in 0..STATES {
+            if origin[j] >= STATES {
+                self.residuals[j][i] = self.residuals[j][i].wrapping_add(1);
+            }
+        }
+    }
+}
+
+/// `silk_insertion_sort_increasing`: sorts the `count` least values into the front, and gives where they were.
+fn sort_least(values: &mut [i32; VECTORS], from: &mut [usize; VECTORS], count: usize)
+    requires { (1 ≤ count) × (count ≤ 32) }
+{
+    for i in 0..count {
+        sift(values, from, i, i);
+    }
+    // Past the first `count`, only keep the least sorted.
+    for i in count..VECTORS {
+        if values[i] < values[count - 1] {
+            sift(values, from, i, count - 1);
+        }
+    }
+}
+
+/// Moves the value at `i` into the sorted ones up to `end`, dropping the one there.
+fn sift(values: &mut [i32; VECTORS], from: &mut [usize; VECTORS], i: usize, end: usize)
+    requires { (i < 32) × (end < 32) }
+{
+    let value = values[i];
+    let mut j = end;
+    'shift: while j > 0 && value < values[j - 1] {
+        values[j] = values[j - 1];
+        from[j] = from[j - 1];
+        j -= 1;
+    }
+    values[j] = value;
+    from[j] = i;
+}
+
+/// `P` or `Q` in [`from_lpc`].
+type Poly = [i32; MAX_LPC_ORDER / 2 + 1];
+
+/// `silk_A2NLSF_FLP`: the NLSFs in Q15 of prediction coefficients, expanding their bandwidth until all roots are found.
+pub fn from_lpc(a: &[Sample; MAX_LPC_ORDER], order: usize) -> Nlsfs
+    requires { (order ≡ 10) ⊎ (order ≡ 16) }
+{
+    let mut a_q16 = [0i32; MAX_LPC_ORDER];
+    for i in 0..order {
+        a_q16[i] = float2int(a[i] * f(65536.0));
+    }
+    for expansions in 0..MAX_ITERATIONS_A2NLSF + 1 {
+        if expansions > 0 {
+            // Progressively more.
+            lpc::bwexpander_32(&mut a_q16, order, 65536 - (1 << expansions));
+        }
+        if let Some(nlsf) = roots(&a_q16, order) {
+            return nlsf;
+        }
+    }
+    // Give up with a white spectrum.
+    let mut nlsf = [0i16; MAX_LPC_ORDER];
+    let step = (32768 / (order as u32 + 1)).cast_signed();
+    for k in 0..order {
+        nlsf[k] = low16(step * (k as i32 + 1));
+    }
+    nlsf
+}
+
+/// The NLSFs, if the search along the unit circle finds every root.
+fn roots(a_q16: &[i32; MAX_LPC_ORDER], order: usize) -> Option<Nlsfs>
+    requires { (order ≡ 10) ⊎ (order ≡ 16) }
+{
+    let half = order / 2;
+    let polys = polynomials(a_q16, half);
+    let mut nlsf = [0i16; MAX_LPC_ORDER];
+
+    // Find roots, alternating between P and Q.
+    let mut x_low = LSF_COS_TAB_Q12[0] as i32;
+    let mut y_low = evaluate(&polys[0], x_low, half);
+    let mut root = 0;
+    if y_low < 0 {
+        // The first NLSF is zero; move on to the next.
+        root = 1;
+        y_low = evaluate(&polys[1], x_low, half);
+    }
+    // The interval's lower end.
+    let mut low = 0;
+    let mut past_zero = false;
+    // Each step takes the next interval or finds the next root.
+    for _ in 0..LSF_COS_TAB_Q12.len() + MAX_LPC_ORDER {
+        if low >= LSF_COS_TAB_Q12.len() - 1 || root >= order {
+            return None;
+        }
+        let poly = &polys[root % 2];
+        let x_high = LSF_COS_TAB_Q12[low + 1] as i32;
+        let threshold = past_zero as i32;
+        let y_high = evaluate(poly, x_high, half);
+        if (y_low <= 0 && y_high >= threshold) || (y_low >= 0 && y_high <= -threshold) {
+            // A root at the very end of this interval leaves the next root for the next interval.
+            past_zero = y_high == 0;
+            let fraction = refine(poly, x_low, y_low, x_high, y_high, half);
+            nlsf[root] = low16(fraction.wrapping_add((low as i32 + 1) << 8).min(32767));
+            root += 1;
+            if root >= order {
+                return Some(nlsf);
+            }
+            x_low = LSF_COS_TAB_Q12[low] as i32;
+            y_low = if root % 4 < 2 { 1 << 12 } else { -(1 << 12) };
+        } else {
+            low += 1;
+            x_low = x_high;
+            y_low = y_high;
+            past_zero = false;
+        }
+    }
+    None
+}
+
+/// Where in an interval its root is, in 256ths, from -256.
+fn refine(poly: &Poly, x_low: i32, y_low: i32, x_high: i32, y_high: i32, half: usize) -> i32
+    requires { half ≤ 8 }
+{
+    // Binary division.
+    let (mut x_low, mut y_low, mut x_high, mut y_high) = (x_low, y_low, x_high, y_high);
+    let mut fraction = -256i32;
+    for m in 0..BIN_DIV_STEPS_A2NLSF {
+        let x_mid = rshift_round(x_low.wrapping_add(x_high), 1);
+        let y_mid = evaluate(poly, x_mid, half);
+        if (y_low <= 0 && y_mid >= 0) || (y_low >= 0 && y_mid <= 0) {
+            x_high = x_mid;
+            y_high = y_mid;
+        } else {
+            x_low = x_mid;
+            y_low = y_mid;
+            fraction = fraction.wrapping_add(128 >> m);
+        }
+    }
+
+    // Interpolate.
+    let den = y_low.wrapping_sub(y_high);
+    let (nom, den) = if y_low.saturating_abs() < 65536 {
+        ((y_low << (8 - BIN_DIV_STEPS_A2NLSF)).wrapping_add(den >> 1), den)
+    } else {
+        (y_low, den >> (8 - BIN_DIV_STEPS_A2NLSF))
+    };
+    if den != 0 { fraction.wrapping_add(nom.wrapping_div(den)) } else { fraction }
+}
+
+/// `silk_A2NLSF_init`: the even and odd polynomials of the coefficients, with their trivial roots divided out, as
+/// polynomials in `cos(f)`.
+fn polynomials(a_q16: &[i32; MAX_LPC_ORDER], half: usize) -> [Poly; 2]
+    requires { half ≤ 8 }
+{
+    let mut p = [0i32; MAX_LPC_ORDER / 2 + 1];
+    let mut q = [0i32; MAX_LPC_ORDER / 2 + 1];
+    p[half] = 1 << 16;
+    q[half] = 1 << 16;
+    for k in 0..half {
+        let (before, after) = (a_q16[half - k - 1], a_q16[half + k]);
+        p[k] = before.wrapping_neg().wrapping_sub(after);
+        q[k] = after.wrapping_sub(before);
+    }
+    // Even orders always have a root at z = 1 in Q and at z = -1 in P.
+    for step in 0..half {
+        let k = half - step;
+        p[k - 1] = p[k - 1].wrapping_sub(p[k]);
+        q[k - 1] = q[k - 1].wrapping_add(q[k]);
+    }
+    to_cosine_powers(&mut p, half);
+    to_cosine_powers(&mut q, half);
+    [p, q]
+}
+
+/// `silk_A2NLSF_trans_poly`: transforms a polynomial from `cos(n f)` to `cos(f)^n`.
+fn to_cosine_powers(p: &mut Poly, half: usize)
+    requires { half ≤ 8 }
+{
+    for k in 2..half + 1 {
+        for step in 0..half - k {
+            let n = half - step;
+            p[n - 2] = p[n - 2].wrapping_sub(p[n]);
+        }
+        p[k - 2] = p[k - 2].wrapping_sub(p[k] << 1);
+    }
+}
+
+/// `silk_A2NLSF_eval_poly`: evaluates the Q16 polynomial at `x` in Q12.
+#[inline]
+fn evaluate(p: &Poly, x: i32, half: usize) -> i32
+    requires { half ≤ 8 }
+{
+    let x_q16 = x << 4;
+    let mut y = p[half];
+    for step in 0..half {
+        y = smlaww(p[half - 1 - step], y, x_q16);
+    }
+    y
+}

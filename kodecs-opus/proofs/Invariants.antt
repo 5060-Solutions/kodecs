@@ -2,7 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 use Rattle.kodecs_opus.crate.given as given
-from RattleGenerated.Prelude use Some, length, ◌-◌, ◌≤◌, ◌<◌, ◌≢◌
+from RattleGenerated.Prelude use Some, length, ◌+◌, ◌-◌, ◌≤◌, ◌<◌, ◌≢◌
 from native.List use get_elem?
 
 abbrev pub decoder-widened {𝓁} : given.decoder-widened-given {𝓁, _}
@@ -92,4 +92,64 @@ encoder-impl-Checkpoint-finish = record {
   prefix = λ now. (now.self.old.front ≤ now.self.old.back) × (now.self.old.raw_bits ≤ 32)
       × (8388608 < now.self.old.width) × (now.self.old.width ≤ 2147483648);
   prefix-measure = λ now. now.remaining;
+}
+
+abbrev pub silk-fixed-shifted_energy {𝓁} : given.silk-fixed-shifted_energy-given {𝓁, _}
+silk-fixed-shifted_energy = record {
+  pairs = λ now. now.at ≤ length now.x.now;
+  pairs-measure = λ now. length now.x - now.at;
+}
+
+abbrev pub silk-nlsf-insert {𝓁} : given.silk-nlsf-insert-given {𝓁, _}
+silk-nlsf-insert = record {
+  shift = λ now. now.j ≤ now.at;
+  shift-measure = λ now. now.j;
+}
+
+abbrev pub silk-pulses-pulse_count {𝓁} : given.silk-pulses-pulse_count-given {𝓁, _}
+silk-pulses-pulse_count = record {
+  escapes = λ now. (now.sum ≤ 17) × (now.lshift ≤ 10);
+  escapes-measure = λ now. 10 - now.lshift;
+}
+
+abbrev pub silk-resampler-iir_fir {𝓁} : given.silk-resampler-iir_fir-given {𝓁, _}
+silk-resampler-iir_fir = record {
+  batches = λ now. (now.from ≤ length now.input.now) × (now.written ≤ length now.out.old);
+  batches-measure = λ now. length now.input - now.from;
+}
+
+abbrev pub silk-resampler-interpolate {𝓁} : given.silk-resampler-interpolate-given {𝓁, _}
+silk-resampler-interpolate = record {
+  samples = λ now. (now.written ≤ length now.out.old) × (now.index_q16 ≤ now.end_q16 + 1048576);
+  samples-measure = λ now. length now.out - now.written;
+}
+
+abbrev pub silk-resampler-down_fir {𝓁} : given.silk-resampler-down_fir-given {𝓁, _}
+silk-resampler-down_fir = record {
+  batches = λ now. (now.from ≤ length now.input.now) × (now.written ≤ length now.out.old);
+  batches-measure = λ now. length now.input - now.from;
+}
+
+abbrev pub silk-resampler-decimate_phases {𝓁} : (g : _) → given.silk-resampler-decimate_phases-given {𝓁, _} g
+silk-resampler-decimate_phases g = record {
+  samples = λ now. (now.written ≤ length now.out.old) × (now.index_q16 ≤ now.end_q16 + 1048576);
+  samples-measure = λ now. length now.out - now.written;
+}
+
+abbrev pub silk-resampler-decimate {𝓁} : (g : _) → given.silk-resampler-decimate-given {𝓁, _} g
+silk-resampler-decimate g = record {
+  samples = λ now. (now.written ≤ length now.out.old) × (now.index_q16 ≤ now.end_q16 + 1048576);
+  samples-measure = λ now. length now.out - now.written;
+}
+
+abbrev pub silk-encoder-nlsf-sift {𝓁} : given.silk-encoder-nlsf-sift-given {𝓁, _}
+silk-encoder-nlsf-sift = record {
+  shift = λ now. now.j ≤ now.end;
+  shift-measure = λ now. now.j;
+}
+
+abbrev pub silk-encoder-pitch-sift {𝓁} : given.silk-encoder-pitch-sift-given {𝓁, _}
+silk-encoder-pitch-sift = record {
+  shift = λ now. now.j ≤ now.end;
+  shift-measure = λ now. now.j;
 }

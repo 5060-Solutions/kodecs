@@ -1,0 +1,533 @@
+//! Prediction and noise shape analysis, from silk/float/find_pitch_lags_FLP.c, find_pred_coefs_FLP.c, find_LPC_FLP.c,
+//! noise_shape_analysis_FLP.c, and LTP_scale_ctrl_FLP.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::channel::Channel;
+use super::dsp::{
+    self, MAX_LPC_INPUT, ONE, Sample, Window, ZERO, energy, exp2, f, log2, max_float, narrow, real, sigmoid, wide,
+};
+use super::pitch::{self, Thresholds};
+use super::{Analysis, Effort, MAX_SHAPE_LPC_ORDER, ltp, nlsf};
+use crate::silk::fixed::{log2lin, smulbb};
+use crate::silk::layout::Layout;
+use crate::silk::{
+    Coding, LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_LTP_MEM_LENGTH, MAX_NB_SUBFR, SignalType, part, part_mut, put,
+};
+
+/// The residual that pitch analysis filters: the history, the frame, and 2 ms of look-ahead.
+pub const PITCH_RESIDUAL_LENGTH: usize = MAX_LTP_MEM_LENGTH + MAX_FRAME_LENGTH + 2 * 16;
+/// The frame with 2 ms before and after it.
+const FIND_PITCH_LPC_WIN_MAX: usize = 24 * 16;
+/// The longest noise shaping analysis window: 15 ms at 16 kHz.
+const SHAPE_LPC_WIN_MAX: usize = 15 * 16;
+
+/// `FIND_PITCH_WHITE_NOISE_FRACTION`.
+const FIND_PITCH_WHITE_NOISE_FRACTION: f32 = 1e-3;
+/// `FIND_PITCH_BANDWIDTH_EXPANSION`.
+const FIND_PITCH_BANDWIDTH_EXPANSION: f32 = 0.99;
+const MAX_PREDICTION_POWER_GAIN: f32 = 1e4;
+const MAX_PREDICTION_POWER_GAIN_AFTER_RESET: f32 = 1e2;
+const BG_SNR_DECR_DB: f32 = 2.0;
+const HARM_SNR_INCR_DB: f32 = 2.0;
+const ENERGY_VARIATION_THRESHOLD_QNT_OFFSET: f32 = 0.6;
+const SHAPE_WHITE_NOISE_FRACTION: f32 = 3e-5;
+const BANDWIDTH_EXPANSION: f32 = 0.94;
+const HARMONIC_SHAPING: f32 = 0.3;
+const HIGH_RATE_OR_LOW_QUALITY_HARMONIC_SHAPING: f32 = 0.2;
+const HP_NOISE_COEF: f32 = 0.25;
+const HARM_HP_NOISE_COEF: f32 = 0.35;
+const LOW_FREQ_SHAPING: f32 = 4.0;
+const LOW_QUALITY_LOW_FREQ_SHAPING_DECR: f32 = 0.5;
+const SUBFR_SMTH_COEF: f32 = 0.4;
+/// `MIN_QGAIN_DB`.
+const MIN_QGAIN_DB: f32 = 2.0;
+/// The largest monic shaping coefficient.
+const SHAPE_COEF_LIMIT: f32 = 3.999;
+
+/// 1 over each unit of a fixed-point format.
+const Q7: Sample = Sample::new(1.0 / 128.0);
+const Q8: Sample = Sample::new(1.0 / 256.0);
+const Q15: Sample = Sample::new(1.0 / 32768.0);
+
+/// Windows `x` with a sine rise over `slope` samples, a flat part, and a sine fall.
+fn window(out: &mut [Sample], x: &[Sample], slope: usize)
+    requires { (length out.old ≡ length x.now) × (2 * slope ≤ length x.now) × (slope ≤ 400) }
+    ensures { length out.new ≡ length out.old }
+{
+    let fall = x.len() - slope;
+    dsp::apply_sine_window(part_mut(out, 0, slope), part(x, 0, slope), Window::Rising);
+    put(out, slope, part(x, slope, fall));
+    dsp::apply_sine_window(part_mut(out, fall, x.len()), part(x, fall, x.len()), Window::Falling);
+}
+
+impl Channel {
+    /// `silk_find_pitch_lags_FLP`: whitens the history, frame, and look-ahead into `res`, and estimates the pitch of an
+    /// active frame, marking it voiced or unvoiced.
+    pub fn find_pitch_lags(
+        &mut self,
+        analysis: &mut Analysis,
+        res: &mut [Sample; PITCH_RESIDUAL_LENGTH],
+        layout: Layout,
+        effort: Effort,
+    ) {
+        let Layout { khz, ltp_mem, frame, .. } = layout;
+        let look_ahead = 2 * khz;
+        let samples = ltp_mem + frame + look_ahead;
+        let mut wsig = [ZERO; FIND_PITCH_LPC_WIN_MAX];
+        let wsig = part_mut(&mut wsig, 0, frame + 2 * look_ahead);
+        window(wsig, part(&self.x_buf, ltp_mem - look_ahead, samples), look_ahead);
+
+        let order = effort.pitch_order;
+        let mut auto_corr = [ZERO; MAX_LPC_ORDER + 1];
+        let auto_corr = part_mut(&mut auto_corr, 0, order + 1);
+        dsp::autocorrelation(auto_corr, wsig);
+        // Add white noise, as a fraction of the energy.
+        auto_corr[0] += auto_corr[0] * f(FIND_PITCH_WHITE_NOISE_FRACTION) + ONE;
+
+        let mut refl_coef = [ZERO; MAX_LPC_ORDER];
+        let refl_coef = part_mut(&mut refl_coef, 0, order);
+        let res_nrg = dsp::schur(refl_coef, auto_corr);
+        analysis.pred_gain = auto_corr[0] / max_float(res_nrg, ONE);
+
+        let mut a = [ZERO; MAX_LPC_ORDER];
+        dsp::k2a(&mut a, refl_coef);
+        dsp::bwexpander(part_mut(&mut a, 0, order), f(FIND_PITCH_BANDWIDTH_EXPANSION));
+        dsp::lpc_analysis_filter(part_mut(res, 0, samples), &a, order, part(&self.x_buf, 0, samples));
+
+        analysis.pitch_l = [0; MAX_NB_SUBFR];
+        self.indices.lag = 0;
+        self.indices.contour = 0;
+        if self.indices.signal_type == SignalType::Inactive || self.first_frame_after_reset {
+            self.ltp_corr = ZERO;
+            return;
+        }
+        // The pitch estimator's threshold.
+        let mut threshold = f(0.6);
+        threshold -= f(0.004) * real(order as i32);
+        threshold -= f(0.1) * real(self.speech_activity_q8) * Q8;
+        threshold -= f(0.15) * real(self.prev_signal_type.voiced_index() as i32);
+        threshold -= f(0.1) * real(self.input_tilt_q15) * Q15;
+        let thresholds =
+            Thresholds { candidate: real(effort.pitch_threshold_q16) / f(65536.0), lag: threshold };
+        let found = pitch::analyze(res, &mut self.ltp_corr, self.prev_lag, thresholds, layout, effort.pitch);
+        self.indices.signal_type = match found {
+            Some(pitch) => {
+                analysis.pitch_l = pitch.lags;
+                self.indices.lag = pitch.lag_index;
+                self.indices.contour = pitch.contour;
+                SignalType::Voiced
+            }
+            None => SignalType::Unvoiced,
+        };
+    }
+
+    /// `silk_find_pred_coefs_FLP`: finds and quantizes the frame's LTP and LPC coefficients, with the pitch residual
+    /// `res_pitch` starting at the frame's history.
+    pub fn find_pred_coefs(
+        &mut self,
+        analysis: &mut Analysis,
+        res_pitch: &[Sample; PITCH_RESIDUAL_LENGTH],
+        coding: Coding,
+        frames_per_packet: usize,
+        layout: Layout,
+        effort: Effort,
+    ) {
+        let Layout { order, subfr, ltp_mem, nb_subfr, .. } = layout;
+        // Weights for weighted least squares.
+        let mut inv_gains = [ZERO; MAX_NB_SUBFR];
+        for k in 0..nb_subfr {
+            inv_gains[k] = ONE / analysis.gains[k];
+        }
+
+        // The LTP residual of voiced frames, or the input of unvoiced ones: each subframe with its preceding samples,
+        // scaled by the inverse gain.
+        let mut lpc_in = [ZERO; MAX_LPC_INPUT];
+        if self.indices.signal_type.is_voiced() {
+            let mut xx = [[[ZERO; LTP_ORDER]; LTP_ORDER]; MAX_NB_SUBFR];
+            let mut x_x = [[ZERO; LTP_ORDER]; MAX_NB_SUBFR];
+            for k in 0..nb_subfr {
+                let lag = layout.lag(analysis.pitch_l[k]).max(5);
+                (xx[k], x_x[k]) = dsp::find_ltp(res_pitch, ltp_mem + layout.start(k), lag, subfr);
+            }
+            let quantized = ltp::quantize(&mut self.sum_log_gain_q7, &xx, &x_x, layout);
+            self.indices.ltp = quantized.indices;
+            self.indices.per_index = quantized.periodicity;
+            analysis.ltp_coef = quantized.coef;
+            analysis.ltp_pred_cod_gain = quantized.pred_gain_db;
+            self.scale_ltp(analysis, coding, frames_per_packet);
+            dsp::ltp_analysis_filter(&mut lpc_in, &self.x_buf, &analysis.ltp_coef, &analysis.pitch_l, &inv_gains, layout);
+        } else {
+            for k in 0..nb_subfr {
+                let at = ltp_mem - order + layout.start(k);
+                let from = part(&self.x_buf, at, at + subfr + order);
+                let to = part_mut(&mut lpc_in, k * (subfr + order), k * (subfr + order) + (subfr + order));
+                for i in 0..to.len() {
+                    to[i] = inv_gains[k] * from[i];
+                }
+            }
+            analysis.ltp_coef = [[ZERO; LTP_ORDER]; MAX_NB_SUBFR];
+            analysis.ltp_pred_cod_gain = ZERO;
+            self.sum_log_gain_q7 = 0;
+        }
+
+        // Limit the total predictive coding gain.
+        let min_inv_gain = if self.first_frame_after_reset {
+            ONE / f(MAX_PREDICTION_POWER_GAIN_AFTER_RESET)
+        } else {
+            let gain = narrow(exp2(analysis.ltp_pred_cod_gain / f(3.0))) / f(MAX_PREDICTION_POWER_GAIN);
+            gain / (f(0.25) + f(0.75) * analysis.coding_quality)
+        };
+        let nlsf_q15 = self.find_lpc(&lpc_in, min_inv_gain, layout, effort);
+        let quantized = nlsf::quantize(
+            layout,
+            effort,
+            self.indices.signal_type,
+            self.indices.nlsf_interp_q2,
+            self.speech_activity_q8,
+            nlsf_q15,
+            &self.prev_nlsf_q15,
+        );
+        self.indices.nlsf = quantized.indices;
+        analysis.pred_coef = quantized.pred_coef;
+
+        // The residual energy under the quantized coefficients.
+        analysis.res_nrg = dsp::residual_energy(&lpc_in, &analysis.pred_coef, &analysis.gains, layout);
+        // For the next frame's interpolation.
+        self.prev_nlsf_q15 = quantized.nlsf_q15;
+    }
+
+    /// `silk_find_LPC_FLP`: the NLSFs of `x` (subframes each after `order` samples), choosing whether to interpolate the
+    /// first half from the previous frame's.
+    fn find_lpc(
+        &mut self,
+        x: &[Sample; MAX_LPC_INPUT],
+        min_inv_gain: Sample,
+        layout: Layout,
+        effort: Effort,
+    ) -> [i16; MAX_LPC_ORDER] {
+        let order = layout.order;
+        let size = layout.subfr + order;
+        // No interpolation by default.
+        self.indices.nlsf_interp_q2 = 4;
+
+        // Burg analysis of the whole frame.
+        let whole = part(x, 0, layout.nb_subfr * size);
+        let (a, mut res_nrg) = dsp::burg_modified(whole, min_inv_gain, size, layout.nb_subfr, order);
+        if !effort.interpolate_nlsfs || self.first_frame_after_reset || layout.nb_subfr != MAX_NB_SUBFR {
+            return nlsf::from_lpc(&a, order);
+        }
+
+        // The optimum for the last 10 ms. Subtracting its residual energy here is easier than adding it to the first
+        // 10 ms in each iteration below.
+        let (a_half, half_nrg) = dsp::burg_modified(part(x, 2 * size, 4 * size), min_inv_gain, size, 2, order);
+        res_nrg -= half_nrg;
+        let nlsf_q15 = nlsf::from_lpc(&a_half, order);
+
+        // Search for the interpolation with the lowest residual energy.
+        let first = part(x, 0, 2 * size);
+        let mut last_nrg = f(f32::MAX);
+        for step in 0..4 {
+            let factor_q2 = 3 - step;
+            let first_nlsf_q15 = nlsf::interpolate(&self.prev_nlsf_q15, &nlsf_q15, factor_q2, order);
+            let a = nlsf::to_lpc(&first_nlsf_q15, order);
+            let mut lpc_res = [ZERO; MAX_LPC_INPUT];
+            let lpc_res = part_mut(&mut lpc_res, 0, 2 * size);
+            dsp::lpc_analysis_filter(lpc_res, &a, order, first);
+            let nrg = narrow(energy(part(lpc_res, order, size)) + energy(part(lpc_res, order + size, 2 * size)));
+            if nrg < res_nrg {
+                res_nrg = nrg;
+                self.indices.nlsf_interp_q2 = factor_q2;
+            } else if nrg > last_nrg {
+                // The residual energies only climb from here.
+                break;
+            }
+            last_nrg = nrg;
+        }
+        if self.indices.nlsf_interp_q2 == 4 {
+            // Without interpolation, the NLSFs of the whole frame.
+            return nlsf::from_lpc(&a, order);
+        }
+        nlsf_q15
+    }
+
+    /// `silk_LTP_scale_ctrl_FLP`: how much to scale down the LTP state at the start of an independently coded packet, by
+    /// the expected loss.
+    fn scale_ltp(&mut self, analysis: &Analysis, coding: Coding, frames_per_packet: usize) {
+        self.indices.ltp_scale = 0;
+        if coding != Coding::Independent {
+            // The minimum scaling.
+            return;
+        }
+        let mut round_loss = self.packet_loss_perc.wrapping_mul(frames_per_packet.min(3) as i32);
+        if self.lbrr_flag {
+            // LBRR lowers the effective loss: not to its square, as losses are not independent, but that works best;
+            // never below 2%.
+            round_loss = 2 + smulbb(round_loss, round_loss) / 100;
+        }
+        // silk_SMULBB truncates the float gain to 16 bits.
+        let loss_gain = smulbb(dsp::truncate(analysis.ltp_pred_cod_gain), round_loss);
+        if loss_gain > log2lin(2900i32.wrapping_sub(self.snr_db_q7)) {
+            self.indices.ltp_scale += 1;
+        }
+        if loss_gain > log2lin(3900i32.wrapping_sub(self.snr_db_q7)) {
+            self.indices.ltp_scale += 1;
+        }
+    }
+
+    /// `silk_noise_shape_analysis_FLP`: the frame's noise shaping filters and initial gains, from `x_buf` and the pitch
+    /// residual.
+    pub fn shape_noise(
+        &mut self,
+        analysis: &mut Analysis,
+        res_pitch: &[Sample; PITCH_RESIDUAL_LENGTH],
+        layout: Layout,
+        effort: Effort,
+    )
+        requires { (effort.la_shape ≡ 3 * layout.khz) ⊎ (effort.la_shape ≡ 5 * layout.khz) }
+    {
+        let voiced = self.indices.signal_type.is_voiced();
+        let khz = real((layout.khz as u32).cast_signed());
+
+        // Gain control.
+        let mut snr_adj_db = real(self.snr_db_q7) * Q7;
+        // The input quality is the average of the two lowest VAD bands'.
+        let [band0, band1, _, _] = self.input_quality_bands_q15;
+        analysis.input_quality = f(0.5) * real(band0.wrapping_add(band1)) * Q15;
+        // From 0 to 1.
+        analysis.coding_quality = sigmoid(f(0.25) * (snr_adj_db - f(20.0)));
+        if !self.use_cbr {
+            // Lower the SNR at low speech activity.
+            let b = ONE - real(self.speech_activity_q8) * Q8;
+            snr_adj_db -=
+                f(BG_SNR_DECR_DB) * analysis.coding_quality * (f(0.5) + f(0.5) * analysis.input_quality) * b * b;
+        }
+        if voiced {
+            // Lower the gains of periodic signals.
+            snr_adj_db += f(HARM_SNR_INCR_DB) * self.ltp_corr;
+        } else {
+            // For unvoiced and low-quality input, follow the SNR more slowly.
+            snr_adj_db += (f(-0.4) * real(self.snr_db_q7) * Q7 + f(6.0)) * (ONE - analysis.input_quality);
+        }
+
+        // Sparseness: the quantizer offset. The gains may overrule it for voiced frames.
+        self.indices.quant_offset_type =
+            if voiced || fluctuates(part(res_pitch, layout.ltp_mem, layout.ltp_mem + layout.frame), layout) { 0 } else { 1 };
+
+        // More bandwidth expansion for signals with high prediction gain.
+        let strength = f(FIND_PITCH_WHITE_NOISE_FRACTION) * analysis.pred_gain;
+        let bw_exp = f(BANDWIDTH_EXPANSION) / (ONE + strength * strength);
+        // Slightly more warping in analysis moves quantization noise up, where it is better masked.
+        let warping = real(effort.warping_q16) / f(65536.0) + f(0.01) * analysis.coding_quality;
+        for k in 0..layout.nb_subfr {
+            // The first analysis block starts the shaping look-ahead before the frame.
+            let at = layout.ltp_mem - effort.la_shape + layout.start(k);
+            let x = part(&self.x_buf, at, at + layout.subfr + 2 * effort.la_shape);
+            (analysis.ar[k], analysis.gains[k]) = shaping_filter(x, layout, effort, bw_exp, warping);
+        }
+
+        // Raise the gains at low speech activity.
+        let gain_mult = narrow(exp2(f(-0.16) * snr_adj_db));
+        let gain_add = narrow(exp2(f(0.16) * f(MIN_QGAIN_DB)));
+        for k in 0..layout.nb_subfr {
+            analysis.gains[k] *= gain_mult;
+            analysis.gains[k] += gain_add;
+        }
+
+        // Less low-frequency shaping for noisy input.
+        let mut strength =
+            f(LOW_FREQ_SHAPING) * (ONE + f(LOW_QUALITY_LOW_FREQ_SHAPING_DECR) * (real(band0) * Q15 - ONE));
+        strength *= real(self.speech_activity_q8) * Q8;
+        let tilt = if voiced {
+            // Less low-frequency quantization noise for periodic signals, by pitch lag.
+            for k in 0..layout.nb_subfr {
+                let b = f(0.2) / khz + f(3.0) / real(analysis.pitch_l[k]);
+                analysis.lf_ma_shp[k] = -ONE + b;
+                analysis.lf_ar_shp[k] = ONE - b - b * strength;
+            }
+            -f(HP_NOISE_COEF)
+                - (ONE - f(HP_NOISE_COEF)) * f(HARM_HP_NOISE_COEF) * real(self.speech_activity_q8) * Q8
+        } else {
+            let b = f(1.3) / khz;
+            for k in 0..layout.nb_subfr {
+                analysis.lf_ma_shp[k] = -ONE + b;
+                analysis.lf_ar_shp[k] = ONE - b - b * strength * f(0.6);
+            }
+            -f(HP_NOISE_COEF)
+        };
+
+        // Harmonic shaping.
+        let harm_shape_gain = if voiced {
+            // More for high rates or noisy input, less for less periodic signals.
+            let mut gain = f(HARMONIC_SHAPING);
+            gain += f(HIGH_RATE_OR_LOW_QUALITY_HARMONIC_SHAPING)
+                * (ONE - (ONE - analysis.coding_quality) * analysis.input_quality);
+            gain * narrow(wide(self.ltp_corr).sqrt())
+        } else {
+            ZERO
+        };
+
+        // Smooth over subframes.
+        for k in 0..layout.nb_subfr {
+            self.shape.harm_shape_gain_smth +=
+                f(SUBFR_SMTH_COEF) * (harm_shape_gain - self.shape.harm_shape_gain_smth);
+            analysis.harm_shape_gain[k] = self.shape.harm_shape_gain_smth;
+            self.shape.tilt_smth += f(SUBFR_SMTH_COEF) * (tilt - self.shape.tilt_smth);
+            analysis.tilt[k] = self.shape.tilt_smth;
+        }
+    }
+}
+
+/// Whether the energy per 2 ms of the residual varies much.
+fn fluctuates(residual: &[Sample], layout: Layout) -> bool
+    requires { layout.frame ≤ length residual.now }
+{
+    let samples = 2 * layout.khz;
+    // Each two subframes are 10 ms.
+    let segments = layout.nb_subfr / 2 * 5;
+    let mut variation = ZERO;
+    let mut previous = ZERO;
+    for k in 0..segments {
+        let nrg = real(samples as i32) + narrow(energy(part(residual, k * samples, k * samples + samples)));
+        let log_energy = log2(wide(nrg));
+        if k > 0 {
+            variation += (log_energy - previous).abs();
+        }
+        previous = log_energy;
+    }
+    variation > f(ENERGY_VARIATION_THRESHOLD_QNT_OFFSET) * real(segments as i32 - 1)
+}
+
+/// The noise shaping filter and gain of a subframe, from the samples `x` around it.
+fn shaping_filter(
+    x: &[Sample],
+    layout: Layout,
+    effort: Effort,
+    bw_exp: Sample,
+    warping: Sample,
+) -> ([Sample; MAX_SHAPE_LPC_ORDER], Sample)
+    requires { (length x.now ≡ 11 * layout.khz) ⊎ (length x.now ≡ 15 * layout.khz) }
+{
+    let order = effort.shaping_order;
+    let mut windowed = [ZERO; SHAPE_LPC_WIN_MAX];
+    let windowed = part_mut(&mut windowed, 0, x.len());
+    window(windowed, x, (x.len() - 3 * layout.khz) / 2);
+
+    let warped = effort.warping_q16 > 0;
+    let mut auto_corr = [ZERO; MAX_SHAPE_LPC_ORDER + 1];
+    if warped {
+        auto_corr = dsp::warped_autocorrelation(windowed, order, warping);
+    } else {
+        dsp::autocorrelation(part_mut(&mut auto_corr, 0, order + 1), windowed);
+    }
+    // Add white noise, as a fraction of the energy.
+    auto_corr[0] += auto_corr[0] * f(SHAPE_WHITE_NOISE_FRACTION) + ONE;
+
+    // The prediction coefficients and residual energy.
+    let mut rc = [ZERO; MAX_SHAPE_LPC_ORDER];
+    let nrg = dsp::schur(part_mut(&mut rc, 0, order), &auto_corr);
+    let mut ar = [ZERO; MAX_SHAPE_LPC_ORDER];
+    let coefs = part_mut(&mut ar, 0, order);
+    dsp::k2a(coefs, part(&rc, 0, order));
+    let mut gain = narrow(wide(nrg).sqrt());
+    if warped {
+        gain *= warped_gain(coefs, warping);
+    }
+
+    // Bandwidth expansion for the shaping synthesis filter.
+    dsp::bwexpander(coefs, bw_exp);
+    if warped {
+        warped_true_to_monic(coefs, warping);
+    } else {
+        limit_coefs(coefs);
+    }
+    (ar, gain)
+}
+
+/// `warped_gain`: the gain that gives warped coefficients a zero mean log frequency response on a non-warped scale, so
+/// that a minimum-phase monic filter can apply them.
+fn warped_gain(coefs: &[Sample], lambda: Sample) -> Sample
+    requires { 0 < length coefs.now }
+{
+    let lambda = -lambda;
+    let last = coefs.len() - 1;
+    let mut gain = coefs[last];
+    for step in 0..last {
+        gain = lambda * gain + coefs[last - 1 - step];
+    }
+    ONE / (ONE - lambda * gain)
+}
+
+/// How far to expand the bandwidth of `coefs` in iteration `iter` for its largest coefficient to approach the limit, or
+/// nothing if it is within that.
+fn limit_chirp(coefs: &[Sample], iter: i32) -> Option<Sample>
+    requires { length coefs.now ≤ 24 }
+{
+    let limit = f(SHAPE_COEF_LIMIT);
+    let mut most = -ONE;
+    // The first on ties.
+    let mut index = 0;
+    for i in 0..coefs.len() {
+        let size = coefs[i].abs();
+        if size > most {
+            most = size;
+            index = i as i32;
+        }
+    }
+    if most <= limit {
+        return None;
+    }
+    let position = real(index.wrapping_add(1));
+    Some(f(0.99) - (f(0.8) + f(0.1) * real(iter)) * (most - limit) / (most * position))
+}
+
+/// Converts true warped coefficients to monic pseudo-warped ones, and gives their gain.
+fn to_monic(coefs: &mut [Sample], lambda: Sample) -> Sample
+    requires { 0 < length coefs.old }
+    ensures { length coefs.new ≡ length coefs.old }
+{
+    for step in 1..coefs.len() {
+        let i = coefs.len() - step;
+        coefs[i - 1] -= lambda * coefs[i];
+    }
+    let gain = (ONE - lambda * lambda) / (ONE + lambda * coefs[0]);
+    scale(coefs, gain);
+    gain
+}
+
+fn scale(coefs: &mut [Sample], gain: Sample)
+    ensures { length coefs.new ≡ length coefs.old }
+{
+    for i in 0..coefs.len() {
+        coefs[i] *= gain;
+    }
+}
+
+/// `warped_true2monic_coefs`: converts warped coefficients to monic pseudo-warped ones, expanding the true coefficients'
+/// bandwidth until the monic ones are within the limit.
+fn warped_true_to_monic(coefs: &mut [Sample], lambda: Sample)
+    requires { (0 < length coefs.old) × (length coefs.old ≤ 24) }
+    ensures { length coefs.new ≡ length coefs.old }
+{
+    let mut gain = to_monic(coefs, lambda);
+    for iter in 0..10 {
+        let Some(chirp) = limit_chirp(coefs, iter) else { return };
+        // Back to true warped coefficients.
+        for i in 1..coefs.len() {
+            coefs[i - 1] += lambda * coefs[i];
+        }
+        scale(coefs, ONE / gain);
+        dsp::bwexpander(coefs, chirp);
+        gain = to_monic(coefs, lambda);
+    }
+}
+
+/// `limit_coefs`: expands the bandwidth of `coefs` until they are within the limit.
+fn limit_coefs(coefs: &mut [Sample])
+    requires { length coefs.old ≤ 24 }
+    ensures { length coefs.new ≡ length coefs.old }
+{
+    for iter in 0..10 {
+        let Some(chirp) = limit_chirp(coefs, iter) else { return };
+        dsp::bwexpander(coefs, chirp);
+    }
+}

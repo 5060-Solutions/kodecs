@@ -3,7 +3,7 @@ use std::ops::Range;
 use crate::api as generated;
 
 /// Reads range-coded symbols from the front and raw bits from the back of a frame.
-pub(crate) struct Decoder<'a>(generated::Decoder<'a>);
+pub(crate) struct Decoder<'a>(pub(in crate::safe) generated::Decoder<'a>);
 
 impl<'a> Decoder<'a> {
 	#[inline]

@@ -9,8 +9,90 @@ pub mod cases;
 pub mod config;
 pub mod packet;
 pub mod multistream;
+pub mod silk;
+
+/// Conceals a frame of silence, and decodes one from noise.
+fn silk_round_trip() -> bool {
+    let mut silk = silk::decoder::silk_decoder();
+    let mut pcm = [std::num::MaybeNan::<f32>::new(0.0); 960];
+    let control = silk::decoder::SilkControl {
+        api_channels: 1,
+        internal_channels: 1,
+        api_rate: 48000,
+        internal_rate: 16000,
+        payload_ms: 20,
+    };
+    if silk.decode(control, true, false, None, &mut pcm).is_err() { return false; }
+    let bytes = [90u8, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let mut range = decoder::Decoder::new(&bytes);
+    let decoded = silk.decode(control, true, false, Some(&mut range), &mut pcm).is_ok();
+    silk.reset();
+    decoded
+}
+
+/// Encodes a frame of a tone after some silence.
+fn silk_encodes() -> bool {
+    let zero = std::num::MaybeNan::<f32>::new(0.0);
+    let mut silk = silk::encoder::packet::silk_encoder();
+    let mut control = silk::encoder::SilkEncoderControl {
+        api_channels: 1,
+        internal_channels: 1,
+        api_sample_rate: 8000,
+        max_internal_sample_rate: 8000,
+        min_internal_sample_rate: 8000,
+        desired_internal_sample_rate: 8000,
+        payload_size_ms: 10,
+        bit_rate: 12000,
+        packet_loss_percentage: 0,
+        complexity: 0,
+        lbrr_coded: false,
+        use_dtx: false,
+        use_cbr: false,
+        max_bits: 8 * 60,
+        to_mono: false,
+        opus_can_switch: false,
+        reduced_dependency: false,
+        internal_sample_rate: 0,
+        allow_bandwidth_switch: false,
+        in_wb_mode_without_variable_lp: false,
+        stereo_width_q14: 0,
+        switch_ready: false,
+        signal_type: silk::SignalType::Inactive,
+        offset: 0,
+    };
+    let mut pcm = [zero; 80];
+    let mut buf = [0u8; 61];
+    let none = silk.encode(&mut control, &pcm, None, &mut buf, silk::encoder::packet::SilkPrefill::Reset, true);
+    if none.is_err() { return false; }
+    let up = std::num::MaybeNan::<f32>::new(0.25);
+    for i in 0..80 {
+        pcm[i] = if i & 16 == 0 { up } else { -up };
+    }
+    let mut range = encoder::Checkpoint::new(buf.len());
+    let coded = silk.encode(&mut control, &pcm, Some(&mut range), &mut buf, silk::encoder::packet::SilkPrefill::None, true);
+    let _ = (silk.in_dtx(), silk.variable_hp_smth1_q15());
+    silk.reset();
+    match coded {
+        Ok(bytes) => bytes > 0,
+        Err(_) => false,
+    }
+}
+
+/// Runs the entry points that only benchmarks and tests use.
+fn kernels_run() -> bool {
+    let mut resampler = silk::resampler::Resampler::for_encoder(silk::resampler::ApiRate::Khz48, silk::Rate::Khz16);
+    let mut out = [0i16; 16];
+    resampler.process(&mut out, &[0; 48]);
+    let mut indices = silk::channel::NO_INDICES;
+    let mut state = silk::encoder::nsq::quantizer_state();
+    let x = [std::num::MaybeNan::<f32>::new(0.0); 320];
+    let analysis = silk::encoder::NO_ANALYSIS;
+    let pulses = silk::encoder::nsq::quantize_frame(silk::Rate::Khz8, 0, &analysis, &mut indices, &mut state, &x);
+    pulses.is_some() && cases::fixed_case(4, 3, 5, 0) == 15
+}
 
 fn main() -> u8 {
+    if !silk_round_trip() || !silk_encodes() || !kernels_run() { return 1; }
     let Some(rate) = config::sample_rate(48000) else { return 1 };
     let _ = config::bandwidth(0);
     let _ = config::samples_per_frame(0, rate);

@@ -1,0 +1,471 @@
+//! The resamplers between SILK's internal rate and the API rate, in either direction, from silk/resampler.c,
+//! resampler_private_up2_HQ.c, resampler_private_IIR_FIR.c, resampler_private_down_FIR.c, resampler_private_AR2.c, and
+//! resampler_rom.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::Rate;
+use super::fixed::{rshift_round, sat16, smlabb, smlawb, smulbb, smulwb, smulww};
+use core::slice::{copy_chunk_at, chunk_at_mut};
+
+/// The highest input rate, 48 kHz.
+const MAX_IN_KHZ: usize = 48;
+/// The largest batch that upsamples, 10 ms at 16 kHz.
+const MAX_UP_BATCH: usize = 160;
+/// The largest batch that downsamples, 10 ms at 48 kHz.
+const MAX_DOWN_BATCH: usize = 480;
+const ORDER_FIR_12: usize = 8;
+const MAX_DOWN_ORDER: usize = 36;
+
+const UP2_HQ_0: [i32; 3] = [1746, 14986, 39083 - 65536];
+const UP2_HQ_1: [i32; 3] = [6854, 25769, 55542 - 65536];
+
+/// 3:4 downsampling: 3 phases of FIR coefficients.
+static COEFS_3_4: [[i16; 9]; 3] = [
+    [-49, 64, 17, -157, 353, -496, 163, 11047, 22205],
+    [-39, 6, 91, -170, 186, 23, -896, 6336, 19928],
+    [-19, -36, 102, -89, -24, 328, -951, 2568, 15909],
+];
+/// 2:3 downsampling: 2 phases of FIR coefficients.
+static COEFS_2_3: [[i16; 9]; 2] = [
+    [64, 128, -122, 36, 310, -768, 584, 9267, 17733],
+    [12, 128, 18, -142, 288, -117, -865, 4123, 14459],
+];
+/// 1:2 downsampling: half of a symmetric FIR, as those below.
+static COEFS_1_2: [i16; 12] = [-10, 39, 58, -46, -84, 120, 184, -315, -541, 1284, 5380, 9024];
+static COEFS_1_3: [i16; 18] =
+    [-13, 0, 20, 26, 5, -31, -43, -4, 65, 90, 7, -157, -248, -44, 593, 1583, 2612, 3271];
+static COEFS_1_4: [i16; 18] =
+    [3, -14, -20, -15, 2, 25, 37, 25, -16, -71, -107, -79, 50, 292, 623, 982, 1288, 1464];
+static COEFS_1_6: [i16; 18] =
+    [17, 12, 8, 1, -10, -22, -30, -32, -22, 3, 44, 100, 168, 243, 317, 381, 429, 455];
+
+/// Interpolation fractions of 1/24, 3/24, ..., 23/24.
+static FRAC_FIR_12: [[i16; ORDER_FIR_12 / 2]; 12] = [
+    [189, -600, 617, 30567],
+    [117, -159, -1070, 29704],
+    [52, 221, -2392, 28276],
+    [-4, 529, -3350, 26341],
+    [-48, 758, -3956, 23973],
+    [-80, 905, -4235, 21254],
+    [-99, 972, -4222, 18278],
+    [-107, 967, -3957, 15143],
+    [-103, 896, -3487, 11950],
+    [-91, 773, -2865, 8798],
+    [-71, 611, -2143, 5784],
+    [-46, 425, -1375, 2996],
+];
+
+/// The API's sample rates that SILK resamples.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum ApiRate {
+    Khz8,
+    Khz12,
+    Khz16,
+    Khz24,
+    Khz48,
+}
+
+impl ApiRate {
+    pub fn of_hz(hz: i32) -> Option<ApiRate> {
+        match hz {
+            8000 => Some(ApiRate::Khz8),
+            12000 => Some(ApiRate::Khz12),
+            16000 => Some(ApiRate::Khz16),
+            24000 => Some(ApiRate::Khz24),
+            48000 => Some(ApiRate::Khz48),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn khz(self) -> usize
+        ensures { (result ≡ 8) ⊎ (result ≡ 12) ⊎ (result ≡ 16) ⊎ (result ≡ 24) ⊎ (result ≡ 48) }
+    {
+        match self {
+            ApiRate::Khz8 => 8,
+            ApiRate::Khz12 => 12,
+            ApiRate::Khz16 => 16,
+            ApiRate::Khz24 => 24,
+            ApiRate::Khz48 => 48,
+        }
+    }
+}
+
+/// The method that a rate pair resamples with.
+#[derive(Clone, Copy, Drop)]
+enum Method {
+    Copy,
+    /// Allpass-based 2x upsampling.
+    Up2,
+    /// 2x upsampling followed by FIR interpolation.
+    IirFir,
+    /// An AR2 filter followed by FIR interpolation, as [`Down`] says.
+    DownFir(Down),
+}
+
+/// The FIR of a downsampler.
+#[derive(Clone, Copy, Drop)]
+enum Taps {
+    /// 18 taps in each of these phases.
+    Phases3(&'static [[i16; 9]; 3]),
+    Phases2(&'static [[i16; 9]; 2]),
+    Symmetric24(&'static [i16; 12]),
+    Symmetric36(&'static [i16; 18]),
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Down {
+    ar: [i16; 2],
+    taps: Taps,
+}
+
+/// Resampling state between one rate and another: `silk_resampler_state_struct`.
+#[derive(Clone, Copy, Drop)]
+pub struct Resampler {
+    iir: [i32; 6],
+    /// The end of the input so far, or of the 2x upsampled one.
+    fir_up: [i16; ORDER_FIR_12],
+    /// The end of the filtered input so far.
+    fir_down: [i32; MAX_DOWN_ORDER],
+    delay: [i16; MAX_IN_KHZ],
+    method: Method,
+    /// Input samples per output sample, or 2x upsampled ones.
+    step_q16: u32,
+    in_khz: usize,
+    out_khz: usize,
+    input_delay: usize,
+    ghost rates: { (0 < in_khz) × (in_khz ≤ 48) × (0 < out_khz) × (out_khz ≤ 48) },
+    ghost delayed: { input_delay ≤ in_khz },
+    ghost step: { step_q16 ≤ 1048576 },
+}
+
+impl Resampler {
+    /// From an API rate to SILK's internal one, as the encoder needs. `silk_resampler_init`.
+    pub fn for_encoder(api: ApiRate, internal: Rate) -> Resampler {
+        // Delay compensation equalizing the total delay across rate pairs.
+        let input_delay = match (api, internal) {
+            (ApiRate::Khz8, Rate::Khz8) => 6,
+            (ApiRate::Khz8, Rate::Khz12) => 0,
+            (ApiRate::Khz8, Rate::Khz16) => 3,
+            (ApiRate::Khz12, Rate::Khz8) => 0,
+            (ApiRate::Khz12, Rate::Khz12) => 7,
+            (ApiRate::Khz12, Rate::Khz16) => 3,
+            (ApiRate::Khz16, Rate::Khz8) => 0,
+            (ApiRate::Khz16, Rate::Khz12) => 1,
+            (ApiRate::Khz16, Rate::Khz16) => 10,
+            (ApiRate::Khz24, Rate::Khz8) => 0,
+            (ApiRate::Khz24, Rate::Khz12) => 2,
+            (ApiRate::Khz24, Rate::Khz16) => 6,
+            (ApiRate::Khz48, Rate::Khz8) => 18,
+            (ApiRate::Khz48, Rate::Khz12) => 10,
+            (ApiRate::Khz48, Rate::Khz16) => 12,
+        };
+        Resampler::new(api.khz(), internal.khz(), input_delay)
+    }
+
+    /// From SILK's internal rate to an API one, as the decoder needs. `silk_resampler_init`.
+    pub fn for_decoder(internal: Rate, api: ApiRate) -> Resampler {
+        let input_delay = match (internal, api) {
+            (Rate::Khz8, ApiRate::Khz8) => 4,
+            (Rate::Khz8, ApiRate::Khz12) => 0,
+            (Rate::Khz8, ApiRate::Khz16) => 2,
+            (Rate::Khz8, _) => 0,
+            (Rate::Khz12, ApiRate::Khz8) => 0,
+            (Rate::Khz12, ApiRate::Khz12) => 9,
+            (Rate::Khz12, ApiRate::Khz16) => 4,
+            (Rate::Khz12, ApiRate::Khz24) => 7,
+            (Rate::Khz12, ApiRate::Khz48) => 4,
+            (Rate::Khz16, ApiRate::Khz8) => 0,
+            (Rate::Khz16, ApiRate::Khz12) => 3,
+            (Rate::Khz16, ApiRate::Khz16) => 12,
+            (Rate::Khz16, _) => 7,
+        };
+        Resampler::new(internal.khz(), api.khz(), input_delay)
+    }
+
+    fn new(in_khz: usize, out_khz: usize, input_delay: usize) -> Resampler
+        requires { (8 ≤ in_khz) × (in_khz ≤ 48) × (8 ≤ out_khz) × (out_khz ≤ 48) }
+    {
+        let mut upsampled = 1u32;
+        let method = if out_khz == in_khz {
+            Method::Copy
+        } else if out_khz == 2 * in_khz {
+            Method::Up2
+        } else if out_khz > in_khz {
+            upsampled = 2;
+            Method::IirFir
+        } else if out_khz * 4 == in_khz * 3 {
+            Method::DownFir(Down { ar: [-20694, -13867], taps: Taps::Phases3(&COEFS_3_4) })
+        } else if out_khz * 3 == in_khz * 2 {
+            Method::DownFir(Down { ar: [-14457, -14019], taps: Taps::Phases2(&COEFS_2_3) })
+        } else if out_khz * 2 == in_khz {
+            Method::DownFir(Down { ar: [616, -14323], taps: Taps::Symmetric24(&COEFS_1_2) })
+        } else if out_khz * 3 == in_khz {
+            Method::DownFir(Down { ar: [16102, -15162], taps: Taps::Symmetric36(&COEFS_1_3) })
+        } else if out_khz * 4 == in_khz {
+            Method::DownFir(Down { ar: [22500, -15099], taps: Taps::Symmetric36(&COEFS_1_4) })
+        } else {
+            Method::DownFir(Down { ar: [27540, -15257], taps: Taps::Symmetric36(&COEFS_1_6) })
+        };
+        let (from, to) = (in_khz as u32 * upsampled * 65536, out_khz as u32);
+        Resampler {
+            iir: [0; 6],
+            fir_up: [0; ORDER_FIR_12],
+            fir_down: [0; MAX_DOWN_ORDER],
+            delay: [0; MAX_IN_KHZ],
+            method,
+            // Rounded up, which is where C's search for it ends.
+            step_q16: (from + to - 1) / to,
+            in_khz,
+            out_khz,
+            input_delay: input_delay.min(in_khz),
+        }
+    }
+
+    /// Resamples `input`, at least 1 ms, into `out`, as far as that has room.
+    pub fn process(&mut self, out: &mut [i16], input: &[i16]) {
+        let (in_khz, input_delay) = (self.in_khz, self.input_delay);
+        if input.len() < in_khz || out.len() < self.out_khz {
+            return;
+        }
+        let fresh = in_khz - input_delay;
+        super::put(&mut self.delay, input_delay, input.split_at(fresh).0);
+        let delay = self.delay;
+        let (head, tail) = out.split_at_mut(self.out_khz);
+        // The first millisecond comes from the delay buffer, then the rest of the input.
+        self.run(head, delay.split_at(in_khz).0);
+        self.run(tail, super::part(input, fresh, input.len() - input_delay));
+        super::put(&mut self.delay, 0, input.split_at(input.len() - input_delay).1);
+    }
+
+    fn run(&mut self, out: &mut [i16], input: &[i16])
+        ensures { (self.new.in_khz ≡ self.old.in_khz) × (self.new.input_delay ≡ self.old.input_delay) }
+    {
+        match self.method {
+            Method::Copy => {
+                let n = out.len().min(input.len());
+                super::put(out, 0, input.split_at(n).0);
+            }
+            Method::Up2 => up2_hq(&mut self.iir, out, input),
+            Method::IirFir => iir_fir(&mut self.iir, &mut self.fir_up, 10 * self.in_khz, self.step_q16, out, input),
+            Method::DownFir(down) => {
+                down_fir(&mut self.iir, &mut self.fir_down, down, 10 * self.in_khz, self.step_q16, out, input)
+            }
+        }
+    }
+}
+
+/// Upsamples by 2 with allpass filters, as far as `out` has room.
+fn up2_hq(s: &mut [i32; 6], out: &mut [i16], input: &[i16])
+    ensures { length out.new ≡ length out.old }
+{
+    let [mut a, mut b, mut c, mut d, mut e, mut f] = *s;
+    for i in 0..input.len().min(out.len() / 2) {
+        let x = input[i] as i32 * 1024;
+        out[2 * i] = allpass_chain(&mut a, &mut b, &mut c, x, UP2_HQ_0);
+        out[2 * i + 1] = allpass_chain(&mut d, &mut e, &mut f, x, UP2_HQ_1);
+    }
+    *s = [a, b, c, d, e, f];
+}
+
+/// Three first-order allpass sections, in Q10, the last with a coefficient above 0.5.
+#[inline(always)]
+fn allpass_chain(s0: &mut i32, s1: &mut i32, s2: &mut i32, x: i32, coefs: [i32; 3]) -> i16 {
+    let t = smulwb(x.wrapping_sub(*s0), coefs[0]);
+    let out1 = s0.wrapping_add(t);
+    *s0 = x.wrapping_add(t);
+
+    let t = smulwb(out1.wrapping_sub(*s1), coefs[1]);
+    let out2 = s1.wrapping_add(t);
+    *s1 = out1.wrapping_add(t);
+
+    let y = out2.wrapping_sub(*s2);
+    let t = smlawb(y, y, coefs[2]);
+    let out1 = s2.wrapping_add(t);
+    *s2 = out2.wrapping_add(t);
+
+    sat16(rshift_round(out1, 10))
+}
+
+/// Upsamples by 2, then interpolates with a 12-phase FIR.
+fn iir_fir(
+    iir: &mut [i32; 6],
+    fir: &mut [i16; ORDER_FIR_12],
+    batch: usize,
+    step_q16: u32,
+    out: &mut [i16],
+    input: &[i16],
+)
+    requires { (0 < batch) × (step_q16 ≤ 1048576) }
+{
+    let batch = batch.min(MAX_UP_BATCH);
+    let mut buf = [0i16; 2 * MAX_UP_BATCH + ORDER_FIR_12];
+    super::put(&mut buf, 0, fir);
+    let mut written = 0;
+    let mut from = 0;
+    'batches: while from < input.len() {
+        let count = batch.min(input.len() - from);
+        up2_hq(iir, super::part_mut(&mut buf, 8, 8 + 2 * count), super::part(input, from, from + count));
+        written = interpolate(&buf, 2 * count, step_q16, out, written);
+        let end: [i16; 8] = copy_chunk_at(&buf, 2 * count);
+        *chunk_at_mut(&mut buf, 0) = end;
+        from += count;
+    }
+    *fir = copy_chunk_at(&buf, 0);
+}
+
+/// Writes a sample for each step through `count` ones of `buf`, and gives where the next one goes.
+fn interpolate(buf: &[i16; 328], count: usize, step_q16: u32, out: &mut [i16], written: usize) -> usize
+    requires { (count ≤ 320) × (step_q16 ≤ 1048576) × (written ≤ length out.old) }
+    ensures { (result ≤ length out.new) × (length out.new ≡ length out.old) }
+{
+    let end_q16 = count as u32 * 65536;
+    let mut index_q16 = 0u32;
+    let mut written = written;
+    'samples: while written < out.len() && index_q16 < end_q16 {
+        let phase = ((index_q16 & 0xffff) * 12 >> 16) as usize;
+        let x: [i16; 8] = copy_chunk_at(buf, (index_q16 >> 16) as usize);
+        let (near, far) = (&FRAC_FIR_12[phase], &FRAC_FIR_12[11 - phase]);
+        let res_q15 = (x[0] as i32 * near[0] as i32)
+            .wrapping_add(x[1] as i32 * near[1] as i32)
+            .wrapping_add(x[2] as i32 * near[2] as i32)
+            .wrapping_add(x[3] as i32 * near[3] as i32)
+            .wrapping_add(x[4] as i32 * far[3] as i32)
+            .wrapping_add(x[5] as i32 * far[2] as i32)
+            .wrapping_add(x[6] as i32 * far[1] as i32)
+            .wrapping_add(x[7] as i32 * far[0] as i32);
+        out[written] = sat16(rshift_round(res_q15, 15));
+        written += 1;
+        index_q16 += step_q16;
+    }
+    written
+}
+
+/// An AR2 filter followed by polyphase FIR downsampling.
+fn down_fir(
+    iir: &mut [i32; 6],
+    fir: &mut [i32; MAX_DOWN_ORDER],
+    down: Down,
+    batch: usize,
+    step_q16: u32,
+    out: &mut [i16],
+    input: &[i16],
+)
+    requires { (0 < batch) × (step_q16 ≤ 1048576) }
+{
+    let batch = batch.min(MAX_DOWN_BATCH);
+    let order = match down.taps {
+        Taps::Phases3(_) | Taps::Phases2(_) => 18,
+        Taps::Symmetric24(_) => 24,
+        Taps::Symmetric36(_) => 36usize,
+    };
+    let mut buf = [0i32; MAX_DOWN_BATCH + MAX_DOWN_ORDER];
+    super::put(&mut buf, 0, fir);
+    let mut written = 0;
+    let mut from = 0;
+    // As in C, a single sample at the start of another batch is left out.
+    'batches: while input.len() - from > (if from == 0 { 0usize } else { 1 }) {
+        let count = batch.min(input.len() - from);
+        let mut s = [iir[0], iir[1]];
+        ar2(&mut s, super::part_mut(&mut buf, order, order + count), super::part(input, from, from + count), down.ar);
+        (iir[0], iir[1]) = (s[0], s[1]);
+        written = match down.taps {
+            Taps::Phases3(phases) => decimate_phases::<3>(&buf, count, phases, step_q16, out, written),
+            Taps::Phases2(phases) => decimate_phases::<2>(&buf, count, phases, step_q16, out, written),
+            Taps::Symmetric24(taps) => decimate::<12>(&buf, count, taps, step_q16, out, written),
+            Taps::Symmetric36(taps) => decimate::<18>(&buf, count, taps, step_q16, out, written),
+        };
+        let end: [i32; MAX_DOWN_ORDER] = copy_chunk_at(&buf, count);
+        *chunk_at_mut(&mut buf, 0) = end;
+        from += count;
+    }
+    *fir = copy_chunk_at(&buf, 0);
+}
+
+/// Writes a sample for each step through `count` ones of `buf`, by a filter of 18 taps for each of a few phases.
+fn decimate_phases<const PHASES: usize>(
+    buf: &[i32; 516],
+    count: usize,
+    phases: &[[i16; 9]; PHASES],
+    step_q16: u32,
+    out: &mut [i16],
+    written: usize,
+) -> usize
+    requires { (count ≤ 480) × (step_q16 ≤ 1048576) × (written ≤ length out.old) × (0 < PHASES) }
+    ensures { (result ≤ length out.new) × (length out.new ≡ length out.old) }
+{
+    let end_q16 = count as u32 * 65536;
+    let mut index_q16 = 0u32;
+    let mut written = written;
+    'samples: while written < out.len() && index_q16 < end_q16 {
+        let fraction = (index_q16 & 0xffff) as usize;
+        let phase = (fraction.wrapping_mul(PHASES) >> 16).min(PHASES - 1);
+        out[written] = phase_tap(buf, (index_q16 >> 16) as usize, &phases[phase], &phases[PHASES - 1 - phase]);
+        written += 1;
+        index_q16 += step_q16;
+    }
+    written
+}
+
+#[inline(always)]
+fn phase_tap(buf: &[i32; 516], at: usize, near: &[i16; 9], far: &[i16; 9]) -> i16
+    requires { at < 480 }
+{
+    let mut res_q6 = 0;
+    for j in 0..9 {
+        res_q6 = smlawb(res_q6, buf[at + j], near[j] as i32);
+    }
+    for j in 0..9 {
+        res_q6 = smlawb(res_q6, buf[at + 17 - j], far[j] as i32);
+    }
+    sat16(rshift_round(res_q6, 6))
+}
+
+/// Writes a sample for each step through `count` ones of `buf`, by a symmetric filter of which `HALF` are the first taps.
+fn decimate<const HALF: usize>(
+    buf: &[i32; 516],
+    count: usize,
+    taps: &[i16; HALF],
+    step_q16: u32,
+    out: &mut [i16],
+    written: usize,
+) -> usize
+    requires { (HALF ≤ 18) × (count ≤ 480) × (step_q16 ≤ 1048576) × (written ≤ length out.old) }
+    ensures { (result ≤ length out.new) × (length out.new ≡ length out.old) }
+{
+    let end_q16 = count as u32 * 65536;
+    let mut index_q16 = 0u32;
+    let mut written = written;
+    'samples: while written < out.len() && index_q16 < end_q16 {
+        out[written] = symmetric_tap::<HALF>(buf, (index_q16 >> 16) as usize, taps);
+        written += 1;
+        index_q16 += step_q16;
+    }
+    written
+}
+
+#[inline(always)]
+fn symmetric_tap<const HALF: usize>(buf: &[i32; 516], at: usize, taps: &[i16; HALF]) -> i16
+    requires { (HALF ≤ 18) × (at < 480) }
+{
+    let mut res_q6 = 0;
+    for j in 0..HALF {
+        res_q6 = smlawb(res_q6, buf[at + j].wrapping_add(buf[at + 2 * HALF - 1 - j]), taps[j] as i32);
+    }
+    sat16(rshift_round(res_q6, 6))
+}
+
+/// A second-order AR filter, writing Q8 as far as `out_q8` has room.
+pub fn ar2(s: &mut [i32; 2], out_q8: &mut [i32], input: &[i16], a_q14: [i16; 2])
+    ensures { length out_q8.new ≡ length out_q8.old }
+{
+    let [mut s0, mut s1] = *s;
+    for i in 0..input.len().min(out_q8.len()) {
+        let out = s0.wrapping_add(input[i] as i32 * 256);
+        out_q8[i] = out;
+        let out_q10 = out << 2;
+        s0 = smlawb(s1, out_q10, a_q14[0] as i32);
+        s1 = smulwb(out_q10, a_q14[1] as i32);
+    }
+    *s = [s0, s1];
+}

@@ -32,7 +32,3 @@ It therefore requires framing/range/comb and SILK.
 ## Hosts
 
 - linux - run CELT, top-level API, harness, benchmark, and Rattle proof checks.
-
-## Required
-
-- [SILK](/quest/m2/rattle-port/kodecs-opus/silk.md)

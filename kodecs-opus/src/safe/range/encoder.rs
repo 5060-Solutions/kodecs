@@ -15,6 +15,10 @@ impl<'a> Encoder<'a> {
 			buf,
 		}
 	}
+	/// The coder and the buffer that it writes to.
+	pub(in crate::safe) fn parts(&mut self) -> (&mut Checkpoint, &mut [u8]) {
+		(&mut self.state, self.buf)
+	}
 	pub(crate) fn encode(&mut self, bounds: Range<u32>, total: u32) {
 		self.state.encode(self.buf, bounds.start, bounds.end, total);
 	}
@@ -32,9 +36,6 @@ impl<'a> Encoder<'a> {
 	}
 	pub(crate) fn bits(&mut self, value: u32, count: u32) {
 		self.state.bits(self.buf, value, count);
-	}
-	pub(crate) fn patch_initial_bits(&mut self, value: u8, bits: u32) {
-		self.state.patch_initial_bits(self.buf, value, bits);
 	}
 	pub(crate) fn shrink(&mut self, len: usize) {
 		assert!(self.state.shrink(self.buf, len), "the frame size is within the buffer");

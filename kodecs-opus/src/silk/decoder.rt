@@ -1,0 +1,332 @@
+//! The SILK decoder: packets of up to two channels to output samples, from silk/dec_API.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use std::num::MaybeNan;
+
+use super::channel::{self, Channel};
+use super::resampler::ApiRate;
+use super::stereo::{self, Stereo};
+use super::tables::{LBRR_FLAGS_2_ICDF, LBRR_FLAGS_3_ICDF};
+use super::{Coding, MAX_FRAME_LENGTH, MAX_FRAMES_PER_PACKET, Rate, part, symbol};
+use crate::decoder::Decoder as Range;
+
+/// 20 ms at 48 kHz, the most one call outputs per channel.
+const MAX_API_FRAME_LENGTH: usize = 960;
+
+/// How the Opus layer asks for the next SILK frame.
+#[derive(Clone, Copy, Drop)]
+pub struct SilkControl {
+    /// Output channels, 1 or 2.
+    pub api_channels: usize,
+    /// Coded channels, 1 or 2.
+    pub internal_channels: usize,
+    /// The output rate in Hz: 8, 12, 16, 24, or 48 kHz.
+    pub api_rate: i32,
+    /// The coded rate in Hz: 8, 12, or 16 kHz.
+    pub internal_rate: i32,
+    /// The packet's duration: 10, 20, 40, or 60 ms.
+    pub payload_ms: u32,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum SilkError {
+    BadArg,
+    BufferTooSmall,
+}
+
+/// A SILK decoder for up to two channels.
+#[derive(Clone, Copy, Drop)]
+pub struct SilkDecoder {
+    channels: [Channel; 2],
+    stereo: Stereo,
+    api_channels: usize,
+    internal_channels: usize,
+    prev_decode_only_middle: bool,
+    frames_per_packet: usize,
+}
+
+/// A decoder that has decoded nothing yet.
+pub fn silk_decoder() -> SilkDecoder {
+    SilkDecoder {
+        channels: [channel::NEW; 2],
+        stereo: stereo::NEW,
+        api_channels: 0,
+        internal_channels: 0,
+        prev_decode_only_middle: false,
+        frames_per_packet: 1,
+    }
+}
+
+fn internal_rate(hz: i32) -> Option<Rate> {
+    match (hz >> 10) + 1 {
+        8 => Some(Rate::Khz8),
+        12 => Some(Rate::Khz12),
+        16 => Some(Rate::Khz16),
+        _ => None,
+    }
+}
+
+/// A channel's frame of the packet as an index, which it only cuts if no packet has it.
+fn frame_index(frames_decoded: usize) -> usize
+    ensures { result < 3 }
+{
+    frames_decoded.min(MAX_FRAMES_PER_PACKET - 1)
+}
+
+/// libopus's `INT16TORES` for float output.
+#[inline]
+fn to_float(sample: i16) -> MaybeNan<f32> {
+    MaybeNan::<f32>::new(sample as f32) * MaybeNan::<f32>::new(1.0 / 32768.0)
+}
+
+/// Writes `from` into every `step`th sample of `to` from `first` on, as far as it goes.
+fn interleave(to: &mut [MaybeNan<f32>], first: usize, step: usize, from: &[i16])
+    requires { (first < 2) × (step ≤ 2) }
+{
+    let mut at = first;
+    for i in 0..from.len() {
+        if at >= to.len() {
+            return;
+        }
+        to[at] = to_float(from[i]);
+        at += step;
+    }
+}
+
+impl SilkDecoder {
+    /// Forgets all history, keeping the channel counts.
+    pub fn reset(&mut self) {
+        self.channels = [channel::NEW; 2];
+        self.stereo = stereo::NEW;
+        self.prev_decode_only_middle = false;
+    }
+
+    /// Decodes one 10 or 20 ms frame of the packet that `range` reads, or conceals one if `range` is `None`, into
+    /// `out`, interleaved by `control.api_channels`, and gives the samples per channel written.
+    ///
+    /// `new_packet` marks the first frame of a packet.
+    pub fn decode(
+        &mut self,
+        control: SilkControl,
+        new_packet: bool,
+        fec: bool,
+        mut range: Option<&mut Range<'_>>,
+        out: &mut [MaybeNan<f32>],
+    ) -> Result<usize, SilkError> {
+        let internal = control.internal_channels;
+        let api = control.api_channels;
+        if !(internal == 1 || internal == 2) || !(api == 1 || api == 2) {
+            return Err(SilkError::BadArg);
+        }
+        let Some(api_rate) = ApiRate::of_hz(control.api_rate) else { return Err(SilkError::BadArg) };
+
+        if new_packet {
+            for n in 0..internal {
+                self.channels[n].frames_decoded = 0;
+            }
+        }
+        // A mono to stereo switch starts the second channel afresh.
+        if internal > self.internal_channels {
+            self.channels[1] = channel::NEW;
+        }
+        let stereo_to_mono = internal == 1
+            && self.internal_channels == 2
+            && match self.channels[0].rate {
+                Some(rate) => rate.hz() == control.internal_rate,
+                None => false,
+            };
+
+        if self.channels[0].frames_decoded == 0 {
+            let (frames_per_packet, short) = match control.payload_ms {
+                10 => (1, true),
+                20 => (1, false),
+                40 => (2, false),
+                60 => (3, false),
+                _ => return Err(SilkError::BadArg),
+            };
+            let Some(rate) = internal_rate(control.internal_rate) else { return Err(SilkError::BadArg) };
+            self.frames_per_packet = frames_per_packet;
+            for n in 0..internal {
+                self.channels[n].short = short;
+                self.channels[n].set_rate(rate, api_rate);
+            }
+        }
+        let Some(rate) = self.channels[0].rate else { return Err(SilkError::BadArg) };
+
+        if api == 2 && internal == 2 && (self.api_channels == 1 || self.internal_channels == 1) {
+            self.stereo.pred_prev_q13 = [0; 2];
+            self.stereo.side = [0; 2];
+            self.channels[1].resampler = self.channels[0].resampler;
+        }
+        self.api_channels = api;
+        self.internal_channels = internal;
+
+        let mut pred_q13 = [0i32; 2];
+        let mut decode_only_middle = false;
+        let frame = frame_index(self.channels[0].frames_decoded);
+        if let Some(range) = &mut range {
+            if self.channels[0].frames_decoded == 0 {
+                self.decode_flags(rate, range, internal, fec);
+            }
+        }
+        if internal == 2 {
+            let [prev0, prev1] = self.stereo.pred_prev_q13;
+            pred_q13 = [prev0 as i32, prev1 as i32];
+            if let Some(range) = &mut range {
+                if !fec || self.channels[0].lbrr_flags[frame] {
+                    pred_q13 = stereo::decode_pred(range);
+                    let side =
+                        if fec { self.channels[1].lbrr_flags[frame] } else { self.channels[1].vad_flags[frame] };
+                    if !side {
+                        decode_only_middle = stereo::decode_mid_only(range);
+                    }
+                }
+            }
+        }
+
+        // The first frame with side coding after mid-only frames starts the side afresh.
+        if internal == 2 && !decode_only_middle && self.prev_decode_only_middle {
+            self.channels[1].restart();
+        }
+        let has_side = if range.is_some() && !fec {
+            !decode_only_middle
+        } else {
+            !self.prev_decode_only_middle
+                || (fec && internal == 2 && self.channels[1].lbrr_flags[frame_index(self.channels[1].frames_decoded)])
+        };
+
+        // Each channel's frame, after two samples of history for the stereo filter.
+        let mut mid = [0i16; MAX_FRAME_LENGTH + 2];
+        let mut side = [0i16; MAX_FRAME_LENGTH + 2];
+        let samples = self.decode_channel(0, rate, &mut range, fec, &mut mid);
+        self.channels[0].frames_decoded = self.channels[0].frames_decoded.saturating_add(1);
+        if internal == 2 {
+            if has_side {
+                let _ = self.decode_channel(1, rate, &mut range, fec, &mut side);
+            }
+            self.channels[1].frames_decoded = self.channels[1].frames_decoded.saturating_add(1);
+        }
+
+        if api == 2 && internal == 2 {
+            stereo::ms_to_lr(&mut self.stereo, &mut mid, &mut side, pred_q13, rate, samples);
+        } else {
+            let [before0, before1] = self.stereo.mid;
+            (mid[0], mid[1]) = (before0, before1);
+            self.stereo.mid = [mid[samples], mid[samples + 1]];
+        }
+
+        let out_samples = (samples * api_rate.khz() / rate.khz()).min(MAX_API_FRAME_LENGTH);
+        if out.len() < out_samples * api {
+            return Err(SilkError::BufferTooSmall);
+        }
+        let mut buffer = [0i16; MAX_API_FRAME_LENGTH];
+        let resampled = buffer.split_at_mut(out_samples).0;
+        self.channels[0].resample(resampled, part(&mid, 1, 1 + samples));
+        interleave(out, 0, api, resampled);
+        if api == 2 {
+            if internal == 2 {
+                self.channels[1].resample(resampled, part(&side, 1, 1 + samples));
+            } else if stereo_to_mono {
+                // Resample the right channel too, in case the stereo stream had not collapsed.
+                self.channels[1].resample(resampled, part(&mid, 1, 1 + samples));
+            }
+            interleave(out, 1, 2, resampled);
+        }
+
+        if range.is_none() {
+            // Lift the gain clamping after a loss, so the energy cannot bounce back.
+            for n in 0..internal {
+                self.channels[n].last_gain_index = 10;
+            }
+        } else {
+            self.prev_decode_only_middle = decode_only_middle;
+        }
+        Ok(out_samples)
+    }
+
+    /// Decodes or conceals channel `n`'s next frame into `frame`, and gives its length.
+    fn decode_channel(
+        &mut self,
+        n: usize,
+        rate: Rate,
+        range: &mut Option<&mut Range<'_>>,
+        fec: bool,
+        frame: &mut stereo::Frame,
+    ) -> usize
+        requires { n < 2 }
+        ensures { (0 < result) × (result ≤ 320) }
+    {
+        let decoded = self.channels[0].frames_decoded;
+        let coding = if decoded <= n {
+            Coding::Independent
+        } else if fec {
+            if self.channels[n].lbrr_flags[frame_index(decoded - n - 1)] {
+                Coding::Conditional
+            } else {
+                Coding::Independent
+            }
+        } else if n > 0 && self.prev_decode_only_middle {
+            // A skipped side frame in this packet leaves the LTP state well-defined.
+            Coding::IndependentNoLtpScaling
+        } else {
+            Coding::Conditional
+        };
+        let present = !fec || self.channels[n].lbrr_flags[frame_index(self.channels[n].frames_decoded)];
+        let out = core::slice::chunk_at_mut::<i16, MAX_FRAME_LENGTH>(frame, 2);
+        match range {
+            Some(range) if present => self.channels[n].decode_frame(rate, Some(range), out, coding, fec),
+            _ => self.channels[n].decode_frame(rate, None, out, coding, fec),
+        }
+    }
+
+    /// Decodes the voice activity and redundancy flags at the start of a packet, then skips the redundant frames when
+    /// decoding the primary audio.
+    fn decode_flags(&mut self, rate: Rate, range: &mut Range<'_>, internal: usize, fec: bool)
+        requires { internal ≤ 2 }
+    {
+        let frames = self.frames_per_packet.min(MAX_FRAMES_PER_PACKET);
+        let mut redundant = [false; 2];
+        for n in 0..internal {
+            for i in 0..frames {
+                self.channels[n].vad_flags[i] = range.bit_logp(1);
+            }
+            redundant[n] = range.bit_logp(1);
+        }
+        for n in 0..internal {
+            self.channels[n].lbrr_flags = [false; MAX_FRAMES_PER_PACKET];
+            if redundant[n] {
+                let flags = match frames {
+                    1 => 1,
+                    2 => symbol(range, &LBRR_FLAGS_2_ICDF) + 1,
+                    _ => symbol(range, &LBRR_FLAGS_3_ICDF) + 1,
+                };
+                for i in 0..frames {
+                    self.channels[n].lbrr_flags[i] = (flags >> i) & 1 != 0;
+                }
+            }
+        }
+        if fec {
+            return;
+        }
+        // Regular decoding skips the redundant frames.
+        for i in 0..frames {
+            for n in 0..internal {
+                if !self.channels[n].lbrr_flags[i] {
+                    continue;
+                }
+                if internal == 2 && n == 0 {
+                    let _ = stereo::decode_pred(range);
+                    if !self.channels[1].lbrr_flags[i] {
+                        let _ = stereo::decode_mid_only(range);
+                    }
+                }
+                let coding = if i > 0 && self.channels[n].lbrr_flags[i - 1] {
+                    Coding::Conditional
+                } else {
+                    Coding::Independent
+                };
+                self.channels[n].skip_redundant_frame(rate, range, coding);
+            }
+        }
+    }
+}

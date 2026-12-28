@@ -1,0 +1,443 @@
+//! Frame encoding, from silk/float/encode_frame_FLP.c and process_gains_FLP.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::analysis::PITCH_RESIDUAL_LENGTH;
+use super::channel::Channel;
+use super::dsp::{self, ONE, Sample, ZERO, exp2, f, max_float, min_float, narrow, real, sigmoid, truncate, wide};
+use super::indices::Previous;
+use super::{Analysis, Effort, LA_SHAPE_MS, NO_ANALYSIS, Sink, effort, indices, nsq, pulses};
+use crate::encoder::Checkpoint;
+use crate::silk::fixed::{low8, low16, lshift_sat32, smulwb};
+use crate::silk::gain::{self, N_LEVELS_QGAIN};
+use crate::silk::layout::Layout;
+use crate::silk::tables::QUANTIZATION_OFFSETS_Q10;
+use crate::silk::{Coding, MAX_FRAME_LENGTH, MAX_NB_SUBFR, SignalType, part, part_mut};
+
+/// `SILK_FIX_CONST( SPEECH_ACTIVITY_DTX_THRES, 8 )`: the activity below which a frame is inactive, 0.05.
+pub const SPEECH_ACTIVITY_DTX_THRES_Q8: i32 = 13;
+/// `NB_SPEECH_FRAMES_BEFORE_DTX`: 200 ms of inactive frames.
+pub const NB_SPEECH_FRAMES_BEFORE_DTX: i32 = 10;
+/// `MAX_CONSECUTIVE_DTX`: 400 ms.
+const MAX_CONSECUTIVE_DTX: i32 = 20;
+/// `SILK_FIX_CONST( LBRR_SPEECH_ACTIVITY_THRES, 8 )`, for 0.3.
+const LBRR_SPEECH_ACTIVITY_THRES_Q8: i32 = 77;
+/// The most bytes that a packet holds, as the rate control loop's buffer copy.
+const MAX_PACKET_BYTES: usize = 1275;
+/// The rate control loop's last iteration.
+const MAX_ITER: i32 = 6;
+
+const LAMBDA_OFFSET: f32 = 1.2;
+const LAMBDA_SPEECH_ACT: f32 = -0.2;
+const LAMBDA_DELAYED_DECISIONS: f32 = -0.05;
+const LAMBDA_INPUT_QUALITY: f32 = -0.1;
+const LAMBDA_CODING_QUALITY: f32 = -0.2;
+const LAMBDA_QUANT_OFFSET: f32 = 0.8;
+
+/// The rate control loop's best iteration under the budget, to restore if no later one does better: made only when one
+/// is, so most frames never fill its buffer.
+#[derive(Clone, Copy, Drop)]
+struct Lower {
+    range: Checkpoint,
+    /// The range coder's bytes.
+    bytes: [u8; MAX_PACKET_BYTES],
+    nsq: nsq::QuantizerState,
+    last_gain_index: i8,
+}
+
+/// How a trial of the rate control loop went.
+#[derive(Clone, Copy, Drop)]
+struct Trial {
+    gains_id: i32,
+    bits: i32,
+    gain_mult_q8: i32,
+}
+
+/// Fixed-point gains, back in Q0.
+fn to_float(gains_q16: &[i32; MAX_NB_SUBFR], count: usize) -> [Sample; MAX_NB_SUBFR]
+    requires { count ≤ 4 }
+{
+    let mut gains = [ZERO; MAX_NB_SUBFR];
+    for k in 0..count {
+        gains[k] = real(gains_q16[k]) / f(65536.0);
+    }
+    gains
+}
+
+fn bits(sink: &Sink<'_>) -> i32 {
+    sink.range.tell().cast_signed()
+}
+
+impl Channel {
+    /// `silk_encode_do_VAD_FLP`: measures the frame's speech activity and sets its VAD and DTX state. `activity` is
+    /// false when the Opus layer's detector found none.
+    pub fn detect_voice(&mut self, activity: bool, layout: Layout) {
+        let measured = self.vad.analyze(&self.input_buf, layout);
+        self.input_tilt_q15 = measured.input_tilt_q15;
+        self.input_quality_bands_q15 = measured.input_quality_bands_q15;
+        self.speech_activity_q8 = measured.speech_activity_q8;
+        // When only SILK's detector finds activity, lower it to just under the threshold.
+        if !activity && self.speech_activity_q8 >= SPEECH_ACTIVITY_DTX_THRES_Q8 {
+            self.speech_activity_q8 = SPEECH_ACTIVITY_DTX_THRES_Q8 - 1;
+        }
+
+        let active = self.speech_activity_q8 >= SPEECH_ACTIVITY_DTX_THRES_Q8;
+        let frame = self.frame_index();
+        self.vad_flags[frame] = active;
+        if active {
+            self.no_speech_counter = 0;
+            self.in_dtx = false;
+            self.indices.signal_type = SignalType::Unvoiced;
+            return;
+        }
+        self.indices.signal_type = SignalType::Inactive;
+        self.no_speech_counter = self.no_speech_counter.wrapping_add(1);
+        if self.no_speech_counter <= NB_SPEECH_FRAMES_BEFORE_DTX {
+            self.in_dtx = false;
+        } else if self.no_speech_counter > MAX_CONSECUTIVE_DTX + NB_SPEECH_FRAMES_BEFORE_DTX {
+            self.no_speech_counter = NB_SPEECH_FRAMES_BEFORE_DTX;
+            self.in_dtx = false;
+        }
+    }
+
+    /// `silk_encode_frame_FLP`: analyzes and encodes one frame, searching for gains that fit it in `max_bits`, and gives
+    /// the payload's size in bytes so far. Without a `sink`, only buffers the frame, as prefilling does.
+    pub fn encode_frame(
+        &mut self,
+        sink: &mut Option<Sink<'_>>,
+        coding: Coding,
+        max_bits: i32,
+        use_cbr: bool,
+        frames_per_packet: usize,
+        layout: Layout,
+    ) -> usize {
+        let Layout { khz, ltp_mem, frame, nb_subfr, .. } = layout;
+        self.indices.seed = self.frame_counter & 3;
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+
+        // Smooth bandwidth transitions.
+        self.lp.filter(part_mut(&mut self.input_buf, 1, 1 + frame));
+
+        // Append the new frame after the shaping look-ahead.
+        let new = ltp_mem + LA_SHAPE_MS * khz;
+        dsp::short2float(part_mut(&mut self.x_buf, new, new + frame), part(&self.input_buf, 1, 1 + frame));
+        // A tiny signal avoids the cost of denormals.
+        for i in 0..8 {
+            self.x_buf[new + i * (frame / 8)] += f(if i & 2 == 0 { 1e-6 } else { -1e-6 });
+        }
+
+        let mut bytes = 0;
+        if let Some(sink) = sink {
+            let effort = effort(self.complexity, layout);
+            let mut analysis = NO_ANALYSIS;
+            let mut res_pitch = [ZERO; PITCH_RESIDUAL_LENGTH];
+            self.find_pitch_lags(&mut analysis, &mut res_pitch, layout, effort);
+            self.shape_noise(&mut analysis, &res_pitch, layout, effort);
+            self.find_pred_coefs(&mut analysis, &res_pitch, coding, frames_per_packet, layout, effort);
+            self.process_gains(&mut analysis, coding, layout, effort);
+            self.encode_redundant(&mut analysis, coding, layout, effort);
+            self.control_rate(sink, &mut analysis, coding, max_bits, use_cbr, layout, effort);
+
+            // For the next frame.
+            self.prev_lag = analysis.pitch_l[nb_subfr - 1];
+            self.prev_signal_type = self.indices.signal_type;
+            self.first_frame_after_reset = false;
+            bytes = (sink.range.tell().saturating_add(7) >> 3) as usize;
+        }
+
+        // Slide the analysis buffer by one frame.
+        for i in 0..new {
+            self.x_buf[i] = self.x_buf[frame + i];
+        }
+        bytes
+    }
+
+    /// Writes the side information and pulses.
+    fn write(&mut self, sink: &mut Sink<'_>, coding: Coding, layout: Layout) {
+        indices::encode(sink, &self.indices, layout, &mut self.ec_prev, coding);
+        pulses::encode(sink, self.indices.signal_type, self.indices.quant_offset_type, &mut self.pulses, layout);
+    }
+
+    /// The loop over quantization and entropy coding that controls the rate.
+    fn control_rate(
+        &mut self,
+        sink: &mut Sink<'_>,
+        analysis: &mut Analysis,
+        coding: Coding,
+        max_bits: i32,
+        use_cbr: bool,
+        layout: Layout,
+        effort: Effort,
+    ) {
+        let Layout { subfr, ltp_mem, frame, nb_subfr, .. } = layout;
+        // For CBR, 5 bits under budget is close enough; for VBR, up to 25% under the cap after busting it at first.
+        let bits_margin = if use_cbr { 5 } else { max_bits / 4 };
+
+        let mut gain_mult_q8 = 1i32 << 8;
+        let mut found_lower: Option<Trial> = None;
+        let mut found_upper: Option<Trial> = None;
+        let mut gains_id = gain::id(&self.indices.gains, nb_subfr);
+        let mut gain_lock = [false; MAX_NB_SUBFR];
+        let mut best_gain_mult_q8 = [0i32; MAX_NB_SUBFR];
+        let mut best_sum = [0i32; MAX_NB_SUBFR];
+
+        // The input state that each iteration starts from.
+        let range_copy = *sink.range;
+        let nsq_copy = self.nsq;
+        let seed_copy = self.indices.seed;
+        let ec_prev_copy = self.ec_prev;
+        // The output of the best iteration under the budget, saved only once one is.
+        let mut lower: Option<Lower> = None;
+
+        for iter in 0..MAX_ITER + 1 {
+            let known = match (found_lower, found_upper) {
+                (Some(trial), _) if trial.gains_id == gains_id => Some(trial.bits),
+                (_, Some(trial)) if trial.gains_id == gains_id => Some(trial.bits),
+                _ => None,
+            };
+            let last = iter == MAX_ITER;
+            let n_bits = if let Some(n_bits) = known {
+                n_bits
+            } else {
+                if iter > 0 {
+                    *sink.range = range_copy;
+                    self.nsq = nsq_copy;
+                    self.indices.seed = seed_copy;
+                    self.ec_prev = ec_prev_copy;
+                }
+                nsq::quantize(
+                    layout,
+                    effort,
+                    analysis,
+                    &mut self.indices,
+                    &mut self.nsq,
+                    &mut self.pulses,
+                    part(&self.x_buf, ltp_mem, ltp_mem + frame),
+                );
+                self.write(sink, coding, layout);
+                let mut n_bits = bits(sink);
+
+                // Damage control if the last iteration still busts the budget.
+                if last && found_lower.is_none() && n_bits > max_bits {
+                    self.give_up(sink, &range_copy, ec_prev_copy, analysis, coding, layout);
+                    n_bits = bits(sink);
+                }
+                if !use_cbr && iter == 0 && n_bits <= max_bits {
+                    break;
+                }
+                n_bits
+            };
+
+            if last {
+                if let Some(trial) = found_lower && let Some(lower) = &lower {
+                    if gains_id == trial.gains_id || n_bits > max_bits {
+                        // Restore the output of an earlier iteration that met the budget.
+                        *sink.range = lower.range;
+                        for i in 0..lower.range.front().min(MAX_PACKET_BYTES).min(sink.buf.len()) {
+                            sink.buf[i] = lower.bytes[i];
+                        }
+                        self.nsq = lower.nsq;
+                        self.shape.last_gain_index = lower.last_gain_index;
+                    }
+                }
+                break;
+            }
+
+            let trial = Trial { gains_id, bits: n_bits, gain_mult_q8 };
+            if n_bits > max_bits {
+                if found_lower.is_none() && iter >= 2 {
+                    // Trade distortion for rate, and forget the previous "upper" results.
+                    analysis.lambda = max_float(analysis.lambda * f(1.5), f(1.5));
+                    // Less dithering helps to hit the target.
+                    self.indices.quant_offset_type = 0;
+                    found_upper = None;
+                } else {
+                    found_upper = Some(trial);
+                }
+            } else if n_bits < max_bits.wrapping_sub(bits_margin) {
+                let fresh = match found_lower {
+                    Some(trial) => trial.gains_id != gains_id,
+                    None => true,
+                };
+                found_lower = Some(trial);
+                if fresh {
+                    // Save the output.
+                    let mut bytes = [0u8; MAX_PACKET_BYTES];
+                    for i in 0..sink.range.front().min(MAX_PACKET_BYTES).min(sink.buf.len()) {
+                        bytes[i] = sink.buf[i];
+                    }
+                    lower = Some(Lower {
+                        range: *sink.range,
+                        bytes,
+                        nsq: self.nsq,
+                        last_gain_index: self.shape.last_gain_index,
+                    });
+                }
+            } else {
+                // Close enough.
+                break;
+            }
+
+            if found_lower.is_none() && n_bits > max_bits {
+                for k in 0..nb_subfr {
+                    let start = layout.start(k);
+                    let mut sum = 0i32;
+                    for i in start..start + subfr {
+                        sum = sum.wrapping_add((self.pulses[i] as i32).abs());
+                    }
+                    if iter == 0 || (sum < best_sum[k] && !gain_lock[k]) {
+                        best_sum[k] = sum;
+                        best_gain_mult_q8[k] = gain_mult_q8;
+                    } else {
+                        gain_lock[k] = true;
+                    }
+                }
+            }
+            gain_mult_q8 = match (found_lower, found_upper) {
+                (Some(lower), Some(upper)) => interpolate(lower, upper, max_bits),
+                // Follow the high-rate rate/distortion curve.
+                _ if n_bits > max_bits => (gain_mult_q8.wrapping_mul(3) / 2).min(1024),
+                _ => (gain_mult_q8.wrapping_mul(4) / 5).max(64),
+            };
+
+            let mut gains_q16 = [0i32; MAX_NB_SUBFR];
+            for k in 0..nb_subfr {
+                let mult_q8 = if gain_lock[k] { best_gain_mult_q8[k] } else { gain_mult_q8 };
+                gains_q16[k] = lshift_sat32(smulwb(analysis.gains_unq_q16[k], mult_q8), 8);
+            }
+            self.shape.last_gain_index = analysis.last_gain_index_prev;
+            self.indices.gains =
+                gain::quantize(&mut gains_q16, nb_subfr, &mut self.shape.last_gain_index, coding.is_conditional());
+            gains_id = gain::id(&self.indices.gains, nb_subfr);
+            analysis.gains = to_float(&gains_q16, nb_subfr);
+        }
+    }
+
+    /// Codes the frame without pulses, at the previous frame's gains.
+    fn give_up(
+        &mut self,
+        sink: &mut Sink<'_>,
+        range: &Checkpoint,
+        ec_prev: Previous,
+        analysis: &Analysis,
+        coding: Coding,
+        layout: Layout,
+    ) {
+        *sink.range = *range;
+        self.shape.last_gain_index = analysis.last_gain_index_prev;
+        self.indices.gains = [4; MAX_NB_SUBFR];
+        if !coding.is_conditional() {
+            self.indices.gains[0] = analysis.last_gain_index_prev;
+        }
+        self.ec_prev = ec_prev;
+        self.pulses = [0; MAX_FRAME_LENGTH];
+        self.write(sink, coding, layout);
+    }
+
+    /// `silk_LBRR_encode_FLP`: quantizes a redundant copy of the frame at coarser gains, if this packet carries LBRR and
+    /// the frame is active enough.
+    fn encode_redundant(&mut self, analysis: &mut Analysis, coding: Coding, layout: Layout, effort: Effort) {
+        if !self.lbrr_enabled || self.speech_activity_q8 <= LBRR_SPEECH_ACTIVITY_THRES_Q8 {
+            return;
+        }
+        let frame = self.frame_index();
+        self.lbrr_flags[frame] = true;
+
+        // Start from the regular encoding's quantizer state and indices.
+        let mut state = self.nsq;
+        let mut indices = self.indices;
+        if frame == 0 || !self.lbrr_flags[frame - 1] {
+            // The first LBRR frame of a run: raise the gains toward the LBRR target rate.
+            self.lbrr_prev_last_gain_index = self.shape.last_gain_index;
+            let raised = low8((indices.gains[0] as i32).wrapping_add(self.lbrr_gain_increases));
+            indices.gains[0] = raised.min(N_LEVELS_QGAIN as i8 - 1);
+        }
+
+        // Dequantize as the decoder will.
+        let gains_q16 = gain::dequantize(
+            &indices.gains,
+            layout.nb_subfr,
+            &mut self.lbrr_prev_last_gain_index,
+            coding.is_conditional(),
+        );
+        let gains = analysis.gains;
+        analysis.gains = to_float(&gains_q16, layout.nb_subfr);
+        nsq::quantize(
+            layout,
+            effort,
+            analysis,
+            &mut indices,
+            &mut state,
+            &mut self.pulses_lbrr[frame],
+            part(&self.x_buf, layout.ltp_mem, layout.ltp_mem + layout.frame),
+        );
+        analysis.gains = gains;
+        self.indices_lbrr[frame] = indices;
+    }
+
+    /// `silk_process_gains_FLP`: limits, quantizes, and weighs the frame's gains, and sets the quantizer's offset and
+    /// rate/distortion tradeoff.
+    fn process_gains(&mut self, analysis: &mut Analysis, coding: Coding, layout: Layout, effort: Effort) {
+        let nb_subfr = layout.nb_subfr;
+        let voiced = self.indices.signal_type.is_voiced();
+
+        // Lower the gains when the LTP coding gain is high.
+        if voiced {
+            let s = ONE - f(0.5) * sigmoid(f(0.25) * (analysis.ltp_pred_cod_gain - f(12.0)));
+            for k in 0..nb_subfr {
+                analysis.gains[k] *= s;
+            }
+        }
+
+        // Limit the quantized signal.
+        let exponent = f(0.33) * (f(21.0) - real(self.snr_db_q7) * f(1.0 / 128.0));
+        let inv_max_sqr_val = narrow(exp2(exponent) / wide(real((layout.subfr as u32).cast_signed())));
+        let mut gains_q16 = [0i32; MAX_NB_SUBFR];
+        for k in 0..nb_subfr {
+            // A soft limit on the ratio of residual energy to squared gain.
+            let gain = analysis.gains[k];
+            let gain = narrow(wide(gain * gain + analysis.res_nrg[k] * inv_max_sqr_val).sqrt());
+            gains_q16[k] = truncate(min_float(gain, f(32767.0)) * f(65536.0));
+        }
+
+        // Keep the unquantized gains and the gain index, for the rate control loop.
+        analysis.gains_unq_q16 = gains_q16;
+        analysis.last_gain_index_prev = self.shape.last_gain_index;
+        self.indices.gains =
+            gain::quantize(&mut gains_q16, nb_subfr, &mut self.shape.last_gain_index, coding.is_conditional());
+        analysis.gains = to_float(&gains_q16, nb_subfr);
+
+        // A larger offset for voiced frames with low LTP coding gain or high tilt (low-pass).
+        if voiced {
+            let clear = analysis.ltp_pred_cod_gain + real(self.input_tilt_q15) * f(1.0 / 32768.0) > ONE;
+            self.indices.quant_offset_type = if clear { 0 } else { 1 };
+        }
+
+        let offsets_q10 = QUANTIZATION_OFFSETS_Q10[self.indices.signal_type.voiced_index()];
+        let quant_offset = real(offsets_q10[self.indices.quant_offset_type & 1] as i32) / f(1024.0);
+        analysis.lambda = f(LAMBDA_OFFSET)
+            + f(LAMBDA_DELAYED_DECISIONS) * real((effort.states as u32).cast_signed())
+            + f(LAMBDA_SPEECH_ACT) * real(self.speech_activity_q8) * f(1.0 / 256.0)
+            + f(LAMBDA_INPUT_QUALITY) * analysis.input_quality
+            + f(LAMBDA_CODING_QUALITY) * analysis.coding_quality
+            + f(LAMBDA_QUANT_OFFSET) * quant_offset;
+    }
+}
+
+/// A gain between those of a trial under the budget and one over it, within the middle half of the range. The upper
+/// trial has the lower multiplier.
+fn interpolate(lower: Trial, upper: Trial, max_bits: i32) -> i32 {
+    let range = upper.gain_mult_q8.wrapping_sub(lower.gain_mult_q8);
+    // Never 0, as only one of them is over the budget.
+    let bits = upper.bits.wrapping_sub(lower.bits);
+    let share = if bits == 0 { 0 } else { range.wrapping_mul(max_bits.wrapping_sub(lower.bits)).wrapping_div(bits) };
+    let mult_q8 = low16(lower.gain_mult_q8.wrapping_add(share)) as i32;
+    let high = lower.gain_mult_q8.wrapping_add(range >> 2);
+    let low = upper.gain_mult_q8.wrapping_sub(range >> 2);
+    if mult_q8 > high {
+        high
+    } else if mult_q8 < low {
+        low
+    } else {
+        mult_q8
+    }
+}

@@ -1,0 +1,141 @@
+//! Comfort noise generation, from silk/CNG.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::fixed::{
+    add_sat32, low16, lshift_sat32, rand, rshift_round, sat16, smlawb, smultt, smulwb, smulww, sqrt_approx,
+};
+use super::layout::Layout;
+use super::nlsf;
+use super::{MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR, put};
+
+/// 0.25^(1/4) in Q16.
+const GAIN_SMTH_Q16: i32 = 4634;
+/// -3 dB in Q16.
+const GAIN_SMTH_THRESHOLD_Q16: i32 = 46396;
+/// 0.25 in Q16.
+const NLSF_SMTH_Q16: i32 = 16348;
+
+/// The noise estimate, updated from inactive frames.
+#[derive(Clone, Copy, Drop)]
+pub struct State {
+    exc_buf_q14: [i32; MAX_FRAME_LENGTH],
+    smth_nlsf_q15: [i16; MAX_LPC_ORDER],
+    synth_state: [i32; MAX_LPC_ORDER],
+    smth_gain_q16: i32,
+    rand_seed: i32,
+}
+
+pub const NEW: State = State {
+    exc_buf_q14: [0; MAX_FRAME_LENGTH],
+    smth_nlsf_q15: [0; MAX_LPC_ORDER],
+    synth_state: [0; MAX_LPC_ORDER],
+    smth_gain_q16: 0,
+    rand_seed: 3_176_576,
+};
+
+impl State {
+    /// Starts afresh at another rate, keeping the excitation.
+    pub fn reset(&mut self, order: usize)
+        requires { order ≤ 16 }
+    {
+        let step_q15 = (32767 / (order as u32 + 1)).cast_signed();
+        let mut acc_q15 = 0i32;
+        for k in 0..order {
+            acc_q15 = acc_q15.wrapping_add(step_q15);
+            self.smth_nlsf_q15[k] = low16(acc_q15);
+        }
+        self.smth_gain_q16 = 0;
+        self.rand_seed = 3_176_576;
+    }
+
+    /// Updates the estimate from an inactive frame.
+    pub fn update(
+        &mut self,
+        layout: Layout,
+        nlsf_q15: &[i16; MAX_LPC_ORDER],
+        gains_q16: &[i32; MAX_NB_SUBFR],
+        exc_q14: &[i32; MAX_FRAME_LENGTH],
+    ) {
+        // Smooth the NLSFs.
+        for k in 0..layout.order {
+            let smooth = self.smth_nlsf_q15[k] as i32;
+            self.smth_nlsf_q15[k] =
+                low16(smooth.wrapping_add(smulwb(nlsf_q15[k] as i32 - smooth, NLSF_SMTH_Q16)));
+        }
+        // Take the excitation of the subframe with the highest gain.
+        let mut max_gain_q16 = 0;
+        let mut loudest = 0;
+        for k in 0..layout.nb_subfr {
+            if gains_q16[k] > max_gain_q16 {
+                max_gain_q16 = gains_q16[k];
+                loudest = k;
+            }
+        }
+        let start = layout.start(loudest.min(layout.nb_subfr - 1));
+        self.exc_buf_q14.copy_within(0..layout.frame - layout.subfr, layout.subfr);
+        put(&mut self.exc_buf_q14, 0, super::part(exc_q14, start, start + layout.subfr));
+        // Smooth the gains.
+        for k in 0..layout.nb_subfr {
+            let gain = gains_q16[k];
+            let smooth = self.smth_gain_q16;
+            let smooth = smooth.wrapping_add(smulwb(gain.wrapping_sub(smooth), GAIN_SMTH_Q16));
+            // Adapt faster to a subframe 3 dB quieter than the estimate.
+            self.smth_gain_q16 = if smulww(smooth, GAIN_SMTH_THRESHOLD_Q16) > gain { gain } else { smooth };
+        }
+    }
+
+    /// Forgets the synthesis filter's state after a frame that wasn't lost. As in libopus, that is only the first
+    /// `order` samples, though a filter of the 10th order reads the last 10.
+    pub fn rest(&mut self, order: usize)
+        requires { order ≤ 16 }
+    {
+        for k in 0..order {
+            self.synth_state[k] = 0;
+        }
+    }
+
+    /// Adds comfort noise to a lost frame, at the energy that concealment leaves out.
+    pub fn conceal(
+        &mut self,
+        layout: Layout,
+        rand_scale_q14: i16,
+        prev_gain_q16: i32,
+        frame: &mut [i16; MAX_FRAME_LENGTH],
+    ) {
+        let gain_q16 = smulww(rand_scale_q14 as i32, prev_gain_q16);
+        let smooth = self.smth_gain_q16;
+        let gain_q16 = if gain_q16 >= 1 << 21 || smooth > 1 << 23 {
+            let rest = smultt(smooth, smooth).wrapping_sub(smultt(gain_q16, gain_q16) << 5);
+            sqrt_approx(rest) << 16
+        } else {
+            let rest = smulww(smooth, smooth).wrapping_sub(smulww(gain_q16, gain_q16) << 5);
+            sqrt_approx(rest) << 8
+        };
+        let gain_q10 = gain_q16 >> 6;
+
+        let mut sig_q14 = [0i32; MAX_FRAME_LENGTH + MAX_LPC_ORDER];
+        put(&mut sig_q14, 0, &self.synth_state);
+        // The highest power of 2 up to the frame's length, minus 1, but at most 255.
+        let mask = if layout.frame >= 255 { 255u32 } else if layout.frame >= 127 { 127 } else { 63 };
+        let mut seed = self.rand_seed;
+        for i in 0..layout.frame {
+            seed = rand(seed);
+            sig_q14[MAX_LPC_ORDER + i] = self.exc_buf_q14[((seed >> 24).cast_unsigned() & mask) as usize];
+        }
+        self.rand_seed = seed;
+
+        let a_q12 = nlsf::to_lpc(&self.smth_nlsf_q15, layout.order);
+        for i in 0..layout.frame {
+            // Starting at half the order avoids a bias, as silk_SMLAWB rounds toward minus infinity.
+            let mut pred_q10 = (layout.order as u32 >> 1).cast_signed();
+            for j in 0..layout.order {
+                pred_q10 = smlawb(pred_q10, sig_q14[MAX_LPC_ORDER + i - 1 - j], a_q12[j] as i32);
+            }
+            let s = add_sat32(sig_q14[MAX_LPC_ORDER + i], lshift_sat32(pred_q10, 4));
+            sig_q14[MAX_LPC_ORDER + i] = s;
+            let noise = sat16(rshift_round(smulww(s, gain_q10), 8));
+            frame[i] = sat16(frame[i] as i32 + noise as i32);
+        }
+        self.synth_state = core::slice::copy_chunk_at::<i32, MAX_LPC_ORDER>(&sig_q14, layout.frame);
+    }
+}

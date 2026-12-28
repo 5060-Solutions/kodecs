@@ -1,0 +1,422 @@
+//! One channel's decoder state and frame decoding, from silk/init_decoder.c, decoder_set_fs.c, decode_frame.c,
+//! decode_indices.c, decode_parameters.c, and decode_pitch.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::fixed::{limit, low16};
+use super::layout::{Layout, layout};
+use super::resampler::{ApiRate, Resampler};
+use super::tables::*;
+use super::{
+    Coding, LTP_ORDER, MAX_FRAME_LENGTH, MAX_FRAMES_PER_PACKET, MAX_LPC_ORDER, MAX_NB_SUBFR, Rate, SignalType, part, put,
+    symbol,
+};
+use super::{cng, gain, lpc, nlsf, plc, pulses};
+use crate::decoder::Decoder as Range;
+
+/// `BWE_AFTER_LOSS_Q16`: the bandwidth expansion after a loss.
+const BWE_AFTER_LOSS_Q16: i32 = 63570;
+
+/// A frame's quantization indices.
+#[derive(Clone, Copy, Drop)]
+pub struct Indices {
+    pub gains: [i8; MAX_NB_SUBFR],
+    pub ltp: [u8; MAX_NB_SUBFR],
+    pub nlsf: [i8; MAX_LPC_ORDER + 1],
+    pub lag: i16,
+    pub contour: usize,
+    pub signal_type: SignalType,
+    pub quant_offset_type: usize,
+    pub nlsf_interp_q2: i32,
+    pub per_index: usize,
+    pub ltp_scale: usize,
+    pub seed: i32,
+}
+
+pub const NO_INDICES: Indices = Indices {
+    gains: [0; MAX_NB_SUBFR],
+    ltp: [0; MAX_NB_SUBFR],
+    nlsf: [0; MAX_LPC_ORDER + 1],
+    lag: 0,
+    contour: 0,
+    signal_type: SignalType::Inactive,
+    quant_offset_type: 0,
+    nlsf_interp_q2: 0,
+    per_index: 0,
+    ltp_scale: 0,
+    seed: 0,
+};
+
+/// The parameters that a frame decodes to.
+#[derive(Clone, Copy, Drop)]
+pub struct FrameControl {
+    pub pitch_l: [i32; MAX_NB_SUBFR],
+    pub gains_q16: [i32; MAX_NB_SUBFR],
+    /// Interpolated coefficients for the first half, then the frame's own.
+    pub pred_coef_q12: [[i16; MAX_LPC_ORDER]; 2],
+    pub ltp_coef_q14: [[i16; LTP_ORDER]; MAX_NB_SUBFR],
+    pub ltp_scale_q14: i32,
+}
+
+const NO_CONTROL: FrameControl = FrameControl {
+    pitch_l: [0; MAX_NB_SUBFR],
+    gains_q16: [0; MAX_NB_SUBFR],
+    pred_coef_q12: [[0; MAX_LPC_ORDER]; 2],
+    ltp_coef_q14: [[0; LTP_ORDER]; MAX_NB_SUBFR],
+    ltp_scale_q14: 0,
+};
+
+/// One channel's decoder state.
+#[derive(Clone, Copy, Drop)]
+pub struct Channel {
+    pub prev_gain_q16: i32,
+    pub exc_q14: [i32; MAX_FRAME_LENGTH],
+    pub slpc_q14: [i32; MAX_LPC_ORDER],
+    /// 20 ms of output, and room for the frame's first half.
+    pub out_buf: [i16; 480],
+    pub lag_prev: i32,
+    pub last_gain_index: i8,
+    /// The internal rate, once a frame has set one.
+    pub rate: Option<Rate>,
+    api: Option<ApiRate>,
+    /// Whether frames have 10 ms.
+    pub short: bool,
+    prev_nlsf_q15: [i16; MAX_LPC_ORDER],
+    pub first_frame_after_reset: bool,
+    pub frames_decoded: usize,
+    ec_prev_voiced: bool,
+    ec_prev_lag_index: i16,
+    pub vad_flags: [bool; MAX_FRAMES_PER_PACKET],
+    pub lbrr_flags: [bool; MAX_FRAMES_PER_PACKET],
+    pub resampler: Option<Resampler>,
+    pub indices: Indices,
+    cng: cng::State,
+    pub loss_cnt: i32,
+    pub prev_signal_type: SignalType,
+    plc: plc::State,
+    /// The rate of the history that concealment and comfort noise have.
+    history_rate: Option<Rate>,
+}
+
+pub const NEW: Channel = Channel {
+    prev_gain_q16: 65536,
+    exc_q14: [0; MAX_FRAME_LENGTH],
+    slpc_q14: [0; MAX_LPC_ORDER],
+    out_buf: [0; 480],
+    lag_prev: 0,
+    last_gain_index: 0,
+    rate: None,
+    api: None,
+    short: true,
+    prev_nlsf_q15: [0; MAX_LPC_ORDER],
+    first_frame_after_reset: true,
+    frames_decoded: 0,
+    ec_prev_voiced: false,
+    ec_prev_lag_index: 0,
+    vad_flags: [false; MAX_FRAMES_PER_PACKET],
+    lbrr_flags: [false; MAX_FRAMES_PER_PACKET],
+    resampler: None,
+    indices: NO_INDICES,
+    cng: cng::NEW,
+    loss_cnt: 0,
+    prev_signal_type: SignalType::Inactive,
+    plc: plc::NEW,
+    history_rate: None,
+};
+
+fn same_rate(a: Option<Rate>, b: Rate) -> bool {
+    match a {
+        Some(a) => a.khz() == b.khz(),
+        None => false,
+    }
+}
+
+impl Channel {
+    /// Switches to the internal `rate` and the output rate `api`.
+    pub fn set_rate(&mut self, rate: Rate, api: ApiRate) {
+        let same_api = match self.api {
+            Some(before) => before.khz() == api.khz(),
+            None => false,
+        };
+        if !same_rate(self.rate, rate) || !same_api {
+            self.resampler = Some(Resampler::for_decoder(rate, api));
+            self.api = Some(api);
+        }
+        if !same_rate(self.rate, rate) {
+            self.rate = Some(rate);
+            self.restart();
+        }
+    }
+
+    /// Forgets the output that prediction would start from.
+    pub fn restart(&mut self) {
+        self.first_frame_after_reset = true;
+        self.lag_prev = 100;
+        self.last_gain_index = 10;
+        self.prev_signal_type = SignalType::Inactive;
+        self.out_buf = [0; 480];
+        self.slpc_q14 = [0; MAX_LPC_ORDER];
+    }
+
+    /// Resamples `input` to the output rate.
+    pub fn resample(&mut self, out: &mut [i16], input: &[i16]) {
+        if let Some(resampler) = &mut self.resampler {
+            resampler.process(out, input);
+        }
+    }
+
+    /// Decodes a frame from `range`, or conceals a lost one, into the start of `out`, and gives its length.
+    pub fn decode_frame(
+        &mut self,
+        rate: Rate,
+        range: Option<&mut Range<'_>>,
+        out: &mut [i16; MAX_FRAME_LENGTH],
+        coding: Coding,
+        fec: bool,
+    ) -> usize
+        ensures { (0 < result) × (result ≤ 320) }
+    {
+        let layout = layout(rate, self.short);
+        let new_rate = !same_rate(self.history_rate, rate);
+        self.history_rate = Some(rate);
+        if new_rate {
+            self.plc.reset(layout);
+            self.cng.reset(layout.order);
+        }
+        let lag = match range {
+            Some(range) => {
+                let voiced_activity = fec || self.vad_flags[self.frames_decoded.min(2)];
+                let pulses = self.decode_indices(rate, layout, range, voiced_activity, coding);
+                let mut control = self.decode_parameters(rate, layout, coding);
+                self.synthesize(layout, &mut control, out, &pulses);
+                self.update_out_buf(layout, out);
+                self.plc.update(layout, &control, self.indices.signal_type.is_voiced());
+                self.loss_cnt = 0;
+                self.prev_signal_type = self.indices.signal_type;
+                self.first_frame_after_reset = false;
+                if self.prev_signal_type.index() == 0 {
+                    self.cng.update(layout, &self.prev_nlsf_q15, &control.gains_q16, &self.exc_q14);
+                }
+                self.cng.rest(layout.order);
+                control.pitch_l[layout.nb_subfr - 1]
+            }
+            None => {
+                let past = plc::Past {
+                    exc_q14: &self.exc_q14,
+                    out_buf: &self.out_buf,
+                    loss_cnt: self.loss_cnt,
+                    was_voiced: self.prev_signal_type.is_voiced(),
+                    first_frame_after_reset: self.first_frame_after_reset,
+                };
+                let lag = self.plc.conceal(layout, past, &mut self.slpc_q14, out);
+                self.loss_cnt = self.loss_cnt.saturating_add(1);
+                self.update_out_buf(layout, out);
+                self.cng.conceal(layout, self.plc.rand_scale_q14, self.plc.prev_gain_q16[1], out);
+                lag
+            }
+        };
+        self.plc.glue_frames(out.split_at_mut(layout.frame).0, self.loss_cnt != 0);
+        self.lag_prev = lag;
+        layout.frame
+    }
+
+    /// Parses and discards a redundant (LBRR) frame.
+    pub fn skip_redundant_frame(&mut self, rate: Rate, range: &mut Range<'_>, coding: Coding) {
+        let _ = self.decode_indices(rate, layout(rate, self.short), range, true, coding);
+    }
+
+    /// Shifts the start of `frame` into the output history.
+    fn update_out_buf(&mut self, layout: Layout, frame: &[i16; MAX_FRAME_LENGTH]) {
+        let keep = layout.ltp_mem - layout.frame;
+        self.out_buf.copy_within(layout.frame..layout.ltp_mem, 0);
+        put(&mut self.out_buf, keep, frame.split_at(layout.frame).0);
+    }
+
+    /// Decodes the side information and the pulses.
+    fn decode_indices(
+        &mut self,
+        rate: Rate,
+        layout: Layout,
+        range: &mut Range<'_>,
+        active: bool,
+        coding: Coding,
+    ) -> [i16; MAX_FRAME_LENGTH] {
+        let codebook = nlsf::codebook(rate.khz() == 16);
+        let mut indices = self.indices;
+        let ix = if active { symbol(range, &TYPE_OFFSET_VAD_ICDF) + 2 } else { symbol(range, &TYPE_OFFSET_NO_VAD_ICDF) };
+        indices.signal_type = match ix / 2 {
+            0 => SignalType::Inactive,
+            1 => SignalType::Unvoiced,
+            _ => SignalType::Voiced,
+        };
+        let quant_offset_type = ix % 2;
+        indices.quant_offset_type = quant_offset_type;
+
+        // Gains: the first conditionally or in two stages, the rest as deltas.
+        indices.gains[0] = if coding.is_conditional() {
+            symbol(range, &DELTA_GAIN_ICDF) as i8
+        } else {
+            let high = symbol(range, &GAIN_ICDF[indices.signal_type.index()]);
+            (high * 8 + symbol(range, &UNIFORM8_ICDF)) as i8
+        };
+        for k in 1..layout.nb_subfr {
+            indices.gains[k] = symbol(range, &DELTA_GAIN_ICDF) as i8;
+        }
+
+        // NLSFs.
+        let at = 32 * indices.signal_type.voiced_index();
+        let first = symbol(range, part(codebook.cb1_icdf, at, at + nlsf::VECTORS));
+        indices.nlsf[0] = first as i8;
+        for i in 0..layout.order.min(codebook.order) {
+            let at = codebook.entropy(first, i).at();
+            let mut ix = symbol(range, part(codebook.ec_icdf, at, at + 9)) as i32;
+            if ix == 0 {
+                ix -= symbol(range, &NLSF_EXT_ICDF) as i32;
+            } else if ix == 2 * nlsf::QUANT_MAX_AMPLITUDE {
+                ix += symbol(range, &NLSF_EXT_ICDF) as i32;
+            }
+            indices.nlsf[i + 1] = (ix - nlsf::QUANT_MAX_AMPLITUDE) as i8;
+        }
+        indices.nlsf_interp_q2 =
+            if layout.nb_subfr == MAX_NB_SUBFR { symbol(range, &NLSF_INTERPOLATION_FACTOR_ICDF) as i32 } else { 4 };
+
+        if indices.signal_type.is_voiced() {
+            self.decode_pitch_indices(&mut indices, rate, layout, range, coding);
+        }
+        self.ec_prev_voiced = indices.signal_type.is_voiced();
+        indices.seed = symbol(range, &UNIFORM4_ICDF) as i32;
+        self.indices = indices;
+
+        let mut pulses = [0i16; MAX_FRAME_LENGTH];
+        pulses::decode(range, &mut pulses, indices.signal_type, quant_offset_type, layout.frame);
+        pulses
+    }
+
+    fn decode_pitch_indices(
+        &mut self,
+        indices: &mut Indices,
+        rate: Rate,
+        layout: Layout,
+        range: &mut Range<'_>,
+        coding: Coding,
+    ) {
+        // Pitch lag, as a delta from the previous frame's when it can be.
+        let delta =
+            if coding.is_conditional() && self.ec_prev_voiced { symbol(range, &PITCH_DELTA_ICDF) as i16 } else { 0 };
+        indices.lag = if delta > 0 {
+            // C narrows the sum to 16 bits, so a hostile run of deltas wraps.
+            self.ec_prev_lag_index.wrapping_add(delta - 9)
+        } else {
+            let low_bits: &[u8] = match rate {
+                Rate::Khz16 => &UNIFORM8_ICDF,
+                Rate::Khz12 => &UNIFORM6_ICDF,
+                Rate::Khz8 => &UNIFORM4_ICDF,
+            };
+            let high = symbol(range, &PITCH_LAG_ICDF) * (rate.khz() / 2);
+            low16((high as u32 & 0x7fff).cast_signed()).wrapping_add((symbol(range, low_bits) & 7) as i16)
+        };
+        self.ec_prev_lag_index = indices.lag;
+        let narrow = rate.khz() == 8;
+        let long = layout.nb_subfr == MAX_NB_SUBFR;
+        let contour: &[u8] = if narrow {
+            if long { &PITCH_CONTOUR_NB_ICDF } else { &PITCH_CONTOUR_10_MS_NB_ICDF }
+        } else if long {
+            &PITCH_CONTOUR_ICDF
+        } else {
+            &PITCH_CONTOUR_10_MS_ICDF
+        };
+        indices.contour = symbol(range, contour);
+
+        // LTP gains.
+        indices.per_index = symbol(range, &LTP_PER_INDEX_ICDF);
+        let gain_icdf: &[u8] = match indices.per_index {
+            0 => &LTP_GAIN_ICDF_0,
+            1 => &LTP_GAIN_ICDF_1,
+            _ => &LTP_GAIN_ICDF_2,
+        };
+        for k in 0..layout.nb_subfr {
+            indices.ltp[k] = (symbol(range, gain_icdf) & 0xff) as u8;
+        }
+        indices.ltp_scale = match coding {
+            Coding::Independent => symbol(range, &LTP_SCALE_ICDF),
+            _ => 0,
+        };
+    }
+
+    /// Dequantizes the side information.
+    fn decode_parameters(&mut self, rate: Rate, layout: Layout, coding: Coding) -> FrameControl {
+        let order = layout.order;
+        let mut control = NO_CONTROL;
+        control.gains_q16 = gain::dequantize(
+            &self.indices.gains,
+            layout.nb_subfr,
+            &mut self.last_gain_index,
+            coding.is_conditional(),
+        );
+
+        let nlsf_q15 = nlsf::codebook(rate.khz() == 16).decode(&self.indices.nlsf);
+        let own = nlsf::to_lpc(&nlsf_q15, order);
+        // Interpolating across a reset, such as a rate switch, conceals a first-frame loss worse.
+        if self.first_frame_after_reset {
+            self.indices.nlsf_interp_q2 = 4;
+        }
+        let factor = self.indices.nlsf_interp_q2;
+        let first = if factor < 4 {
+            let mut nlsf0_q15 = [0i16; MAX_LPC_ORDER];
+            for k in 0..order {
+                let previous = self.prev_nlsf_q15[k] as i32;
+                nlsf0_q15[k] = low16(previous.wrapping_add(factor.wrapping_mul(nlsf_q15[k] as i32 - previous) >> 2));
+            }
+            nlsf::to_lpc(&nlsf0_q15, order)
+        } else {
+            own
+        };
+        control.pred_coef_q12 = [first, own];
+        for k in 0..order {
+            self.prev_nlsf_q15[k] = nlsf_q15[k];
+        }
+
+        if self.loss_cnt != 0 {
+            lpc::bwexpander(&mut control.pred_coef_q12[0], order, BWE_AFTER_LOSS_Q16);
+            lpc::bwexpander(&mut control.pred_coef_q12[1], order, BWE_AFTER_LOSS_Q16);
+        }
+
+        if self.indices.signal_type.is_voiced() {
+            control.pitch_l = decode_pitch(rate, layout, self.indices.lag, self.indices.contour);
+            for k in 0..layout.nb_subfr {
+                let index = self.indices.ltp[k] as usize;
+                let taps = match self.indices.per_index {
+                    0 => LTP_GAIN_VQ_0[index & 7],
+                    1 => LTP_GAIN_VQ_1[index & 15],
+                    _ => LTP_GAIN_VQ_2[index & 31],
+                };
+                for tap in 0..LTP_ORDER {
+                    control.ltp_coef_q14[k][tap] = taps[tap] as i16 * 128;
+                }
+            }
+            control.ltp_scale_q14 = LTP_SCALES_Q14[self.indices.ltp_scale.min(2)] as i32;
+        } else {
+            self.indices.per_index = 0;
+        }
+        control
+    }
+}
+
+/// The pitch lag of each subframe.
+pub fn decode_pitch(rate: Rate, layout: Layout, lag: i16, contour: usize) -> [i32; MAX_NB_SUBFR] {
+    let khz = (rate.khz() as u32).cast_signed();
+    let narrow = rate.khz() == 8;
+    let long = layout.nb_subfr == MAX_NB_SUBFR;
+    let mut lags = [0i32; MAX_NB_SUBFR];
+    for k in 0..layout.nb_subfr {
+        // A contour is always inside of its table.
+        let offset = if narrow {
+            if long { CB_LAGS_STAGE2[k][contour.min(10)] } else { CB_LAGS_STAGE2_10_MS[k & 1][contour.min(2)] }
+        } else if long {
+            CB_LAGS_STAGE3[k][contour.min(33)]
+        } else {
+            CB_LAGS_STAGE3_10_MS[k & 1][contour.min(11)]
+        };
+        lags[k] = limit(2 * khz + lag as i32 + offset as i32, 2 * khz, 18 * khz);
+    }
+    lags
+}

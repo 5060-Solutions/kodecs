@@ -1,0 +1,118 @@
+//! The low-pass filter that smooths bandwidth switches, from silk/LP_variable_cutoff.c and biquad_alt.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use crate::silk::Rate;
+use crate::silk::fixed::{rshift_round, sat16, smlawb, smulwb};
+
+/// `TRANSITION_FRAMES`: 5120 ms of 20 ms frames.
+pub const TRANSITION_FRAMES: i32 = 256;
+/// `TRANSITION_INT_NUM`: the filters to interpolate between.
+const FILTERS: usize = 5;
+
+/// `silk_Transition_LP_B_Q28`: the elliptic filters' MA coefficients, from high to low cutoff.
+static TRANSITION_LP_B_Q28: [[i32; 3]; FILTERS] = [
+    [250767114, 501534038, 250767114],
+    [209867381, 419732057, 209867381],
+    [170987846, 341967853, 170987846],
+    [131531482, 263046905, 131531482],
+    [89306658, 178584282, 89306658],
+];
+/// `silk_Transition_LP_A_Q28`: the elliptic filters' AR coefficients.
+static TRANSITION_LP_A_Q28: [[i32; 2]; FILTERS] = [
+    [506393414, 239854379],
+    [411067935, 169683996],
+    [306733530, 116694253],
+    [185807084, 77959395],
+    [35497197, 57401098],
+];
+
+/// The transition between two bandwidths.
+#[derive(Clone, Copy, Drop)]
+pub struct LowPass {
+    pub state: [i32; 2],
+    /// Mapped to a cutoff frequency.
+    pub frame: i32,
+    /// Below 0 switches down, above 0 switches up, 0 does nothing.
+    pub mode: i32,
+    /// The rate before a bandwidth switching reset.
+    pub saved_rate: Option<Rate>,
+}
+
+pub const NEW: LowPass = LowPass { state: [0; 2], frame: 0, mode: 0, saved_rate: None };
+
+impl LowPass {
+    /// Low-pass filters `frame` in place while a transition runs.
+    pub fn filter(&mut self, frame: &mut [i16]) {
+        if self.mode == 0 {
+            return;
+        }
+        // The index and fraction to interpolate the filters with: 64 frames per step.
+        let at = self.frame.clamp(0, TRANSITION_FRAMES);
+        let steps_q16 = (TRANSITION_FRAMES - at) * 1024;
+        let index = (steps_q16 / 65536).cast_unsigned() as usize;
+        let (b_q28, a_q28) = taps(index, steps_q16 % 65536);
+
+        self.frame = at.saturating_add(self.mode).clamp(0, TRANSITION_FRAMES);
+        biquad(frame, b_q28, a_q28, &mut self.state);
+    }
+}
+
+/// The filter `fraction_q16` of the way from filter `index` to the next.
+fn taps(index: usize, fraction_q16: i32) -> ([i32; 3], [i32; 2]) {
+    if index >= FILTERS - 1 {
+        return (TRANSITION_LP_B_Q28[FILTERS - 1], TRANSITION_LP_A_Q28[FILTERS - 1]);
+    }
+    let [b0, b1, b2] = TRANSITION_LP_B_Q28[index];
+    let [a0, a1] = TRANSITION_LP_A_Q28[index];
+    if fraction_q16 <= 0 {
+        return ([b0, b1, b2], [a0, a1]);
+    }
+    let [to_b0, to_b1, to_b2] = TRANSITION_LP_B_Q28[index + 1];
+    let [to_a0, to_a1] = TRANSITION_LP_A_Q28[index + 1];
+    (
+        [
+            interpolate(b0, to_b0, fraction_q16),
+            interpolate(b1, to_b1, fraction_q16),
+            interpolate(b2, to_b2, fraction_q16),
+        ],
+        [interpolate(a0, to_a0, fraction_q16), interpolate(a1, to_a1, fraction_q16)],
+    )
+}
+
+/// It starts from the nearer value, so that the factor fits 16 bits.
+#[inline]
+fn interpolate(from: i32, to: i32, fraction_q16: i32) -> i32 {
+    let step = to.wrapping_sub(from);
+    if fraction_q16 < 32768 {
+        smlawb(from, step, fraction_q16)
+    } else {
+        smlawb(to, step, fraction_q16.wrapping_sub(65536))
+    }
+}
+
+/// Filters `x` in place with a direct form II transposed biquad.
+fn biquad(x: &mut [i16], b_q28: [i32; 3], a_q28: [i32; 2], state: &mut [i32; 2]) {
+    let [b0, b1, b2] = b_q28;
+    let [a0, a1] = a_q28;
+    // Negate the AR coefficients and split them into 14-bit halves.
+    let (a0, a1) = (a0.wrapping_neg(), a1.wrapping_neg());
+    let (a0_low, a0_high) = (a0 & 0x3fff, a0 >> 14);
+    let (a1_low, a1_high) = (a1 & 0x3fff, a1 >> 14);
+    let [mut s0, mut s1] = *state;
+    for i in 0..x.len() {
+        // The state is in Q12.
+        let input = x[i] as i32;
+        let out_q14 = smlawb(s0, b0, input) << 2;
+
+        s0 = s1.wrapping_add(rshift_round(smulwb(out_q14, a0_low), 14));
+        s0 = smlawb(s0, out_q14, a0_high);
+        s0 = smlawb(s0, b1, input);
+
+        s1 = rshift_round(smulwb(out_q14, a1_low), 14);
+        s1 = smlawb(s1, out_q14, a1_high);
+        s1 = smlawb(s1, b2, input);
+
+        x[i] = sat16(out_q14.wrapping_add((1 << 14) - 1) >> 14);
+    }
+    *state = [s0, s1];
+}

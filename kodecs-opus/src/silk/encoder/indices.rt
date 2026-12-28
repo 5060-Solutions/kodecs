@@ -1,0 +1,122 @@
+//! Side information encoding, from silk/encode_indices.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::{Sink, code};
+use crate::silk::channel::Indices;
+use crate::silk::layout::Layout;
+use crate::silk::nlsf::{self, QUANT_MAX_AMPLITUDE, VECTORS};
+use crate::silk::tables::*;
+use crate::silk::{Coding, MAX_NB_SUBFR, part};
+
+/// The previous frame's voicing and lag index, for conditional entropy coding.
+#[derive(Clone, Copy, Drop)]
+pub struct Previous {
+    pub voiced: bool,
+    pub lag_index: i16,
+}
+
+/// The range that a pitch lag's delta codes, and what its symbol adds.
+const LAG_DELTAS: i32 = 9;
+
+/// Encodes a frame's (or a redundant frame's) side information, conditioned on and updating `previous`.
+pub fn encode(sink: &mut Sink<'_>, indices: &Indices, layout: Layout, previous: &mut Previous, coding: Coding) {
+    // Signal type and quantizer offset. Redundant frames are never inactive, so the type alone picks the table that C
+    // picks with its `encode_LBRR` flag.
+    let signal_type = indices.signal_type;
+    let voiced = signal_type.is_voiced();
+    let offset_type = indices.quant_offset_type & 1;
+    let type_index = signal_type.index();
+    if type_index > 0 {
+        sink.symbol(2 * (type_index - 1) + offset_type, &TYPE_OFFSET_VAD_ICDF);
+    } else {
+        sink.symbol(offset_type, &TYPE_OFFSET_NO_VAD_ICDF);
+    }
+
+    // Gains: the first conditionally or in two stages (the 3 bits above the 3 low bits), the rest as deltas.
+    let first = code(indices.gains[0] as i32);
+    if coding.is_conditional() {
+        sink.symbol(first, &DELTA_GAIN_ICDF);
+    } else {
+        sink.symbol(first / 8, &GAIN_ICDF[type_index]);
+        sink.symbol(first % 8, &UNIFORM8_ICDF);
+    }
+    for k in 1..layout.nb_subfr {
+        sink.symbol(code(indices.gains[k] as i32), &DELTA_GAIN_ICDF);
+    }
+
+    // NLSFs, each residual escaping past the amplitude that the codebook covers.
+    let codebook = nlsf::codebook(layout.khz == 16);
+    let vector = code(indices.nlsf[0] as i32).min(VECTORS - 1);
+    let at = VECTORS * signal_type.voiced_index();
+    sink.symbol(vector, part(codebook.cb1_icdf, at, at + VECTORS));
+    for i in 0..codebook.order {
+        let index = indices.nlsf[i + 1] as i32;
+        let at = codebook.entropy(vector, i).at();
+        let table = part(codebook.ec_icdf, at, at + 9);
+        if index >= QUANT_MAX_AMPLITUDE {
+            sink.symbol(code(2 * QUANT_MAX_AMPLITUDE), table);
+            sink.symbol(code(index - QUANT_MAX_AMPLITUDE), &NLSF_EXT_ICDF);
+        } else if index <= -QUANT_MAX_AMPLITUDE {
+            sink.symbol(0, table);
+            sink.symbol(code(-index - QUANT_MAX_AMPLITUDE), &NLSF_EXT_ICDF);
+        } else {
+            sink.symbol(code(index + QUANT_MAX_AMPLITUDE), table);
+        }
+    }
+    if layout.nb_subfr == MAX_NB_SUBFR {
+        sink.symbol(code(indices.nlsf_interp_q2), &NLSF_INTERPOLATION_FACTOR_ICDF);
+    }
+
+    if voiced {
+        encode_pitch(sink, indices, layout, previous, coding);
+    }
+    previous.voiced = voiced;
+    sink.symbol(code(indices.seed), &UNIFORM4_ICDF);
+}
+
+fn encode_pitch(sink: &mut Sink<'_>, indices: &Indices, layout: Layout, previous: &mut Previous, coding: Coding) {
+    // Pitch lag, as a delta from the previous frame's when it is close enough.
+    let mut absolute = true;
+    if coding.is_conditional() && previous.voiced {
+        let delta = indices.lag as i32 - previous.lag_index as i32;
+        absolute = delta < -8 || delta > 11;
+        sink.symbol(if absolute { 0 } else { code(delta + LAG_DELTAS) }, &PITCH_DELTA_ICDF);
+    }
+    if absolute {
+        let half_khz = layout.khz / 2;
+        let lag = code(indices.lag as i32);
+        let low_bits: &[u8] = match layout.khz {
+            16 => &UNIFORM8_ICDF,
+            12 => &UNIFORM6_ICDF,
+            _ => &UNIFORM4_ICDF,
+        };
+        sink.symbol(lag / half_khz, &PITCH_LAG_ICDF);
+        sink.symbol(lag % half_khz, low_bits);
+    }
+    previous.lag_index = indices.lag;
+
+    let long = layout.nb_subfr == MAX_NB_SUBFR;
+    let contour: &[u8] = if layout.khz == 8 {
+        if long { &PITCH_CONTOUR_NB_ICDF } else { &PITCH_CONTOUR_10_MS_NB_ICDF }
+    } else if long {
+        &PITCH_CONTOUR_ICDF
+    } else {
+        &PITCH_CONTOUR_10_MS_ICDF
+    };
+    sink.symbol(indices.contour, contour);
+
+    // LTP gains.
+    sink.symbol(indices.per_index, &LTP_PER_INDEX_ICDF);
+    let gains: &[u8] = match indices.per_index {
+        0 => &LTP_GAIN_ICDF_0,
+        1 => &LTP_GAIN_ICDF_1,
+        _ => &LTP_GAIN_ICDF_2,
+    };
+    for k in 0..layout.nb_subfr {
+        sink.symbol(indices.ltp[k] as usize, gains);
+    }
+    match coding {
+        Coding::Independent => sink.symbol(indices.ltp_scale, &LTP_SCALE_ICDF),
+        _ => {}
+    }
+}

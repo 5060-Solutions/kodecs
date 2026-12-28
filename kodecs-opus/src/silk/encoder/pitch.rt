@@ -1,0 +1,548 @@
+//! Pitch estimation, from silk/float/pitch_analysis_core_FLP.c and sort_FLP.c, with the fixed-point resamplers that it
+//! uses from silk/resampler_down2.c and resampler_down2_3.c, and the tables of silk/pitch_est_tables.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::dsp::{Double, ONE, Sample, ZERO, d, energy, f, float2short, inner_product, log2, narrow, pitch_xcorr, real,
+    short2float, wide};
+use crate::silk::fixed::{rshift_round, sat16, smlawb, smulwb};
+use crate::silk::layout::Layout;
+use crate::silk::resampler::ar2;
+use crate::silk::tables::{CB_LAGS_STAGE2, CB_LAGS_STAGE2_10_MS, CB_LAGS_STAGE3, CB_LAGS_STAGE3_10_MS};
+use crate::silk::{MAX_NB_SUBFR, part, part_mut};
+
+/// 20 ms of history and a frame, at each rate.
+const MAX_SAMPLES_4KHZ: usize = 160;
+const MAX_SAMPLES_8KHZ: usize = 320;
+const MAX_SAMPLES: usize = 640;
+/// 10 ms at 4 kHz, or 5 ms at 8 kHz.
+const BLOCK: usize = 40;
+/// From 2 ms, 500 Hz, to 18 ms, 56 Hz.
+const MIN_LAG_4KHZ: usize = 2 * 4;
+const MAX_LAG_4KHZ: usize = 18 * 4;
+const MIN_LAG_8KHZ: usize = 2 * 8;
+const MAX_LAG_8KHZ: usize = 18 * 8 - 1;
+/// The lags that stage 1 searches.
+const STAGE1_LAGS: usize = MAX_LAG_4KHZ - MIN_LAG_4KHZ + 1;
+/// The lags at 8 kHz, and a margin for the codebooks' offsets.
+const C_LAGS: usize = MAX_LAG_8KHZ + 6;
+/// The most candidates of stage 1.
+const MAX_CANDIDATES: usize = 8;
+const STAGE2_CONTOURS: usize = 3;
+const STAGE2_CONTOURS_EXT: usize = 11;
+/// The most correlations that stage 3 computes per subframe.
+const MAX_STAGE3_LAGS: usize = 22;
+
+/// Logarithmic weighting towards short lags.
+const PE_SHORTLAG_BIAS: f32 = 0.2;
+/// Logarithmic weighting towards the previous lag.
+const PE_PREVLAG_BIAS: f32 = 0.2;
+const PE_FLATCONTOUR_BIAS: f32 = 0.05;
+
+/// The pitch estimate of a voiced frame.
+#[derive(Clone, Copy, Drop)]
+pub struct Pitch {
+    /// Each subframe's lag in samples.
+    pub lags: [i32; MAX_NB_SUBFR],
+    pub lag_index: i16,
+    pub contour: usize,
+}
+
+/// How much correlation makes a frame voiced.
+#[derive(Clone, Copy, Drop)]
+pub struct Thresholds {
+    /// For the candidates of stage 1, relative to the best one.
+    pub candidate: Sample,
+    /// For the lag.
+    pub lag: Sample,
+}
+
+/// How far contour `j` moves the lag of subframe `k` in stage 2.
+#[inline]
+fn stage2_offset(long: bool, k: usize, j: usize) -> i8
+    requires { (k < 4) × (j < 11) }
+{
+    if long { CB_LAGS_STAGE2[k][j] } else { CB_LAGS_STAGE2_10_MS[k % 2][j % STAGE2_CONTOURS] }
+}
+
+/// How far contour `j` moves the lag of subframe `k` in stage 3.
+#[inline]
+fn stage3_offset(long: bool, k: usize, j: usize) -> i8
+    requires { (k < 4) × (j < 34) }
+{
+    if long { CB_LAGS_STAGE3[k][j] } else { CB_LAGS_STAGE3_10_MS[k % 2][j % 12] }
+}
+
+/// `silk_Lag_range_stage3` and `silk_Lag_range_stage3_10_ms`: how far below the first lag the correlations of subframe
+/// `k` start, and how many there are.
+fn stage3_range(long: bool, complexity: usize, k: usize) -> (usize, usize)
+    ensures { (result.0 ≤ 9) × (6 ≤ result.1) × (result.1 ≤ 22) }
+{
+    if !long {
+        return if k == 0 { (3, 11) } else { (2, 10) };
+    }
+    match (complexity, k) {
+        (0, 0) => (5, 14),
+        (0, 1) => (1, 8),
+        (0, 2) => (1, 8),
+        (0, _) => (4, 15),
+        (1, 0) => (6, 17),
+        (1, 1) => (2, 9),
+        (1, 2) => (1, 8),
+        (1, _) => (5, 16),
+        (_, 0) => (9, 22),
+        (_, 1) => (3, 11),
+        (_, 2) => (2, 10),
+        (_, _) => (7, 21),
+    }
+}
+
+/// `silk_nb_cbk_searchs_stage3`: how many contours stage 3 searches.
+fn stage3_contours(long: bool, complexity: usize) -> usize
+    ensures { result ≤ 34 }
+{
+    if !long {
+        12
+    } else if complexity == 0 {
+        16
+    } else if complexity == 1 {
+        24
+    } else {
+        34
+    }
+}
+
+/// `silk_pitch_analysis_core_FLP`: the pitch of a frame, after its 20 ms of history in `signal`, if it is voiced.
+///
+/// `ltp_corr` holds the previous frame's normalized correlation and receives this frame's. `prev_lag` is the previous
+/// frame's last lag, or 0 if it wasn't voiced. `complexity` is 0 to 2.
+pub fn analyze(
+    signal: &[Sample],
+    ltp_corr: &mut Sample,
+    prev_lag: i32,
+    thresholds: Thresholds,
+    layout: Layout,
+    complexity: usize,
+) -> Option<Pitch>
+    requires { (layout.ltp_mem + layout.frame ≤ length signal.now) × (complexity ≤ 2) }
+{
+    let mut fixed_8khz = [0i16; MAX_SAMPLES_8KHZ];
+    let mut signal_8khz = [ZERO; MAX_SAMPLES_8KHZ];
+    decimate(signal, layout, &mut fixed_8khz, &mut signal_8khz);
+
+    let Some(candidates) = open_loop(&fixed_8khz, layout.nb_subfr, complexity, thresholds.candidate) else {
+        *ltp_corr = ZERO;
+        return None;
+    };
+    let previous = if layout.khz == 12 { (prev_lag << 1) / 3 } else if layout.khz == 16 { prev_lag >> 1 } else { prev_lag };
+    let previous = if prev_lag > 0 { Some(previous) } else { None };
+    let search = search_8khz(&signal_8khz, &candidates, *ltp_corr, previous, thresholds.lag, layout, complexity);
+    let Some(Found { lag, contour, correlation }) = search else {
+        *ltp_corr = ZERO;
+        return None;
+    };
+    *ltp_corr = correlation / real((layout.nb_subfr as u32).cast_signed());
+
+    let khz = (layout.khz as u32).cast_signed();
+    let long = layout.nb_subfr == MAX_NB_SUBFR;
+    let mut lags = [0i32; MAX_NB_SUBFR];
+    let (lag, contour) = if layout.khz > 8 {
+        // Search the original signal, compensating for the decimation.
+        let lag = if layout.khz == 12 { (lag * 3 + 1) / 2 } else { lag * 2 };
+        let (lag, contour) = search_full(signal, lag, layout, complexity);
+        for k in 0..layout.nb_subfr {
+            lags[k] = ((lag as u32).cast_signed() + stage3_offset(long, k, contour) as i32).clamp(2 * khz, 18 * khz);
+        }
+        (lag, contour)
+    } else {
+        for k in 0..layout.nb_subfr {
+            lags[k] = ((lag as u32).cast_signed() + stage2_offset(long, k, contour) as i32).clamp(2 * khz, 18 * khz);
+        }
+        (lag, contour)
+    };
+    Some(Pitch { lags, lag_index: (lag as i16).wrapping_sub(2 * khz as i16), contour })
+}
+
+/// Resamples `signal` to 8 kHz, in fixed point and as floats.
+fn decimate(
+    signal: &[Sample],
+    layout: Layout,
+    fixed: &mut [i16; MAX_SAMPLES_8KHZ],
+    floats: &mut [Sample; MAX_SAMPLES_8KHZ],
+)
+    requires { layout.ltp_mem + layout.frame ≤ length signal.now }
+{
+    let samples = layout.ltp_mem + layout.frame;
+    let signal = part(signal, 0, samples);
+    if layout.khz == 8 {
+        float2short(fixed, signal);
+        for i in 0..samples {
+            floats[i] = signal[i];
+        }
+        return;
+    }
+    let mut full = [0i16; MAX_SAMPLES];
+    float2short(&mut full, signal);
+    if layout.khz == 16 {
+        down2(fixed, part(&full, 0, samples));
+    } else {
+        down2_3(fixed, part(&full, 0, samples));
+    }
+    short2float(floats, fixed);
+}
+
+/// The lags at 8 kHz near the candidates of stage 1.
+#[derive(Clone, Copy, Drop)]
+struct Candidates {
+    /// The lags that stage 2 searches.
+    lags: [bool; C_LAGS],
+    /// The lags that its contours then reach, after 2.
+    reached: [bool; C_LAGS],
+}
+
+/// The first stage, which correlates at 4 kHz: the candidates over `threshold` times the best one, if that is
+/// correlated enough.
+fn open_loop(fixed_8khz: &[i16; MAX_SAMPLES_8KHZ], nb_subfr: usize, complexity: usize, threshold: Sample) -> Option<Candidates>
+    requires { (nb_subfr ≤ 4) × (complexity ≤ 2) }
+{
+    // Decimate again to 4 kHz.
+    let samples = 80 + 20 * nb_subfr;
+    let mut fixed = [0i16; MAX_SAMPLES_4KHZ];
+    down2(part_mut(&mut fixed, 0, samples), part(fixed_8khz, 0, 2 * samples));
+
+    // Low-pass filter. The samples are whole numbers, so C's float-to-int round trip in `silk_ADD_SAT16` is exact.
+    let mut signal = [ZERO; MAX_SAMPLES_4KHZ];
+    signal[0] = real(fixed[0] as i32);
+    for i in 1..samples {
+        signal[i] = real(sat16(fixed[i] as i32 + fixed[i - 1] as i32) as i32);
+    }
+
+    // The normalized correlation of each lag, over 10 ms at a time.
+    let mut corr = [ZERO; STAGE1_LAGS];
+    for block in 0..nb_subfr / 2 {
+        let start = 80 + BLOCK * block;
+        let target = part(&signal, start, start + BLOCK);
+        let mut xcorr = [ZERO; STAGE1_LAGS];
+        pitch_xcorr(target, part(&signal, start - MAX_LAG_4KHZ, start - MIN_LAG_4KHZ + BLOCK), &mut xcorr);
+
+        // The normalizer is recursive from the second lag on.
+        let basis = start - MIN_LAG_4KHZ;
+        let mut normalizer = energy(target) + energy(part(&signal, basis, basis + BLOCK)) + d(160_000.0);
+        for i in 0..STAGE1_LAGS {
+            if i > 0 {
+                let new = wide(signal[basis - i]);
+                let old = wide(signal[basis - i + BLOCK]);
+                normalizer += new * new - old * old;
+            }
+            corr[i] += narrow(d(2.0) * wide(xcorr[STAGE1_LAGS - 1 - i]) / normalizer);
+        }
+    }
+
+    // Bias towards short lags.
+    for i in 0..STAGE1_LAGS {
+        corr[i] -= corr[i] * real((i + MIN_LAG_4KHZ) as i32) / f(4096.0);
+    }
+
+    let count = 4 + 2 * complexity;
+    let mut from = [0usize; MAX_CANDIDATES];
+    sort_most(&mut corr, &mut from, count);
+
+    // Escape if the correlation is already very low.
+    let most = corr[0];
+    if most < f(0.2) {
+        return None;
+    }
+
+    // Keep the sorted lags above the threshold, as 8 kHz lags.
+    let threshold = threshold * most;
+    let mut found = [false; C_LAGS];
+    for i in 0..count {
+        if !(corr[i] > threshold) {
+            break;
+        }
+        found[2 * (from[i].min(STAGE1_LAGS - 1) + MIN_LAG_4KHZ)] = true;
+    }
+
+    // Widen each candidate to its neighbours, then to the lags that stage 2's codebooks reach.
+    let mut near = [false; C_LAGS];
+    for i in MIN_LAG_8KHZ..MAX_LAG_8KHZ + 4 {
+        near[i] = found[i] || found[i - 1] || found[i - 2];
+    }
+    let mut candidates = Candidates { lags: [false; C_LAGS], reached: [false; C_LAGS] };
+    for i in MIN_LAG_8KHZ..MAX_LAG_8KHZ + 1 {
+        candidates.lags[i] = near[i + 1];
+    }
+    for i in MIN_LAG_8KHZ..MAX_LAG_8KHZ + 4 {
+        candidates.reached[i] = near[i] || near[i - 1] || near[i - 2] || near[i - 3];
+    }
+    Some(candidates)
+}
+
+/// Contour `j`'s lag for subframe `k` in stage 2.
+#[inline]
+fn stage2_lag(long: bool, lag: usize, k: usize, j: usize) -> usize
+    requires { (lag < 144) × (k < 4) × (j < 11) }
+    ensures { result < 149 }
+{
+    (lag as i32 + stage2_offset(long, k, j) as i32).clamp(0, C_LAGS as i32 - 1).cast_unsigned() as usize
+}
+
+/// What the second stage found.
+#[derive(Clone, Copy, Drop)]
+struct Found {
+    lag: usize,
+    contour: usize,
+    /// Summed over subframes.
+    correlation: Sample,
+    ghost lags: { lag < 144 },
+    ghost contours: { contour < 11 },
+}
+
+/// The second stage, at 8 kHz: the best lag among the candidates, if it is correlated enough to be voiced.
+fn search_8khz(
+    signal: &[Sample; MAX_SAMPLES_8KHZ],
+    candidates: &Candidates,
+    ltp_corr: Sample,
+    previous: Option<i32>,
+    threshold: Sample,
+    layout: Layout,
+    complexity: usize,
+) -> Option<Found> {
+    let nb_subfr = layout.nb_subfr;
+    let long = nb_subfr == MAX_NB_SUBFR;
+    // Each subframe's energy projected onto its history.
+    let mut corr = [[ZERO; C_LAGS]; MAX_NB_SUBFR];
+    for k in 0..nb_subfr {
+        let start = 160 + BLOCK * k;
+        let target = part(signal, start, start + BLOCK);
+        let target_energy = energy(target) + d(1.0);
+        for i in MIN_LAG_8KHZ..MAX_LAG_8KHZ + 4 {
+            if candidates.reached[i] {
+                let lag = i - 2;
+                let basis = part(signal, start - lag, start - lag + BLOCK);
+                let cross = inner_product(basis, target);
+                corr[k][lag] = if cross > d(0.0) {
+                    narrow(d(2.0) * cross / (energy(basis) + target_energy))
+                } else {
+                    ZERO
+                };
+            }
+        }
+    }
+
+    // At 8 kHz this is the last stage, so search the larger codebook.
+    let contours = if long && layout.khz == 8 && complexity > 0 { STAGE2_CONTOURS_EXT } else { STAGE2_CONTOURS };
+    let subframes = real((nb_subfr as u32).cast_signed());
+    let previous_log2 = match previous {
+        Some(lag) => log2(wide(real(lag))),
+        None => ZERO,
+    };
+    let mut best = None;
+    let mut most_biased = f(-1000.0);
+    for lag in MIN_LAG_8KHZ..MAX_LAG_8KHZ + 1 {
+        if !candidates.lags[lag] {
+            continue;
+        }
+        let mut most = f(-1000.0);
+        let mut contour = 0;
+        for j in 0..contours {
+            let mut sum = ZERO;
+            for k in 0..nb_subfr {
+                sum += corr[k][stage2_lag(long, lag, k, j)];
+            }
+            if sum > most {
+                most = sum;
+                contour = j;
+            }
+        }
+
+        // Bias towards shorter lags.
+        let lag_log2 = log2(wide(real(lag as i32)));
+        let mut biased = most - f(PE_SHORTLAG_BIAS) * subframes * lag_log2;
+        // Bias towards the previous lag, unless it rounds to 0.
+        if let Some(previous) = previous && previous > 0 {
+            let delta = lag_log2 - previous_log2;
+            let delta = delta * delta;
+            biased -= f(PE_PREVLAG_BIAS) * subframes * ltp_corr * delta / (delta + f(0.5));
+        }
+
+        if biased > most_biased && most > subframes * threshold {
+            most_biased = biased;
+            best = Some(Found { lag, contour: contour.min(STAGE2_CONTOURS_EXT - 1), correlation: most });
+        }
+    }
+    best
+}
+
+/// The third stage, at the full rate: the best lag within 2 of `lag`, and its contour.
+fn search_full(signal: &[Sample], lag: usize, layout: Layout, complexity: usize) -> (usize, usize)
+    requires { (layout.ltp_mem + layout.frame ≤ length signal.now) × (12 ≤ layout.khz) × (lag ≤ 288) }
+    ensures { (result.0 ≤ 288) × (result.1 < 34) }
+{
+    let Layout { khz, ltp_mem, nb_subfr, .. } = layout;
+    let long = nb_subfr == MAX_NB_SUBFR;
+    let (min_lag, max_lag) = (2 * khz, 18 * khz - 1);
+    let lag = lag.clamp(min_lag, max_lag);
+    let start = (lag - 2).max(min_lag);
+    let end = (lag + 2).min(max_lag);
+
+    let mut cross = [[ZERO; MAX_STAGE3_LAGS]; MAX_NB_SUBFR];
+    let mut energies = [[ZERO; MAX_STAGE3_LAGS]; MAX_NB_SUBFR];
+    for k in 0..nb_subfr {
+        let at = ltp_mem + layout.start(k);
+        let (below, count) = stage3_range(long, complexity, k);
+        correlate(signal, at, start - below, count, layout, &mut cross[k], &mut energies[k]);
+    }
+
+    let contour_bias = f(PE_FLATCONTOUR_BIAS) / real(lag as i32);
+    let target_energy = energy(part(signal, ltp_mem, ltp_mem + layout.frame)) + d(1.0);
+    let mut most = f(-1000.0);
+    let mut best_lag = lag;
+    let mut best_contour = 0;
+    for lag in start..end + 1 {
+        for j in 0..stage3_contours(long, complexity) {
+            let mut cross_corr = d(0.0);
+            let mut energy = target_energy;
+            for k in 0..nb_subfr {
+                let below = stage3_range(long, complexity, k).0;
+                let at = stage3_offset(long, k, j) as i32 + (lag - start + below) as i32;
+                let at = at.clamp(0, MAX_STAGE3_LAGS as i32 - 1).cast_unsigned() as usize;
+                cross_corr += wide(cross[k][at]);
+                energy += wide(energies[k][at]);
+            }
+            let corr = if cross_corr > d(0.0) {
+                // Reduced by the flatness of the contour.
+                narrow(d(2.0) * cross_corr / energy) * (ONE - contour_bias * real(j as i32))
+            } else {
+                ZERO
+            };
+            // C checks the 20 ms codebook's range even for 10 ms frames.
+            if corr > most && lag as i32 + CB_LAGS_STAGE3[0][j] as i32 <= max_lag as i32 {
+                most = corr;
+                best_lag = lag;
+                best_contour = j;
+            }
+        }
+    }
+    (best_lag.min(288), best_contour.min(33))
+}
+
+/// `silk_P_Ana_calc_corr_st3` and `silk_P_Ana_calc_energy_st3`: the correlation of the subframe at `at` with its history
+/// at `count` lags from `lag` on, and the energies of that history.
+fn correlate(
+    signal: &[Sample],
+    at: usize,
+    lag: usize,
+    count: usize,
+    layout: Layout,
+    cross: &mut [Sample; MAX_STAGE3_LAGS],
+    energies: &mut [Sample; MAX_STAGE3_LAGS],
+)
+    requires {
+        (at + layout.subfr ≤ length signal.now) × (lag + count ≤ at + 1) × (1 ≤ lag) × (1 ≤ count) × (count ≤ 22)
+    }
+{
+    let subfr = layout.subfr;
+    let mut xcorr = [ZERO; MAX_STAGE3_LAGS];
+    let farthest = at + 1 - lag - count;
+    let target = part(signal, at, at + subfr);
+    pitch_xcorr(target, part(signal, farthest, at - lag + subfr), part_mut(&mut xcorr, 0, count));
+
+    let basis = at - lag;
+    let mut total: Double = energy(part(signal, basis, basis + subfr)) + d(1e-3);
+    for i in 0..count {
+        if i > 0 {
+            // Remove the sample leaving the window, then add the one entering it.
+            let old = wide(signal[basis + subfr - i]);
+            total -= old * old;
+            let new = wide(signal[basis - i]);
+            total += new * new;
+        }
+        energies[i] = narrow(total);
+        // Reversed, so the shortest lag comes first.
+        cross[i] = xcorr[count - 1 - i];
+    }
+}
+
+/// `silk_insertion_sort_decreasing_FLP`: sorts the `count` largest values into the front, and gives where they were.
+fn sort_most(values: &mut [Sample; STAGE1_LAGS], from: &mut [usize; MAX_CANDIDATES], count: usize)
+    requires { (1 ≤ count) × (count ≤ 8) }
+{
+    for i in 0..count {
+        sift(values, from, i, i);
+    }
+    // Past the first `count`, only keep the largest sorted.
+    for i in count..STAGE1_LAGS {
+        if values[i] > values[count - 1] {
+            sift(values, from, i, count - 1);
+        }
+    }
+}
+
+/// Moves the value at `i` into the sorted ones up to `end`, dropping the one there.
+fn sift(values: &mut [Sample; STAGE1_LAGS], from: &mut [usize; MAX_CANDIDATES], i: usize, end: usize)
+    requires { (i < 65) × (end < 8) }
+{
+    let value = values[i];
+    let mut j = end;
+    'shift: while j > 0 && value > values[j - 1] {
+        values[j] = values[j - 1];
+        from[j] = from[j - 1];
+        j -= 1;
+    }
+    values[j] = value;
+    from[j] = i;
+}
+
+/// `silk_resampler_down2_0` and `silk_resampler_down2_1`: the two all-pass coefficients.
+const DOWN2_0: i32 = 9872;
+const DOWN2_1: i32 = 39809 - 65536;
+
+/// `silk_resampler_down2`: halves the rate of `input` into the start of `out`, from silence.
+fn down2(out: &mut [i16], input: &[i16])
+    requires { length input.now ≤ 2 * length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    let (mut s0, mut s1) = (0i32, 0i32);
+    for i in 0..input.len() / 2 {
+        // An all-pass section for the even sample.
+        let in32 = input[2 * i] as i32 * 1024;
+        let y = in32.wrapping_sub(s0);
+        let x = smlawb(y, y, DOWN2_1);
+        let even = s0.wrapping_add(x);
+        s0 = in32.wrapping_add(x);
+
+        // An all-pass section for the odd sample, added to the even one's output.
+        let in32 = input[2 * i + 1] as i32 * 1024;
+        let x = smulwb(in32.wrapping_sub(s1), DOWN2_0);
+        let sum = even.wrapping_add(s1).wrapping_add(x);
+        s1 = in32.wrapping_add(x);
+        out[i] = sat16(rshift_round(sum, 11));
+    }
+}
+
+/// `ORDER_FIR` in resampler_down2_3.c.
+const ORDER_FIR: usize = 4;
+/// `RESAMPLER_MAX_BATCH_SIZE_IN`: 10 ms at 48 kHz, or everything here.
+const MAX_BATCH_SIZE_IN: usize = 10 * 48;
+/// `silk_Resampler_2_3_COEFS_LQ`: the AR filter, then the interpolation taps.
+const AR_2_3_LQ: [i16; 2] = [-2797, -6507];
+const FIR_2_3_LQ: [i32; 4] = [4697, 10739, 8276, 1567];
+
+/// `silk_resampler_down2_3`: resamples `input` to 2/3 of its rate into the start of `out`, at low quality, from silence.
+fn down2_3(out: &mut [i16; MAX_SAMPLES_8KHZ], input: &[i16])
+    requires { length input.now ≤ 480 }
+{
+    let mut buf = [0i32; MAX_BATCH_SIZE_IN + ORDER_FIR];
+    // A second-order AR filter, to Q8.
+    ar2(&mut [0; 2], buf.split_at_mut(ORDER_FIR).1, input, AR_2_3_LQ);
+
+    // Interpolate the filtered signal, two outputs per three inputs.
+    let [a, b, c, d] = FIR_2_3_LQ;
+    for i in 0..input.len() / 3 {
+        let [x0, x1, x2, x3, x4] = core::slice::copy_chunk_at::<i32, 5>(&buf, 3 * i);
+        let first_q6 = smlawb(smlawb(smlawb(smulwb(x0, a), x1, b), x2, c), x3, d);
+        let second_q6 = smlawb(smlawb(smlawb(smulwb(x1, d), x2, c), x3, b), x4, a);
+        out[2 * i] = sat16(rshift_round(first_q6, 6));
+        out[2 * i + 1] = sat16(rshift_round(second_q6, 6));
+    }
+}

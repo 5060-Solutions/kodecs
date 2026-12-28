@@ -1,0 +1,217 @@
+//! The SILK encoder, from libopus 1.6.1's non-ML float encode path: silk/enc_API.c, init_encoder.c, and silk/float's
+//! encoder state.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+pub mod analysis;
+pub mod channel;
+pub mod dsp;
+pub mod filters;
+pub mod frame;
+pub mod indices;
+pub mod ltp;
+pub mod nlsf;
+pub mod nsq;
+pub mod packet;
+pub mod pitch;
+pub mod pulses;
+pub mod stereo;
+pub mod vad;
+
+use crate::encoder::Checkpoint;
+use crate::silk::{LTP_ORDER, MAX_LPC_ORDER, MAX_NB_SUBFR, SignalType};
+use self::dsp::{Sample, ZERO};
+use crate::silk::layout::Layout;
+
+/// Writes symbols to a packet.
+#[derive(Drop)]
+pub struct Sink<'a> {
+    pub range: &'a mut Checkpoint,
+    pub buf: &'a mut [u8],
+}
+
+impl Sink<'_> {
+    /// Writes a symbol of a table for 8 bits.
+    #[inline]
+    pub fn symbol(&mut self, index: usize, table: &[u8]) {
+        self.range.icdf(self.buf, index, table, 8);
+    }
+}
+
+/// An index that C keeps signed, but codes as a symbol. It is never negative.
+#[inline]
+pub fn code(index: i32) -> usize {
+    index.max(0).cast_unsigned() as usize
+}
+
+/// `silk_EncControlStruct`, without DRED: how the Opus layer drives the encoder.
+#[derive(Clone, Copy, Drop)]
+pub struct SilkEncoderControl {
+    /// Input channels, 1 or 2.
+    pub api_channels: usize,
+    /// Coded channels, 1 or 2.
+    pub internal_channels: usize,
+    /// The input rate in Hz.
+    pub api_sample_rate: i32,
+    pub max_internal_sample_rate: i32,
+    pub min_internal_sample_rate: i32,
+    pub desired_internal_sample_rate: i32,
+    /// 10, 20, 40, or 60.
+    pub payload_size_ms: i32,
+    pub bit_rate: i32,
+    pub packet_loss_percentage: i32,
+    /// 0 to 10.
+    pub complexity: i32,
+    /// Whether this packet codes in-band FEC.
+    pub lbrr_coded: bool,
+    pub use_dtx: bool,
+    pub use_cbr: bool,
+    /// The most bits that a packet may use.
+    pub max_bits: i32,
+    /// Smoothly downmix to mono, before a stereo to mono switch.
+    pub to_mono: bool,
+    /// Whether the Opus encoder lets SILK switch bandwidth.
+    pub opus_can_switch: bool,
+    /// Code frames as independently as possible.
+    pub reduced_dependency: bool,
+    /// Output: the internal rate in Hz.
+    pub internal_sample_rate: i32,
+    /// Output: bandwidth switching is allowed, at low voice activity.
+    pub allow_bandwidth_switch: bool,
+    /// Output: wideband without the variable low-pass filter.
+    pub in_wb_mode_without_variable_lp: bool,
+    /// Output.
+    pub stereo_width_q14: i32,
+    /// Output: ready to switch bandwidth.
+    pub switch_ready: bool,
+    /// Output: the last frame's signal type.
+    pub signal_type: SignalType,
+    /// Output: the last frame's quantization offset.
+    pub offset: i32,
+}
+
+impl SilkEncoderControl {
+    /// Leaves room for redundancy across a bandwidth switch.
+    fn make_room(&mut self) {
+        let share = self.max_bits.wrapping_mul(5) / (self.payload_size_ms.clamp(10, 60) + 5);
+        self.max_bits = self.max_bits.wrapping_sub(share);
+    }
+}
+
+/// The noise shaping analysis's look-ahead in ms.
+pub const LA_SHAPE_MS: usize = 5;
+/// The voice activity detector's bands.
+pub const VAD_N_BANDS: usize = 4;
+/// `silk_encoder_control_FLP`: what analyzing a frame chooses.
+#[derive(Clone, Copy, Drop)]
+pub struct Analysis {
+    pub gains: [Sample; MAX_NB_SUBFR],
+    /// Interpolated coefficients for the first half, then the frame's own.
+    pub pred_coef: [[Sample; MAX_LPC_ORDER]; 2],
+    pub ltp_coef: [[Sample; LTP_ORDER]; MAX_NB_SUBFR],
+    pub pitch_l: [i32; MAX_NB_SUBFR],
+    /// The noise shaping coefficients.
+    pub ar: [[Sample; MAX_SHAPE_LPC_ORDER]; MAX_NB_SUBFR],
+    pub lf_ma_shp: [Sample; MAX_NB_SUBFR],
+    pub lf_ar_shp: [Sample; MAX_NB_SUBFR],
+    pub tilt: [Sample; MAX_NB_SUBFR],
+    pub harm_shape_gain: [Sample; MAX_NB_SUBFR],
+    pub lambda: Sample,
+    pub input_quality: Sample,
+    pub coding_quality: Sample,
+    pub pred_gain: Sample,
+    pub ltp_pred_cod_gain: Sample,
+    pub res_nrg: [Sample; MAX_NB_SUBFR],
+    pub gains_unq_q16: [i32; MAX_NB_SUBFR],
+    pub last_gain_index_prev: i8,
+}
+
+/// The all-zero control that C's memset leaves.
+pub const NO_ANALYSIS: Analysis = Analysis {
+    gains: [ZERO; MAX_NB_SUBFR],
+    pred_coef: [[ZERO; MAX_LPC_ORDER]; 2],
+    ltp_coef: [[ZERO; LTP_ORDER]; MAX_NB_SUBFR],
+    pitch_l: [0; MAX_NB_SUBFR],
+    ar: [[ZERO; MAX_SHAPE_LPC_ORDER]; MAX_NB_SUBFR],
+    lf_ma_shp: [ZERO; MAX_NB_SUBFR],
+    lf_ar_shp: [ZERO; MAX_NB_SUBFR],
+    tilt: [ZERO; MAX_NB_SUBFR],
+    harm_shape_gain: [ZERO; MAX_NB_SUBFR],
+    lambda: ZERO,
+    input_quality: ZERO,
+    coding_quality: ZERO,
+    pred_gain: ZERO,
+    ltp_pred_cod_gain: ZERO,
+    res_nrg: [ZERO; MAX_NB_SUBFR],
+    gains_unq_q16: [0; MAX_NB_SUBFR],
+    last_gain_index_prev: 0,
+};
+
+/// The highest noise shaping filter order.
+pub const MAX_SHAPE_LPC_ORDER: usize = 24;
+/// The most delayed-decision states that the noise shaping quantizer keeps.
+pub const MAX_DEL_DEC_STATES: usize = 4;
+/// `SILK_FIX_CONST( WARPING_MULTIPLIER, 16 )`, for 0.015.
+const WARPING_MULTIPLIER_Q16: i32 = 983;
+
+/// How hard to analyze and quantize.
+#[derive(Clone, Copy, Drop)]
+pub struct Effort {
+    /// 0 to 2, `SILK_PE_MIN_COMPLEX` to `SILK_PE_MAX_COMPLEX`.
+    pub pitch: usize,
+    pub pitch_threshold_q16: i32,
+    /// The whitening filter's order in pitch analysis.
+    pub pitch_order: usize,
+    /// The noise shaping filter's order.
+    pub shaping_order: usize,
+    /// The noise shaping analysis's look-ahead.
+    pub la_shape: usize,
+    /// The paths of the noise shaping quantizer.
+    pub states: usize,
+    pub interpolate_nlsfs: bool,
+    /// The first-stage vectors that the second stage tries.
+    pub nlsf_survivors: usize,
+    pub warping_q16: i32,
+    ghost pitches: { pitch ≤ 2 },
+    ghost pitch_orders: { (pitch_order ≡ 6) ⊎ (pitch_order ≡ 8) ⊎ (pitch_order ≡ 10) ⊎ (pitch_order ≡ 12) ⊎ (pitch_order ≡ 16) },
+    ghost shaping_orders: {
+        (shaping_order ≡ 12) ⊎ (shaping_order ≡ 14) ⊎ (shaping_order ≡ 16) ⊎ (shaping_order ≡ 20) ⊎ (shaping_order ≡ 24)
+    },
+    ghost look_aheads: { (24 ≤ la_shape) × (la_shape ≤ 80) },
+    ghost paths: { (1 ≤ states) × (states ≤ 4) },
+    ghost survivors: { (2 ≤ nlsf_survivors) × (nlsf_survivors ≤ 16) },
+}
+
+/// The effort of a `complexity` from 0 to 10.
+pub fn effort(complexity: i32, layout: Layout) -> Effort
+    ensures { (result.la_shape ≡ 3 * layout.khz) ⊎ (result.la_shape ≡ 5 * layout.khz) }
+{
+    let (pitch, pitch_threshold_q16, pitch_order, shaping_order, la_shape_ms, states, interpolate_nlsfs, survivors, warp) =
+        if complexity < 1 {
+            (0, 52429, 6, 12, 3, 1, false, 2, false)
+        } else if complexity < 2 {
+            (1, 49807, 8, 14, 5, 1, false, 3, false)
+        } else if complexity < 3 {
+            (0, 52429, 6, 12, 3, 2, false, 2, false)
+        } else if complexity < 4 {
+            (1, 49807, 8, 14, 5, 2, false, 4, false)
+        } else if complexity < 6 {
+            (1, 48497, 10, 16, 5, 2, true, 6, true)
+        } else if complexity < 8 {
+            (1, 47186, 12, 20, 5, 3, true, 8, true)
+        } else {
+            (2, 45875, 16, 24, 5, MAX_DEL_DEC_STATES, true, 16, true)
+        };
+    let khz = (layout.khz as u32).cast_signed();
+    Effort {
+        pitch,
+        pitch_threshold_q16,
+        // No higher than the prediction order.
+        pitch_order: if pitch_order < layout.order { pitch_order } else { layout.order },
+        shaping_order,
+        la_shape: la_shape_ms * layout.khz,
+        states,
+        interpolate_nlsfs,
+        nlsf_survivors: survivors,
+        warping_q16: if warp { khz * WARPING_MULTIPLIER_Q16 } else { 0 },
+    }
+}

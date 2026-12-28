@@ -1,0 +1,60 @@
+//! How long the parts of a frame are.
+
+use super::Rate;
+
+/// The lengths of a frame of 10 or 20 ms at SILK's internal rate, in samples.
+#[derive(Clone, Copy, Drop)]
+pub struct Layout {
+    pub khz: usize,
+    pub order: usize,
+    /// 5 ms.
+    pub subfr: usize,
+    /// 20 ms of history for long-term prediction.
+    pub ltp_mem: usize,
+    pub nb_subfr: usize,
+    pub frame: usize,
+    ghost rates: {
+        ((khz ≡ 8) × (order ≡ 10) × (subfr ≡ 40) × (ltp_mem ≡ 160))
+        ⊎ ((khz ≡ 12) × (order ≡ 10) × (subfr ≡ 60) × (ltp_mem ≡ 240))
+        ⊎ ((khz ≡ 16) × (order ≡ 16) × (subfr ≡ 80) × (ltp_mem ≡ 320))
+    },
+    ghost frames: { ((nb_subfr ≡ 2) × (frame ≡ 2 * subfr)) ⊎ ((nb_subfr ≡ 4) × (frame ≡ 4 * subfr)) },
+}
+
+/// Of 20 ms, or of 10 ms if it is `short`.
+pub fn layout(rate: Rate, short: bool) -> Layout {
+    let (khz, order, subfr, ltp_mem) = match rate {
+        Rate::Khz8 => (8, 10, 40, 160),
+        Rate::Khz12 => (12, 10, 60, 240),
+        Rate::Khz16 => (16, 16, 80, 320),
+    };
+    let nb_subfr = if short { 2 } else { 4 };
+    Layout { khz, order, subfr, ltp_mem, nb_subfr, frame: nb_subfr * subfr }
+}
+
+impl Layout {
+    /// The longest pitch lag, 18 ms.
+    #[inline]
+    pub fn max_lag(&self) -> usize
+        ensures { result ≡ 18 * self.now.khz }
+    {
+        18 * self.khz
+    }
+
+    /// A pitch lag as an index, which it only cuts if no bitstream gives it.
+    #[inline]
+    pub fn lag(&self, lag: i32) -> usize
+        ensures { (2 ≤ result) × (result ≤ 18 * self.now.khz) }
+    {
+        (lag.max(2).cast_unsigned() as usize).min(18 * self.khz)
+    }
+
+    /// Where subframe `k` starts.
+    #[inline]
+    pub fn start(&self, k: usize) -> usize
+        requires { k < self.now.nb_subfr }
+        ensures { (result ≡ k * self.now.subfr) × (result + self.now.subfr ≤ self.now.frame) }
+    {
+        k * self.subfr
+    }
+}

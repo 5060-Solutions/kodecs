@@ -1,0 +1,571 @@
+//! The encoder for up to two channels, from silk/enc_API.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::channel::{self, Channel};
+use super::dsp::{Sample, f, float2int};
+use super::filters::LowPass;
+use super::frame::{NB_SPEECH_FRAMES_BEFORE_DTX, SPEECH_ACTIVITY_DTX_THRES_Q8};
+use super::{SilkEncoderControl, Sink, indices, pulses, stereo};
+use crate::encoder::Checkpoint;
+use crate::silk::decoder::SilkError;
+use crate::silk::fixed::{limit, low16, rshift_round, smlawb, smulbb};
+use crate::silk::layout::{Layout, layout};
+use crate::silk::resampler::ApiRate;
+use crate::silk::tables::{LBRR_FLAGS_2_ICDF, LBRR_FLAGS_3_ICDF, QUANTIZATION_OFFSETS_Q10};
+use crate::silk::{Coding, MAX_FRAMES_PER_PACKET, Rate, part};
+
+/// 20 ms at 48 kHz.
+const MAX_API_FRAME_LENGTH: usize = 960;
+/// 10 ms blocks per call.
+const MAX_BLOCKS: usize = 6;
+/// `SILK_FIX_CONST( ( 1 - SPEECH_ACTIVITY_DTX_THRES ) / MAX_BANDWIDTH_SWITCH_DELAY_MS, 16 + 8 )`.
+const SWITCH_THRES_SLOPE_Q24: i32 = 3188;
+/// 1000 over `BITRESERVOIR_DECAY_TIME_MS`.
+const BITRESERVOIR_DECAY_PER_S: i32 = 2;
+
+/// How [`SilkEncoder::encode`] treats its input, as `prefillFlag`.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum SilkPrefill {
+    /// Encode normally.
+    None,
+    /// Reset, then only fill the buffers with 10 ms of input.
+    Reset,
+    /// As `Reset`, keeping the variable low-pass filter's state.
+    KeepLowPass,
+}
+
+/// A SILK encoder for up to two channels: `silk_encoder`.
+#[derive(Clone, Copy, Drop)]
+pub struct SilkEncoder {
+    stereo: stereo::State,
+    n_bits_used_lbrr: i32,
+    n_bits_exceeded: i32,
+    api_channels: usize,
+    internal_channels: usize,
+    prev_internal_channels: usize,
+    time_since_switch_allowed_ms: i32,
+    allow_bandwidth_switch: bool,
+    prev_decode_only_middle: bool,
+    channels: [Channel; 2],
+}
+
+/// `silk_InitEncoder`: an encoder that has encoded nothing yet.
+pub fn silk_encoder() -> SilkEncoder {
+    SilkEncoder {
+        stereo: stereo::NEW,
+        n_bits_used_lbrr: 0,
+        n_bits_exceeded: 0,
+        api_channels: 1,
+        internal_channels: 1,
+        prev_internal_channels: 0,
+        time_since_switch_allowed_ms: 0,
+        allow_bandwidth_switch: false,
+        prev_decode_only_middle: false,
+        channels: [channel::new(), channel::new()],
+    }
+}
+
+fn is_internal(hz: i32) -> bool {
+    hz == 8000 || hz == 12000 || hz == 16000
+}
+
+/// `check_control_input`: whether the encoder supports the control values.
+fn supports(control: &SilkEncoderControl) -> bool {
+    let desired = control.desired_internal_sample_rate;
+    let (min, max) = (control.min_internal_sample_rate, control.max_internal_sample_rate);
+    let payload = control.payload_size_ms;
+    is_internal(desired)
+        && is_internal(min)
+        && is_internal(max)
+        && min <= desired
+        && desired <= max
+        && (payload == 10 || payload == 20 || payload == 40 || payload == 60)
+        && control.packet_loss_percentage >= 0
+        && control.packet_loss_percentage <= 100
+        && control.complexity >= 0
+        && control.complexity <= 10
+}
+
+/// `FLOAT2INT16`, which float builds use as `RES2INT16`: scale, clamp, and round to even.
+fn res2int16(x: Sample) -> i16 {
+    let x = x * f(32768.0);
+    let x = if x > f(-32768.0) { x } else { f(-32768.0) };
+    let x = if x < f(32767.0) { x } else { f(32767.0) };
+    low16(float2int(x))
+}
+
+/// The input samples of one channel, or downmixed, before resampling.
+type Block = [i16; MAX_API_FRAME_LENGTH];
+
+/// Channel `n` of `input`, which interleaves `channels`.
+fn pick(input: &[Sample], channels: usize, n: usize) -> Block
+    requires { (n < channels) × (channels ≤ 2) }
+{
+    let mut out = [0i16; MAX_API_FRAME_LENGTH];
+    for i in 0..(input.len() / channels).min(MAX_API_FRAME_LENGTH) {
+        out[i] = res2int16(input[i * channels + n]);
+    }
+    out
+}
+
+/// The mean of both channels of `input`.
+fn downmix(input: &[Sample]) -> Block {
+    let mut out = [0i16; MAX_API_FRAME_LENGTH];
+    for i in 0..(input.len() / 2).min(MAX_API_FRAME_LENGTH) {
+        out[i] = low16(rshift_round(res2int16(input[2 * i] + input[2 * i + 1]) as i32, 1));
+    }
+    out
+}
+
+/// The part of the packet's bits that block `block` of `blocks` may use.
+fn share_of_bits(max_bits: i32, block: usize, blocks: usize) -> i32 {
+    match (blocks, block) {
+        (2, 0) => max_bits.wrapping_mul(3) / 5,
+        (3, 0) => max_bits.wrapping_mul(2) / 5,
+        (3, 1) => max_bits.wrapping_mul(3) / 4,
+        _ => max_bits,
+    }
+}
+
+impl SilkEncoder {
+    /// Forgets everything.
+    pub fn reset(&mut self) {
+        *self = silk_encoder();
+    }
+
+    /// The first channel's `variable_HP_smth1_Q15`, which the Opus layer's high-pass filter follows.
+    pub fn variable_hp_smth1_q15(&self) -> i32 {
+        self.channels[0].variable_hp_smth1_q15
+    }
+
+    /// Whether SILK's DTX has stopped sending frames, as `OPUS_GET_IN_DTX` reads it.
+    pub fn in_dtx(&self) -> bool {
+        // The side channel counts unless only the mid channel was coded.
+        self.channels[0].no_speech_counter >= NB_SPEECH_FRAMES_BEFORE_DTX
+            && (self.internal_channels != 2
+                || self.prev_decode_only_middle
+                || self.channels[1].no_speech_counter >= NB_SPEECH_FRAMES_BEFORE_DTX)
+    }
+
+    /// `silk_Encode`: encodes `input`, interleaved by `control.api_channels`, into the packet that `range` writes to
+    /// `buf`, and gives the payload's size in bytes, or 0 while the packet is incomplete.
+    ///
+    /// Prefilling takes 10 ms of input and no range coder, and only fills the buffers. `activity` is false when the Opus
+    /// layer's voice activity detector found none.
+    pub fn encode(
+        &mut self,
+        control: &mut SilkEncoderControl,
+        input: &[Sample],
+        range: Option<&mut Checkpoint>,
+        buf: &mut [u8],
+        prefill: SilkPrefill,
+        activity: bool,
+    ) -> Result<usize, SilkError> {
+        let (api, internal) = (control.api_channels, control.internal_channels);
+        if !(api == 1 || api == 2) || !(internal == 1 || internal == 2) || internal > api {
+            return Err(SilkError::BadArg);
+        }
+        let Some(api_rate) = ApiRate::of_hz(control.api_sample_rate) else { return Err(SilkError::BadArg) };
+        if !supports(control)
+            || api < self.internal_channels
+            || input.len() % api != 0
+            || (prefill == SilkPrefill::None) != range.is_some()
+        {
+            return Err(SilkError::BadArg);
+        }
+        // Whole 10 ms blocks, and no more than one packet, or one block of prefill.
+        let samples_in = input.len() / api;
+        let block = 10 * api_rate.khz();
+        let n_blocks = samples_in / block;
+        let most = if prefill == SilkPrefill::None { (control.payload_size_ms / 10).cast_unsigned() as usize } else { 1 };
+        if samples_in % block != 0 || n_blocks > most || n_blocks > MAX_BLOCKS || n_blocks == 0 {
+            return Err(SilkError::BadArg);
+        }
+
+        for n in 0..api {
+            if control.reduced_dependency {
+                self.channels[n].first_frame_after_reset = true;
+            }
+            self.channels[n].n_frames_encoded = 0;
+        }
+        control.switch_ready = false;
+        if internal > self.internal_channels {
+            // Mono to stereo: start the side channel and the stereo state afresh.
+            self.channels[1] = channel::new();
+            self.stereo.pred_prev_q13 = [0; 2];
+            self.stereo.side = [0; 2];
+            self.stereo.amplitudes = [[0, 1], [0, 1]];
+            self.stereo.width_prev_q14 = 0;
+            self.stereo.smth_width_q14 = 1 << 14;
+        }
+        let transition =
+            control.payload_size_ms != self.channels[0].packet_size_ms || self.internal_channels != internal;
+        self.api_channels = api;
+        self.internal_channels = internal;
+
+        let (payload_size_ms, complexity) = (control.payload_size_ms, control.complexity);
+        if prefill != SilkPrefill::None {
+            // Keep the variable low-pass filter going, and the rate that it was switching from.
+            let lp = LowPass { saved_rate: self.channels[0].rate, ..self.channels[0].lp };
+            for n in 0..internal {
+                self.channels[n] = channel::new();
+                if prefill == SilkPrefill::KeepLowPass {
+                    self.channels[n].lp = lp;
+                }
+                self.channels[n].prefill = true;
+            }
+            control.payload_size_ms = 10;
+            control.complexity = 0;
+        }
+
+        let frames_per_packet = match control.payload_size_ms {
+            40 => 2,
+            60 => 3,
+            _ => 1,
+        };
+        let rate = self.channels[0].configure(control, api_rate, self.allow_bandwidth_switch, None);
+        if internal == 2 {
+            // The side channel codes at the mid channel's rate.
+            let _ = self.channels[1].configure(control, api_rate, self.allow_bandwidth_switch, Some(rate));
+        }
+        let layout = layout(rate, control.payload_size_ms == 10);
+        for n in 0..internal {
+            if self.channels[n].first_frame_after_reset || transition {
+                for i in 0..frames_per_packet {
+                    self.channels[n].lbrr_flags[i] = false;
+                }
+            }
+            self.channels[n].in_dtx = control.use_dtx;
+        }
+
+        let mut sink = match range {
+            Some(range) => Some(Sink { range, buf }),
+            None => None,
+        };
+        let blocks = if n_blocks > 1 { n_blocks / 2 } else { 1 };
+        // Buffer and resample the input, encoding each frame once it is whole.
+        let mut at = 0;
+        let mut bytes = 0;
+        for block in 0..MAX_BLOCKS {
+            let samples = self.buffer(input.split_at(at.min(input.len())).1, n_blocks, layout, api_rate);
+            if samples == 0 {
+                return Err(SilkError::BadArg);
+            }
+            at = at.min(input.len()) + samples * api;
+            self.allow_bandwidth_switch = false;
+            if self.channels[0].input_buf_ix < layout.frame {
+                break;
+            }
+            bytes = self.encode_block(control, &mut sink, frames_per_packet, block, blocks, activity, layout);
+            if at >= input.len() {
+                break;
+            }
+        }
+        self.prev_internal_channels = internal;
+
+        let mid = &self.channels[0];
+        control.allow_bandwidth_switch = self.allow_bandwidth_switch;
+        control.in_wb_mode_without_variable_lp = rate == Rate::Khz16 && mid.lp.mode == 0;
+        control.internal_sample_rate = rate.hz();
+        control.stereo_width_q14 = if control.to_mono { 0 } else { self.stereo.smth_width_q14 as i32 };
+        control.signal_type = mid.indices.signal_type;
+        control.offset = QUANTIZATION_OFFSETS_Q10[mid.indices.signal_type.voiced_index()]
+            [mid.indices.quant_offset_type & 1] as i32;
+        if prefill != SilkPrefill::None {
+            control.payload_size_ms = payload_size_ms;
+            control.complexity = complexity;
+            for n in 0..internal {
+                self.channels[n].controlled_since_last_payload = false;
+                self.channels[n].prefill = false;
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Resamples the start of `input` into the channels' buffers, at most the rest of their frame or `n_blocks`, and
+    /// gives how many samples per channel it took, or 0 if there aren't enough.
+    fn buffer(&mut self, input: &[Sample], n_blocks: usize, layout: Layout, api_rate: ApiRate) -> usize
+        requires { n_blocks ≤ 6 }
+        ensures { result ≤ 960 }
+    {
+        let (api, internal) = (self.api_channels, self.internal_channels);
+        let room = layout.frame - self.channels[0].input_buf_ix.min(layout.frame);
+        let fresh = room.min(10 * n_blocks * layout.khz);
+        let samples = fresh * api_rate.khz() / layout.khz;
+        if !(api == 1 || api == 2) || input.len() / api < samples {
+            return 0;
+        }
+        let input = input.split_at(samples * api).0;
+        let first = self.channels[0].n_frames_encoded == 0;
+        if api == 2 && internal == 2 {
+            // Start both resamplers from the same state when switching from mono to stereo.
+            if self.prev_internal_channels == 1 && first {
+                self.channels[1].resampler = self.channels[0].resampler;
+            }
+            for n in 0..2 {
+                let block = pick(input, 2, n);
+                self.channels[n].resample(layout, api_rate, part(&block, 0, samples));
+                self.channels[n].input_buf_ix = self.channels[n].input_buf_ix.saturating_add(fresh);
+            }
+            return samples;
+        }
+        // Downmix before resampling.
+        let block = if api == 2 { downmix(input) } else { pick(input, 1, 0) };
+        self.channels[0].resample(layout, api_rate, part(&block, 0, samples));
+        // On the first mono frame, average the output of both resamplers.
+        if api == 2 && self.prev_internal_channels == 2 && first {
+            self.channels[1].resample(layout, api_rate, part(&block, 0, samples));
+            let [mid, side] = &mut self.channels;
+            let (start0, start1) = (mid.input_buf_ix.min(320) + 2, side.input_buf_ix.min(320) + 2);
+            for i in 0..layout.frame.min(322 - start0).min(322 - start1) {
+                let sum = mid.input_buf[start0 + i] as i32 + side.input_buf[start1 + i] as i32;
+                mid.input_buf[start0 + i] = low16(sum >> 1);
+            }
+        }
+        self.channels[0].input_buf_ix = self.channels[0].input_buf_ix.saturating_add(fresh);
+        samples
+    }
+
+    /// Encodes the frame that every channel has buffered, block `block` of `blocks` in this call, and gives the payload's
+    /// size once the packet is complete.
+    fn encode_block(
+        &mut self,
+        control: &SilkEncoderControl,
+        sink: &mut Option<Sink<'_>>,
+        frames_per_packet: usize,
+        block: usize,
+        blocks: usize,
+        activity: bool,
+        layout: Layout,
+    ) -> usize
+        requires { (1 ≤ frames_per_packet) × (frames_per_packet ≤ 3) × (block < 6) }
+    {
+        let internal = self.internal_channels.clamp(1, 2);
+        let frame = self.channels[0].frame_index();
+        let payload_bits = control.bit_rate.wrapping_mul(control.payload_size_ms) / 1000;
+        let mut lbrr_bits = 0;
+        if let Some(sink) = sink && frame == 0 {
+            lbrr_bits = self.encode_redundant(sink, frames_per_packet, internal, layout);
+        }
+        self.channels[0].track_pitch(layout);
+
+        // The packet's target bits.
+        let mut n_bits = payload_bits;
+        if sink.is_some() {
+            // A moving average of the LBRR bits, reset as soon as a packet has none.
+            self.n_bits_used_lbrr = if lbrr_bits < 10 {
+                0
+            } else if self.n_bits_used_lbrr < 10 {
+                lbrr_bits
+            } else {
+                self.n_bits_used_lbrr.wrapping_add(lbrr_bits) / 2
+            };
+            n_bits = n_bits.wrapping_sub(self.n_bits_used_lbrr);
+        }
+        // Per frame, in bits per second.
+        let n_bits = n_bits / frames_per_packet as i32;
+        let mut target_rate_bps = smulbb(n_bits, if control.payload_size_ms == 10 { 100 } else { 50 });
+        // Pay back some of the bits that earlier frames and packets overspent.
+        target_rate_bps = target_rate_bps.wrapping_sub(self.n_bits_exceeded.wrapping_mul(BITRESERVOIR_DECAY_PER_S));
+        if let Some(sink) = sink && frame > 0 {
+            let used = sink.range.tell().cast_signed().wrapping_sub(self.n_bits_used_lbrr);
+            let balance = used.wrapping_sub(n_bits.wrapping_mul(frame as i32));
+            target_rate_bps = target_rate_bps.wrapping_sub(balance.wrapping_mul(BITRESERVOIR_DECAY_PER_S));
+        }
+        // Never above the input rate.
+        let target_rate_bps = limit(target_rate_bps, control.bit_rate, 5000);
+
+        let mut rates_bps = [target_rate_bps, 0];
+        if internal == 2 {
+            rates_bps = self.split_stereo(control, sink, frame, target_rate_bps, activity, layout);
+        } else {
+            // Carry the two samples of history that the stereo conversion would.
+            let [before0, before1] = self.stereo.mid;
+            let mid = &mut self.channels[0].input_buf;
+            (mid[0], mid[1]) = (before0, before1);
+            self.stereo.mid = [mid[layout.frame], mid[layout.frame + 1]];
+        }
+        self.channels[0].detect_voice(activity, layout);
+
+        let mut bytes = 0;
+        for n in 0..internal {
+            let mut max_bits = share_of_bits(control.max_bits, block, blocks);
+            let mut use_cbr = control.use_cbr && block + 1 == blocks;
+            if internal == 2 && n == 0 && rates_bps[1] > 0 {
+                use_cbr = false;
+                // Give the mid channel up to half the frame's bits.
+                max_bits = max_bits.wrapping_sub(control.max_bits / (if blocks == 3 { 6 } else if blocks == 2 { 4 } else { 2 }));
+            }
+            if rates_bps[n] > 0 {
+                self.channels[n].target(rates_bps[n], layout);
+                let coding = if frame == 0 {
+                    Coding::Independent
+                } else if n > 0 && self.prev_decode_only_middle {
+                    // A skipped side frame leaves the LTP state well-defined.
+                    Coding::IndependentNoLtpScaling
+                } else {
+                    Coding::Conditional
+                };
+                bytes = self.channels[n].encode_frame(sink, coding, max_bits, use_cbr, frames_per_packet, layout);
+            }
+            self.channels[n].controlled_since_last_payload = false;
+            self.channels[n].input_buf_ix = 0;
+            self.channels[n].n_frames_encoded = self.channels[n].n_frames_encoded.saturating_add(1);
+        }
+        self.prev_decode_only_middle = self.stereo.mid_only[frame];
+
+        if bytes > 0 && frame + 1 == frames_per_packet {
+            bytes = self.finish(control, sink, bytes, frames_per_packet, internal, payload_bits);
+        }
+        bytes
+    }
+
+    /// Converts left and right to mid and side, and gives the rate of each.
+    fn split_stereo(
+        &mut self,
+        control: &SilkEncoderControl,
+        sink: &mut Option<Sink<'_>>,
+        frame: usize,
+        target_rate_bps: i32,
+        activity: bool,
+        layout: Layout,
+    ) -> [i32; 2]
+        requires { frame < 3 }
+    {
+        let [mid, side] = &mut self.channels;
+        let rates_bps = self.stereo.from_left_right(
+            &mut mid.input_buf,
+            &mut side.input_buf,
+            frame,
+            target_rate_bps,
+            mid.speech_activity_q8,
+            control.to_mono,
+            layout,
+        );
+        let mid_only = self.stereo.mid_only[frame];
+        if mid_only {
+            side.vad_flags[frame] = false;
+        } else {
+            // The first side frame after mid-only frames starts the side channel afresh.
+            if self.prev_decode_only_middle {
+                side.restart();
+            }
+            side.detect_voice(activity, layout);
+        }
+        if let Some(sink) = sink {
+            stereo::encode_pred(sink, &self.stereo.pred_ix[frame]);
+            if !side.vad_flags[frame] {
+                stereo::encode_mid_only(sink, mid_only);
+            }
+        }
+        rates_bps
+    }
+
+    /// Reserves the start of the payload for the VAD and LBRR flags, then writes the previous packet's redundancy, and
+    /// gives how many bits that took.
+    fn encode_redundant(
+        &mut self,
+        sink: &mut Sink<'_>,
+        frames_per_packet: usize,
+        internal: usize,
+        layout: Layout,
+    ) -> i32
+        requires { (1 ≤ frames_per_packet) × (frames_per_packet ≤ 3) × (1 ≤ internal) × (internal ≤ 2) }
+    {
+        let flags = ((frames_per_packet + 1) * internal) as u32;
+        sink.symbol(0, &[(255 - (255u32 >> flags)) as u8, 0]);
+        let start = sink.range.tell().cast_signed();
+
+        // The previous packet's LBRR flags.
+        for n in 0..internal {
+            let mut symbol = 0usize;
+            for i in 0..frames_per_packet {
+                if self.channels[n].lbrr_flags[i] {
+                    symbol |= 1 << i;
+                }
+            }
+            self.channels[n].lbrr_flag = symbol > 0;
+            if symbol > 0 && frames_per_packet > 1 {
+                let icdf: &[u8] = if frames_per_packet == 2 { &LBRR_FLAGS_2_ICDF } else { &LBRR_FLAGS_3_ICDF };
+                sink.symbol(symbol - 1, icdf);
+            }
+        }
+
+        // The previous packet's LBRR indices and excitation.
+        for i in 0..frames_per_packet {
+            for n in 0..internal {
+                if !self.channels[n].lbrr_flags[i] {
+                    continue;
+                }
+                if internal == 2 && n == 0 {
+                    stereo::encode_pred(sink, &self.stereo.pred_ix[i]);
+                    // A side channel LBRR frame implies that the side channel is coded.
+                    if !self.channels[1].lbrr_flags[i] {
+                        stereo::encode_mid_only(sink, self.stereo.mid_only[i]);
+                    }
+                }
+                let ch = &mut self.channels[n];
+                let coding =
+                    if i > 0 && ch.lbrr_flags[i - 1] { Coding::Conditional } else { Coding::Independent };
+                let redundant = ch.indices_lbrr[i];
+                indices::encode(sink, &redundant, layout, &mut ch.ec_prev, coding);
+                pulses::encode(
+                    sink,
+                    redundant.signal_type,
+                    redundant.quant_offset_type,
+                    &mut ch.pulses_lbrr[i],
+                    layout,
+                );
+            }
+        }
+        for n in 0..internal {
+            self.channels[n].lbrr_flags = [false; MAX_FRAMES_PER_PACKET];
+        }
+        sink.range.tell().cast_signed().wrapping_sub(start)
+    }
+
+    /// Completes a packet of `bytes` bytes, and gives how many to send.
+    fn finish(
+        &mut self,
+        control: &SilkEncoderControl,
+        sink: &mut Option<Sink<'_>>,
+        bytes: usize,
+        frames_per_packet: usize,
+        internal: usize,
+        payload_bits: i32,
+    ) -> usize
+        requires { (1 ≤ frames_per_packet) × (frames_per_packet ≤ 3) × (1 ≤ internal) × (internal ≤ 2) }
+    {
+        // Patch the VAD and LBRR flags into the start of the payload.
+        let mut flags = 0u32;
+        for n in 0..internal {
+            for i in 0..frames_per_packet {
+                flags = (flags << 1) | self.channels[n].vad_flags[i] as u32;
+            }
+            flags = (flags << 1) | self.channels[n].lbrr_flag as u32;
+        }
+        if let Some(sink) = sink {
+            let bits = ((frames_per_packet + 1) * internal) as u32;
+            sink.range.patch_initial_bits(sink.buf, (flags & 0xff) as u8, bits);
+        }
+
+        // Send nothing if every channel is in DTX.
+        let silent = self.channels[0].in_dtx && (internal == 1 || self.channels[1].in_dtx);
+        let bytes = if silent { 0 } else { bytes };
+
+        let sent_bits = ((bytes & 0xffff) as i32) * 8;
+        self.n_bits_exceeded =
+            limit(self.n_bits_exceeded.wrapping_add(sent_bits).wrapping_sub(payload_bits), 0, 10000);
+
+        // Allow switching bandwidth at low activity, more readily the longer it was not.
+        let threshold_q8 =
+            smlawb(SPEECH_ACTIVITY_DTX_THRES_Q8, SWITCH_THRES_SLOPE_Q24, self.time_since_switch_allowed_ms);
+        self.allow_bandwidth_switch = self.channels[0].speech_activity_q8 < threshold_q8;
+        self.time_since_switch_allowed_ms = if self.allow_bandwidth_switch {
+            0
+        } else {
+            self.time_since_switch_allowed_ms.wrapping_add(control.payload_size_ms)
+        };
+        bytes
+    }
+}

@@ -1,0 +1,316 @@
+//! Normalized line spectral frequencies: dequantization, stabilization, and conversion to prediction coefficients, from
+//! silk/NLSF_unpack.c, NLSF_decode.c, NLSF_stabilize.c, and NLSF2A.c.
+//! Copyright (c) 2006-2011 Skype Limited.
+
+use super::MAX_LPC_ORDER;
+use super::fixed::{limit, low16, low32, rshift_round, rshift_round64, smlawb, smulbb};
+use super::lpc;
+use super::tables::*;
+
+pub const QUANT_MAX_AMPLITUDE: i32 = 4;
+/// `SILK_FIX_CONST(0.1, 10)`.
+pub const NLSF_QUANT_LEVEL_ADJUST_Q10: i32 = 102;
+/// First-stage vectors of either codebook.
+pub const VECTORS: usize = 32;
+const MAX_STABILIZE_LOOPS: usize = 20;
+const MAX_LPC_STABILIZE_ITERATIONS: usize = 16;
+
+/// A two-stage NLSF codebook.
+#[derive(Clone, Copy, Drop)]
+pub struct Codebook {
+    pub order: usize,
+    pub quant_step_q16: i32,
+    pub inv_quant_step_q6: i32,
+    pub cb1_q8: &'static [u8],
+    pub cb1_weights_q9: &'static [i16],
+    /// The first stage's inverse CDFs, unvoiced then voiced.
+    pub cb1_icdf: &'static [u8; 64],
+    pred_q8: &'static [u8],
+    ec_sel: &'static [u8],
+    /// The second stage's inverse CDFs, each `2 * QUANT_MAX_AMPLITUDE + 1` long.
+    pub ec_icdf: &'static [u8; 72],
+    /// The second stage's rates in Q5, laid out as `ec_icdf`.
+    pub ec_rates_q5: &'static [u8; 72],
+    pub delta_min_q15: &'static [i16],
+    ghost orders: { (order ≡ 10) ⊎ (order ≡ 16) },
+    ghost first_stage: { (length cb1_q8.now ≡ 32 * order) × (length cb1_weights_q9.now ≡ 32 * order) },
+    ghost predictors: { length pred_q8.now ≡ 2 * (order - 1) },
+    ghost selectors: { length ec_sel.now ≡ 16 * order },
+    ghost gaps: { length delta_min_q15.now ≡ order + 1 },
+}
+
+/// The 16th-order codebook for wideband, or the 10th-order one for narrowband and mediumband.
+pub fn codebook(wide: bool) -> Codebook
+    ensures { (wide ≡ true → result.order ≡ 16) × (wide ≡ false → result.order ≡ 10) }
+{
+    if wide {
+        Codebook {
+            order: 16,
+            // SILK_FIX_CONST(0.15, 16).
+            quant_step_q16: 9830,
+            // SILK_FIX_CONST(1.0 / 0.15, 6).
+            inv_quant_step_q6: 427,
+            cb1_q8: &NLSF_CB1_WB_Q8,
+            cb1_weights_q9: &NLSF_CB1_WGHT_WB_Q9,
+            cb1_icdf: &NLSF_CB1_ICDF_WB,
+            pred_q8: &NLSF_PRED_WB_Q8,
+            ec_sel: &NLSF_CB2_SELECT_WB,
+            ec_icdf: &NLSF_CB2_ICDF_WB,
+            ec_rates_q5: &NLSF_CB2_BITS_WB_Q5,
+            delta_min_q15: &NLSF_DELTA_MIN_WB_Q15,
+        }
+    } else {
+        Codebook {
+            order: 10,
+            // SILK_FIX_CONST(0.18, 16).
+            quant_step_q16: 11796,
+            // SILK_FIX_CONST(1.0 / 0.18, 6).
+            inv_quant_step_q6: 356,
+            cb1_q8: &NLSF_CB1_NB_MB_Q8,
+            cb1_weights_q9: &NLSF_CB1_WGHT_NB_MB_Q9,
+            cb1_icdf: &NLSF_CB1_ICDF_NB_MB,
+            pred_q8: &NLSF_PRED_NB_MB_Q8,
+            ec_sel: &NLSF_CB2_SELECT_NB_MB,
+            ec_icdf: &NLSF_CB2_ICDF_NB_MB,
+            ec_rates_q5: &NLSF_CB2_BITS_NB_MB_Q5,
+            delta_min_q15: &NLSF_DELTA_MIN_NB_MB_Q15,
+        }
+    }
+}
+
+/// How the second stage codes one coefficient.
+#[derive(Clone, Copy, Drop)]
+pub struct Entropy {
+    /// Which of the 8 inverse CDFs.
+    pub table: usize,
+    pub pred_q8: u8,
+    ghost inside: { table < 8 },
+}
+
+impl Entropy {
+    /// Where its inverse CDF starts.
+    #[inline]
+    pub fn at(self) -> usize
+        ensures { result + 9 ≤ 72 }
+    {
+        self.table * 9
+    }
+}
+
+impl Codebook {
+    /// How the second stage codes coefficient `i`, for first-stage vector `index`.
+    #[inline]
+    pub fn entropy(&self, index: usize, i: usize) -> Entropy
+        requires { (index < 32) × (i < self.now.order) }
+    {
+        let order = self.order;
+        let half = order / 2;
+        // Two coefficients share a byte, the even one in its low half.
+        let entry = self.ec_sel[index * half + i / 2] >> (if i % 2 == 0 { 0u32 } else { 4 });
+        let pred = i + if entry & 1 != 0 { order - 1 } else { 0 };
+        // The last coefficient has no predictor; the table's end repeats the one before.
+        Entropy { table: ((entry >> 1) & 7) as usize, pred_q8: self.pred_q8[pred.min(2 * (order - 1) - 1)] }
+    }
+
+    /// Dequantizes `indices` (the first-stage vector, then each residual) into stable NLSFs.
+    pub fn decode(&self, indices: &[i8; MAX_LPC_ORDER + 1]) -> [i16; MAX_LPC_ORDER] {
+        let order = self.order;
+        let first = (indices[0].cast_unsigned() & 31) as usize;
+
+        // Predictive residual dequantization, from the last coefficient back.
+        let mut residual_q10 = [0i16; MAX_LPC_ORDER];
+        let mut out_q10 = 0;
+        for step in 0..order {
+            let i = order - 1 - step;
+            let pred_q10 = smulbb(out_q10, self.entropy(first, i).pred_q8 as i32) >> 8;
+            let level_q10 = indices[i + 1] as i32 * 1024;
+            let level_q10 = if level_q10 > 0 {
+                level_q10 - NLSF_QUANT_LEVEL_ADJUST_Q10
+            } else if level_q10 < 0 {
+                level_q10 + NLSF_QUANT_LEVEL_ADJUST_Q10
+            } else {
+                0
+            };
+            out_q10 = smlawb(pred_q10, level_q10, self.quant_step_q16);
+            // The residual is stored as 16 bits before weighting.
+            residual_q10[i] = low16(out_q10);
+        }
+
+        // Weight the residual by the inverse square root and add the first stage.
+        let mut nlsf_q15 = [0i16; MAX_LPC_ORDER];
+        let (base_q8, weights_q9) = self.vector(first);
+        for i in 0..order {
+            // No weight is below 1.
+            let weight = (weights_q9[i] as i32).max(1);
+            let value = (residual_q10[i] as i32 * 16384) / weight + base_q8[i] as i32 * 128;
+            nlsf_q15[i] = value.clamp(0, 32767) as i16;
+        }
+        stabilize(&mut nlsf_q15, order, self.delta_min_q15);
+        nlsf_q15
+    }
+
+    /// The first stage's vector `index` and its weights.
+    #[inline]
+    pub fn vector(&self, index: usize) -> (&'static [u8], &'static [i16])
+        requires { index < 32 }
+        ensures { (length result.0.now ≡ self.now.order) × (length result.1.now ≡ self.now.order) }
+    {
+        let order = self.order;
+        let at = index * order;
+        (self.cb1_q8.split_at(at).1.split_at(order).0, self.cb1_weights_q9.split_at(at).1.split_at(order).0)
+    }
+}
+
+/// Pushes the first `len` NLSFs at least `delta_min` apart and away from 0 and 1, sorting them.
+pub fn stabilize(nlsf: &mut [i16; MAX_LPC_ORDER], len: usize, delta_min: &[i16])
+    requires { (0 < len) × (len ≤ 16) × (length delta_min.now ≡ len + 1) }
+{
+    for _ in 0..MAX_STABILIZE_LOOPS {
+        // Find the smallest distance.
+        let mut min_diff = nlsf[0] as i32 - delta_min[0] as i32;
+        let mut at = 0;
+        for i in 1..len {
+            let diff = nlsf[i] as i32 - (nlsf[i - 1] as i32 + delta_min[i] as i32);
+            if diff < min_diff {
+                min_diff = diff;
+                at = i;
+            }
+        }
+        let diff = 32768 - (nlsf[len - 1] as i32 + delta_min[len] as i32);
+        if diff < min_diff {
+            min_diff = diff;
+            at = len;
+        }
+        if min_diff >= 0 {
+            return;
+        }
+
+        if at == 0 {
+            nlsf[0] = delta_min[0];
+        } else if at >= len {
+            nlsf[len - 1] = low16(32768 - delta_min[len] as i32);
+        } else {
+            // The range the center of the closest pair may move in.
+            let gap = delta_min[at] as i32;
+            let mut min_center = gap >> 1;
+            for k in 0..at {
+                min_center = min_center.wrapping_add(delta_min[k] as i32);
+            }
+            let mut max_center = 32768 - (gap >> 1);
+            for k in at + 1..len + 1 {
+                max_center = max_center.wrapping_sub(delta_min[k] as i32);
+            }
+            let middle = rshift_round(nlsf[at - 1] as i32 + nlsf[at] as i32, 1);
+            let center = low16(limit(middle, min_center, max_center)) as i32;
+            let lower = low16(center - (gap >> 1));
+            nlsf[at - 1] = lower;
+            nlsf[at] = low16(lower as i32 + gap);
+        }
+    }
+
+    // Fall back to a simpler, less ideal method.
+    insertion_sort(nlsf, len);
+    nlsf[0] = nlsf[0].max(delta_min[0]);
+    for i in 1..len {
+        let floor = nlsf[i - 1].saturating_add(delta_min[i]);
+        nlsf[i] = nlsf[i].max(floor);
+    }
+    nlsf[len - 1] = low16((nlsf[len - 1] as i32).min(32768 - delta_min[len] as i32));
+    for step in 1..len {
+        let i = len - 1 - step;
+        nlsf[i] = low16((nlsf[i] as i32).min(nlsf[i + 1] as i32 - delta_min[i + 1] as i32));
+    }
+}
+
+/// `silk_insertion_sort_increasing_all_values_int16`.
+fn insertion_sort(a: &mut [i16; MAX_LPC_ORDER], len: usize)
+    requires { len ≤ 16 }
+{
+    for i in 1..len {
+        insert(a, i);
+    }
+}
+
+/// Moves item `at` down to its place among the sorted ones before it.
+fn insert(a: &mut [i16; MAX_LPC_ORDER], at: usize)
+    requires { at < 16 }
+{
+    let value = a[at];
+    let mut j = at;
+    'shift: while j > 0 && value < a[j - 1] {
+        a[j] = a[j - 1];
+        j -= 1;
+    }
+    a[j] = value;
+}
+
+/// These orderings improve the numerical accuracy of [`find_poly`].
+const ORDERING16: [u8; 16] = [0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1];
+const ORDERING10: [u8; 16] = [0, 9, 6, 3, 4, 5, 8, 1, 2, 7, 0, 0, 0, 0, 0, 0];
+
+/// The first `order` NLSFs, which are 10 or 16, as monic whitening filter coefficients in Q12, bandwidth expanding them
+/// until stable.
+pub fn to_lpc(nlsf: &[i16; MAX_LPC_ORDER], order: usize) -> [i16; MAX_LPC_ORDER]
+    requires { (order ≡ 10) ⊎ (order ≡ 16) }
+{
+    // 2 cos(NLSF), interpolated piecewise linearly from the table.
+    let mut cos_lsf_qa = [0i32; MAX_LPC_ORDER];
+    for k in 0..order {
+        // C reads outside of its table for a negative one, which no NLSF is once stable.
+        let f = nlsf[k].max(0) as i32;
+        let whole = (f >> 8) as usize;
+        let cos = LSF_COS_TAB_Q12[whole] as i32;
+        let delta = LSF_COS_TAB_Q12[whole + 1] as i32 - cos;
+        let slot = if order == 16 { ORDERING16[k] } else { ORDERING10[k] };
+        cos_lsf_qa[(slot & 15) as usize] = rshift_round((cos << 8).wrapping_add(delta * (f & 0xff)), 4);
+    }
+
+    let half = order / 2;
+    let p = find_poly(&cos_lsf_qa, 0, half);
+    let q = find_poly(&cos_lsf_qa, 1, half);
+    let mut a32_qa1 = [0i32; MAX_LPC_ORDER];
+    for k in 0..half {
+        let p_tmp = p[k + 1].wrapping_add(p[k]);
+        let q_tmp = q[k + 1].wrapping_sub(q[k]);
+        a32_qa1[k] = q_tmp.wrapping_neg().wrapping_sub(p_tmp);
+        a32_qa1[order - k - 1] = q_tmp.wrapping_sub(p_tmp);
+    }
+
+    let mut a_q12 = [0i16; MAX_LPC_ORDER];
+    lpc::fit(&mut a_q12, &mut a32_qa1, order, 17);
+    for i in 0..MAX_LPC_STABILIZE_ITERATIONS {
+        if lpc::inverse_pred_gain(&a_q12, order) != 0 {
+            break;
+        }
+        // Too close to unstable: expand the unscaled coefficients and measure again.
+        lpc::bwexpander_32(&mut a32_qa1, order, 65536i32.wrapping_sub(2 << i));
+        for k in 0..order {
+            a_q12[k] = low16(rshift_round(a32_qa1[k], 5));
+        }
+    }
+    a_q12
+}
+
+#[inline]
+fn mul_qa(a: i32, b: i32) -> i32 {
+    low32(rshift_round64(a as i64 * b as i64, 16))
+}
+
+/// The polynomial in Q16 whose roots are the interleaved `2 cos(LSF)` values from `start`.
+fn find_poly(cos_lsf: &[i32; MAX_LPC_ORDER], start: usize, half: usize) -> [i32; MAX_LPC_ORDER / 2 + 1]
+    requires { (start < 2) × (0 < half) × (half ≤ 8) }
+{
+    let mut out = [0i32; MAX_LPC_ORDER / 2 + 1];
+    out[0] = 1 << 16;
+    out[1] = cos_lsf[start].wrapping_neg();
+    for k in 1..half {
+        let f = cos_lsf[start + 2 * k];
+        out[k + 1] = (out[k - 1] << 1).wrapping_sub(mul_qa(f, out[k]));
+        for step in 0..k - 1 {
+            let n = k - step;
+            out[n] = out[n].wrapping_add(out[n - 2].wrapping_sub(mul_qa(f, out[n - 1])));
+        }
+        out[1] = out[1].wrapping_sub(f);
+    }
+    out
+}

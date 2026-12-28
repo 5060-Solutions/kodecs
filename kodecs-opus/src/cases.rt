@@ -1,6 +1,7 @@
 //! A script of calls, for tests to compare the generated Rust with the interpreter.
 
 use crate::decoder::Decoder;
+use crate::silk::fixed;
 
 /// Each table falls and ends in 0.
 const TABLES: [[u8; 8]; 4] = [
@@ -78,4 +79,33 @@ fn add(hash: u64, decoder: &Decoder<'_>, answer: u32) -> u64 {
         hash = (hash ^ it as u64).wrapping_mul(0x100_0000_01b3);
     }
     hash
+}
+
+/// One of SILK's fixed-point helpers, for tests to compare with their definitions.
+pub fn fixed_case(helper: u8, a: i32, b: i32, c: i32) -> i32 {
+    let shift = (c & 31).cast_unsigned();
+    match helper {
+        0 => fixed::smulwb(a, b),
+        1 => fixed::smlawb(a, b, c),
+        2 => fixed::smulww(a, b),
+        3 => fixed::smlaww(a, b, c),
+        4 => fixed::smulbb(a, b),
+        5 => fixed::smlabb(a, b, c),
+        6 => fixed::smultt(a, b),
+        7 => fixed::smmul(a, b),
+        8 => fixed::smlawt(a, b, c),
+        9 => fixed::rshift_round(a, shift + 1),
+        10 => fixed::sat16(a) as i32,
+        11 => fixed::lshift_sat32(a, shift),
+        12 => fixed::rand(a),
+        13 => fixed::clz32(a),
+        14 => fixed::sqrt_approx(a),
+        15 => fixed::div32_varq(a, b, c),
+        16 => fixed::inverse32_varq(a, c),
+        17 => fixed::log2lin(a),
+        18 => fixed::lin2log(a),
+        19 => fixed::limit(a, b, c),
+        20 => fixed::add_sat32(a, b),
+        _ => fixed::add_pos_sat32(a, b),
+    }
 }
