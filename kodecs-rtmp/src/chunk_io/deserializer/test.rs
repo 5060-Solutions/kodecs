@@ -17,6 +17,19 @@ fn write_u32_le(cursor: &mut Cursor<Vec<u8>>, value: u32) {
 	cursor.write_all(&value.to_le_bytes()).unwrap();
 }
 
+impl ChunkDeserializer {
+	fn assemblies(&self) -> impl Iterator<Item = &CsidSlot> {
+		self.streams
+			.iter()
+			.flat_map(|streams| streams.slots())
+			.filter(|slot| !slot.data.is_empty())
+	}
+
+	fn stream_count(&self) -> usize {
+		self.streams.as_ref().map_or(0, |streams| streams.slots().count())
+	}
+}
+
 fn interleaved_messages(b_len: usize, chunk_size: usize) {
 	let a = form_type_0_chunk(6, 100, 11, 9, &[0xa1; 300], chunk_size);
 	let b = form_type_0_chunk(4, 200, 22, 8, &vec![0xb2; b_len], chunk_size);
@@ -136,15 +149,15 @@ fn interleaved_compressed_headers_and_fragmented_input_match_independent_streams
 		}
 		assert_eq!(result, expected);
 		assert_eq!(decoder.get_next_message(&[]).unwrap(), None);
-		assert!(decoder.assemblies.is_empty());
+		assert!(decoder.assemblies().next().is_none());
 		assert_eq!(decoder.assembly_bytes, 0);
 	}
 }
 
 /// Asserts a failed decoder released everything it retained and refuses further input.
 fn assert_released(decoder: &mut ChunkDeserializer) {
-	assert!(decoder.assemblies.is_empty());
-	assert!(decoder.previous_headers.is_empty());
+	assert!(decoder.assemblies().next().is_none());
+	assert!(decoder.streams.is_none());
 	assert!(decoder.buffer.is_empty());
 	assert_eq!(decoder.assembly_bytes, 0);
 	// A fresh full header would decode on a reset decoder, but the stream lost sync.
@@ -166,8 +179,8 @@ fn chunk_stream_limit_includes_incomplete_ids_and_releases_connection() {
 		let header = if csid < 64 { 12 } else { 13 };
 		assert_eq!(decoder.get_next_message(&packet[..header + 1]).unwrap(), None);
 	}
-	assert_eq!(decoder.previous_headers.len(), MAX_CHUNK_STREAMS);
-	assert_eq!(decoder.assemblies.len(), MAX_CHUNK_STREAMS);
+	assert_eq!(decoder.stream_count(), MAX_CHUNK_STREAMS);
+	assert_eq!(decoder.assemblies().count(), MAX_CHUNK_STREAMS);
 	assert_eq!(decoder.assembly_bytes, MAX_CHUNK_STREAMS * 2);
 	let packet = form_type_0_chunk(258, 0, 1, 9, &[42], 1);
 	assert!(matches!(
@@ -188,8 +201,8 @@ fn completed_ids_retain_headers_and_reuse_does_not_consume_slots() {
 		let packet = form_type_3_chunk(2, &[42], 128, None);
 		assert!(decoder.get_next_message(&packet).unwrap().is_some());
 		assert_eq!(decoder.assembly_bytes, 0);
-		assert!(decoder.assemblies.is_empty());
-		assert_eq!(decoder.previous_headers.len(), MAX_CHUNK_STREAMS);
+		assert!(decoder.assemblies().next().is_none());
+		assert_eq!(decoder.stream_count(), MAX_CHUNK_STREAMS);
 	}
 	let packet = form_type_0_chunk(258, 0, 1, 9, &[42], 128);
 	assert!(matches!(
@@ -216,7 +229,7 @@ fn aggregate_declared_lengths_are_charged_before_allocation() {
 	assert_eq!(decoder.get_next_message(&small[..13]).unwrap(), None);
 	assert_eq!(decoder.assembly_bytes, MAX_ASSEMBLY_BYTES);
 	// Each assembly holds only the one byte received, not its declared 16 MiB.
-	assert!(decoder.assemblies.values().all(|a| a.data.capacity() == 1));
+	assert!(decoder.assemblies().all(|a| a.data.capacity() == 1));
 	// A single-chunk message reserves nothing, but a split one is refused.
 	let single = form_type_0_chunk(7, 0, 1, 9, &[42], 1);
 	assert!(decoder.get_next_message(&single).unwrap().is_some());
@@ -237,8 +250,8 @@ fn incomplete_message_reservations_are_reclaimed_on_repeated_reuse() {
 		assert_eq!(decoder.assembly_bytes, 200);
 		assert!(decoder.get_next_message(&packet[140..]).unwrap().is_some());
 		assert_eq!(decoder.assembly_bytes, 0);
-		assert!(decoder.assemblies.is_empty());
-		assert_eq!(decoder.previous_headers.len(), 1);
+		assert!(decoder.assemblies().next().is_none());
+		assert_eq!(decoder.stream_count(), 1);
 	}
 }
 
@@ -306,7 +319,7 @@ fn single_chunk_messages_share_the_input_buffer() {
 	assert_eq!(message.data, [42; 4000][..]);
 	// Sharing the buffer allocates only its reference count.
 	assert!(peak < 64, "copied the payload: {peak} bytes");
-	assert!(decoder.assemblies.is_empty());
+	assert!(decoder.assemblies().next().is_none());
 }
 
 #[test]
@@ -317,12 +330,12 @@ fn largest_numeric_csid_and_zero_length_messages_are_supported() {
 	let first = decoder.get_next_message(&packet).unwrap().unwrap();
 	assert_eq!(first.message_stream_id, 1);
 	assert!(first.data.is_empty());
-	assert_eq!(decoder.previous_headers.len(), 1);
-	assert!(decoder.previous_headers.contains_key(&65599));
+	assert_eq!(decoder.stream_count(), 1);
+	assert!(decoder.streams.as_mut().unwrap().get_mut(65599).is_some());
 	let next = decoder.get_next_message(&[0xc1, 255, 255]).unwrap().unwrap();
 	assert_eq!(next.timestamp, RtmpTimestamp::new(20));
 	assert!(next.data.is_empty());
-	assert!(decoder.assemblies.is_empty());
+	assert!(decoder.assemblies().next().is_none());
 	assert_eq!(decoder.assembly_bytes, 0);
 	assert_eq!(decoder.get_next_message(&[]).unwrap(), None);
 }
@@ -336,9 +349,9 @@ fn abort_reclaims_reservation_and_keeps_compressed_header_history() {
 	}
 	decoder.abort(6);
 	assert_eq!(decoder.assembly_bytes, 200);
-	assert_eq!(decoder.assemblies.len(), 1);
-	assert!(decoder.assemblies.contains_key(&4));
-	assert_eq!(decoder.previous_headers.len(), 2);
+	assert_eq!(decoder.assemblies().count(), 1);
+	assert!(!decoder.streams.as_mut().unwrap().get_mut(4).unwrap().data.is_empty());
+	assert_eq!(decoder.stream_count(), 2);
 	decoder.abort(6);
 	decoder.abort(65599);
 	assert_eq!(decoder.assembly_bytes, 200);
@@ -614,4 +627,119 @@ fn form_type_3_chunk(
 	}
 
 	cursor.into_inner()
+}
+
+/// A fragmented keyframe can reuse storage after delivery, even across reads.
+/// A consumer still holding its frame must keep seeing the original bytes.
+#[test]
+fn keyframes_reuse_only_released_storage() {
+	use crate::chunk_io::ChunkSerializer;
+	let mut encoder = ChunkSerializer::new();
+	let mut decoder = ChunkDeserializer::new();
+	encoder.set_max_chunk_size(4096, RtmpTimestamp::new(0)).unwrap();
+	decoder.set_max_chunk_size(4096).unwrap();
+	let packet = |encoder: &mut ChunkSerializer, byte, length| {
+		let payload = MessagePayload {
+			type_id: 9,
+			data: vec![byte; length].into(),
+			..MessagePayload::new()
+		};
+		encoder.serialize(&payload, true).unwrap()
+	};
+	let read = |decoder: &mut ChunkDeserializer, wire: &[u8]| {
+		let mut result = None;
+		for read in wire.chunks(16384) {
+			assert!(result.is_none());
+			result = decoder.get_next_message(read).unwrap();
+			decoder.assert_bounded();
+		}
+		result.unwrap().data
+	};
+	let wire = packet(&mut encoder, 17, 200_000);
+	let first = read(&mut decoder, &wire);
+	let storage = first.as_ptr();
+	drop(first);
+	// A run of smaller split frames must not evict the keyframe slab.
+	for len in [10_000, 11_000, 9_000] {
+		let data = read(&mut decoder, &packet(&mut encoder, 23, len));
+		assert_eq!(data.len(), len);
+	}
+	let wire = packet(&mut encoder, 17, 210_000);
+	let (held, peak) = crate::amf0::allocation::measure(|| read(&mut decoder, &wire));
+	assert_eq!(held.as_ptr(), storage);
+	assert!(peak < 4096, "allocated another chunk: {peak} bytes");
+	assert_eq!(held.len(), 210_000);
+	let other = read(&mut decoder, &packet(&mut encoder, 31, 190_000));
+	assert!(other.iter().all(|&b| b == 31));
+	assert!(held.iter().all(|&b| b == 17));
+}
+
+/// The declared budget is still available when a borrowed slab has slack.
+/// Reclaiming it must not apply a compressed timestamp delta twice.
+#[test]
+fn cached_and_borrowed_capacity_yields_to_declared_lengths() {
+	let mut decoder = ChunkDeserializer::new();
+	decoder.set_max_chunk_size(1).unwrap();
+	let small = form_type_0_chunk(6, 0, 1, 9, &[42; 3], 1);
+	assert!(decoder.get_next_message(&small).unwrap().is_some());
+	assert_eq!(decoder.get_next_message(&small[..13]).unwrap(), None);
+	decoder.assert_bounded();
+	assert_eq!(decoder.slabs.extra, 1);
+
+	// Three maximal declarations and one a byte shorter, plus the
+	// three-byte assembly, leave exactly two bytes in the declared budget.
+	for csid in 2..6 {
+		let mut first = form_type_0_chunk(csid, 0, 1, 9, &[42], 1);
+		first[4..7].copy_from_slice(&[0xff, 0xff, if csid == 5 { 0xfe } else { 0xff }]);
+		assert_eq!(decoder.get_next_message(&first).unwrap(), None);
+	}
+	assert_eq!(decoder.assembly_bytes, MAX_ASSEMBLY_BYTES - 2);
+	// Two more declared bytes fit only after reclaiming the extra byte.
+	let base = form_type_0_chunk(7, 1, 1, 9, &[10], 1);
+	assert!(decoder.get_next_message(&base).unwrap().is_some());
+	let mut last = form_type_1_chunk(7, 5, 9, &[1, 2]);
+	last.insert(9, 0xc7); // one-byte chunks, so byte two needs a type 3 header
+	let message = decoder.get_next_message(&last).unwrap().unwrap();
+	assert_eq!(message.timestamp, RtmpTimestamp::new(6));
+	assert_eq!(message.data.as_ref(), &[1, 2]);
+	decoder.assert_bounded();
+	let message = decoder.get_next_message(&small[13..]).unwrap().unwrap();
+	assert_eq!(message.data.as_ref(), &[42; 3]);
+	decoder.assert_bounded();
+}
+
+/// Once a growing assembly gives up its slack, interleaved messages must
+/// not make it grow and shrink again on every continuation.
+#[test]
+fn repeated_pressure_keeps_the_trimmed_assembly_in_place() {
+	let mut decoder = ChunkDeserializer::new();
+	decoder.set_max_chunk_size(1).unwrap();
+	// Reserve all but 16 bytes without allocating the declared payloads.
+	for csid in 2..6 {
+		let mut first = form_type_0_chunk(csid, 0, 1, 9, &[42], 1);
+		let length = if csid == 5 { 0xff_fff3u32 } else { 0xff_ffff };
+		first[4..7].copy_from_slice(&length.to_be_bytes()[1..]);
+		assert_eq!(decoder.get_next_message(&first).unwrap(), None);
+	}
+	assert_eq!(decoder.assembly_bytes, MAX_ASSEMBLY_BYTES - 16);
+	let frame = form_type_0_chunk(6, 0, 1, 9, &[42; 13], 1);
+	// Nine payload bytes plus eight one-byte continuation headers.
+	let (first, tail) = frame.split_at(12 + 9 + 8);
+	assert_eq!(decoder.get_next_message(first).unwrap(), None);
+	let small = form_type_0_chunk(7, 0, 1, 8, &[3; 3], 1);
+	assert!(decoder.get_next_message(&small).unwrap().is_some());
+	let storage = |decoder: &mut ChunkDeserializer| decoder.streams.as_mut().unwrap().get_mut(6).unwrap().data.as_ptr();
+	let trimmed = storage(&mut decoder);
+	for continuation in tail.chunks(2) {
+		if let Some(message) = decoder.get_next_message(continuation).unwrap() {
+			assert_eq!(message.data.as_ptr(), trimmed);
+			assert_eq!(message.data.as_ref(), &[42; 13]);
+			return;
+		}
+		assert_eq!(storage(&mut decoder), trimmed);
+		assert!(decoder.get_next_message(&small).unwrap().is_some());
+		decoder.assert_bounded();
+		assert_eq!(storage(&mut decoder), trimmed);
+	}
+	panic!("incomplete frame");
 }

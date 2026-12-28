@@ -166,14 +166,14 @@ impl Opening {
 				// A window already announced for the server's bandwidth limit stands.
 				if connection.announced_window().is_none() {
 					let window = connection.window_acknowledgement(WINDOW_ACK_SIZE, timestamp, false)?;
-					self.io.queue_reply(&window)?;
+					self.io.queue_reply(window)?;
 				}
 				let chunk_size = self
 					.io
 					.connection
 					.serializer
 					.set_max_chunk_size(CHUNK_SIZE, RtmpTimestamp::new(0))?;
-				self.io.queue_reply(&chunk_size)?;
+				self.io.queue_reply(chunk_size)?;
 				self.send(Command::CreateStream, Amf0Value::Null, vec![], timestamp, 0)
 			}
 			State::Creating(connected) => {

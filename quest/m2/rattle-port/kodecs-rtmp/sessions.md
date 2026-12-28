@@ -10,12 +10,9 @@ including #658's additive error taxonomy.
 ## Plan
 
 Decided 2026-12-26 (maintainer, `/quest-plan`): land session state machines on
-top of the wire child. Per the 2026-12-27 decision unblocking Rust quests, if
-[RTMP throughput](/quest/m2/kodecs-rtmp-throughput.md) lands its vectored `Io`
-TX shell (`io.rs`) in Rust first, preserve and migrate that vectored TX shell
-here rather than regressing it (the `ChunkDeserializer` half lives in
-[wire.md](/quest/m2/rattle-port/kodecs-rtmp/wire.md)); otherwise leave that
-optimization to the throughput quest.
+top of the wire child. Preserve vectored `Io` output, shared media payloads
+and cancel-safe partial writes when migrating `io.rs`. The chunk decoder
+belongs to [wire.md](/quest/m2/rattle-port/kodecs-rtmp/wire.md).
 
 - Port `src/{messages/*,capabilities.rs,connection.rs,client/*,server/*,drive/*,io.rs}`
   to `#![total]` / `#![never_panics]` `.rt` modules enforcing
@@ -27,7 +24,7 @@ optimization to the throughput quest.
   Retire `rml_rtmp`/`rml_amf0` upstream-sync code tracking once the port lands,
   while retaining the MIT notices for derived code.
 - Verify `klaw` history/session models, FFmpeg interop, fuzz replay,
-  `swole bench -p kodecs-rtmp` with no regression before throughput work,
+  `swole bench -p kodecs-rtmp` with no throughput regression,
   `nix develop --command just ci`, and offline `cargo package` without `snek`.
   Retire `rattle/kodecs_rtmp_wire` and its RTMP parity shadow after migration.
 
@@ -41,5 +38,4 @@ optimization to the throughput quest.
 
 ## Related
 
-- [RTMP throughput](/quest/m2/kodecs-rtmp-throughput.md)
 - [Extract sans-IO kodecs-flv](/quest/m2/kodecs-flv.md)

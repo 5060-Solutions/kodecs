@@ -9,6 +9,7 @@ use crate::chunk_io::ChunkDeserializer;
 use crate::messages::RtmpMessage;
 use crate::{Error, Io};
 use bytes::Bytes;
+use std::io::IoSlice;
 use std::time::Duration;
 
 pub(crate) const NOW: Duration = Duration::from_millis(1234);
@@ -93,8 +94,17 @@ fn settle(number: &mut f64) {
 
 /// Drops what is queued, returning it.
 pub(crate) fn flush(io: &mut Io) -> Vec<u8> {
-	let bytes = io.outgoing().to_vec();
-	io.sent(bytes.len());
+	let mut bytes = Vec::with_capacity(io.outgoing_len());
+	while io.outgoing_len() != 0 {
+		let mut slices = [IoSlice::new(&[]); 16];
+		let n = io.outgoing_slices(&mut slices);
+		assert!(n > 0);
+		let start = bytes.len();
+		for slice in &slices[..n] {
+			bytes.extend_from_slice(slice);
+		}
+		io.sent(bytes.len() - start);
+	}
 	bytes
 }
 

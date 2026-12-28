@@ -5,6 +5,8 @@
 
 mod pair;
 
+use std::hint::black_box;
+use std::io::IoSlice;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -91,7 +93,7 @@ fn server_receiver(length: usize) -> Input<server::Publisher, Vec<u8>> {
 fn rtmp_server_receive(input: &mut Input<server::Publisher, Vec<u8>>) -> Option<Message> {
 	let io = input.role.io();
 	// Every window's worth of frames also queues an acknowledgement.
-	io.sent(io.outgoing().len());
+	io.sent(io.outgoing_len());
 	io.read(&input.frame).unwrap();
 	let message = input.role.poll_message(NOW).unwrap();
 	assert!(matches!(message, Some(Message::Video { .. })));
@@ -109,7 +111,7 @@ fn client_receiver(length: usize) -> Input<client::Player, Vec<u8>> {
 #[bench(args = FRAMES, setup = client_receiver, bytes = |length| length)]
 fn rtmp_client_receive(input: &mut Input<client::Player, Vec<u8>>) -> Option<client::Message> {
 	let io = input.role.io();
-	io.sent(io.outgoing().len());
+	io.sent(io.outgoing_len());
 	io.read(&input.frame).unwrap();
 	let message = input.role.poll_message(NOW).unwrap();
 	assert!(matches!(message, Some(client::Message::Video { .. })));
@@ -141,11 +143,20 @@ fn rtmp_client_send(input: &mut Input<client::Publisher, Bytes>) -> usize {
 	written(input.role.io())
 }
 
-/// Drops what `io` holds without copying it, returning its length.
+/// Materialize every write vector, including every continuation, without copying the data.
 fn written(io: &mut Io) -> usize {
-	let length = io.outgoing().len();
-	io.sent(length);
-	length
+	let length = io.outgoing_len();
+	let mut total = 0;
+	while io.outgoing_len() != 0 {
+		let mut slices = [IoSlice::new(&[]); 16];
+		let n = io.outgoing_slices(&mut slices);
+		let written = black_box(&slices[..n]).iter().map(|slice| slice.len()).sum();
+		assert_ne!(written, 0);
+		io.sent(written);
+		total += written;
+	}
+	assert_eq!(total, length);
+	total
 }
 
 fn main() {

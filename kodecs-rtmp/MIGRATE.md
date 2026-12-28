@@ -1,5 +1,37 @@
 # Migrating kodecs-rtmp
 
+## After kodecs-rtmp 0.7
+
+Replace `Io::outgoing()` with `Io::outgoing_slices`. It borrows the next batch of
+headers and payloads in wire order. Use `Io::outgoing_len()` for backpressure.
+Passing a clone of one `Bytes` to several players shares its storage until each
+player sends or drops the frame.
+
+```rust
+use std::io::{ErrorKind, IoSlice, Write};
+
+while io.outgoing_len() != 0 {
+    let mut slices = [IoSlice::new(&[]); 16];
+    let n = io.outgoing_slices(&mut slices);
+    match stream.write_vectored(&slices[..n]) {
+        Ok(0) => return Err(ErrorKind::WriteZero.into()),
+        Ok(written) => io.sent(written),
+        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+        Err(e) => return Err(e),
+    }
+}
+```
+
+Report only bytes actually written, including short writes inside a slice. A
+nonblocking driver can drop the slices on `WouldBlock` and ask for them again
+when writable. With a scalar writer, write just the first slice each time.
+
+Each chunk uses a header slice and a payload slice. At the roles’ 4096-byte
+chunk size, the example’s 16 slices carry up to 32 KiB of media per call.
+Use a larger array where the writer supports it. For example, 128 slices
+can cover a 256 KiB frame in one call. Queued slices pin their backing
+allocations. For long queues, copy small received frames once before fanout.
+
 ## kodecs-rtmp 0.6 -> 0.7
 
 The Flash Player 9 HMAC handshake was removed in [#615](https://github.com/moq-dev/kodecs/pull/615). The crate now speaks only RTMP's simple C0/C1/C2 and S0/S1/S2 handshake.

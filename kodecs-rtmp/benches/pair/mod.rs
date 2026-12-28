@@ -1,5 +1,6 @@
 //! A client and a server joined without a socket.
 
+use std::io::IoSlice;
 use std::time::Duration;
 
 use kodecs_rtmp::client::{self, Role};
@@ -8,8 +9,17 @@ use kodecs_rtmp::{Client, Io, Server};
 
 /// Takes what `io` holds, as writing it to a socket does.
 pub fn sent(io: &mut Io) -> Vec<u8> {
-	let bytes = io.outgoing().to_vec();
-	io.sent(bytes.len());
+	let mut bytes = Vec::with_capacity(io.outgoing_len());
+	while io.outgoing_len() != 0 {
+		let mut slices = [IoSlice::new(&[]); 16];
+		let n = io.outgoing_slices(&mut slices);
+		assert!(n > 0);
+		let start = bytes.len();
+		for slice in &slices[..n] {
+			bytes.extend_from_slice(slice);
+		}
+		io.sent(bytes.len() - start);
+	}
 	bytes
 }
 

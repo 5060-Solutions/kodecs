@@ -1,9 +1,12 @@
 use crate::Error;
+use crate::chunk_io::Headers;
 use crate::connection::Connection;
 use crate::handshake::{Handshake, HandshakeError, HandshakeInProgress, HandshakeStep};
 use crate::messages::{MessagePayload, RtmpMessage};
 use crate::time::RtmpTimestamp;
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::Bytes;
+use std::collections::VecDeque;
+use std::io::IoSlice;
 use std::time::Duration;
 
 /// The maximum number of protocol-reply bytes that may wait to be sent.
@@ -16,7 +19,7 @@ const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 /// Every state of a connection carries it and hands it to the next, so a message read halfway
 /// and bytes not yet written survive the change. After each socket event:
 ///
-/// 1. Write [`outgoing`](Self::outgoing) to the socket and report how much went with
+/// 1. Write [`outgoing_slices`](Self::outgoing_slices) to the socket and report how much went with
 ///    [`sent`](Self::sent).
 /// 2. While [`wants_read`](Self::wants_read), read the socket into [`read`](Self::read), then
 ///    poll the state that holds this until it has nothing more.
@@ -28,16 +31,41 @@ pub struct Io {
 	/// Handshake bytes `read` took since the last poll.
 	greeting: Vec<u8>,
 	pub(crate) connection: Connection,
-	outgoing: BytesMut,
+	outgoing: VecDeque<Packet>,
+	/// Wire offset into the front packet. A short write can end inside any slice.
+	offset: usize,
+	/// Repeated references to one payload can queue more than usize::MAX bytes on 32-bit.
+	queued: u64,
 	/// How many leading bytes of `outgoing` run through its last reply: everything but the
 	/// media a role queued since. `read` waits for them, so replies cannot pile up.
-	replies: usize,
+	replies: u64,
 	/// Protocol-reply bytes queued since the last drain. Media queued by a role is not included.
 	pending_reply_bytes: usize,
 	/// `read` took bytes that no poll has exhausted yet.
 	unpolled: bool,
 	/// Nothing more is read or queued. What is already queued can still be sent.
 	ended: bool,
+}
+
+enum Packet {
+	Reply(Vec<u8>),
+	Media(Headers, Bytes),
+}
+
+impl Packet {
+	fn len(&self) -> usize {
+		match self {
+			Self::Reply(bytes) => bytes.len(),
+			Self::Media(headers, _) => headers.wire_len,
+		}
+	}
+
+	fn slice(&self, offset: usize) -> &[u8] {
+		match self {
+			Self::Reply(bytes) => &bytes[offset..],
+			Self::Media(headers, data) => headers.slice(data, offset),
+		}
+	}
 }
 
 /// The body of an FLV tag.
@@ -64,7 +92,7 @@ impl Io {
 		let mut io = Self::new(Some(Handshaking::InProgress(HandshakeInProgress::WaitingForP0(
 			handshake,
 		))));
-		io.queue(&opening);
+		io.queue(opening);
 		io
 	}
 
@@ -79,7 +107,9 @@ impl Io {
 			handshake,
 			greeting: Vec::new(),
 			connection: Connection::default(),
-			outgoing: BytesMut::new(),
+			outgoing: VecDeque::new(),
+			offset: 0,
+			queued: 0,
 			replies: 0,
 			pending_reply_bytes: 0,
 			unpolled: false,
@@ -118,19 +148,57 @@ impl Io {
 		Ok(())
 	}
 
-	/// The bytes to write to the peer next, empty when there are none.
-	pub fn outgoing(&self) -> &[u8] {
-		&self.outgoing
+	/// Queued wire bytes including headers, capped at `usize::MAX`.
+	/// Use this to limit how far media can get ahead of a slow peer.
+	/// A small `Bytes` slice can retain a much larger allocation. For long
+	/// queues, copy small received frames once before sharing them across peers.
+	pub fn outgoing_len(&self) -> usize {
+		usize::try_from(self.queued).unwrap_or(usize::MAX)
 	}
 
-	/// Drops the first `count` bytes of [`outgoing`](Self::outgoing), which the peer was sent.
+	/// Fill `dst` with the next nonempty wire slices and return how many were filled.
+	/// An empty destination or queue returns zero. Only the returned prefix is valid.
+	///
+	/// Pass the prefix to `write_vectored` and report the byte count with [`sent`](Self::sent).
+	/// Dropping the view leaves the same bytes queued, including after a cancelled write.
+	/// Each media chunk uses two slices. Choose the batch size to suit the
+	/// writer's vector limit and the number of chunks to send per call.
+	pub fn outgoing_slices<'a>(&'a self, dst: &mut [IoSlice<'a>]) -> usize {
+		let mut filled = 0;
+		let mut offset = self.offset;
+		for packet in &self.outgoing {
+			while offset < packet.len() {
+				let Some(slot) = dst.get_mut(filled) else { return filled };
+				let bytes = packet.slice(offset);
+				*slot = IoSlice::new(bytes);
+				offset += bytes.len();
+				filled += 1;
+			}
+			offset = 0;
+		}
+		filled
+	}
+
+	/// Drop exactly the first `count` bytes sent, even partway through a header or payload.
 	///
 	/// # Panics
 	///
-	/// When `count` exceeds the length of [`outgoing`](Self::outgoing).
+	/// When `count` exceeds [`outgoing_len`](Self::outgoing_len).
 	pub fn sent(&mut self, count: usize) {
-		self.outgoing.advance(count);
-		self.replies = self.replies.saturating_sub(count);
+		assert!(count <= self.outgoing_len(), "sent more bytes than queued");
+		let mut remaining = count;
+		while remaining != 0 {
+			let available = self.outgoing[0].len() - self.offset;
+			if remaining < available {
+				self.offset += remaining;
+				break;
+			}
+			self.outgoing.pop_front();
+			self.offset = 0;
+			remaining -= available;
+		}
+		self.queued -= count as u64;
+		self.replies = self.replies.saturating_sub(count as u64);
 		if self.replies == 0 {
 			self.pending_reply_bytes = 0;
 		}
@@ -158,6 +226,16 @@ impl Io {
 		}
 		self.connection.deserializer.assert_bounded();
 		assert!(self.pending_reply_bytes <= MAX_REPLY_BYTES);
+		assert!(self.replies <= self.queued);
+		assert_eq!(
+			self.queued + self.offset as u64,
+			self.outgoing.iter().map(|p| p.len() as u64).sum::<u64>()
+		);
+		assert!(
+			self.outgoing
+				.front()
+				.map_or(self.offset == 0, |p| self.offset < p.len())
+		);
 	}
 
 	/// Advances the handshake with what was read, returning whether it has completed.
@@ -183,7 +261,7 @@ impl Io {
 				handshake,
 				response_bytes,
 			} => {
-				self.queue_reply(&response_bytes)?;
+				self.queue_reply(response_bytes)?;
 				self.handshake = Some(Handshaking::InProgress(handshake));
 				self.unpolled = false;
 				Ok(false)
@@ -192,7 +270,7 @@ impl Io {
 				response_bytes,
 				remaining_bytes,
 			} => {
-				self.queue_reply(&response_bytes)?;
+				self.queue_reply(response_bytes)?;
 				self.receive(&remaining_bytes)?;
 				Ok(true)
 			}
@@ -209,7 +287,7 @@ impl Io {
 		if message.is_none() && self.unpolled {
 			self.unpolled = false;
 			if let Some(ack) = self.connection.acknowledge(RtmpTimestamp::from_elapsed(now))? {
-				self.queue_reply(&ack)?;
+				self.queue_reply(ack)?;
 			}
 		}
 		Ok(message)
@@ -223,7 +301,7 @@ impl Io {
 			RtmpMessage::VideoData { data } => return Ok(Some(Media::Video(data))),
 			message => {
 				if let Some(answer) = self.connection.control(message, timestamp)? {
-					self.queue_reply(&answer)?;
+					self.queue_reply(answer)?;
 				}
 			}
 		}
@@ -238,11 +316,11 @@ impl Io {
 		stream_id: u32,
 	) -> Result<(), Error> {
 		let packet = self.connection.send(message, timestamp, stream_id, false)?;
-		self.queue_reply(&packet)
+		self.queue_reply(packet)
 	}
 
 	/// Queues a reply or another packet the connection's progress depends on.
-	pub(crate) fn queue_reply(&mut self, packet: &[u8]) -> Result<(), Error> {
+	pub(crate) fn queue_reply(&mut self, packet: Vec<u8>) -> Result<(), Error> {
 		if self.ended {
 			return Err(Error::Ended);
 		}
@@ -254,19 +332,23 @@ impl Io {
 	}
 
 	/// Queues media, which does not hold back reading.
-	pub(crate) fn send(&mut self, message: &MessagePayload) -> Result<(), Error> {
+	pub(crate) fn send(&mut self, message: MessagePayload) -> Result<(), Error> {
 		if self.ended {
 			return Err(Error::Ended);
 		}
-		Ok(self.connection.serializer.serialize_into(&mut self.outgoing, message)?)
+		let headers = self.connection.serializer.headers(&message, false)?;
+		self.queued += headers.wire_len as u64;
+		self.outgoing.push_back(Packet::Media(headers, message.data));
+		Ok(())
 	}
 
-	fn queue(&mut self, reply: &[u8]) {
+	fn queue(&mut self, reply: Vec<u8>) {
 		// An empty handshake response must not turn media queued before it into a reply.
 		if !reply.is_empty() {
-			self.outgoing.extend_from_slice(reply);
-			self.replies = self.outgoing.len();
+			self.queued += reply.len() as u64;
+			self.replies = self.queued;
 			self.pending_reply_bytes += reply.len();
+			self.outgoing.push_back(Packet::Reply(reply));
 		}
 	}
 

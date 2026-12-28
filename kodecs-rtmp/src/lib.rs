@@ -10,7 +10,7 @@
 //! | We dial | [`client::Publisher`] sends | [`client::Player`] receives |
 //!
 //! Nothing here opens a socket or reads a clock. Every state of a connection holds its [`Io`]:
-//! write what [`Io::outgoing`] holds, hand [`Io::read`] what the socket returns, and poll the
+//! write the slices from [`Io::outgoing_slices`], hand [`Io::read`] what the socket returns, and poll the
 //! state with the monotonic time elapsed since the connection began. A poll answers what the
 //! peer asked, returns what it sent, and hands off to the next state once the peer has asked or answered.
 //! [`server`] and [`client`] show the loop.

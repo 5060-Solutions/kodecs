@@ -696,9 +696,9 @@ fn the_role_knows_what_the_server_advertised() {
 fn finishing_keeps_the_last_bytes() {
 	let (_, mut publisher) = publisher();
 	publisher.send_audio(FRAME, RtmpTimestamp::new(0)).unwrap();
-	let queued = publisher.io().outgoing().len();
+	let queued = publisher.io().outgoing_len();
 	let mut io = publisher.finish(NOW).unwrap();
-	assert!(io.outgoing().len() > queued);
+	assert!(io.outgoing_len() > queued);
 	assert!(matches!(io.read(&[0]), Err(Error::Ended)));
 }
 
@@ -729,7 +729,7 @@ fn publisher() -> (Peer, Publisher) {
 fn a_publisher_hears_why_the_server_ends_it() {
 	let (mut peer, mut publisher) = publisher();
 	publisher.send_video(FRAME, RtmpTimestamp::new(1)).unwrap();
-	let media = publisher.io().outgoing().len();
+	let media = publisher.io().outgoing_len();
 	assert!(publisher.io().wants_read());
 	let code = "NetStream.Publish.Denied";
 	let ops = [
@@ -746,7 +746,7 @@ fn a_publisher_hears_why_the_server_ends_it() {
 		publisher.poll_status(NOW),
 		Err(Error::Status { code: seen, description }) if seen == code && description == DESCRIPTION
 	));
-	assert!(publisher.io().outgoing().len() > media);
+	assert!(publisher.io().outgoing_len() > media);
 	assert!(matches!(publisher.poll_status(NOW), Err(Error::Ended)));
 	let sent = publisher.send_video(FRAME, RtmpTimestamp::new(2));
 	assert!(matches!(sent, Err(Error::Ended)));
@@ -759,7 +759,7 @@ fn an_oversized_frame_is_refused() {
 	let (_, mut publisher) = publisher();
 	let error = publisher.send_data(vec![0; 1 << 24].into(), RtmpTimestamp::new(0));
 	assert!(matches!(error, Err(Error::MessageTooLong { size: 0x100_0000 })));
-	assert!(publisher.io().outgoing().is_empty());
+	assert_eq!(publisher.io().outgoing_len(), 0);
 	publisher.send_data(FRAME, RtmpTimestamp::new(0)).unwrap();
 }
 

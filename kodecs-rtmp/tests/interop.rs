@@ -13,7 +13,7 @@
 	reason = "real sockets and processes"
 )]
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, IoSlice, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -247,9 +247,13 @@ impl Hosted {
 
 /// Writes what `io` holds.
 fn flush(io: &mut kodecs_rtmp::Io, stream: &mut TcpStream) {
-	let length = io.outgoing().len();
-	stream.write_all(io.outgoing()).unwrap();
-	io.sent(length);
+	while io.outgoing_len() != 0 {
+		let mut slices = [IoSlice::new(&[]); 16];
+		let n = io.outgoing_slices(&mut slices);
+		let written = stream.write_vectored(&slices[..n]).unwrap();
+		assert_ne!(written, 0, "socket stopped accepting RTMP bytes");
+		io.sent(written);
+	}
 }
 
 /// Writes what `io` holds and reads once, returning whether the peer is still there.

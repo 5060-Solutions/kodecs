@@ -352,7 +352,7 @@ fn a_withdrawn_request_is_reported() {
 	let io = withdraw(&mut client)
 		.reject("NetStream.Publish.Denied", "", NOW)
 		.unwrap();
-	assert!(io.outgoing().is_empty());
+	assert_eq!(io.outgoing_len(), 0);
 
 	let mut client = Client::default();
 	let mut play = play(&mut client);
@@ -376,12 +376,12 @@ fn unread_replies_stop_reading() {
 	publisher.io().read(&ping).unwrap();
 	assert!(matches!(publisher.io().read(&ping), Err(Error::Unpolled)));
 	assert_eq!(publisher.poll_message(NOW).unwrap(), None);
-	let held = publisher.io().outgoing().len();
+	let held = publisher.io().outgoing_len();
 	for _ in 0..1000 {
 		assert!(!publisher.io().wants_read());
 		assert!(matches!(publisher.io().read(&ping), Err(Error::Unsent)));
 	}
-	assert_eq!(publisher.io().outgoing().len(), held);
+	assert_eq!(publisher.io().outgoing_len(), held);
 	publisher.io().sent(held - 1);
 	assert!(!publisher.io().wants_read());
 	publisher.io().sent(1);
@@ -397,14 +397,14 @@ fn queued_media_does_not_stop_reading() {
 	for timestamp in 0..=(MAX_REPLY_BYTES / FRAME.len()) {
 		player.send_video(FRAME, RtmpTimestamp::new(timestamp as u32)).unwrap();
 	}
-	let media = player.io().outgoing().len();
+	let media = player.io().outgoing_len();
 	assert!(media > MAX_REPLY_BYTES);
 	player.io().read(&client.encode(&Op::Ping(1))).unwrap();
 	assert!(!player.poll_closed(NOW).unwrap());
 	assert!(!player.io().wants_read());
 	player.io().sent(media);
 	assert!(!player.io().wants_read());
-	let reply = player.io().outgoing().len();
+	let reply = player.io().outgoing_len();
 	player.send_video(FRAME, RtmpTimestamp::new(1)).unwrap();
 	player.io().sent(reply);
 	assert!(player.io().wants_read());
@@ -436,7 +436,7 @@ fn protocol_replies_are_bounded() {
 		panic!("the reply limit was not reached");
 	};
 	assert!(matches!(error, Error::Limit(Limit::PendingReplies)));
-	assert!(io.outgoing().len() <= MAX_REPLY_BYTES);
+	assert!(io.outgoing_len() <= MAX_REPLY_BYTES);
 }
 
 /// A valid maximum-length AMF0 application name does not make connect fail serialization.
@@ -478,7 +478,7 @@ fn an_oversized_frame_is_refused() {
 	let mut player = player(&mut Client::default());
 	let error = player.send_data(vec![0; 1 << 24].into(), RtmpTimestamp::new(0));
 	assert!(matches!(error, Err(Error::MessageTooLong { size: 0x100_0000 })));
-	assert!(player.io().outgoing().is_empty());
+	assert_eq!(player.io().outgoing_len(), 0);
 	player.send_data(FRAME, RtmpTimestamp::new(0)).unwrap();
 }
 
@@ -487,13 +487,13 @@ fn an_oversized_frame_is_refused() {
 fn finishing_keeps_the_last_bytes() {
 	let mut player = player(&mut Client::default());
 	player.send_audio(FRAME, RtmpTimestamp::new(0)).unwrap();
-	let queued = player.io().outgoing().len();
+	let queued = player.io().outgoing_len();
 	let mut io = player.finish(NOW).unwrap();
-	assert!(io.outgoing().len() > queued);
+	assert!(io.outgoing_len() > queued);
 	assert!(!io.wants_read());
 	assert!(matches!(io.read(&[0]), Err(Error::Ended)));
 	flush(&mut io);
-	assert!(io.outgoing().is_empty());
+	assert_eq!(io.outgoing_len(), 0);
 }
 
 /// An error is final, and what came before it was already delivered.
@@ -895,7 +895,7 @@ fn only_an_exact_stream_is_closed() {
 		publisher.io().read(&bytes).unwrap();
 		let expected = closes.then_some(Message::End);
 		assert_eq!(publisher.poll_message(NOW).unwrap(), expected, "{case}");
-		assert!(publisher.io().outgoing().is_empty(), "{case}");
+		assert_eq!(publisher.io().outgoing_len(), 0, "{case}");
 	}
 }
 
@@ -978,5 +978,33 @@ fn control_messages_cross_a_publish() {
 		replies.receive(&flush(server.io()));
 		let pong = RtmpMessage::UserControl(UserControlEvent::PingResponse(RtmpTimestamp::new(5230)));
 		assert_eq!(replies.messages.last(), Some(&(stamp, 0, pong)));
+	}
+}
+
+/// A slow viewer can retain the same frame while a fast one drains it.
+#[test]
+fn fanout_borrows_audio_and_video_at_their_original_addresses() {
+	use std::io::IoSlice;
+	let video = Bytes::from(vec![0x17; 262144]);
+	let audio = Bytes::from(vec![0xaf; 256]);
+	let mut viewers = [player(&mut Client::default()), player(&mut Client::default())];
+	for viewer in &mut viewers {
+		viewer.send_video(video.clone(), RtmpTimestamp::new(1)).unwrap();
+		viewer.send_audio(audio.clone(), RtmpTimestamp::new(2)).unwrap();
+	}
+	for viewer in &mut viewers {
+		let io = viewer.io();
+		for frame in [&video, &audio] {
+			let mut remaining = &frame[..];
+			while !remaining.is_empty() {
+				let mut slices = [IoSlice::new(&[]); 2];
+				assert_eq!(io.outgoing_slices(&mut slices), 2);
+				let [header, payload] = slices;
+				assert_eq!(payload.as_ptr(), remaining.as_ptr());
+				remaining = &remaining[payload.len()..];
+				io.sent(header.len() + payload.len());
+			}
+		}
+		assert_eq!(io.outgoing_len(), 0);
 	}
 }

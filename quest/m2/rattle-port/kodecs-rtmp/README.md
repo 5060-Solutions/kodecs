@@ -27,4 +27,3 @@ and plain `.rs` crates.io materialization.
 
 - [wire](/quest/m2/rattle-port/kodecs-rtmp/wire.md)
 - [sessions](/quest/m2/rattle-port/kodecs-rtmp/sessions.md)
-- [RTMP throughput](/quest/m2/kodecs-rtmp-throughput.md)

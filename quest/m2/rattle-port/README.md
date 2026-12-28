@@ -78,7 +78,7 @@ Decided 2026-12-27 (maintainer, `/quest-plan` first-principles strategic audit):
   ([kodecs-h264-api-spike.md](/quest/m2/kodecs-h264-api-spike.md),
   kodecs-h264-encoder-speed.md,
   h264-streaming-slice-header.md,
-  [kodecs-rtmp-throughput.md](/quest/m2/kodecs-rtmp-throughput.md),
+  kodecs-rtmp-throughput.md,
   kodecs-srt-zero-copy-ring.md,
   and the completed browser demo quest) plus
   new H.264 encoder work

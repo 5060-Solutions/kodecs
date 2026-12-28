@@ -95,7 +95,7 @@ fn interleaved(case: Chunks) -> Interleaved {
 fn rtmp_chunks(input: &mut Interleaved) -> Option<Message> {
 	let publisher = &mut input.publisher;
 	let io = publisher.io();
-	io.sent(io.outgoing().len());
+	io.sent(io.outgoing_len());
 	io.read(&input.bytes).unwrap();
 	let message = publisher.poll_message(Duration::ZERO).unwrap();
 	assert!(matches!(&message, Some(Message::Video { data, .. }) if data.len() == input.length));

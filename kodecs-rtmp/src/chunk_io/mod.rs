@@ -26,7 +26,7 @@ mod serializer;
 pub(crate) use self::deserialization_errors::ChunkDeserializationError;
 pub(crate) use self::deserializer::ChunkDeserializer;
 pub(crate) use self::serialization_errors::ChunkSerializationError;
-pub(crate) use self::serializer::ChunkSerializer;
+pub(crate) use self::serializer::{ChunkSerializer, Headers};
 
 #[cfg(test)]
 mod test;

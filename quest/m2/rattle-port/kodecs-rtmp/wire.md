@@ -12,12 +12,9 @@ Decided 2026-12-26 (maintainer, `/quest-plan`): land the wire layer
 independently before sessions, retaining the serializer backward-timestamp
 Type 0 fallback and Type 0 to Type 2 interop hardening from
 [PR #612](https://github.com/moq-dev/kodecs/pull/612) and
-[rattle2#381](https://github.com/kixel-ai/rattle2/issues/381). Per the
-2026-12-27 decision unblocking Rust quests, if
-[RTMP throughput](/quest/m2/kodecs-rtmp-throughput.md) lands its direct-indexed
-`ChunkDeserializer` (`chunk_io/`) in Rust first, preserve and migrate that fast
-chunk deserializer into `chunk.rt` rather than regressing to the older
-`HashMap`-backed deserializer.
+[rattle2#381](https://github.com/kixel-ai/rattle2/issues/381). Preserve the direct-indexed
+`ChunkDeserializer`, contiguous continuation handling, reusable assembly
+storage and shared outbound payloads when migrating `chunk_io/`.
 
 - Graduate `amf0.rt`, `chunk.rt`, `header.rt`, `serializer.rt`, and
   `handshake.rt` with `targets = ["host", "asan", "wasm32", "armv7"]`.
@@ -35,4 +32,3 @@ chunk deserializer into `chunk.rt` rather than regressing to the older
 ## Related
 
 - [sessions](/quest/m2/rattle-port/kodecs-rtmp/sessions.md)
-- [RTMP throughput](/quest/m2/kodecs-rtmp-throughput.md) - if the direct-indexed `ChunkDeserializer` lands in Rust first, migrate and preserve it here

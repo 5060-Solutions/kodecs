@@ -9,15 +9,28 @@
 //! ```
 //! use kodecs_rtmp::client::{Config, Message, Player, Publisher, Role, Step};
 //! use kodecs_rtmp::{Client, Io};
-//! use std::io::{Read, Write};
+//! use std::io::{ErrorKind, IoSlice, Read, Write};
 //! use std::time::Duration;
 //!
 //! type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 //!
+//! fn flush(io: &mut Io, stream: &mut impl Write) -> std::io::Result<()> {
+//!     while io.outgoing_len() != 0 {
+//!         let mut slices = [IoSlice::new(&[]); 16];
+//!         let n = io.outgoing_slices(&mut slices);
+//!         match stream.write_vectored(&slices[..n]) {
+//!             Ok(0) => return Err(ErrorKind::WriteZero.into()),
+//!             Ok(written) => io.sent(written),
+//!             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+//!             Err(e) => return Err(e),
+//!         }
+//!     }
+//!     Ok(())
+//! }
+//!
 //! /// Writes what is due, then reads once. Returns whether the server is still there.
 //! fn exchange(io: &mut Io, stream: &mut (impl Read + Write)) -> Result<bool> {
-//!     stream.write_all(io.outgoing())?;
-//!     io.sent(io.outgoing().len());
+//!     flush(io, stream)?;
 //!     let mut buffer = [0; 16 * 1024];
 //!     let length = stream.read(&mut buffer)?;
 //!     io.read(&buffer[..length])?;
@@ -34,12 +47,12 @@
 //!         client = match client.poll_ready(elapsed()) {
 //!             Step::Pending(client) => client,
 //!             Step::Ready(role) => return Ok(role),
-//!             Step::Refused { io, refusal } => {
-//!                 stream.write_all(io.outgoing())?;
+//!             Step::Refused { mut io, refusal } => {
+//!                 flush(&mut io, stream)?;
 //!                 return Err(refusal.into());
 //!             }
-//!             Step::Failed { io, error } => {
-//!                 stream.write_all(io.outgoing())?;
+//!             Step::Failed { mut io, error } => {
+//!                 flush(&mut io, stream)?;
 //!                 return Err(error.into());
 //!             }
 //!         };
@@ -72,8 +85,8 @@
 //!     let client = Client::publish(Config::default(), "live", "camera", rand::random());
 //!     let publisher: Publisher = ready(client, &mut stream, &elapsed)?;
 //!     // Queue media with `publisher.send_video` and `publisher.send_audio`, and keep reading.
-//!     let io = publisher.finish(elapsed())?;
-//!     stream.write_all(io.outgoing())?;
+//!     let mut io = publisher.finish(elapsed())?;
+//!     flush(&mut io, &mut stream)?;
 //!     Ok(())
 //! }
 //! ```
@@ -257,7 +270,7 @@ pub struct Status {
 /// A connection sending the one stream it publishes.
 ///
 /// Everything sent is queued in [`io`](Self::io) with no limit, so for a server that reads slower
-/// than the stream plays, check how much [`Io::outgoing`] holds before sending more.
+/// than the stream plays, check [`Io::outgoing_len`] before sending more.
 pub struct Publisher {
 	stream: Stream,
 	connected: Connected,
@@ -318,7 +331,7 @@ impl Publisher {
 	}
 
 	fn send(&mut self, type_id: u8, data: Bytes, timestamp: RtmpTimestamp) -> Result<(), Error> {
-		self.stream.io.send(&MessagePayload {
+		self.stream.io.send(MessagePayload {
 			timestamp,
 			type_id,
 			message_stream_id: self.stream.id,

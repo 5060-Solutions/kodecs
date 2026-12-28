@@ -9,13 +9,26 @@
 //! ```
 //! use kodecs_rtmp::server::{Config, Message, Request, Step};
 //! use kodecs_rtmp::{Io, Server};
-//! use std::io::{Read, Write};
+//! use std::io::{ErrorKind, IoSlice, Read, Write};
 //! use std::time::Duration;
+//!
+//! fn flush(io: &mut Io, stream: &mut impl Write) -> std::io::Result<()> {
+//!     while io.outgoing_len() != 0 {
+//!         let mut slices = [IoSlice::new(&[]); 16];
+//!         let n = io.outgoing_slices(&mut slices);
+//!         match stream.write_vectored(&slices[..n]) {
+//!             Ok(0) => return Err(ErrorKind::WriteZero.into()),
+//!             Ok(written) => io.sent(written),
+//!             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+//!             Err(e) => return Err(e),
+//!         }
+//!     }
+//!     Ok(())
+//! }
 //!
 //! /// Writes what is due, then reads once. Returns whether the client is still there.
 //! fn exchange(io: &mut Io, stream: &mut (impl Read + Write)) -> Result<bool, Box<dyn std::error::Error>> {
-//!     stream.write_all(io.outgoing())?;
-//!     io.sent(io.outgoing().len());
+//!     flush(io, stream)?;
 //!     let mut buffer = [0; 16 * 1024];
 //!     let length = stream.read(&mut buffer)?;
 //!     io.read(&buffer[..length])?;
@@ -31,8 +44,8 @@
 //!         server = match server.poll_request(elapsed()) {
 //!             Step::Pending(server) => server,
 //!             Step::Request(request) => break request,
-//!             Step::Failed { io, error } => {
-//!                 stream.write_all(io.outgoing())?;
+//!             Step::Failed { mut io, error } => {
+//!                 flush(&mut io, &mut stream)?;
 //!                 return Err(error.into());
 //!             }
 //!         };
@@ -57,8 +70,8 @@
 //!             }
 //!         }
 //!         Request::Play(play) => {
-//!             let io = play.reject("NetStream.Play.StreamNotFound", "nothing to play", elapsed())?;
-//!             stream.write_all(io.outgoing())?;
+//!             let mut io = play.reject("NetStream.Play.StreamNotFound", "nothing to play", elapsed())?;
+//!             flush(&mut io, &mut stream)?;
 //!             Ok(())
 //!         }
 //!     }
@@ -434,7 +447,7 @@ impl Publisher {
 /// A client receiving the one stream it plays.
 ///
 /// Everything sent is queued in [`io`](Self::io) with no limit, so for a client that reads
-/// slower than the stream plays, check how much [`Io::outgoing`] holds before sending more.
+/// slower than the stream plays, check [`Io::outgoing_len`] before sending more.
 pub struct Player {
 	session: Session,
 }
@@ -475,7 +488,7 @@ impl Player {
 		if self.session.closed {
 			return Err(Error::Closed);
 		}
-		self.session.io.send(&MessagePayload {
+		self.session.io.send(MessagePayload {
 			timestamp,
 			type_id,
 			message_stream_id: STREAM,

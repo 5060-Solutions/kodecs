@@ -9,9 +9,8 @@ pub(super) enum ChunkHeaderFormat {
 	Empty = 3,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct ChunkHeader {
-	pub(crate) chunk_stream_id: u32,
 	pub(crate) timestamp: RtmpTimestamp,
 	pub(crate) timestamp_field: u32,
 	pub(crate) message_length: u32,
@@ -22,7 +21,6 @@ pub(super) struct ChunkHeader {
 impl ChunkHeader {
 	pub(super) fn new() -> ChunkHeader {
 		ChunkHeader {
-			chunk_stream_id: 0,
 			timestamp: RtmpTimestamp::new(0),
 			timestamp_field: 0,
 			message_length: 0,

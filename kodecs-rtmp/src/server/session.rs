@@ -127,7 +127,7 @@ impl Session {
 				true,
 			)?,
 		];
-		setup.iter().try_for_each(|packet| self.io.queue_reply(packet))
+		setup.into_iter().try_for_each(|packet| self.io.queue_reply(packet))
 	}
 
 	/// Queues an `onStatus` on the stream.

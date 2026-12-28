@@ -2,7 +2,7 @@ use super::chunk_header::{ChunkHeader, ChunkHeaderFormat};
 use crate::chunk_io::ChunkSerializationError;
 use crate::messages::{MessagePayload, RtmpMessage};
 use crate::time::RtmpTimestamp;
-use bytes::{BufMut, BytesMut};
+use bytes::BufMut;
 
 const INITIAL_MAX_CHUNK_SIZE: u32 = 128;
 const MAX_INITIAL_TIMESTAMP: u32 = 16777215;
@@ -14,6 +14,44 @@ const CSIDS: usize = 5;
 const MAX_HEADER_LENGTH: usize = 16;
 /// A type 3 continuation's basic header and extended timestamp.
 const MAX_CONTINUATION_HEADER_LENGTH: usize = 5;
+
+/// One initial header and a type 3 header reused between payload chunks.
+/// The chunk size is the one in effect when the message was queued.
+pub(crate) struct Headers {
+	first: [u8; MAX_HEADER_LENGTH],
+	continuation: [u8; MAX_CONTINUATION_HEADER_LENGTH],
+	first_len: u8,
+	continuation_len: u8,
+	chunk_size: usize,
+	pub(crate) wire_len: usize,
+}
+
+impl Headers {
+	fn first(&self) -> &[u8] {
+		&self.first[..self.first_len as usize]
+	}
+
+	fn continuation(&self) -> &[u8] {
+		&self.continuation[..self.continuation_len as usize]
+	}
+
+	/// Seek directly to the next nonempty slice, including after a short write.
+	/// After the first header the wire repeats (payload chunk, continuation),
+	/// ending with a possibly short payload and no trailing continuation.
+	pub(crate) fn slice<'a>(&'a self, data: &'a [u8], offset: usize) -> &'a [u8] {
+		debug_assert!(offset < self.wire_len);
+		let Some(offset) = offset.checked_sub(self.first().len()) else {
+			return &self.first()[offset..];
+		};
+		let stride = self.chunk_size + self.continuation().len();
+		let within = offset % stride;
+		if within >= self.chunk_size {
+			return &self.continuation()[within - self.chunk_size..];
+		}
+		let start = offset / stride * self.chunk_size;
+		&data[start + within..data.len().min(start + self.chunk_size)]
+	}
+}
 
 /// Allows serializing RTMP messages into RTMP chunks.
 ///
@@ -81,55 +119,57 @@ impl ChunkSerializer {
 		message: &MessagePayload,
 		force_uncompressed: bool,
 	) -> Result<Vec<u8>, ChunkSerializationError> {
-		let capacity = self.serialized_bound(message)?;
-		let mut bytes = Vec::with_capacity(capacity);
-		self.write(&mut bytes, message, force_uncompressed);
-		debug_assert_eq!(bytes.capacity(), capacity, "the preallocation fit every header");
+		let headers = self.headers(message, force_uncompressed)?;
+		let mut bytes = Vec::with_capacity(headers.wire_len);
+		bytes.extend_from_slice(headers.first());
+		for (index, chunk) in message.data.chunks(headers.chunk_size).enumerate() {
+			if index != 0 {
+				bytes.extend_from_slice(headers.continuation());
+			}
+			bytes.extend_from_slice(chunk);
+		}
+		debug_assert_eq!(bytes.len(), headers.wire_len);
 		Ok(bytes)
 	}
 
-	/// Serializes a message the peer will receive onto the end of `out`, compressing its header
-	/// where it can. An error leaves `out` and the serializer untouched.
-	pub(crate) fn serialize_into(
+	/// Prepare all headers without copying the payload. Failure leaves history unchanged.
+	pub(crate) fn headers(
 		&mut self,
-		out: &mut BytesMut,
 		message: &MessagePayload,
-	) -> Result<(), ChunkSerializationError> {
-		out.reserve(self.serialized_bound(message)?);
-		self.write(out, message, false);
-		Ok(())
-	}
-
-	/// The most bytes `message` can serialize to.
-	fn serialized_bound(&self, message: &MessagePayload) -> Result<usize, ChunkSerializationError> {
+		force_uncompressed: bool,
+	) -> Result<Headers, ChunkSerializationError> {
 		let size = message.data.len();
 		if size > MAX_MESSAGE_LENGTH {
 			return Err(ChunkSerializationError::MessageTooLong { size });
 		}
-		let continuations = size.saturating_sub(1) / self.max_chunk_size as usize;
-		Ok(size + MAX_HEADER_LENGTH + continuations * MAX_CONTINUATION_HEADER_LENGTH)
-	}
-
-	/// Appends all of `message`'s chunks to `bytes`.
-	fn write(&mut self, bytes: &mut impl BufMut, message: &MessagePayload, force_uncompressed: bool) {
 		let csid = get_csid_for_message_type(message.type_id);
-		let mut chunks = message.data.chunks(self.max_chunk_size as usize);
-		// Even a message with an empty body needs its first header.
-		let first = chunks.next().unwrap_or_default();
-		let (header, format) = self.write_first_header(bytes, csid, force_uncompressed, message);
-		bytes.put_slice(first);
-		for chunk in chunks {
-			//  https://github.com/melpon/rfc/blob/master/rtmp.md#53124-type-3
-			//  Continued chunks use type 3 and repeat any extended timestamp.
-			bytes.put_u8(((ChunkHeaderFormat::Empty as u8) << 6) | csid);
-			if header.timestamp_field >= MAX_INITIAL_TIMESTAMP {
-				bytes.put_slice(&header.timestamp_field.to_be_bytes());
-			}
-			bytes.put_slice(chunk);
-		}
+		let mut first = [0; MAX_HEADER_LENGTH];
+		let mut dst = &mut first[..];
+		let (header, format) = self.write_first_header(&mut dst, csid, force_uncompressed, message);
+		let first_len = MAX_HEADER_LENGTH - dst.len();
+
+		let mut continuation = [0; MAX_CONTINUATION_HEADER_LENGTH];
+		continuation[0] = ((ChunkHeaderFormat::Empty as u8) << 6) | csid;
+		let continuation_len = if header.timestamp_field >= MAX_INITIAL_TIMESTAMP {
+			continuation[1..].copy_from_slice(&header.timestamp_field.to_be_bytes());
+			MAX_CONTINUATION_HEADER_LENGTH
+		} else {
+			1
+		};
 		let index = usize::from(csid - FIRST_CSID);
 		self.previous_headers[index] = Some(header);
 		self.previous_formats[index] = Some(format);
+
+		let chunk_size = self.max_chunk_size as usize;
+		let continuations = size.saturating_sub(1) / chunk_size;
+		Ok(Headers {
+			first,
+			continuation,
+			first_len: first_len as u8,
+			continuation_len: continuation_len as u8,
+			chunk_size,
+			wire_len: first_len + size + continuations * continuation_len,
+		})
 	}
 
 	/// Writes the header of a message's first chunk, compressed against the previous message
@@ -142,7 +182,6 @@ impl ChunkSerializer {
 		message: &MessagePayload,
 	) -> (ChunkHeader, ChunkHeaderFormat) {
 		let mut header = ChunkHeader {
-			chunk_stream_id: u32::from(csid),
 			timestamp: message.timestamp,
 			timestamp_field: message.timestamp.value,
 			message_type_id: message.type_id,
