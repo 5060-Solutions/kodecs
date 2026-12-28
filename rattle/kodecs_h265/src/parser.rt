@@ -201,17 +201,11 @@ impl Parser {
         if !stored.stale {
             return Ok(());
         }
+        // An incompatible SPS can be temporary. Keep the stale PPS until a reread succeeds.
+        let pps = self.reread(&stored.syntax)?;
         let syntax = stored.syntax.clone();
-        match self.reread(&syntax) {
-            Ok(pps) => {
-                self.pps.insert(id, StoredPps { pps, syntax, stale: false });
-                Ok(())
-            }
-            Err(error) => {
-                self.pps.remove(&id);
-                Err(error)
-            }
-        }
+        self.pps.insert(id, StoredPps { pps, syntax, stale: false });
+        Ok(())
     }
 
     fn reread(&self, syntax: &[u8]) -> Result<Pps, ParseError>

@@ -87,7 +87,7 @@ Decided 2026-12-27 (maintainer, `/quest-plan` first-principles strategic audit):
   migrate whatever lands in Rust into Rattle when each crate's port catches up.
   Keep only the two small `kodecs-h265` bug fixes
   (kodecs-h265-pcm-bounds.md and
-  [kodecs-h265-preserve-pps-on-sps-switch.md](/quest/m2/kodecs-h265-preserve-pps-on-sps-switch.md))
+  the completed [PPS preservation fix](https://github.com/moq-dev/kodecs/pull/769))
   gated on already-open graduation PR [#642](https://github.com/moq-dev/kodecs/pull/642).
   (Overrides the 2026-12-25 blocking decision above; rejected: dropping the four
   safe-Rust Rattle ports; keeping core rewrites frozen behind `rattle-port/*`;

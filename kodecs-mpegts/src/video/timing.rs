@@ -249,8 +249,7 @@ enum Failure {
 	Sets(String),
 	/// A picture named a parameter set that is absent, while the other retained sets remain valid.
 	MissingSets(String),
-	/// The picture was refused, leaving the parser's sets intact: kodecs drops only the PPS a
-	/// slice names when that PPS no longer parses.
+	/// The picture was refused. Keep the parser and its stored parameter sets.
 	Picture(String),
 	/// No picture-bearing slice was available in the access unit.
 	MissingPicture,

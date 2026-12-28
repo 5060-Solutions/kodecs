@@ -1014,6 +1014,33 @@ fn parameter_sets_bind() {
 	);
 }
 
+#[test]
+fn pps_survives_an_incompatible_sps() {
+	let units = units("main_64x64_bframes_10f.h265");
+	let find = |kind: u8| units.iter().find(|nalu| nalu.kind() == kind).unwrap();
+	let (sps, pps, idr) = (find(33), find(34), find(20));
+	let mut parser = Parser::new(MAX_BYTES);
+	assert_eq!(parser.parse_sps(sps).unwrap(), 0);
+	assert_eq!(parser.parse_pps(pps).unwrap(), 0);
+	let stored = parser.pps(0).unwrap();
+	let header = parser.parse_slice(idr).unwrap();
+
+	// With both minimum and maximum coding blocks 16x16, the only valid QP delta depth is 0.
+	assert_eq!(stored.diff_cu_qp_delta_depth, 1);
+	let incompatible = synthetic(&[HEAD, &[Ue(1), Ue(0)], &BLOCKS[2..], &[U(1, 0)], END]);
+	assert_eq!(
+		parser.parse_sps(&Nalu::new(&incompatible, MAX_BYTES).unwrap()).unwrap(),
+		0
+	);
+	for _ in 0..2 {
+		assert_eq!(parser.parse_slice(idr).unwrap_err(), ParseError::Range(1, 0, 0));
+	}
+	assert_eq!(parser.pps(0), Some(stored));
+
+	parser.parse_sps(sps).unwrap();
+	assert_eq!(parser.parse_slice(idr).unwrap(), header);
+}
+
 /// A forbidden byte sequence (7.4.1) after a parameter set's id still removes the stored set of
 /// that id, and one in a slice's data leaves its header readable.
 #[test]
