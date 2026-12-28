@@ -4,6 +4,7 @@ version = "0.1.0"
 include = [
     "/build.rs",
     "/CHANGELOG.md",
+    "/examples/**",
     "/LICENSE",
     "/mir/**",
     "/proofs/**",
@@ -17,6 +18,7 @@ license = "BSD-3-Clause"
 rust-version.workspace = true
 description = "Acoustic echo cancellation, noise suppression and gain control without allocations, in kernels proven not to panic"
 repository.workspace = true
+authors = ["Luke Curley <kixelated@gmail.com>"]
 readme = "README.md"
 keywords = ["audio", "aec", "echo", "dsp", "resampler"]
 categories = ["multimedia::audio"]

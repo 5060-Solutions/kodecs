@@ -138,6 +138,38 @@ fn near_end_speech_alone_passes_unchanged() {
 }
 
 #[test]
+fn disabling_echo_cancellation_keeps_delay_and_clears_echo_telemetry() {
+	let far = speech(1, S, 5 * S, 0.1);
+	let mic = convolve(&far, &room(4, S, 320, 0.2, 0.5));
+	let mut dsp = AudioProcessor::new(Stream::new(FrameRate::Khz16, 1), Stream::new(FrameRate::Khz16, 1)).unwrap();
+	let mut render_out = vec![0.0; 160];
+	let mut last = None;
+	for frame in 0..499 {
+		let start = frame * 160;
+		dsp.process_render(&[&far[start..][..160]], &mut [&mut render_out])
+			.unwrap();
+		let mut capture = mic[start..][..160].to_vec();
+		last = Some(dsp.process_capture(&mut [&mut capture]).unwrap());
+	}
+	let before = last.unwrap();
+	assert!(before.delay_ms > 10.0, "{before:?}");
+	dsp.set_echo_cancellation_enabled(false);
+	let start = 499 * 160;
+	dsp.process_render(&[&far[start..][..160]], &mut [&mut render_out])
+		.unwrap();
+	let mut capture = mic[start..][..160].to_vec();
+	let after = dsp.process_capture(&mut [&mut capture]).unwrap();
+	assert_eq!(
+		(after.erle_db, after.echo_return_loss_db, after.echo_saturated),
+		(0.0, 0.0, false)
+	);
+	assert!(
+		(after.delay_ms - before.delay_ms).abs() < 1.0,
+		"before={before:?} after={after:?}"
+	);
+}
+
+#[test]
 fn cancels_stereo_render_in_each_capture_channel() {
 	let len = 6 * S;
 	let (a, b) = (speech(1, S, len, 0.1), speech(8, S, len, 0.1));

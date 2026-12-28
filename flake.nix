@@ -130,6 +130,8 @@
               pkgs.just
               pkgs.cargo-shear
               pkgs.cargo-sort
+              # The executed wasm parity harnesses use Node's WebAssembly runtime.
+              pkgs.nodejs-slim
               # `just test` reads cargo's JSON messages to find the kodecs-h264 rlib it checks.
               pkgs.jq
             ]

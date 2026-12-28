@@ -412,6 +412,11 @@ pub struct AudioProcessor {
 	suppressors: [NoiseSuppressor; 2],
 	agc: Agc2,
 	limiter: Limiter,
+	high_pass_enabled: bool,
+	echo_cancellation_enabled: bool,
+	noise_suppression_enabled: bool,
+	agc_enabled: bool,
+	limiter_enabled: bool,
 	telemetry: Telemetry,
 }
 
@@ -432,8 +437,43 @@ impl AudioProcessor {
 			suppressors: std::array::from_fn(|_| NoiseSuppressor::new()),
 			agc: Agc2::new(),
 			limiter,
+			high_pass_enabled: true,
+			echo_cancellation_enabled: true,
+			noise_suppression_enabled: true,
+			agc_enabled: true,
+			limiter_enabled: true,
 			telemetry: Telemetry::default(),
 		})
+	}
+
+	/// Enable or bypass the capture DC blocker without rebuilding the processor.
+	/// Configure this before starting a call because changing it mid-stream changes latency.
+	pub fn set_high_pass_enabled(&mut self, enabled: bool) {
+		self.high_pass_enabled = enabled;
+	}
+
+	/// Enable or bypass echo cancellation without rebuilding the processor.
+	/// Configure this before starting a call because changing it mid-stream changes latency.
+	pub fn set_echo_cancellation_enabled(&mut self, enabled: bool) {
+		self.echo_cancellation_enabled = enabled;
+	}
+
+	/// Enable or bypass noise suppression without rebuilding the processor.
+	/// Configure this before starting a call because changing it mid-stream changes latency.
+	pub fn set_noise_suppression_enabled(&mut self, enabled: bool) {
+		self.noise_suppression_enabled = enabled;
+	}
+
+	/// Enable or bypass AGC2 without rebuilding the processor.
+	/// Configure this before starting a call because changing it mid-stream changes latency.
+	pub fn set_agc_enabled(&mut self, enabled: bool) {
+		self.agc_enabled = enabled;
+	}
+
+	/// Enable or bypass the soft-knee limiter without rebuilding the processor.
+	/// Configure this before starting a call because changing it mid-stream changes latency.
+	pub fn set_limiter_enabled(&mut self, enabled: bool) {
+		self.limiter_enabled = enabled;
 	}
 
 	/// Set how strongly every capture channel suppresses noise, as [`NoiseSuppressor::set_aggressiveness`].
@@ -480,7 +520,12 @@ impl AudioProcessor {
 		for (i, plane) in planes.iter().enumerate() {
 			clipped[i] = api::clips(plane);
 			let dest = &mut bands[n * i..][..n];
-			assert!(api::analyze(plane, dest, &mut self.capture_banks[i].analysis, true));
+			assert!(api::analyze(
+				plane,
+				dest,
+				&mut self.capture_banks[i].analysis,
+				self.high_pass_enabled,
+			));
 		}
 		let healthy = self.cancellers.iter().any(Canceller::healthy);
 		let alignment = self.aligner.align(&self.renders, bands, n, healthy);
@@ -498,17 +543,34 @@ impl AudioProcessor {
 				canceller.restart(paths);
 			}
 			let bands = &mut bands[n * i..][..n];
-			assert!(canceller.cancel(paths, &self.renders, bands, clipped[i]));
-			self.suppressors[i].apply(bands);
+			if self.echo_cancellation_enabled {
+				assert!(canceller.cancel(paths, &self.renders, bands, clipped[i]));
+			}
+			if self.noise_suppression_enabled {
+				self.suppressors[i].apply(bands);
+			}
 			assert!(api::synthesize(bands, planes[i], &mut self.capture_banks[i].synthesis));
 		}
 		self.measure();
-		self.agc.apply(planes);
-		self.telemetry.saturated = self.limiter.apply(planes);
+		if self.agc_enabled {
+			self.agc.apply(planes);
+		}
+		self.telemetry.saturated = if self.limiter_enabled {
+			self.limiter.apply(planes)
+		} else {
+			false
+		};
 		Ok(self.telemetry)
 	}
 
 	fn measure(&mut self) {
+		self.telemetry.delay_ms = self.aligner.lag() as f32 / 16.0;
+		if !self.echo_cancellation_enabled {
+			self.telemetry.erle_db = 0.0;
+			self.telemetry.echo_return_loss_db = 0.0;
+			self.telemetry.echo_saturated = false;
+			return;
+		}
 		let (mut capture, mut residual, mut echo, mut render) = (0.0, 0.0, 0.0, 0.0);
 		self.telemetry.echo_saturated = false;
 		for canceller in &self.cancellers {
@@ -522,7 +584,6 @@ impl AudioProcessor {
 		let found = echo > 0.0;
 		self.telemetry.erle_db = if found { decibels(capture, residual) } else { 0.0 };
 		self.telemetry.echo_return_loss_db = if found { decibels(render, echo) } else { 0.0 };
-		self.telemetry.delay_ms = self.aligner.lag() as f32 / 16.0;
 	}
 
 	/// Last successful capture measurements.

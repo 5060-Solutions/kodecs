@@ -3,6 +3,20 @@
 Acoustic echo cancellation, noise suppression and gain control for ten-millisecond planar
 `f32` frames, without allocations after construction.
 
+```rust
+use kodecs_aec::{AudioProcessor, FrameRate, Stream};
+
+let stream = Stream::new(FrameRate::Khz48, 1);
+let mut processor = AudioProcessor::new(stream, stream)?;
+let render = [0.0; 480];
+let mut render_bands = [0.0; 480];
+let mut capture = [0.0; 480];
+processor.process_render(&[&render], &mut [&mut render_bands])?;
+let telemetry = processor.process_capture(&mut [&mut capture])?;
+assert!(telemetry.delay_ms.is_finite());
+# Ok::<(), kodecs_aec::Error>(())
+```
+
 Give `AudioProcessor::process_render` what is about to play and
 `AudioProcessor::process_capture` what the microphone heard, and capture comes back
 without the echo and with less noise, and with speech at an even level. The crate also
@@ -39,6 +53,12 @@ be echo is suppressed. Near-end speech in that time is ducked while render plays
 
 `Telemetry` has the linear filter's echo return loss enhancement, the delay, the echo
 return loss, and whether the limiter or the microphone saturated.
+
+Applications can choose whether the high-pass filter, echo canceller, noise
+suppressor, AGC2, or limiter runs with the corresponding `set_*_enabled` method.
+Set these options before starting a call. Changing a toggle during a call changes
+the pipeline latency, while the processor remains allocation-free and keeps its
+state allocated.
 
 The algorithms come from the literature, and no code from another canceller:
 Enzner and Vary, "Frequency-domain adaptive Kalman filter for acoustic echo control in
@@ -108,5 +128,6 @@ them, and knocks. Fuzzing
 looks for calls that make the output or the telemetry not finite. A test counts
 allocations.
 
-This crate is unreleased while its evaluation quest lands.
+This crate remains unreleased while its evaluation quest awaits a maintainer's
+Keep, Revise, or Drop verdict.
 It is BSD-3-Clause licensed. See `LICENSE`.

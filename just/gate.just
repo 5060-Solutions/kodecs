@@ -284,6 +284,7 @@ clippy *crates:
 		if selected kodecs-aec; then
 			RUSTFLAGS="-D warnings" cargo check -p kodecs-aec --target wasm32-unknown-unknown --locked
 			RUSTFLAGS="-D warnings -C target-feature=+simd128" cargo check -p kodecs-aec --target wasm32-unknown-unknown --locked
+			./kodecs-aec-harness/parity.sh
 		fi
 		if selected kodecs-rtsp; then
 			RUSTFLAGS="-D warnings" cargo check -p kodecs-rtsp --target wasm32-unknown-unknown --locked
