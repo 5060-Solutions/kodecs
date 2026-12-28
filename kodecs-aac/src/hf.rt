@@ -1,0 +1,401 @@
+//! High-frequency generation and adjustment (4.6.18.6–7).
+use crate::bands::{gain, real, sample};
+use crate::error::Error;
+use crate::he_tables::NOISE;
+use crate::qmf::{self, QmfScratch};
+use crate::sbr::{SbrFrame, Side};
+
+#[derive(Clone, Copy, Drop)]
+pub struct C {
+    pub re: f32,
+    pub im: f32,
+}
+
+pub const ZERO: C = C { re: 0.0, im: 0.0 };
+
+impl C {
+    #[inline(always)]
+    pub fn plus(self, b: C) -> C {
+        C { re: sample(real(self.re) + real(b.re)), im: sample(real(self.im) + real(b.im)) }
+    }
+    #[inline(always)]
+    pub fn minus(self, b: C) -> C {
+        C { re: sample(real(self.re) - real(b.re)), im: sample(real(self.im) - real(b.im)) }
+    }
+    #[inline(always)]
+    pub fn times(self, b: C) -> C {
+        C { re: sample(real(self.re) * real(b.re) - real(self.im) * real(b.im)), im: sample(real(self.re) * real(b.im) + real(self.im) * real(b.re)) }
+    }
+    #[inline(always)]
+    pub fn scale(self, a: f32) -> C {
+        C { re: sample(real(self.re) * real(a)), im: sample(real(self.im) * real(a)) }
+    }
+    #[inline(always)]
+    pub fn conj(self) -> C { C { re: self.re, im: -self.im } }
+    #[inline(always)]
+    pub fn energy(self) -> f32 { sample(real(self.re) * real(self.re) + real(self.im) * real(self.im)) }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Matrix {
+    pub x: [[C; 64]; 38],
+}
+
+impl Matrix {
+    pub fn new() -> Matrix { Matrix { x: [[ZERO; 64]; 38] } }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Level {
+    gain: f32,
+    noise: f32,
+}
+
+const OFF: Level = Level { gain: 0.0, noise: 0.0 };
+
+#[derive(Clone, Copy, Drop)]
+pub struct High {
+    past: [f32; 288],
+    low: [[C; 32]; 40],
+    tail: [[C; 64]; 6],
+    previous: [u8; 5],
+    bw: [f32; 5],
+    levels: [[Level; 64]; 4],
+    sine: [bool; 64],
+    attack: bool,
+    index: usize,
+    phase: usize,
+}
+
+impl High {
+    pub fn new() -> High {
+        High {
+            past: [0.0; 288], low: [[ZERO; 32]; 40], tail: [[ZERO; 64]; 6], previous: [0; 5],
+            bw: [0.0; 5], levels: [[OFF; 64]; 4], sine: [false; 64], attack: false, index: 0, phase: 0,
+        }
+    }
+}
+
+fn chirp(state: &mut High, side: &Side) {
+    for i in 0..5 {
+        let old = state.bw[i];
+        let last = state.previous[i];
+        let mode = side.mode[i];
+        let target = match mode {
+            0 => if last == 1 { 0.6 } else { 0.0 },
+            1 => if last == 0 { 0.6 } else { 0.75 },
+            2 => 0.9,
+            _ => 0.98,
+        };
+        let new = if target < old { sample(real(0.75) * real(target) + real(0.25) * real(old)) } else { sample(real(0.90625) * real(target) + real(0.09375) * real(old)) };
+        state.bw[i] = if new < 0.015625 { 0.0 } else { new };
+        state.previous[i] = mode;
+    }
+}
+
+fn predict(low: &[[C; 32]; 40], p: usize) -> (C, C)
+    requires { p < 32 }
+{
+    let (mut ab, mut ac, mut bc) = (ZERO, ZERO, ZERO);
+    let (mut bb, mut cc) = (0.0f32, 0.0f32);
+    for i in 2..40 {
+        let (a, b, c) = (low[i][p], low[i - 1][p], low[i - 2][p]);
+        ab = ab.plus(a.times(b.conj()));
+        ac = ac.plus(a.times(c.conj()));
+        bc = bc.plus(b.times(c.conj()));
+        bb = sample(real(bb) + real(b.energy()));
+        cc = sample(real(cc) + real(c.energy()));
+    }
+    let det = sample(real(bb) * real(cc) - real(bc.energy()) / real(1.000001));
+    let y = if det != 0.0 { ab.times(bc).minus(ac.scale(bb)).scale(sample(real(1.0) / real(det))) } else { ZERO };
+    let x = if bb != 0.0 { ab.plus(y.times(bc.conj())).scale(sample(-real(1.0) / real(bb))) } else { ZERO };
+    if x.energy() < 16.0 && y.energy() < 16.0 { (x, y) } else { (ZERO, ZERO) }
+}
+
+/// Reconstruct a subband in the time range of this frame. The two
+/// history slots before it supply the order-two prediction filter.
+fn generate(state: &High, frame: &SbrFrame, start: usize, end: usize, out: &mut Matrix) -> Result<(), Error> {
+    let b = &frame.bands;
+    if start > end || end > 38 || b.n > 64 || b.high[b.n] > 64 { return Err(Error::Invalid); }
+    let mut computed = [false; 32];
+    let mut lpc = [(ZERO, ZERO); 32];
+    for k in b.high[0] as usize..b.high[b.n] as usize {
+        let p = b.source[k] as usize;
+        if p == 32 { continue; }
+        let q = b.noise[k] as usize;
+        if p > 32 || q >= 5 { return Err(Error::Invalid); }
+        if !computed[p] {
+            lpc[p] = predict(&state.low, p);
+            computed[p] = true;
+        }
+        let bw = state.bw[q];
+        let a = lpc[p].0.scale(bw);
+        let c = lpc[p].1.scale(sample(real(bw) * real(bw)));
+        for i in start..end {
+            out.x[i][k] = state.low[i + 2][p].plus(a.times(state.low[i + 1][p])).plus(c.times(state.low[i][p]));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Energy {
+    current: f32,
+    target: f32,
+    level: Level,
+    sine: f32,
+}
+
+const NONE: Energy = Energy { current: 0.0, target: 0.0, level: OFF, sine: 0.0 };
+
+fn uncouple(level: i32, pan: i32, coupled: bool, right: bool) -> f32 {
+    let base = real(gain(level));
+    if !coupled { return sample(base); }
+    let index = if right { pan.saturating_neg() } else { pan };
+    sample(base * 2.0 / (real(1.0) + real(gain(index))))
+}
+
+/// One envelope at a time, in the standard's signed 16-bit PCM units.
+/// Accumulate per subband or pool the whole envelope band as signalled.
+fn energy(frame: &SbrFrame, right: bool, e: usize, state: &High, out: &Matrix, transient: bool,
+    all: &mut [Energy; 64]) -> Result<(), Error>
+{
+    let b = &frame.bands;
+    let ch = if right { &frame.right } else { &frame.left };
+    let level = if frame.coupled { &frame.left } else { ch };
+    let g = ch.grid;
+    if e >= 5 || b.n > 64 { return Err(Error::Invalid); }
+    let start = g.edge[e] as usize;
+    let end = g.edge[e + 1] as usize;
+    if end > 38 || end <= start { return Err(Error::Invalid); }
+    let bands = if g.high[e] { &b.high } else { &b.low };
+    let count = if g.high[e] { b.n } else { (b.n + 1) / 2 };
+    let step = if g.coarse { 4 } else { 2 };
+    let q = (e >= g.middle) as usize;
+    for j in 0..count {
+        let from = bands[j] as usize;
+        let to = bands[j + 1] as usize;
+        if from >= to || to > 64 { return Err(Error::Invalid); }
+        let mut total = real(0.0);
+        let mut tone = false;
+        for k in from..to {
+            let mut sum = real(0.0);
+            for i in start..end { sum += real(out.x[i][k].energy()); }
+            total += sum;
+            all[k].current = sample(sum / real((end - start) as u8 as f32));
+            if ch.sine[k] && (e as i32 >= g.attack || state.sine[k]) { tone = true; }
+        }
+        let average = total / real(((to - from) * (end - start)) as u16 as f32);
+        let env = 24 + step * level.env[e][from] as i32;
+        let pan = 48 - step * frame.right.env[e][from] as i32;
+        let target = uncouple(env, pan, frame.coupled, right);
+        for k in from..to {
+            let band = b.noise[k] as usize;
+            if band >= 5 { return Err(Error::Invalid); }
+            let floor = 24 - 4 * level.noise[q][band] as i32;
+            let balance = 48 - 4 * frame.right.noise[q][band] as i32;
+            let noise = real(uncouple(floor, balance, frame.coupled, right));
+            let current = if b.interpolate { real(all[k].current) } else { average };
+            let signal = real(target) / (real(1.0) + noise);
+            let tonal = ch.sine[k] && (e as i32 >= g.attack || state.sine[k]);
+            let scaled = if tone { signal * noise } else if transient { real(target) } else { signal };
+            all[k] = Energy {
+                current: sample(current), target,
+                level: Level {
+                    gain: sample((scaled / (real(1.0) + current)).sqrt()),
+                    noise: sample((signal * noise).sqrt()),
+                },
+                sine: if tonal { sample(signal.sqrt()) } else { 0.0 },
+            };
+        }
+    }
+    Ok(())
+}
+
+/// The limiter caps amplification within each limiter group. Restore
+/// its target energy after limiting, with at most 4 dB of boost.
+fn limit(all: &mut [Energy; 64], from: usize, to: usize, transient: bool, gain_index: u8)
+    requires { (from ≤ to) × (to ≤ 64) }
+{
+    let (mut target, mut current) = (real(1.0e-12), real(1.0e-12));
+    for k in from..to {
+        target += real(all[k].target);
+        current += real(all[k].current);
+    }
+    let factor = [0.70795f32, 1.0, 1.41254, 1.0e10][(gain_index & 3) as usize];
+    let max = (target / current).sqrt() * real(factor);
+    let max = if max > real(1.0e5) { real(1.0e5) } else { max };
+    let mut adjusted = real(1.0e-12);
+    for k in from..to {
+        let band = &mut all[k];
+        let g = real(band.level.gain);
+        if g > max {
+            band.level.noise = sample(real(band.level.noise) * max / g);
+            band.level.gain = sample(max);
+        }
+        let value = real(band.level.gain);
+        let sine = real(band.sine);
+        adjusted += real(band.current) * value * value + sine * sine;
+        if !transient && band.sine == 0.0 {
+            adjusted += real(band.level.noise) * real(band.level.noise);
+        }
+    }
+    let boost = (target / adjusted).sqrt();
+    let boost = if boost > real(1.584893192) { real(1.584893192) } else { boost };
+    for k in from..to {
+        let band = &mut all[k];
+        band.level.gain = sample(real(band.level.gain) * boost);
+        band.level.noise = sample(real(band.level.noise) * boost);
+        band.sine = sample(real(band.sine) * boost);
+    }
+}
+
+fn smooth(state: &mut High, k: usize, level: Level, enabled: bool) -> Level
+    requires { k < 64 }
+{
+    let weights = [0.3015028324f32, 0.2181694991, 0.1151638343, 0.0318305009];
+    let mut g = real(level.gain) / 3.0;
+    let mut q = real(level.noise) / 3.0;
+    let mut prev = level;
+    for j in 0..4 {
+        let old = state.levels[j][k];
+        state.levels[j][k] = prev;
+        prev = old;
+        if enabled {
+            g += real(weights[j]) * real(old.gain);
+            q += real(weights[j]) * real(old.noise);
+        }
+    }
+    if enabled { Level { gain: sample(g), noise: sample(q) } } else { level }
+}
+
+fn adjust(frame: &SbrFrame, right: bool, state: &mut High, out: &mut Matrix) -> Result<(), Error> {
+    let b = &frame.bands;
+    let side = if right { &frame.right } else { &frame.left };
+    let g = side.grid;
+    if b.n > 64 || g.count > 5 { return Err(Error::Invalid); }
+    let lo = b.high[0] as usize;
+    let hi = b.high[b.n] as usize;
+    if hi > 64 || lo >= hi { return Err(Error::Invalid); }
+    for e in 0..g.count {
+        let transient = e as i32 == g.attack || (e == 0 && state.attack);
+        let mut all = [NONE; 64];
+        energy(frame, right, e, state, out, transient, &mut all)?;
+        let mut from = lo;
+        for k in lo + 1..hi + 1 {
+            if b.limit[k] {
+                if from > k { return Err(Error::Invalid); }
+                limit(&mut all, from, k, transient, b.gain);
+                from = k;
+            }
+        }
+        if e == 0 && frame.reset {
+            for j in 0..4 {
+                for k in lo..hi { state.levels[j][k] = all[k].level; }
+            }
+        }
+        if g.edge[e + 1] > 38 { return Err(Error::Invalid); }
+        for i in g.edge[e] as usize..g.edge[e + 1] as usize {
+            let phase = state.phase % 4;
+            let sign = if phase < 2 { 1.0 } else { -1.0 };
+            for k in lo..hi {
+                let band = all[k];
+                let level = smooth(state, k, band.level, b.smooth && !transient);
+                let index = (state.index % 512 + 1) % 512;
+                state.index = index;
+                // A discarded patch contributes zero signal, but still
+                // receives the envelope's noise or sinusoid.
+                let mut x = out.x[i][k].scale(level.gain);
+                if band.sine != 0.0 {
+                    let a = sample(real(band.sine) * real(sign));
+                    let tone = if phase % 2 == 0 { C { re: a, im: 0.0 } }
+                        else { C { re: 0.0, im: if k % 2 == 0 { a } else { -a } } };
+                    x = x.plus(tone);
+                } else if !transient {
+                    let (re, im) = NOISE[index];
+                    x = x.plus(C { re, im }.scale(level.noise));
+                }
+                out.x[i][k] = x;
+            }
+            state.phase = (phase + 1) % 4;
+        }
+    }
+    state.attack = g.attack == g.count as i32;
+    // Remember only the harmonics active in the last envelope.
+    // A trailing-border attack has not started any new ones yet.
+    for k in 0..64 {
+        state.sine[k] = side.sine[k] && (g.attack < g.count as i32 || state.sine[k]);
+    }
+    Ok(())
+}
+
+/// 32 new time slots and eight old ones. The 38 slots starting at index
+/// two supply both a six-slot synthesis delay and the PS lookahead.
+pub fn reconstruct(frame: &SbrFrame, right: bool, samples: &[f32], state: &mut High,
+    out: &mut Matrix, scratch: &mut QmfScratch) -> Result<(), Error>
+{
+    let (mut re, mut im) = ([0.0; 1024], [0.0; 1024]);
+    if qmf::split(samples, &mut state.past, &mut re, &mut im, scratch).is_err() {
+        return Err(Error::Invalid);
+    }
+    for i in 0..8 { state.low[i] = state.low[i + 32]; }
+    for i in 0..32 {
+        for k in 0..32 {
+            let j = i * 32 + k;
+            state.low[i + 8][k] = C { re: re[j], im: im[j] }.scale(32768.0);
+        }
+    }
+    let side = if right { &frame.right } else { &frame.left };
+    let g = side.grid;
+    if g.count > 5 { return Err(Error::Invalid); }
+    let start = g.edge[0] as usize;
+    let end = g.edge[g.count] as usize;
+    let active = frame.bands.key != 0;
+    let cross = if active { frame.bands.high[0] as usize } else { 32 };
+    if start > 6 || end > 38 || cross > 32 { return Err(Error::Invalid); }
+    for i in 0..start { out.x[i] = state.tail[i]; }
+    for i in start..38 {
+        out.x[i] = [ZERO; 64];
+        for k in 0..cross { out.x[i][k] = state.low[i + 2][k]; }
+    }
+    if frame.reset {
+        state.index = 0;
+        state.previous = [0; 5];
+        state.bw = [0.0; 5];
+        state.sine = [false; 64];
+        state.attack = false;
+    }
+    if active {
+        chirp(state, side);
+        generate(state, frame, start, end, out)?;
+        adjust(frame, right, state, out)?;
+    }
+    for i in 0..6 { state.tail[i] = out.x[i + 32]; }
+    Ok(())
+}
+
+/// Figure 4.44 is the even output of Figure 4.43 with the upper half
+/// zeroed. Both forms therefore use the same 64-point synthesis bank.
+pub fn synthesize_bands(bands: &Matrix, past: &mut [f32], samples: &mut [f32], scratch: &mut QmfScratch) -> Result<(), Error>
+    ensures { (length past.new ≡ length past.old) × (length samples.new ≡ length samples.old) }
+{
+    let count = samples.len();
+    if count != 1024 && count != 2048 { return Err(Error::Invalid); }
+    let (mut re, mut im) = ([0.0; 2048], [0.0; 2048]);
+    for i in 0..32 {
+        for k in 0..count / 32 {
+            let x = bands.x[i][k].scale(1.0 / 32768.0);
+            re[64 * i + k] = x.re;
+            im[64 * i + k] = x.im;
+        }
+    }
+    let mut pcm = [0.0; 2048];
+    if qmf::join(&re, &im, past, &mut pcm, scratch).is_err() { return Err(Error::Invalid); }
+    let step = if count == 1024 { 2 } else { 1 };
+    for i in 0..count {
+        let value = pcm[i * step];
+        if !(value.abs() <= f32::from_bits(0x7f7fffff)) { return Err(Error::Invalid); }
+        samples[i] = value;
+    }
+    Ok(())
+}

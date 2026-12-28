@@ -9,6 +9,7 @@ fn replay() {
 			"aac_asc" => aac_asc(&seed),
 			"aac_adts" => aac_adts(&seed),
 			"aac_decode" => aac_decode(&seed),
+			"aac_sbr" => aac_sbr(&seed),
 			_ => panic!("unknown target {name}"),
 		}
 	}
@@ -22,6 +23,7 @@ fn regressions() -> std::io::Result<()> {
 		("aac_asc", aac_asc as fn(&[u8])),
 		("aac_adts", aac_adts),
 		("aac_decode", aac_decode),
+		("aac_sbr", aac_sbr),
 	] {
 		let dir = root.join(name);
 		if dir.try_exists()? {

@@ -1,4 +1,4 @@
-use crate::api::{self, Config, Error, QmfScratch, Scratch};
+use crate::api::{self, Config, Error, High, Matrix, QmfScratch, SbrFrame, Scratch, Signal, Stereo};
 use std::fmt;
 
 impl fmt::Display for Error {
@@ -14,12 +14,13 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+#[derive(Clone, Copy)]
 struct History {
 	window: u8,
 	overlap: [f32; 1024],
 }
 
-/// An AAC-LC decoder. Construction allocates all scratch and fixes the
+/// An AAC-LC and HE-AAC decoder. Construction allocates all scratch and fixes the
 /// output shape. Each call consumes exactly one packet in the chosen framing.
 pub struct Decoder {
 	config: Config,
@@ -30,15 +31,23 @@ pub struct Decoder {
 	spectra: Vec<f32>,
 	pcm: Vec<f32>,
 	scratch: Box<Scratch>,
-	upsample: Option<Upsample>,
+	fills: Vec<u32>,
+	he: Option<Extension>,
 }
 
 impl Decoder {
-	/// RFC 6381 codec strings identifying the LC core.
+	/// RFC 6381 codec strings for AAC-LC, HE-AAC and HE-AAC v2.
 	pub fn supports(codec: &str) -> bool {
-		["mp4a.40.2", "mp4a.40.02", "mp4a.67"]
-			.iter()
-			.any(|s| s.eq_ignore_ascii_case(codec))
+		[
+			"mp4a.40.2",
+			"mp4a.40.02",
+			"mp4a.67",
+			"mp4a.40.5",
+			"mp4a.40.05",
+			"mp4a.40.29",
+		]
+		.iter()
+		.any(|s| s.eq_ignore_ascii_case(codec))
 	}
 
 	/// Raw access units described by an MPEG-4 AudioSpecificConfig.
@@ -56,7 +65,9 @@ impl Decoder {
 		let n = usize::from(l.front + l.side + l.back + l.lfe);
 		let doubled = config.rate != config.core_rate;
 		// number_of_raw_data_blocks_in_frame is two bits.
-		let slots = if adts { 4 * n } else { n };
+		let blocks = if adts { 4 } else { 1 };
+		let slots = blocks * n;
+		let channels = usize::from(config.channels);
 		Self {
 			config,
 			adts,
@@ -70,9 +81,10 @@ impl Decoder {
 				.collect(),
 			windows: vec![0; slots],
 			spectra: vec![0.0; slots * 1024],
-			pcm: vec![0.0; slots * if doubled { 2048 } else { 1024 }],
+			pcm: vec![0.0; blocks * channels * if doubled { 2048 } else { 1024 }],
 			scratch: Box::new(Scratch::new()),
-			upsample: doubled.then(|| Upsample::new(n)),
+			fills: vec![0; slots],
+			he: (!matches!(config.sbr, Signal::Absent)).then(|| Extension::new(n, channels)),
 		}
 	}
 
@@ -83,7 +95,11 @@ impl Decoder {
 
 	/// Samples per output channel in one access unit.
 	pub fn frame_len(&self) -> usize {
-		if self.upsample.is_some() { 2048 } else { 1024 }
+		if self.config.rate != self.config.core_rate {
+			2048
+		} else {
+			1024
+		}
 	}
 
 	/// Samples per channel for a packet. ADTS groups one to four blocks.
@@ -104,10 +120,7 @@ impl Decoder {
 			return Err(Error::Invalid);
 		}
 		self.render(packet, n)?;
-		for (dst, src) in planes
-			.iter_mut()
-			.zip(self.pcm[..n * self.history.len()].chunks_exact(n).cycle())
-		{
+		for (dst, src) in planes.iter_mut().zip(self.pcm.chunks_exact(n)) {
 			dst[..n].copy_from_slice(src);
 		}
 		Ok(n)
@@ -124,12 +137,7 @@ impl Decoder {
 		} else if channels == 2 && n == 1024 && self.history.len() == 2 {
 			api::interleave(&self.pcm[..n], &self.pcm[n..2 * n], dst).map_err(|_| Error::Invalid)?;
 		} else {
-			for (ch, src) in self.pcm[..n * self.history.len()]
-				.chunks_exact(n)
-				.cycle()
-				.take(channels)
-				.enumerate()
-			{
+			for (ch, src) in self.pcm.chunks_exact(n).take(channels).enumerate() {
 				for (sample, value) in dst[ch..].iter_mut().step_by(channels).zip(src) {
 					*sample = *value;
 				}
@@ -142,16 +150,30 @@ impl Decoder {
 		let step = self.frame_len();
 		let channels = self.history.len();
 		let slots = n / step * channels;
-		self.seed = api::packet(
+		let seed = api::packet(
 			packet,
+			&mut self.fills[..slots],
 			self.adts,
 			self.config,
 			self.seed,
 			&mut self.windows[..slots],
 			&mut self.spectra[..slots * 1024],
 		)?;
+		// HE reconstruction is stateful and can reject a later payload.
+		// Stage its filter state, including the core overlap, as one packet.
+		if let Some(ext) = &mut self.he {
+			ext.work.copy_from_slice(&ext.saved);
+			ext.core.copy_from_slice(&self.history);
+			if let Some(ps) = &mut ext.ps {
+				*ps.work = *ps.saved;
+			}
+		}
 		for block in 0..n / step {
-			for (i, h) in self.history.iter_mut().enumerate() {
+			for (i, saved) in self.history.iter_mut().enumerate() {
+				let h = match &mut self.he {
+					Some(ext) => &mut ext.core[i],
+					None => saved,
+				};
 				let slot = block * channels + i;
 				let dst = &mut self.pcm[i * n + block * step..][..step];
 				api::render(
@@ -164,27 +186,107 @@ impl Decoder {
 				)
 				.map_err(|_| Error::Invalid)?;
 				h.window = self.windows[slot];
-				if let Some(up) = &mut self.upsample {
-					api::upsample(dst, &mut up.past[i], &mut up.joined[i], &mut up.scratch)
-						.map_err(|_| Error::Invalid)?;
+				if let Some(ext) = &mut self.he {
+					let span = self.fills[slot];
+					let right = span == 1;
+					let element = if right {
+						i.checked_sub(1).ok_or(Error::Invalid)?
+					} else {
+						i
+					};
+					if !right {
+						api::side_info(packet, span, self.config, &mut ext.work[i].frame)?;
+					}
+					let frame = ext.work[element].frame;
+					let state = &mut ext.work[i];
+					api::reconstruct(
+						&frame,
+						right,
+						&dst[..1024],
+						&mut state.high,
+						&mut ext.bands,
+						&mut ext.scratch,
+					)?;
+					let stereo = if let Some(ps) = &mut ext.ps {
+						api::stereo_bands(&frame, &mut ps.work, &mut ext.bands, &mut ps.right)?
+					} else {
+						false
+					};
+					api::synthesize_bands(&ext.bands, &mut state.joined, dst, &mut ext.scratch)?;
+					if let Some(ps) = &mut ext.ps {
+						let (left, right) = self.pcm.split_at_mut(n);
+						let out = &mut right[block * step..][..step];
+						if stereo {
+							api::synthesize_bands(&ps.right, &mut ext.work[1].joined, out, &mut ext.scratch)?;
+						} else {
+							out.copy_from_slice(&left[block * step..][..step]);
+							ext.work[1].joined = ext.work[0].joined;
+						}
+					}
 				}
 			}
 		}
+		if let Some(ext) = &mut self.he {
+			std::mem::swap(&mut ext.saved, &mut ext.work);
+			std::mem::swap(&mut self.history, &mut ext.core);
+			if let Some(ps) = &mut ext.ps {
+				std::mem::swap(&mut ps.saved, &mut ps.work);
+			}
+		}
+		self.seed = seed;
 		Ok(())
 	}
 }
 
-struct Upsample {
-	scratch: Box<QmfScratch>,
-	past: Vec<[f32; 288]>,
-	joined: Vec<[f32; 1152]>,
+#[derive(Clone, Copy)]
+struct State {
+	frame: SbrFrame,
+	high: High,
+	joined: [f32; 1152],
 }
-impl Upsample {
-	fn new(n: usize) -> Self {
+
+struct Parametric {
+	saved: Box<Stereo>,
+	work: Box<Stereo>,
+	right: Box<Matrix>,
+}
+
+struct Extension {
+	ps: Option<Parametric>,
+	scratch: Box<QmfScratch>,
+	bands: Box<Matrix>,
+	saved: Vec<State>,
+	work: Vec<State>,
+	core: Vec<History>,
+}
+
+impl Extension {
+	fn new(n: usize, channels: usize) -> Self {
+		let saved = vec![
+			State {
+				frame: SbrFrame::new(),
+				high: High::new(),
+				joined: [0.0; 1152],
+			};
+			channels
+		];
 		Self {
 			scratch: Box::new(QmfScratch::new()),
-			past: vec![[0.0; 288]; n],
-			joined: vec![[0.0; 1152]; n],
+			bands: Box::new(Matrix::new()),
+			ps: (n == 1 && channels == 2).then(|| Parametric {
+				saved: Box::new(Stereo::new()),
+				work: Box::new(Stereo::new()),
+				right: Box::new(Matrix::new()),
+			}),
+			work: saved.clone(),
+			saved,
+			core: vec![
+				History {
+					window: 0,
+					overlap: [0.0; 1024]
+				};
+				n
+			],
 		}
 	}
 }

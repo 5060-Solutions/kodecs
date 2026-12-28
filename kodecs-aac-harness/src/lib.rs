@@ -1,5 +1,6 @@
 //! The filterbank of ISO/IEC 14496-3 as the standard writes it, in `f64`, which the tests compare with.
 #![forbid(unsafe_code)]
+pub mod he;
 
 use kodecs_aac::internals::{Sequence, Shape};
 use std::f64::consts::PI;

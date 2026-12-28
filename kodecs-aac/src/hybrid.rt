@@ -1,0 +1,279 @@
+//! Parametric Stereo synthesis (ISO/IEC 14496-3, 8.6). Process one
+//! hybrid time slot at a time. The first five bands need six past and
+//! six future QMF slots, the latter already available from SBR.
+use crate::bands::{real, sample};
+use crate::error::Error;
+use crate::he_tables as t;
+use crate::hf::{C, Matrix, ZERO};
+use crate::ps::{self, Parameters};
+use crate::sbr::SbrFrame;
+
+#[derive(Clone, Copy, Drop)]
+struct Mix {
+    h: [C; 4],
+    ipd: [u8; 2],
+    opd: [u8; 2],
+}
+
+const EMPTY: Mix = Mix { h: [ZERO; 4], ipd: [0; 2], opd: [0; 2] };
+
+#[derive(Clone, Copy, Drop)]
+struct Power {
+    peak: f32,
+    average: f32,
+    difference: f32,
+}
+
+const QUIET: Power = Power { peak: 0.0, average: 0.0, difference: 0.0 };
+
+#[derive(Clone, Copy, Drop)]
+pub struct Stereo {
+    wide: bool,
+    low: [[C; 5]; 44],
+    power: [Power; 34],
+    delay: [[C; 14]; 91],
+    pass: [[[C; 5]; 3]; 50],
+    cursor: usize,
+    mix: [Mix; 34],
+}
+
+impl Stereo {
+    pub fn new() -> Stereo {
+        Stereo {
+            wide: false, low: [[ZERO; 5]; 44], power: [QUIET; 34], delay: [[ZERO; 14]; 91],
+            pass: [[[ZERO; 5]; 3]; 50], cursor: 0, mix: [EMPTY; 34],
+        }
+    }
+}
+
+#[inline(always)]
+fn complex(pair: (f32, f32)) -> C { C { re: pair.0, im: pair.1 } }
+
+/// Fold the two negative-frequency pairs of the 8-way split at table
+/// generation time. Unsplit channels pass through without modulation.
+fn analyze(state: &Stereo, mono: &[C; 64], slot: usize, row: &mut [C; 91]) -> Result<(), Error>
+    requires { slot < 32 }
+{
+    let (split, first, offset) = if state.wide { (32usize, 10usize, 27usize) } else { (10, 0, 7) };
+    for k in 0..split {
+        let p = t::QMF[first + k] as usize;
+        if p >= 5 { return Err(Error::Invalid); }
+        let mut sum = ZERO;
+        for i in 0..13 {
+            let tap = complex(t::HYBRID[13 * (first + k) + i]);
+            sum = sum.plus(tap.times(state.low[slot + i][p]));
+        }
+        row[k] = sum;
+    }
+    for k in split..64 + offset { row[k] = mono[k - offset]; }
+    Ok(())
+}
+
+/// Transient suppression, with a separate peak detector per parameter band.
+fn attenuation(p: &mut Power, energy: f32) -> f32 {
+    let decay = real(p.peak) * 0.7659283384;
+    let peak = if decay > real(energy) { decay } else { real(energy) };
+    p.peak = sample(peak);
+    let average = real(p.average) + (real(energy) - real(p.average)) * 0.25;
+    let diff = real(p.difference) + (peak - real(energy) - real(p.difference)) * 0.25;
+    p.average = sample(average);
+    p.difference = sample(diff);
+    if diff * 1.5 > average { sample(average / (diff * 1.5)) } else { 1.0 }
+}
+
+/// The low hybrid bands feed three cascaded all-pass sections, the
+/// rest use pure delays of fourteen slots and one slot respectively.
+fn decorrelate(state: &mut Stereo, k: usize, x: C) -> C
+    requires { k < 91 }
+{
+    let (count, cutoff, first) = if state.wide { (50usize, 32usize, 30usize) } else { (30, 10, 0) };
+    let length = if k < count { 2 } else if k < count + 12 { 14 } else { 1 };
+    let head = state.cursor % length;
+    let old = state.delay[k][head];
+    state.delay[k][head] = x;
+    if k >= count { return old; }
+    let at = 4 * (first + k);
+    let mut y = old.times(complex(t::ROTATION[at]));
+    let decay = real(1.0) - real(k.saturating_sub(cutoff) as u8 as f32) * 0.05;
+    let a = [0.6514390575f32, 0.5647181220, 0.4895416596];
+    for stage in 0..3 {
+        let pos = state.cursor % (3 + stage);
+        let delayed = state.pass[k][stage][pos].times(complex(t::ROTATION[at + stage + 1]));
+        let coeff = sample(decay * real(a[stage]));
+        let next = y.plus(delayed.scale(coeff));
+        state.pass[k][stage][pos] = next;
+        y = delayed.minus(next.scale(coeff));
+    }
+    y
+}
+
+// Table 8.47. The two interpolated bands sit halfway between the
+// indicated source and its successor.
+const BAND: [usize; 34] = [
+    0, 0, 1, 2, 2, 3, 4, 4, 5, 5, 6, 7, 8, 8, 9, 9, 10,
+    11, 12, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18, 18, 18, 19, 19,
+];
+
+fn index(values: &[i8; 34], mode: u8, wide: bool, b: usize) -> i32
+    requires { b < 34 }
+{
+    let n = ps::width(mode, false);
+    if n == 0 { return 0; }
+    if n == 34 { return values[b] as i32; }
+    let scale = if n == 10 { 2 } else { 1 };
+    if !wide { return values[b / scale] as i32; }
+    let from = BAND[b].min(19);
+    let first = values[from / scale] as i32;
+    if b == 1 || b == 4 { (first + values[(from + 1) / scale] as i32) / 2 } else { first }
+}
+
+fn phase(history: &mut [u8; 2], current: i32) -> C {
+    let a = complex(t::PHASE[(history[0] & 7) as usize]);
+    let b = complex(t::PHASE[(history[1] & 7) as usize]);
+    let value = (current & 7) as u8;
+    *history = [history[1], value];
+    let z = a.scale(0.25).plus(b.scale(0.5)).plus(complex(t::PHASE[value as usize]));
+    z.scale(sample(real(1.0) / real(z.energy()).sqrt()))
+}
+
+fn coefficients(ps: &Parameters, wide: bool, e: usize, b: usize, mix: &mut Mix) -> Result<(), Error>
+    requires { (e < 5) × (b < 34) }
+{
+    let row = &ps.rows[e];
+    let iid = index(&row.iid, ps.iid, wide, b);
+    let icc = index(&row.icc, ps.icc, wide, b);
+    let fine = ps.iid >= 3 && ps.iid < 6;
+    let mode_b = ps.icc >= 3 && ps.icc < 6;
+    if iid < -15 || iid > 15 || icc < 0 || icc > 7 { return Err(Error::Invalid); }
+    if !fine && (iid < -7 || iid > 7) { return Err(Error::Invalid); }
+    let base = if fine { iid + 30 } else { iid + 7 };
+    if base < 0 || base >= 46 { return Err(Error::Invalid); }
+    let at = 8 * (base as usize + 46 * mode_b as usize) + icc as usize;
+    let h = t::MIX[at];
+    let one = C { re: 1.0, im: 0.0 };
+    let (l, r) = if ps.phase && b < (if wide { 17 } else { 11 }) {
+        let ipd = phase(&mut mix.ipd, index(&row.ipd, ps.iid, wide, b));
+        let opd = phase(&mut mix.opd, index(&row.opd, ps.iid, wide, b));
+        (opd, opd.times(ipd.conj()))
+    } else { (one, one) };
+    mix.h = [l.scale(h[0]), r.scale(h[1]), l.scale(h[2]), r.scale(h[3])];
+    Ok(())
+}
+
+/// When a header changes hybrid resolution the decorrelator is reset.
+/// Retain the previous matrix in the new resolution for interpolation.
+fn switch(state: &mut Stereo, wide: bool) {
+    let old = state.mix;
+    state.wide = wide;
+    state.power = [QUIET; 34];
+    state.delay = [[ZERO; 14]; 91];
+    state.pass = [[[ZERO; 5]; 3]; 50];
+    state.mix = [EMPTY; 34];
+    if wide {
+        for b in 0..34 {
+            let from = BAND[b].min(19);
+            state.mix[b].h = old[from].h;
+            if b == 1 || b == 4 {
+                for j in 0..4 {
+                    state.mix[b].h[j] = old[from].h[j].plus(old[from + 1].h[j]).scale(0.5);
+                }
+            }
+        }
+    } else {
+        // Each row names the source bands. Repetition gives the 2:1
+        // and 1:2 weights of the four lowest bands.
+        let from = [0usize, 1, 3, 4, 6, 8, 10, 11, 12, 14, 16, 17, 18, 19, 20, 22, 24, 26, 28, 32];
+        let to = [2usize, 3, 5, 6, 8, 10, 11, 12, 14, 16, 17, 18, 19, 20, 22, 24, 26, 28, 32, 34];
+        for b in 0..20 {
+            let a = from[b].min(33);
+            let z = to[b].min(34);
+            for j in 0..4 {
+                let mut sum = ZERO;
+                let mut n = 0u8;
+                for k in a..z {
+                    let twice = b < 4 && k == a + b % 2;
+                    sum = sum.plus(old[k].h[j].scale(if twice { 2.0 } else { 1.0 }));
+                    n = n.saturating_add(if twice { 2 } else { 1 });
+                }
+                state.mix[b].h[j] = sum.scale(sample(real(1.0) / real(n as f32)));
+            }
+        }
+    }
+}
+
+fn mix_slot(state: &mut Stereo, row: &[C; 91], h: &[[C; 4]; 34], l: &mut [C; 64], r: &mut [C; 64]) -> Result<(), Error> {
+    let (bands, count, split, first, offset, base) = if state.wide {
+        (34usize, 91usize, 32usize, 10usize, 27usize, 71usize)
+    } else { (20, 71, 10, 0, 7, 0) };
+    let mut ratios = [0.0f32; 34];
+    for k in 0..count {
+        let b = t::PARAM[base + k] as usize;
+        if b >= bands { return Err(Error::Invalid); }
+        ratios[b] = sample(real(ratios[b]) + real(row[k].energy()));
+    }
+    for b in 0..bands { ratios[b] = attenuation(&mut state.power[b], ratios[b]); }
+    *l = [ZERO; 64];
+    *r = [ZERO; 64];
+    for k in 0..count {
+        let b = t::PARAM[base + k] as usize;
+        if b >= bands { return Err(Error::Invalid); }
+        let s = row[k];
+        let d = decorrelate(state, k, s).scale(ratios[b]);
+        let mut m = h[b];
+        if if state.wide { k >= 9 && k <= 11 } else { k < 2 } {
+            for j in 0..4 { m[j] = m[j].conj(); }
+        }
+        let p = if k < split { t::QMF[first + k] as usize } else { k - offset };
+        if p >= 64 { return Err(Error::Invalid); }
+        l[p] = l[p].plus(s.times(m[0]).plus(d.times(m[2])));
+        r[p] = r[p].plus(s.times(m[1]).plus(d.times(m[3])));
+    }
+    // lcm(2, 3, 4, 5, 14) for the common ring cursor.
+    state.cursor = (state.cursor % 420 + 1) % 420;
+    Ok(())
+}
+
+pub fn stereo_bands(frame: &SbrFrame, state: &mut Stereo, left: &mut Matrix, right: &mut Matrix) -> Result<bool, Error> {
+    let ps = &frame.stereo;
+    if !ps.active {
+        *state = Stereo::new();
+        return Ok(false);
+    }
+    let wide = ps.iid % 3 == 2 || ps.icc % 3 == 2;
+    if wide != state.wide { switch(state, wide); }
+    for i in 0..6 { state.low[i] = state.low[i + 32]; }
+    for i in 0..38 {
+        for k in 0..5 { state.low[i + 6][k] = left.x[i][k]; }
+    }
+    if ps.count > 4 { return Err(Error::Invalid); }
+    let n = if wide { 34 } else { 20 };
+    let mut start = 0usize;
+    // 8.6.4.6.5. Hold the matrix after the final border, including
+    // an entire zero-envelope frame. Do not advance phase smoothing.
+    for e in 0..ps.count + 1 {
+        if start == 32 { break; }
+        let hold = e == ps.count;
+        let previous = state.mix;
+        let end = if hold { 32 } else { ps.end[e] as usize };
+        if end > 32 || start >= end { return Err(Error::Invalid); }
+        if !hold {
+            for b in 0..n { coefficients(ps, wide, e, b, &mut state.mix[b])?; }
+        }
+        for i in start..end {
+            let mut row = [ZERO; 91];
+            analyze(state, &left.x[i], i, &mut row)?;
+            let fraction = sample(real((i + 1 - start) as u8 as f32) / real((end - start) as u8 as f32));
+            let mut h = [[ZERO; 4]; 34];
+            for b in 0..n {
+                for j in 0..4 {
+                    let old = previous[b].h[j];
+                    h[b][j] = old.plus(state.mix[b].h[j].minus(old).scale(fraction));
+                }
+            }
+            mix_slot(state, &row, &h, &mut left.x[i], &mut right.x[i])?;
+        }
+        start = end;
+    }
+    if start != 32 { return Err(Error::Invalid); }
+    Ok(true)
+}

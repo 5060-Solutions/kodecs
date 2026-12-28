@@ -1,0 +1,247 @@
+//! ISO/IEC 14496-3, 4.6.18.3.2. Borders are absolute QMF bands. The
+//! envelopes address the same subbands at either frequency resolution.
+use crate::bits::BitReader;
+use crate::error::Error;
+use crate::he_tables as t;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Bands {
+    pub key: u32,
+    pub coarse: bool,
+    pub interpolate: bool,
+    pub smooth: bool,
+    pub gain: u8,
+    pub high: [u8; 65],
+    pub low: [u8; 65],
+    pub n: usize,
+    pub nq: usize,
+    pub noise: [u8; 64],
+    pub source: [u8; 64],
+    pub limit: [bool; 65],
+}
+
+pub const EMPTY: Bands = Bands {
+    key: 0, coarse: false, interpolate: false, smooth: false, gain: 0,
+    high: [0; 65], low: [0; 65], n: 0, nq: 0, noise: [0; 64],
+    source: [32; 64], limit: [false; 65],
+};
+
+fn edges(rate: u32, start: usize, stop: usize) -> Result<(u8, u8), Error> {
+    let (a, b) = match rate {
+        16000 => (&t::START_16000, &t::STOP_16000),
+        22050 => (&t::START_22050, &t::STOP_22050),
+        24000 => (&t::START_24000, &t::STOP_24000),
+        32000 => (&t::START_32000, &t::STOP_32000),
+        44100 => (&t::START_44100, &t::STOP_44100),
+        48000 => (&t::START_48000, &t::STOP_48000),
+        64000 => (&t::START_64000, &t::STOP_64000),
+        88200 => (&t::START_88200, &t::STOP_88200),
+        96000 => (&t::START_96000, &t::STOP_96000),
+        128000 => (&t::START_128000, &t::STOP_128000),
+        176400 => (&t::START_176400, &t::STOP_176400),
+        192000 => (&t::START_192000, &t::STOP_192000),
+        _ => return Err(Error::Unsupported),
+    };
+    if start >= 16 || stop > 15 { return Err(Error::Invalid); }
+    let lo = a[start];
+    let hi = if stop < 14 { b[stop] } else { ((stop as u16 - 12) * lo as u16).min(64) as u8 };
+    let span = if rate <= 32000 { 48 } else if rate == 44100 { 35 } else { 32 };
+    if lo == 0 || lo >= hi || hi > 64 || hi - lo > span { return Err(Error::Invalid); }
+    Ok((lo, hi))
+}
+
+const UNIT: u64 = 1 << 28;
+
+fn octaves(lo: u8, hi: u8) -> u64
+    ensures { result < 4294967296 }
+{
+    let a = t::LOG[lo.min(64) as usize];
+    let b = t::LOG[hi.min(64) as usize];
+    b.saturating_sub(a) as u64
+}
+
+fn sort(widths: &mut [u8; 64], count: usize) {
+    for i in 1..count.min(64) {
+        for j in 0..i {
+            let k = i - j;
+            let a = widths[k - 1];
+            if a <= widths[k] { break; }
+            widths[k - 1] = widths[k];
+            widths[k] = a;
+        }
+    }
+}
+
+/// For each geometric border, count the half-integers below it in
+/// log space. This avoids a powf dependency and iterative rounding drift.
+fn region(master: &mut [u8; 65], at: usize, lo: u8, hi: u8, scale: u8, warp: bool) -> Result<usize, Error> {
+    if lo == 0 || lo >= hi || hi > 64 || at >= 64 || scale > 3 { return Err(Error::Invalid); }
+    let mut widths = [0u8; 64];
+    let n = if scale == 0 {
+        let span = (hi - lo) as usize;
+        let step = if warp { 2 } else { 1 };
+        let count = if warp { 2 * ((span + 2) / 4) } else { 2 * (span / 2) };
+        if count > 64 { return Err(Error::Invalid); }
+        for i in 0..count {
+            widths[i] = if i + span < count * step { 1 }
+                else if i + 1 == count && count * step < span { step as u8 + 1 }
+                else { step as u8 };
+        }
+        count
+    } else {
+        let span = octaves(lo, hi);
+        let divisor = if warp { 13 * UNIT } else { 10 * UNIT };
+        let count = 2 * ((span * (7 - scale as u64) * 10 + divisor / 2) / divisor) as usize;
+        if count == 0 || count > 64 { return Err(Error::Invalid); }
+        let base = t::LOG[2 * lo as usize] as u64;
+        let mut prev = lo;
+        for i in 0..count {
+            let point = base + span * (i as u64 + 1) / count as u64;
+            let mut border = lo;
+            for j in lo as usize..hi as usize {
+                if t::LOG[2 * j + 1] as u64 > point { break; }
+                border = (j + 1) as u8;
+            }
+            if border <= prev { return Err(Error::Invalid); }
+            widths[i] = border - prev;
+            prev = border;
+        }
+        sort(&mut widths, count);
+        if at != 0 {
+            let largest = master[at].saturating_sub(master[at - 1]);
+            let change = largest.saturating_sub(widths[0]).min(widths[count - 1].saturating_sub(widths[0]) / 2);
+            widths[0] = widths[0].saturating_add(change);
+            widths[count - 1] = widths[count - 1].saturating_sub(change);
+            sort(&mut widths, count);
+        }
+        count
+    };
+    if n == 0 || n > 64 || at + n > 64 { return Err(Error::Invalid); }
+    master[at] = lo;
+    for i in 0..n {
+        master[at + i + 1] = master[at + i].saturating_add(widths[i]);
+    }
+    if master[at + n] != hi { return Err(Error::Invalid); }
+    Ok(at + n)
+}
+
+/// 4.6.18.6.3. Source and destination must have equal parity. The
+/// construction can first seek the 16 kHz boundary, then the last band.
+fn patches(master: &[u8; 65], n: usize, rate: u32, bands: &mut Bands) -> Result<(), Error> {
+    let start = master[0] as usize;
+    let cross = bands.high[0] as usize;
+    if n > 64 || rate == 0 || cross > 32 || start > cross { return Err(Error::Invalid); }
+    let goal = (2048000 + rate / 2) / rate;
+    let mut top = n;
+    for i in 0..n {
+        if master[i] as u32 >= goal { top = i; break; }
+    }
+    let mut used = start;
+    let mut next = cross;
+    let mut count = 0usize;
+    for _pass in 0..64 {
+        if top > 64 || used > 64 || next > 64 { return Err(Error::Invalid); }
+        let mut end = 0usize;
+        for j in 0..top + 1 {
+            let band = master[top - j] as usize;
+            if band + ((band + start) & 1) < start + used { end = band; break; }
+        }
+        if end > 64 || end == 0 { return Err(Error::Invalid); }
+        if end > next {
+            let width = end - next;
+            let offset = (end + start) & 1;
+            if width + offset > start { return Err(Error::Invalid); }
+            if end == master[n] as usize && count > 0 && width < 3 { return Ok(()); }
+            if count >= 5 { return Err(Error::Invalid); }
+            bands.limit[next] = true;
+            for k in next..end {
+                bands.source[k] = (start - width - offset + k - next) as u8;
+            }
+            count += 1;
+            used = end;
+            next = end;
+        } else { used = cross; }
+        if end == master[n] as usize { return Ok(()); }
+        if (master[top] as usize) < end + 3 { top = n; }
+    }
+    Err(Error::Invalid)
+}
+
+fn derived(b: &mut Bands, noise: u32, limiter: u32) -> Result<(), Error> {
+    let n = b.n;
+    if n == 0 || n > 64 || noise > 3 || limiter > 3 { return Err(Error::Invalid); }
+    let count = (n + 1) / 2;
+    let start = b.high[0] as usize;
+    let end = b.high[n] as usize;
+    if start > 32 || end > 64 || start >= end { return Err(Error::Invalid); }
+    let nq = ((noise as u64 * octaves(b.high[0], b.high[n]) + UNIT / 2) / UNIT).max(1) as usize;
+    if nq > 5 || nq > count { return Err(Error::Invalid); }
+    b.nq = nq;
+    b.low[0] = b.high[0];
+    for i in 1..count + 1 { b.low[i] = b.high[2 * i - n % 2]; }
+    let mut prev = 0usize;
+    for q in 0..nq {
+        if prev >= count { return Err(Error::Invalid); }
+        let next = prev + (count - prev) / (nq - q);
+        if next > count || b.low[next] > 64 { return Err(Error::Invalid); }
+        for k in b.low[prev] as usize..b.low[next] as usize { b.noise[k] = q as u8; }
+        prev = next;
+    }
+    // Merge low and internal patch borders, retaining adjacent patch
+    // borders even if they are closer than the limiter spacing.
+    let patch = b.limit;
+    b.limit = [false; 65];
+    b.limit[start] = true;
+    b.limit[end] = true;
+    if limiter != 0 {
+        let density = [0u8, 12, 20, 30][limiter as usize] as u64;
+        let mut low = [false; 65];
+        for i in 0..count {
+            if b.low[i] > 64 { return Err(Error::Invalid); }
+            low[b.low[i] as usize] = true;
+        }
+        let mut last = start;
+        for k in start + 1..end + 1 {
+            if !patch[k] && !low[k] && k != end { continue; }
+            if last > 64 { return Err(Error::Invalid); }
+            if octaves(last as u8, k as u8) * density * 10 < 49 * UNIT {
+                if !patch[k] && k != end { continue; }
+                if !patch[last] && last != start { b.limit[last] = false; }
+            }
+            b.limit[k] = true;
+            last = k;
+        }
+    }
+    Ok(())
+}
+
+pub fn header(bits: &mut BitReader<'_>, rate: u32) -> Result<Bands, Error> {
+    let mut b = EMPTY;
+    b.coarse = bits.flag()?;
+    let freq = bits.bits(11)?;
+    bits.skip(2)?;
+    let extra = bits.flag()?;
+    let adjust = bits.flag()?;
+    let shape = if extra { bits.bits(5)? } else { 22 };
+    let options = if adjust { bits.bits(6)? } else { 43 };
+    b.key = 65536 | (freq << 5) | shape;
+    b.gain = ((options >> 2) & 3) as u8;
+    b.interpolate = options & 2 != 0;
+    b.smooth = options & 1 == 0;
+    let (lo, hi) = edges(rate, (freq >> 7) as usize, ((freq >> 3) & 15) as usize)?;
+    let xover = (freq & 7) as usize;
+    let scale = (shape >> 3) as u8;
+    let alter = shape & 4 != 0;
+    let mut master = [0u8; 65];
+    let n = if scale != 0 && hi as u32 * 10000 > lo as u32 * 22449 {
+        if lo > 32 { return Err(Error::Invalid); }
+        let mid = region(&mut master, 0, lo, 2 * lo, scale, false)?;
+        region(&mut master, mid, 2 * lo, hi, scale, alter)?
+    } else { region(&mut master, 0, lo, hi, scale, scale == 0 && alter)? };
+    if n <= xover || n > 64 { return Err(Error::Invalid); }
+    b.n = n - xover;
+    b.high[..n - xover + 1].copy_from_slice(&master[xover..n + 1]);
+    patches(&master, n, rate, &mut b)?;
+    derived(&mut b, shape & 3, options >> 4)?;
+    Ok(b)
+}

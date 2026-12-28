@@ -118,6 +118,7 @@ fn compare(dir: &Path, name: &str) {
 	let mut overlap = vec![Vec::new(); map.len()];
 	let mut previous = vec![Shape::Sine; map.len()];
 	let mut spectrum = vec![0.0; pcm.len()];
+	let mut fills = vec![0; map.len()];
 	let mut codes = vec![0u8; map.len()];
 	let mut seed = 0x5a3c9e17; // The same as `Decoder::open`.
 	// Noise makes up every line of this one, and none of the others has any.
@@ -133,8 +134,26 @@ fn compare(dir: &Path, name: &str) {
 		decoder
 			.decode_interleaved(packet, &mut pcm)
 			.unwrap_or_else(|e| panic!("{name} at byte {pos}, {e}"));
-		spectra(packet, true, decoder.config(), !seed, &mut codes, &mut other).unwrap();
-		seed = spectra(packet, true, decoder.config(), seed, &mut codes, &mut spectrum).unwrap();
+		spectra(
+			packet,
+			&mut fills,
+			true,
+			decoder.config(),
+			!seed,
+			&mut codes,
+			&mut other,
+		)
+		.unwrap();
+		seed = spectra(
+			packet,
+			&mut fills,
+			true,
+			decoder.config(),
+			seed,
+			&mut codes,
+			&mut spectrum,
+		)
+		.unwrap();
 		let same = spectrum.iter().zip(&other).filter(|(a, b)| a == b).count();
 		assert_eq!(same, if noise { 0 } else { spectrum.len() }, "{name} at byte {pos}");
 		if noise {

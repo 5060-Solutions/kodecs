@@ -35,3 +35,10 @@ path = "fuzz_targets/aac_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "aac_sbr"
+path = "fuzz_targets/aac_sbr.rs"
+test = false
+doc = false
+bench = false

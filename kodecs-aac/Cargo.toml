@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-aac"
-description = "AAC-LC audio decoder with a verified Rattle core"
+description = "AAC-LC and HE-AAC audio decoder with a verified Rattle core"
 # src/bits.rt derives from ChromiumOS code (LICENSE-rbsp). The rest is MIT (LICENSE).
 license = "MIT AND BSD-3-Clause"
 repository.workspace = true

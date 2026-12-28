@@ -2,6 +2,14 @@
 targets = ["host", "asan", "wasm32", "armv7", "simd"]
 avx2 = true
 exports = [
+  "kodecs_aac::hybrid::impl-Stereo::new",
+  "kodecs_aac::hybrid::stereo_bands",
+  "kodecs_aac::hf::reconstruct",
+  "kodecs_aac::hf::synthesize_bands",
+  "kodecs_aac::hf::impl-High::new",
+  "kodecs_aac::hf::impl-Matrix::new",
+  "kodecs_aac::sbr::side_info",
+  "kodecs_aac::sbr::impl-SbrFrame::new",
   "kodecs_aac::filterbank::render",
   "kodecs_aac::qmf::upsample",
   "kodecs_aac::adts::adts_config",

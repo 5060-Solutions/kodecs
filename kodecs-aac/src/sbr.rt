@@ -1,0 +1,286 @@
+//! SBR side information, ISO/IEC 14496-3, tables 4.62–4.74.
+//! A Frame is also the reference for time deltas in the following block.
+use crate::bits::BitReader;
+use crate::config::{Config, Signal};
+use crate::error::Error;
+use crate::frequency::{self, Bands};
+use crate::he_tables as t;
+use crate::ps;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Grid {
+    pub count: usize,
+    pub edge: [u8; 6],
+    pub high: [bool; 5],
+    pub coarse: bool,
+    pub middle: usize,
+    pub attack: i32,
+}
+
+const FIXED: Grid = Grid {
+    count: 1, edge: [0, 32, 0, 0, 0, 0], high: [false; 5], coarse: false, middle: 1, attack: -1,
+};
+
+fn grid(bits: &mut BitReader<'_>, coarse: bool) -> Result<Grid, Error> {
+    let mut g = FIXED;
+    let class = bits.bits(2)?;
+    if class == 0 {
+        let n = 1usize << bits.bits(2)?;
+        if n > 4 { return Err(Error::Invalid); }
+        g.count = n;
+        g.coarse = n > 1 && coarse;
+        g.middle = (n / 2).max(1);
+        g.high = [bits.flag()?; 5];
+        for i in 1..n + 1 { g.edge[i] = (i * 32 / n) as u8; }
+        return Ok(g);
+    }
+    g.coarse = coarse;
+    let start = if class >= 2 { bits.bits8(2)? * 2 } else { 0 };
+    let end = if class != 2 { 32 + bits.bits8(2)? * 2 } else { 32 };
+    let left = if class >= 2 { bits.bits(2)? as usize } else { 0 };
+    let right = if class != 2 { bits.bits(2)? as usize } else { 0 };
+    let n = left + right + 1;
+    if n > 5 { return Err(Error::Invalid); }
+    g.count = n;
+    g.edge[0] = start;
+    g.edge[n] = end;
+    for i in 0..left {
+        g.edge[i + 1] = g.edge[i].saturating_add(4 + bits.bits8(2)? * 4);
+    }
+    for i in 0..right {
+        g.edge[n - i - 1] = g.edge[n - i].saturating_sub(4 + bits.bits8(2)? * 4);
+    }
+    let p = bits.bits(if n == 1 { 1 } else if n < 4 { 2 } else { 3 })? as usize;
+    if p > n { return Err(Error::Invalid); }
+    if class == 2 {
+        g.middle = if p == 0 { 1 } else if p == 1 { n - 1 } else { p - 1 };
+        if p > 1 { g.attack = p as i32 - 1; }
+    } else {
+        g.middle = if p < 2 { n - 1 } else { n + 1 - p };
+        if p > 0 { g.attack = (n + 1 - p) as i32; }
+    }
+    if n == 1 { g.middle = 1; }
+    for i in 0..n {
+        if g.edge[i] >= g.edge[i + 1] { return Err(Error::Invalid); }
+        g.high[if class == 1 { n - 1 - i } else { i }] = bits.flag()?;
+    }
+    Ok(g)
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Side {
+    pub grid: Grid,
+    dt: [bool; 7],
+    pub mode: [u8; 5],
+    // Expand to QMF resolution while reading. The first subband of
+    // each target band selects its reference for either resolution.
+    pub env: [[u8; 64]; 5],
+    pub noise: [[u8; 5]; 2],
+    pub sine: [bool; 64],
+}
+
+const SILENT: Side = Side {
+    grid: FIXED, dt: [false; 7], mode: [0; 5], env: [[0; 64]; 5],
+    noise: [[0; 5]; 2], sine: [false; 64],
+};
+
+fn directions(bits: &mut BitReader<'_>, side: &mut Side) -> Result<(), Error> {
+    let n = side.grid.count;
+    if n > 5 { return Err(Error::Invalid); }
+    for i in 0..n { side.dt[i] = bits.flag()?; }
+    side.dt[5] = bits.flag()?;
+    if n > 1 { side.dt[6] = bits.flag()?; }
+    Ok(())
+}
+
+fn inverse(bits: &mut BitReader<'_>, n: usize, side: &mut Side) -> Result<(), Error> {
+    if n > 5 { return Err(Error::Invalid); }
+    for i in 0..n { side.mode[i] = bits.bits8(2)?; }
+    Ok(())
+}
+
+pub fn delta(bits: &mut BitReader<'_>, root: usize) -> Result<i32, Error> {
+    let mut node = root;
+    // Longest code in either annex.
+    for _i in 0..20 {
+        if node >= t::TREE.len() { return Err(Error::Invalid); }
+        let edge = t::TREE[node][bits.flag()? as usize];
+        if edge < 0 { return Ok(edge as i32 + 64); }
+        node = edge as usize;
+    }
+    Err(Error::Invalid)
+}
+
+fn book(balance: bool, coarse: bool, time: bool) -> usize {
+    match (balance, coarse, time) {
+        (false, false, false) => t::F_HUFFMAN_ENV_1_5DB,
+        (false, false, true) => t::T_HUFFMAN_ENV_1_5DB,
+        (true, false, false) => t::F_HUFFMAN_ENV_BAL_1_5DB,
+        (true, false, true) => t::T_HUFFMAN_ENV_BAL_1_5DB,
+        (false, true, false) => t::F_HUFFMAN_ENV_3_0DB,
+        (false, true, true) => t::T_HUFFMAN_ENV_3_0DB,
+        (true, true, false) => t::F_HUFFMAN_ENV_BAL_3_0DB,
+        (true, true, true) => t::T_HUFFMAN_ENV_BAL_3_0DB,
+    }
+}
+
+fn envelopes(bits: &mut BitReader<'_>, b: &Bands, side: &mut Side, prev: &Side, balance: bool) -> Result<(), Error> {
+    let g = side.grid;
+    let old = prev.grid.count;
+    if b.n > 64 || old == 0 || old > 5 || g.count > 5 { return Err(Error::Invalid); }
+    let step = if balance { 2 } else { 1 };
+    for e in 0..g.count {
+        let time = side.dt[e];
+        let bands = if g.high[e] { &b.high } else { &b.low };
+        let n = if g.high[e] { b.n } else { (b.n + 1) / 2 };
+        let tree = book(balance, g.coarse, time);
+        let mut value = 0i32;
+        for j in 0..n {
+            let start = bands[j] as usize;
+            let end = bands[j + 1] as usize;
+            if end > 64 || start >= end { return Err(Error::Invalid); }
+            if time {
+                value = if e == 0 { prev.env[old - 1][start] } else { side.env[e - 1][start] } as i32;
+            }
+            let change = if j == 0 && !time {
+                bits.bits(7 - balance as u32 - g.coarse as u32)? as i32
+            } else { delta(bits, tree)? };
+            value = value.saturating_add(change.saturating_mul(step));
+            if value < 0 || value > 127 { return Err(Error::Invalid); }
+            side.env[e][start..end].fill(value as u8);
+        }
+    }
+    Ok(())
+}
+
+fn noise(bits: &mut BitReader<'_>, b: &Bands, side: &mut Side, prev: &Side, balance: bool) -> Result<(), Error> {
+    if b.nq > 5 { return Err(Error::Invalid); }
+    let step = if balance { 2 } else { 1 };
+    for e in 0..side.grid.count.min(2) {
+        let time = side.dt[5 + e];
+        let tree = if !time { book(balance, true, false) }
+            else if balance { t::T_HUFFMAN_NOISE_BAL_3_0DB } else { t::T_HUFFMAN_NOISE_3_0DB };
+        let mut value = 0i32;
+        for j in 0..b.nq {
+            if time {
+                value = if e == 0 { prev.noise[(prev.grid.count > 1) as usize][j] } else { side.noise[0][j] } as i32;
+            }
+            let change = if j == 0 && !time { bits.bits(5)? as i32 } else { delta(bits, tree)? };
+            value = value.saturating_add(change.saturating_mul(step));
+            if value < 0 || value > 30 { return Err(Error::Invalid); }
+            side.noise[e][j] = value as u8;
+        }
+    }
+    Ok(())
+}
+
+fn harmonics(bits: &mut BitReader<'_>, b: &Bands, side: &mut Side) -> Result<(), Error> {
+    if b.n > 64 { return Err(Error::Invalid); }
+    if bits.flag()? {
+        for i in 0..b.n {
+            let mid = (b.high[i] as usize + b.high[i + 1] as usize) / 2;
+            if mid >= 64 { return Err(Error::Invalid); }
+            side.sine[mid] = bits.flag()?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct SbrFrame {
+    pub bands: Bands,
+    pub reset: bool,
+    pub coupled: bool,
+    pub left: Side,
+    pub right: Side,
+    pub stereo: ps::Parameters,
+}
+
+impl SbrFrame {
+    pub fn new() -> SbrFrame {
+        SbrFrame { bands: frequency::EMPTY, reset: true, coupled: false, left: SILENT, right: SILENT, stereo: ps::EMPTY }
+    }
+}
+
+pub fn extension<'a>(bits: &mut BitReader<'a>) -> Result<BitReader<'a>, Error> {
+    let mut count = bits.bits(4)?;
+    if count == 15 { count += bits.bits(8)?; }
+    bits.take(8 * count)
+}
+
+/// Parse into staging storage. Commit only after the last ADTS block.
+pub fn side_info(data: &[u8], span: u32, config: Config, frame: &mut SbrFrame) -> Result<(), Error> {
+    if span == 0 {
+        *frame = SbrFrame::new();
+        return Ok(());
+    }
+    let pair = span >> 25 != 0;
+    let mut packet = BitReader::new(data)?;
+    packet.skip(span & 65535)?;
+    let mut bits = packet.take(((span >> 16) & 511) * 8)?;
+    match bits.bits(4)? {
+        13 => (),
+        14 => {
+            let expected = bits.bits(10)?;
+            let mut check = bits;
+            let mut crc = 0u32;
+            for _i in 0..check.left() {
+                let feedback = (crc & 512 != 0) != check.flag()?;
+                crc = (crc << 1) & 1023;
+                if feedback { crc ^= 0x233; }
+            }
+            if crc != expected { return Err(Error::Invalid); }
+        }
+        _ => return Err(Error::Invalid),
+    }
+    frame.reset = false;
+    if bits.flag()? {
+        if config.core_rate > 96000 { return Err(Error::Invalid); }
+        let b = frequency::header(&mut bits, config.core_rate * 2)?;
+        frame.reset = b.key != frame.bands.key;
+        frame.bands = b;
+    }
+    let b = &frame.bands;
+    // Before the first header, 4.5.2.8.1 specifies delay adjustment only.
+    if b.key == 0 { return Ok(()); }
+    if bits.flag()? { bits.skip(if pair { 8 } else { 4 })?; }
+    let coupled = pair && bits.flag()?;
+    let (mut l, mut r) = (SILENT, SILENT);
+    l.grid = grid(&mut bits, b.coarse)?;
+    if pair { r.grid = if coupled { l.grid } else { grid(&mut bits, b.coarse)? }; }
+    directions(&mut bits, &mut l)?;
+    if pair { directions(&mut bits, &mut r)?; }
+    inverse(&mut bits, b.nq, &mut l)?;
+    if coupled { r.mode = l.mode; } else if pair { inverse(&mut bits, b.nq, &mut r)?; }
+    envelopes(&mut bits, b, &mut l, &frame.left, false)?;
+    if pair && !coupled { envelopes(&mut bits, b, &mut r, &frame.right, false)?; }
+    noise(&mut bits, b, &mut l, &frame.left, false)?;
+    if coupled { envelopes(&mut bits, b, &mut r, &frame.right, true)?; }
+    if pair { noise(&mut bits, b, &mut r, &frame.right, coupled)?; }
+    harmonics(&mut bits, b, &mut l)?;
+    if pair { harmonics(&mut bits, b, &mut r)?; }
+    frame.coupled = coupled;
+    frame.left = l;
+    frame.right = r;
+    frame.stereo.count = 0;
+    if bits.flag()? {
+        let mut ext = extension(&mut bits)?;
+        let mut seen = false;
+        // Each extension consumes at least a two-bit identifier.
+        for _i in 0..ext.left() / 2 {
+            if ext.left() < 8 { break; }
+            if ext.bits(2)? == 2 {
+                if seen { return Err(Error::Invalid); }
+                if let Signal::Absent = config.ps { return Err(Error::Changed); }
+                ps::parse(&mut ext, &mut frame.stereo)?;
+                seen = true;
+            } else {
+                // No length field follows an unknown ID. The rest of
+                // this bounded extension belongs to that payload.
+                break;
+            }
+        }
+    }
+    if bits.left() >= 8 { return Err(Error::Invalid); }
+    Ok(())
+}

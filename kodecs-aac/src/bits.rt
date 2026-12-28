@@ -26,6 +26,14 @@ impl<'a> BitReader<'a> {
         Ok(BitReader { data, position: 0, end: 8 * data.len() as u32 })
     }
 
+    /// Advance past a length-delimited payload and give its parser only those bits.
+    pub fn take(&mut self, count: u32) -> Result<BitReader<'a>, Error> {
+        if count > self.left() { return Err(Error::Truncated); }
+        let position = self.position;
+        self.position += count;
+        Ok(BitReader { data: self.data, position, end: self.position })
+    }
+
     /// How many bits were read.
     #[inline]
     pub fn position(&self) -> u32
@@ -35,7 +43,7 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline]
-    fn left(&self) -> u32
+    pub fn left(&self) -> u32
         ensures { result + self.now.position ≡ self.now.end }
     {
         self.end - self.position

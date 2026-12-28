@@ -1,0 +1,129 @@
+//! Parametric Stereo, ISO/IEC 14496-3, 8.4.2. Keep differential
+//! references in the transmitted resolution, before hybrid mapping.
+use crate::bits::BitReader;
+use crate::error::Error;
+use crate::he_tables as t;
+use crate::sbr::{delta, extension};
+
+#[derive(Clone, Copy, Drop)]
+pub struct Indices {
+    pub iid: [i8; 34],
+    pub icc: [i8; 34],
+    pub ipd: [i8; 34],
+    pub opd: [i8; 34],
+}
+
+const ZERO: Indices = Indices { iid: [0; 34], icc: [0; 34], ipd: [0; 34], opd: [0; 34] };
+
+#[derive(Clone, Copy, Drop)]
+pub struct Parameters {
+    pub active: bool,
+    pub iid: u8,
+    pub icc: u8,
+    extended: bool,
+    pub phase: bool,
+    pub count: usize,
+    pub end: [u8; 5],
+    pub rows: [Indices; 5],
+    last: Indices,
+}
+
+pub const EMPTY: Parameters = Parameters {
+    active: false, iid: 6, icc: 6, extended: false, phase: false, count: 0,
+    end: [0; 5], rows: [ZERO; 5], last: ZERO,
+};
+
+fn mode(bits: &mut BitReader<'_>) -> Result<u8, Error> {
+    if !bits.flag()? { return Ok(6); }
+    let value = bits.bits8(3)?;
+    if value > 5 { return Err(Error::Invalid); }
+    Ok(value)
+}
+
+pub fn width(mode: u8, phase: bool) -> usize {
+    if mode > 5 { return 0; }
+    let i = (mode % 3) as usize;
+    if phase { [5, 11, 17][i] } else { [10, 20, 34][i] }
+}
+
+fn row(bits: &mut BitReader<'_>, kind: u8, mode: u8, last: &[i8; 34]) -> Result<[i8; 34], Error> {
+    let n = width(mode, kind > 1);
+    if n > 34 || n == 0 { return Err(Error::Invalid); }
+    let time = bits.flag()?;
+    let (freq, temporal, min, max) = match kind {
+        0 if mode >= 3 => (t::HUFF_IID_FINE_DF, t::HUFF_IID_FINE_DT, -15, 15),
+        0 => (t::HUFF_IID_DF, t::HUFF_IID_DT, -7, 7),
+        1 => (t::HUFF_ICC_DF, t::HUFF_ICC_DT, 0, 7),
+        2 => (t::HUFF_IPD_DF, t::HUFF_IPD_DT, 0, 7),
+        _ => (t::HUFF_OPD_DF, t::HUFF_OPD_DT, 0, 7),
+    };
+    let mut out = [0i8; 34];
+    let mut value = 0i32;
+    for i in 0..n {
+        if time { value = last[i] as i32; }
+        value = value.saturating_add(delta(bits, if time { temporal } else { freq })?);
+        if kind > 1 { value &= 7; }
+        if value < min || value > max || value < -15 || value > 15 { return Err(Error::Invalid); }
+        out[i] = value as i8;
+    }
+    Ok(out)
+}
+
+pub fn parse(bits: &mut BitReader<'_>, ps: &mut Parameters) -> Result<(), Error> {
+    if bits.flag()? {
+        ps.iid = mode(bits)?;
+        ps.icc = mode(bits)?;
+        ps.extended = bits.flag()?;
+        ps.active = true;
+    }
+    // 8.6.5.1. Before the first PS header the stereo signal is dual
+    // mono. There is no known grid on which to decode these deltas.
+    if !ps.active { return bits.skip(bits.left()); }
+    let variable = bits.flag()?;
+    let code = bits.bits(2)? as usize;
+    let n = if variable { code + 1 } else { [0usize, 1, 2, 4][code] };
+    if n > 4 { return Err(Error::Invalid); }
+    let mut end = 0u8;
+    ps.rows = [ZERO; 5];
+    for e in 0..n {
+        let next = if variable { bits.bits8(5)? + 1 } else { (32 * (e + 1) / n) as u8 };
+        if next <= end { return Err(Error::Invalid); }
+        ps.end[e] = next;
+        end = next;
+    }
+    let mut prev = ps.last;
+    if ps.iid < 6 {
+        for e in 0..n {
+            prev.iid = row(bits, 0, ps.iid, &prev.iid)?;
+            ps.rows[e].iid = prev.iid;
+        }
+    }
+    if ps.icc < 6 {
+        for e in 0..n {
+            prev.icc = row(bits, 1, ps.icc, &prev.icc)?;
+            ps.rows[e].icc = prev.icc;
+        }
+    }
+    ps.phase = false;
+    if ps.extended {
+        let mut ext = extension(bits)?;
+        for _i in 0..ext.left() / 2 {
+            if ext.left() < 8 { break; }
+            if ext.bits(2)? != 0 { break; }
+            ps.phase = ext.flag()?;
+            if ps.phase {
+                if ps.iid >= 6 { return Err(Error::Invalid); }
+                for e in 0..n {
+                    prev.ipd = row(&mut ext, 2, ps.iid, &prev.ipd)?;
+                    prev.opd = row(&mut ext, 3, ps.iid, &prev.opd)?;
+                    ps.rows[e].ipd = prev.ipd;
+                    ps.rows[e].opd = prev.opd;
+                }
+            }
+            ext.skip(1)?;
+        }
+    }
+    if n != 0 { ps.last = ps.rows[n - 1]; }
+    ps.count = n;
+    Ok(())
+}

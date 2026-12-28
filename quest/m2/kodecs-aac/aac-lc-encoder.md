@@ -65,4 +65,3 @@ zero-alloc per-frame encoding.
 ## Related
 
 - [#556](https://github.com/moq-dev/kodecs/issues/556) - part 3 of 4 (closes in `eval.md`)
-- [Add HE-AAC v1 (SBR) and HE-AAC v2 (PS) decoding to kodecs-aac](/quest/m2/kodecs-aac/he-aac-sbr-ps.md) - parallel sibling quest building on the AAC-LC decoder

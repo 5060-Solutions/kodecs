@@ -70,7 +70,6 @@ maintainer keep verdict.
 
 ## Required
 
-- [Add HE-AAC v1 (SBR) and HE-AAC v2 (PS) decoding to kodecs-aac](/quest/m2/kodecs-aac/he-aac-sbr-ps.md) - completes HE-AAC v1/v2 decode needed to replace `@moq/libav`
 - [Implement AAC-LC encoder in kodecs-aac](/quest/m2/kodecs-aac/aac-lc-encoder.md) - completes AAC-LC encode needed by `moq-audio` and `@moq/browser`
 
 ## Closes

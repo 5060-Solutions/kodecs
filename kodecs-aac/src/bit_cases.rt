@@ -84,7 +84,7 @@ pub fn block_cases(bytes: &[u8]) -> u64 {
     let mut windows = [0u8; 8];
     let n = cfg.channels as usize;
     if n > 8 { return 0; }
-    match crate::frame::packet(&bytes[2..], false, cfg, 0x5a3c9e17, &mut windows[..n], &mut spectra[..1024 * n]) {
+    match crate::frame::packet(&bytes[2..], &mut [0u32; 8][..n], false, cfg, 0x5a3c9e17, &mut windows[..n], &mut spectra[..1024 * n]) {
         Err(e) => failed(13, e),
         Ok(seed) => {
             let mut hash = seed as u64;

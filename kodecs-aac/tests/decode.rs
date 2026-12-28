@@ -113,7 +113,10 @@ fn signalling_is_fixed_before_audio() {
 	for s in ["mp4a.40.02", "mp4a.40.2", "mp4a.67"] {
 		assert!(Decoder::supports(s));
 	}
-	assert!(!Decoder::supports("mp4a.40.5"));
+	for s in ["mp4a.40.5", "MP4A.40.05", "mp4a.40.29"] {
+		assert!(Decoder::supports(s));
+	}
+	assert!(!Decoder::supports("mp4a.40.42"));
 	for invalid in [&[0x12, 0x14], &[0x0a, 0x10], &[0x12, 0x68]] {
 		assert_eq!(parse_config(invalid), Err(Error::Unsupported));
 	}
@@ -122,10 +125,7 @@ fn signalling_is_fixed_before_audio() {
 		let mut decoder = Decoder::new(asc).unwrap();
 		let c = decoder.config();
 		assert_eq!((c.rate, c.channels, c.ps), (44100, 2, Signal::Present));
-		assert_eq!(
-			decoder.decode_interleaved(&[], &mut [0.0; 4096]),
-			Err(Error::Unsupported)
-		);
+		assert_eq!(decoder.decode_interleaved(&[], &mut [0.0; 4096]), Err(Error::Truncated));
 	}
 	let mut implicit = Decoder::new(&[0x13, 0x88]).unwrap();
 	assert_eq!(implicit.frame_len(), 2048);
@@ -513,4 +513,117 @@ fn intensity_position_has_no_limit_of_its_own() {
 	assert_eq!(decode(9, DOWN, 1), Err(Error::Invalid));
 	// Unless there is nothing to scale.
 	assert_eq!(decode(9, DOWN, 0).unwrap().1, [0.0; 1024]);
+}
+
+#[path = "data/he.rs"]
+mod he;
+
+#[test]
+fn he_aac_channel_pair_and_parametric_stereo() {
+	for mode in [0, 20, 34] {
+		let raw = he::access_unit(mode);
+		let mut implicit = Decoder::new(if mode == 0 { &[0x13, 0x10] } else { &[0x13, 0x08] }).unwrap();
+		let mut explicit = Decoder::new(if mode == 0 {
+			&[0x2b, 0x11, 0x88]
+		} else {
+			&[0xeb, 0x09, 0x88]
+		})
+		.unwrap();
+		let mut pcm = [0.0; 4096];
+		let (mut l, mut r) = ([0.0; 2048], [0.0; 2048]);
+		for _ in 0..3 {
+			assert_eq!(implicit.decode_interleaved(&raw, &mut pcm), Ok(2048));
+			assert_eq!(explicit.decode_planar(&raw, &mut [&mut l, &mut r]), Ok(2048));
+			assert_ne!(l, r);
+			assert!(pcm.iter().all(|x| x.is_finite()));
+			for (i, frame) in pcm.as_chunks::<2>().0.iter().enumerate() {
+				assert_eq!(*frame, [l[i], r[i]]);
+			}
+		}
+	}
+}
+
+#[test]
+fn he_aac_extension_bounds_and_atomic_adts() {
+	let frame = |mode| {
+		let mut bytes = vec![0xff, 0xf1, 0x58, 0x40, 0, 0x1f, 0xfc];
+		bytes.extend(he::access_unit(mode));
+		grouped(&[&bytes], false)
+	};
+	let first = frame(20);
+	let second = frame(34);
+	let mut bad = second.clone();
+	// Corrupt only the PS extension in the second block. Both AAC cores
+	// and both ID_END markers still parse.
+	let at = bad.len() - 5;
+	bad[at] ^= 0xff;
+	let mut a = Decoder::from_adts(&first).unwrap();
+	let mut b = Decoder::from_adts(&first).unwrap();
+	let mut out = [0.0; 8192];
+	let mut expected = [0.0; 8192];
+	a.decode_interleaved(&first, &mut out).unwrap();
+	b.decode_interleaved(&first, &mut expected).unwrap();
+	assert!(
+		a.decode_interleaved(&grouped(&[&first, &bad], false), &mut out)
+			.is_err()
+	);
+	assert_eq!(out, expected);
+	for packet in [&second, &first] {
+		let pair = grouped(&[packet, &second], true);
+		a.decode_interleaved(&pair, &mut out).unwrap();
+		b.decode_interleaved(packet, &mut expected[..4096]).unwrap();
+		b.decode_interleaved(&second, &mut expected[4096..]).unwrap();
+		assert_eq!(out, expected);
+	}
+}
+
+#[test]
+fn fill_cannot_read_a_following_element_or_change_shape() {
+	let mut pcm = [0.0; 4096];
+	let mut mono = Decoder::new(&[0x13, 0x08]).unwrap();
+	let short = packed(&[(0, 29), (6, 3), (1, 4), (0xd8, 8), (7, 3)]);
+	assert_eq!(mono.decode_interleaved(&short, &mut pcm), Err(Error::Truncated));
+	let mut absent = Decoder::new(MONO).unwrap();
+	assert_eq!(
+		absent.decode_interleaved(&he::access_unit(20), &mut pcm),
+		Err(Error::Changed)
+	);
+	let orphan = packed(&[(6, 3), (1, 4), (0xd0, 8), (0, 29), (7, 3)]);
+	assert_eq!(mono.decode_interleaved(&orphan, &mut pcm), Err(Error::Invalid));
+	let mut downsampled = Decoder::new(&[0x2b, 0x0b, 0x08]).unwrap();
+	assert_eq!(downsampled.config().rate, 24000);
+	assert_eq!(downsampled.decode_interleaved(&he::access_unit(20), &mut pcm), Ok(1024));
+}
+
+#[test]
+fn sbr_crc_covers_fill_bits_and_ps_respects_an_explicit_opt_out() {
+	// Headerless data before the first header, padded with one set bit.
+	// Dividing x^10 by the SBR generator gives the remainder 0x233.
+	let packet = |padding| {
+		packed(&[
+			(0, 29),
+			(6, 3),
+			(2, 4),
+			(14, 4),
+			(0x233, 10),
+			(0, 1),
+			(padding, 1),
+			(7, 3),
+		])
+	};
+	let mut decoder = Decoder::new(&[0x13, 0x08, 0x56, 0xe5, 0x9d, 0x48, 0]).unwrap();
+	let config = decoder.config();
+	assert_eq!(
+		(config.sbr, config.ps, config.channels),
+		(Signal::Present, Signal::Absent, 1)
+	);
+	let mut pcm = [1.0; 2048];
+	assert_eq!(decoder.decode_interleaved(&packet(0), &mut pcm), Err(Error::Invalid));
+	assert_eq!(pcm, [1.0; 2048]);
+	assert_eq!(decoder.decode_interleaved(&packet(1), &mut pcm), Ok(2048));
+	assert_eq!(pcm, [0.0; 2048]);
+	assert_eq!(
+		decoder.decode_interleaved(&he::access_unit(20), &mut pcm),
+		Err(Error::Changed)
+	);
 }

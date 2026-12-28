@@ -7,6 +7,7 @@ internal. The packaged decoder has no dependencies.
 just test kodecs-aac kodecs-aac-harness
 bash kodecs-aac-harness/parity.sh
 bash kodecs-aac-harness/vectors.sh
+bash kodecs-aac-harness/bench.sh
 swole sim --report .tmp/alloc.json -- -p kodecs-aac-harness --bench decode
 ```
 
@@ -31,6 +32,36 @@ MDCT takes both references back to spectral lines and the level of each
 scalefactor band must meet the same limits. The PCE of `al07_96` declares
 a coupling channel and must be rejected. The script also generates 96 kHz
 5.1 and 7.1 streams with different test tones on each channel.
+
+## HE-AAC conformance and timing
+
+Run the following command from the workspace root.
+
+```sh
+nix develop .#interop --command bash kodecs-aac-harness/he.sh
+```
+
+It checks hash-pinned ISO/IEC 14496-26 SBR and PS streams on native Rust and
+`wasm32-unknown-unknown +simd128` in Node. The harness compares raw access
+units to FFmpeg 9.0 float PCM and the quantized ISO references. The 5.1
+stream checks channel order with a program configuration element. The
+dual-rate streams must also match ADTS output exactly. The stereo cases
+check hierarchical, one-bit-short and sync-extension signalling, plus
+implicit signalling when the core runs at or below 24 kHz. Single-rate
+SBR with a 48 kHz core needs an explicit configuration.
+
+The Swole decode benchmark uses synthetic 48 kHz stereo access units.
+`he_decode` measures a complete block, with 0 denoting an SBR channel pair
+and 20 or 34 denoting PS resolution. `envelope_and_hf` parses the payload
+and runs QMF analysis and high-band reconstruction for one core channel.
+`ps_filters` copies the input QMF matrix and applies the hybrid filters,
+decorrelator and mixing. Both stage measurements exclude final synthesis.
+
+`bench.sh` includes native and WebAssembly timings and reports stripped
+module sizes. Each WebAssembly measurement includes Node startup and module
+instantiation once per 1024 blocks. Each module includes the fixture and a
+complete decoder for setup. Use `swole sim` on x86-64 Linux for native
+allocation counts.
 
 To regenerate the small stereo fixture used by replay and allocation tests,
 run the following command with FFmpeg 9.0.3.

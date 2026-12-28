@@ -1,8 +1,9 @@
 # kodecs-aac
 
-AAC-LC decoding for native Rust and `wasm32-unknown-unknown`, including
+AAC-LC, HE-AAC v1 and HE-AAC v2 decoding for native Rust and WebAssembly, including
 `+simd128`. The decoder accepts MPEG-4 raw access units or complete MPEG-2
-and MPEG-4 ADTS frames. It recognizes `mp4a.40.2`, `mp4a.40.02` and `mp4a.67`.
+and MPEG-4 ADTS frames. It recognizes `mp4a.40.2`, `mp4a.40.02`, `mp4a.67`,
+`mp4a.40.5`, `mp4a.40.05` and `mp4a.40.29`.
 This crate is under evaluation and has no crates.io release yet.
 
 ```rust
@@ -29,8 +30,8 @@ For ADTS, call `Decoder::from_adts` with the first frame and pass it again
 to decode. `parse_adts` reads the frame length from a stream prefix.
 A zero channel configuration requires a leading program configuration element
 (PCE) in the first frame. `packet_len` includes all one to four blocks.
-CRC fields are skipped and block positions are checked. CRC values are not
-verified.
+Block positions are checked. The decoder skips ADTS CRC fields and verifies
+the 10-bit checksum when present on an SBR payload.
 
 The output is unclipped `f32` PCM at unit full scale in MPEG element order,
 which is not the order of WAVE or FFmpeg. By channel configuration:
@@ -60,12 +61,21 @@ one to eight channels. A different rate or layout needs a new decoder.
 Coupling, prediction, 960-sample frames and other core object types are
 unsupported.
 
-The constructor reads SBR and PS signalling, including the short GPAC
-extension. It fixes the rate and channel count before decoding. A core of
-24 kHz or below with implicit SBR permission uses twice its rate. A mono
-core with implicit PS permission produces two identical channels on LC
-blocks. Explicit SBR or an SBR fill payload returns `Error::Unsupported`
-at decode until HE-AAC synthesis is available.
+HE-AAC v1 adds spectral band replication (SBR) to the LC core. HE-AAC v2
+uses parametric stereo (PS) to reconstruct stereo from a mono core. The
+decoder reads hierarchical and sync-extension signalling, including GPAC's
+one-bit-short configuration. It fixes the output shape before decoding
+the first packet.
+
+- A core at 24 kHz or below with implicit SBR permission uses twice its
+  rate and produces 2048 samples per channel per block, even on LC blocks.
+  Explicit signalling can also select single-rate synthesis (1024 samples).
+- When PS is signalled or implicitly permitted for a mono core, configuration
+  1 in the table above yields left and right channels. The two are identical
+  until a PS header arrives. Both 20- and 34-band PS support phase data.
+- A payload that contradicts the configured rate or layout returns
+  `Error::Changed`. A rejected multi-block ADTS frame commits no partial
+  overlap, SBR or PS history.
 
 ## Verification and licensing
 
@@ -87,6 +97,7 @@ and FFmpeg 9.0.
 MIT AND BSD-3-Clause. `src/bits.rt` derives from BSD-3-Clause ChromiumOS
 code (LICENSE-rbsp). The rest is MIT, adapted from the AAC bitstream and DSP programs in
 [kixel-ai/rattle2](https://github.com/kixel-ai/rattle2/commit/1709c117fae31a8f712789c4afc199338a66ea87).
-The spectral, scalefactor, window-band and QMF tables use ISO/IEC 14496-3
-values via oxideav-aac 0.2.0 (MIT). LICENSE has both copyright notices. The
-`books.py` and `tables.py` scripts reproduce the large lookup tables.
+The spectral, scalefactor, window-band, QMF, SBR and PS tables use
+ISO/IEC 14496-3 values via oxideav-aac 0.2.0 (MIT). LICENSE has both
+copyright notices. The `books.py`, `tables.py` and `he_tables.py` scripts
+reproduce the large lookup tables.
