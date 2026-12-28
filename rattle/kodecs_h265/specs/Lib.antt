@@ -3,7 +3,7 @@ from Rattle.kodecs_h265.types use
     hrd-Hrd, hrd-SubLayerHrd, parser-Parser, parser-StoredPps, parser-StoredSps, pps-Pps, rps-ShortTermRefPicSet, slice-SliceHeader, sps-Sps, sps-SpsSccExtension, vps-Vps
 from Rattle.core.specs.Traits.Cmp use nat_cmp
 from Rattle.std.specs.Collections.BTree use entries, lookup
-from RattleGenerated.Prelude use Some
+from RattleGenerated.Prelude use Some, min
 from RattleIntegers.Integer use ℤ, pos, ◌+ℤ◌, ◌≤ℤ◌
 from native.List use length
 from std.Bool use Bool, false, true
@@ -70,6 +70,11 @@ abbrev pub ScreenWithin : sps-SpsSccExtension → Type 0
 ScreenWithin it =
     (it.palette_max_size + it.delta_palette_max_predictor_size ≤ 128) × (it.motion_vector_resolution_control_idc ≤ 2)
 
+-- That PCM samples come in coding blocks of a size that 7.4.3.2.1 allows, given the logarithms of the sizes: those of the
+-- smallest coding block, the coding tree block and the smallest coding block of PCM samples, and how far the largest is from that.
+abbrev pub PcmWithin : (coding tree least range : ℕ) → Type 0
+PcmWithin coding tree least range = (min coding 5 ≤ least) × (least ≤ min tree 5) × (least + range ≤ min tree 5)
+
 abbrev pub SpsWithin : sps-Sps → Type 0
 SpsWithin it =
     (it.seq_parameter_set_id ≤ 15) × (it.max_sub_layers_minus1 ≤ 6)
@@ -85,6 +90,8 @@ SpsWithin it =
     × (it.ctb_log2_size_y ≡ it.min_cb_log2_size_y + it.log2_diff_max_min_luma_coding_block_size)
     × (it.ctb_log2_size_y ≤ 6) × (it.ctb_size_y ≡ 2 ^ it.ctb_log2_size_y)
     × (2 ≤ it.max_tb_log2_size_y) × (it.max_tb_log2_size_y ≤ 5)
+    × (it.pcm_enabled_flag ≡ true → PcmWithin it.min_cb_log2_size_y it.ctb_log2_size_y
+        (it.log2_min_pcm_luma_coding_block_size_minus3 + 3) it.log2_diff_max_min_pcm_luma_coding_block_size)
     × (1 ≤ it.pic_width_in_ctbs_y) × (it.pic_width_in_ctbs_y ≤ 2111)
     × (1 ≤ it.pic_height_in_ctbs_y) × (it.pic_height_in_ctbs_y ≤ 2111)
     × (it.pic_size_in_ctbs_y ≡ it.pic_width_in_ctbs_y * it.pic_height_in_ctbs_y)

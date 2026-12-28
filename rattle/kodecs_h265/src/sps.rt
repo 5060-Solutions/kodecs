@@ -179,7 +179,13 @@ struct Pcm {
 }
 
 impl Pcm {
-    fn read(r: &mut BitReader<'_>, format: &Format) -> Result<Pcm, ParseError> {
+    fn read(r: &mut BitReader<'_>, format: &Format, blocks: &Blocks) -> Result<Pcm, ParseError>
+        ensures within {
+            (it : _) → result ≡ Ok it → it.present ≡ true
+            → specs.PcmWithin (blocks.now.min_coding_minus3 + 3) (blocks.now.min_coding_minus3 + 3 + blocks.now.coding_range)
+                (it.min_coding_minus3 + 3) it.coding_range
+        }
+    {
         let mut it = Pcm {
             present: r.flag()?,
             depth_luma_minus1: 0,
@@ -195,6 +201,12 @@ impl Pcm {
             ensure(it.depth_chroma_minus1 <= format.depth_chroma_minus8 + 7, "pcm_sample_bit_depth_chroma_minus1")?;
             it.min_coding_minus3 = r.upto8(2)?;
             it.coding_range = r.upto8(2)?;
+            // Coding blocks can be 64x64, but those of PCM samples can't.
+            let least = (blocks.min_coding_minus3 + 3).min(5);
+            let most = blocks.tree().min(5);
+            let min_coding = it.min_coding_minus3 + 3;
+            ensure(least <= min_coding && min_coding <= most, "log2_min_pcm_luma_coding_block_size_minus3")?;
+            ensure(min_coding + it.coding_range <= most, "log2_diff_max_min_pcm_luma_coding_block_size")?;
             it.loop_filter_disabled = r.flag()?;
         }
         Ok(it)
@@ -677,7 +689,7 @@ impl Sps {
         let scaling_list = if scaling_present { ScalingLists::read(r)? } else { ScalingLists::inferred() };
         let amp_enabled_flag = r.flag()?;
         let sample_adaptive_offset_enabled_flag = r.flag()?;
-        let pcm = Pcm::read(r, &format)?;
+        let pcm = Pcm::read(r, &format, &blocks)?;
         let sets = read_sets(r, max_pics)?;
         let long_term = LongTerm::read(r, poc_bits_minus4 as u32 + 4)?;
         let temporal_mvp_enabled_flag = r.flag()?;

@@ -733,6 +733,63 @@ fn data_after_the_stop_bit_is_refused() {
 	assert!(sps_from(&nal).is_err());
 }
 
+/// PCM coding blocks lie between the smallest coding block and the coding tree block, and are at
+/// most 32x32 (7.4.3.2.1).
+#[test]
+fn pcm_block_sizes_are_bounded() {
+	const MIN: &str = "log2_min_pcm_luma_coding_block_size_minus3";
+	const DIFF: &str = "log2_diff_max_min_pcm_luma_coding_block_size";
+	// Each size is the logarithm of a block's, as `MinCbLog2SizeY` is.
+	let sps = |min_cb: u32, ctb: u32, min_pcm: u32, max_pcm: u32| {
+		let blocks = [Ue(min_cb - 3), Ue(ctb - min_cb), Ue(0), Ue(0), Ue(0), Ue(0)];
+		let pcm = [
+			U(1, 1),
+			U(4, 7),
+			U(4, 7),
+			Ue(min_pcm - 3),
+			Ue(max_pcm - min_pcm),
+			U(1, 0),
+		];
+		let nal = synthetic(&[HEAD, &blocks, &[U(1, 0), U(2, 0)], &pcm, &END[2..]]);
+		let sps = sps_from(&nal);
+		assert_eq!(head_from(&nal).err(), sps.as_ref().err().copied());
+		sps
+	};
+	for min_cb in 3..=6 {
+		for ctb in min_cb..=6 {
+			for min_pcm in 3..=5 {
+				for max_pcm in min_pcm..=min_pcm + 2 {
+					let what = format!("{min_cb} to {ctb}, PCM {min_pcm} to {max_pcm}");
+					// The sizes 7.4.3.2.1 allows, listed rather than computed.
+					let sizes = match (min_cb, ctb) {
+						(3, 3) => 3..=3,
+						(3, 4) => 3..=4,
+						(3, _) => 3..=5,
+						(4, 4) => 4..=4,
+						(4, _) => 4..=5,
+						_ => 5..=5,
+					};
+					let expected = if !sizes.contains(&min_pcm) {
+						Some(ParseError::Invalid(MIN))
+					} else if !sizes.contains(&max_pcm) {
+						Some(ParseError::Invalid(DIFF))
+					} else {
+						None
+					};
+					assert_eq!(sps(min_cb, ctb, min_pcm, max_pcm).err(), expected, "{what}");
+				}
+			}
+		}
+	}
+
+	// The largest blocks there are take 32x32 PCM, the one size whose minimum is below theirs.
+	let largest = sps(6, 6, 5, 5).unwrap();
+	assert!(largest.pcm_enabled_flag);
+	assert_eq!(largest.min_cb_log2_size_y, 6);
+	assert_eq!(largest.log2_min_pcm_luma_coding_block_size_minus3, 2);
+	assert_eq!(largest.log2_diff_max_min_pcm_luma_coding_block_size, 0);
+}
+
 /// Each value is out of the spec's range, and most would size a loop, an array, or a shift.
 #[test]
 fn out_of_range_fields_are_refused() {

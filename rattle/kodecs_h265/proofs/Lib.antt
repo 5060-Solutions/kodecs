@@ -94,7 +94,7 @@ pub ruleset default_tactic =
 pub sps-impl-Sps-read-prove {𝓁} : sps-impl-Sps-read-prove-goal {𝓁}
 sps-impl-Sps-read-prove known =
     let sets = known.read_sets-sets.ensures.few _ known.in_ok-sets.is in
-    (known.upto8-seq_parameter_set_id.ensures.inside _ known.in_ok-seq_parameter_set_id.is, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, known.upto8-poc_bits_minus4.ensures.inside _ known.in_ok-poc_bits_minus4.is, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind (sets.0), sets.1, grind_qf, known.read_vui-vui_parameters_present_flag.ensures.within _ known.in_ok-vui_parameters_present_flag.is, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
+    (known.upto8-seq_parameter_set_id.ensures.inside _ known.in_ok-seq_parameter_set_id.is, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, known.upto8-poc_bits_minus4.ensures.inside _ known.in_ok-poc_bits_minus4.is, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind (known.read-pcm.ensures.within _ known.in_ok-pcm.is), grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind (sets.0), sets.1, grind_qf, known.read_vui-vui_parameters_present_flag.ensures.within _ known.in_ok-vui_parameters_present_flag.is, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
 
 pub slice-impl-SliceHeader-read-prove {𝓁} : slice-impl-SliceHeader-read-prove-goal {𝓁}
 slice-impl-SliceHeader-read-prove known =
