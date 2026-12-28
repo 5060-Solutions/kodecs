@@ -39,6 +39,32 @@ fn p1_is_random_through_its_last_byte() {
 	assert!(tails.iter().any(|tail| tail != &[0; 4]), "{tails:?}");
 }
 
+#[test]
+fn rng_lanes_mix_across_rotations() {
+	let baseline = [0; 32];
+	let mut changed = baseline;
+	changed[8] = 1;
+	let mut baseline_rng = DeterministicRng::from_seed(baseline);
+	let mut changed_rng = DeterministicRng::from_seed(changed);
+	let mut baseline_output = [0; 32];
+	let mut changed_output = [0; 32];
+	baseline_rng.fill_bytes(&mut baseline_output);
+	changed_rng.fill_bytes(&mut changed_output);
+	assert_ne!(&baseline_output[..8], &changed_output[..8]);
+}
+
+#[test]
+fn rng_does_not_absorb_a_zero_lane() {
+	let mut seed = [0; 32];
+	seed[..8].copy_from_slice(&DeterministicRng::LANE_XOR.to_le_bytes());
+	let mut rng = DeterministicRng::from_seed(seed);
+	assert_eq!(rng.state[0], 0);
+	let mut output = [0; 8];
+	rng.fill_bytes(&mut output);
+	assert_ne!(output, [0; 8]);
+	assert_ne!(rng.state[3], 0);
+}
+
 /// Debug output names the stage without the generator state that predicts our packets.
 #[test]
 fn debug_omits_the_generator() {

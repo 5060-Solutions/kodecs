@@ -8,6 +8,8 @@ use std::time::Duration;
 
 /// The maximum number of protocol-reply bytes that may wait to be sent.
 pub(crate) const MAX_REPLY_BYTES: usize = 256 * 1024;
+/// The maximum number of peer bytes retained before they are decoded.
+const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 
 /// A connection's bytes in both directions, the handshake included.
 ///
@@ -105,6 +107,9 @@ impl Io {
 			return Ok(());
 		}
 		if self.handshake.is_some() {
+			if bytes.len() > MAX_INPUT_BYTES.saturating_sub(self.greeting.len()) {
+				return Err(Error::Limit(crate::error::Limit::UndecodedInput));
+			}
 			self.greeting.extend_from_slice(bytes);
 		} else {
 			self.receive(bytes)?;
@@ -271,3 +276,6 @@ impl Io {
 		Ok(())
 	}
 }
+
+#[cfg(test)]
+mod test;

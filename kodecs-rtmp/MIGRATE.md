@@ -2,6 +2,8 @@
 
 ## kodecs-rtmp 0.6 -> 0.7
 
+The Flash Player 9 HMAC handshake was removed in [#615](https://github.com/moq-dev/kodecs/pull/615). The crate now speaks only RTMP's simple C0/C1/C2 and S0/S1/S2 handshake.
+
 `amf0::Value`, `amf0::Amf0DeserializationError`, and `amf0::Amf0SerializationError`
 are now `#[non_exhaustive]`. Add a wildcard arm to exhaustive matches, including
 matches on the single variant of `Amf0SerializationError`.

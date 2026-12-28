@@ -50,6 +50,10 @@ compression *args: fetch
 bench-report: fetch
 	#!/usr/bin/env bash
 	set -euo pipefail
+	if [[ ${BENCH_REPORT_SKIP_RUN:-} != 1 && $(uname -s) != Linux ]]; then
+		echo 'just bench-report needs Linux unless BENCH_REPORT_SKIP_RUN=1' >&2
+		exit 1
+	fi
 	exec scripts/bench-report.sh
 
 # Run the FFI crates' live tests under AddressSanitizer and LeakSanitizer, in the flake's .#nightly

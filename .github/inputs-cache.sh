@@ -20,7 +20,10 @@ usage() {
 
 manifest() {
 	if git cat-file -e "$1:inputs/" 2>/dev/null; then
-		git show "$1":inputs/{opus,h264-conformance,h264-clips,h264-sources}.txt
+		while IFS= read -r path; do
+			[[ $path == *.txt ]] || continue
+			git show "$1:$path"
+		done < <(git ls-tree --name-only "$1" inputs/)
 	elif git cat-file -e "$1:inputs.txt" 2>/dev/null; then
 		git show "$1:inputs.txt"
 	fi

@@ -14,21 +14,23 @@ cd "$root"
 report_dir=.tmp/bench-report
 provenance_file="$report_dir/provenance.json"
 
-# lscpu names the architecture field "Features" on ARM and "Flags" on x86. Keep /proc/cpuinfo
-# as a fallback for older Linux images, but fail instead of publishing an unidentified host.
-cpu=$(lscpu 2>/dev/null | awk -F: '/Model name|Model:/ {gsub(/^[ \t]+/, "", $2); if ($2 != "") {print $2; exit}}' || true)
-isa=$(lscpu 2>/dev/null | awk -F: '/Flags|Features/ {gsub(/^[ \t]+/, "", $2); if ($2 != "") {print $2; exit}}' || true)
-if [[ -z $cpu ]]; then cpu=$(awk -F: '/^model name|^Model/ {gsub(/^ +/, "", $2); if ($2 != "") {print $2; exit}}' /proc/cpuinfo); fi
-if [[ -z $isa ]]; then isa=$(awk -F: '/^flags|^Features/ {gsub(/^ +/, "", $2); if ($2 != "") {print $2; exit}}' /proc/cpuinfo); fi
-[[ -n $cpu && -n $isa ]] || { echo 'bench-report: could not identify CPU and ISA metadata' >&2; exit 1; }
-os=$(uname -sr)
-rust=$(rustc --version)
-nixpkgs=$(jq -r '.nodes.nixpkgs.locked.rev' flake.lock)
-inputs_sha=$(cat inputs/*.txt | sha256sum | cut -d' ' -f1)
-
 if [[ ${BENCH_REPORT_SKIP_RUN:-} == 1 ]]; then
 	[[ -f $provenance_file ]] || { echo 'bench-report: BENCH_REPORT_SKIP_RUN=1 requires saved provenance' >&2; exit 1; }
+else
+	[[ $(uname -s) == Linux ]] || { echo 'bench-report: benchmark runs need Linux' >&2; exit 1; }
+	# lscpu names the architecture field "Features" on ARM and "Flags" on x86. Keep /proc/cpuinfo
+	# as a fallback for older Linux images, but fail instead of publishing an unidentified host.
+	cpu=$(lscpu 2>/dev/null | awk -F: '/Model name|Model:/ {gsub(/^[ \t]+/, "", $2); if ($2 != "") {print $2; exit}}' || true)
+	isa=$(lscpu 2>/dev/null | awk -F: '/Flags|Features/ {gsub(/^[ \t]+/, "", $2); if ($2 != "") {print $2; exit}}' || true)
+	if [[ -z $cpu ]]; then cpu=$(awk -F: '/^model name|^Model/ {gsub(/^ +/, "", $2); if ($2 != "") {print $2; exit}}' /proc/cpuinfo); fi
+	if [[ -z $isa ]]; then isa=$(awk -F: '/^flags|^Features/ {gsub(/^ +/, "", $2); if ($2 != "") {print $2; exit}}' /proc/cpuinfo); fi
+	[[ -n $cpu && -n $isa ]] || { echo 'bench-report: could not identify CPU and ISA metadata' >&2; exit 1; }
+	os=$(uname -sr)
+	rust=$(rustc --version)
+	nixpkgs=$(jq -r '.nodes.nixpkgs.locked.rev' flake.lock)
+	inputs_sha=$(cat inputs/*.txt | sha256sum | cut -d' ' -f1)
 fi
+
 if [[ ${BENCH_REPORT_SKIP_RUN:-} == 1 ]]; then
 	git_sha=$(jq -r '.commit' "$provenance_file")
 	cpu=$(jq -r '.cpu' "$provenance_file")

@@ -376,7 +376,7 @@
         devShells.reference = reference-shell [ ];
         # Nightly may omit unchanged external C references from paired runs, but this shell still
         # builds and lists every member, including kodecs-h264-reference's OpenH264 and FFmpeg.
-        devShells.bench = reference-shell [ swole-cli pkgs.binaryen ];
+        devShells.bench = reference-shell [ swole-cli pkgs.binaryen pkgs.brotli ];
       }
     );
 }

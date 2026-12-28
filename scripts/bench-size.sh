@@ -4,7 +4,10 @@ set -euo pipefail
 # This is deliberately a script rather than a workspace member. Size probes are diagnostic
 # artifacts for bench-report and must never become part of a published crate or normal CI.
 root=$(git rev-parse --show-toplevel)
-output=${1:?usage: bench-size.sh OUTPUT.json}
+output=${1:?usage: bench-size.sh OUTPUT.json [--check]}
+check_only=${2:-}
+[[ -z $check_only || $check_only == --check ]] || { echo "bench-size: unknown mode $check_only" >&2; exit 2; }
+mkdir -p "$root/.tmp"
 work=$(mktemp -d "$root/.tmp/bench-size.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 target="$work/target"
@@ -50,7 +53,11 @@ probe() {
 	local name=$1 package=$2 features=$3 source=$4
 	write_manifest "$package = { path = \"$root/$package\", default-features = false, features = [$features] }"
 	printf '%s\n' "$source" >"$work/src/main.rs"
-	cargo build --quiet --release --manifest-path "$work/Cargo.toml" --target-dir "$target"
+	if [[ $check_only == --check ]]; then
+		cargo check --quiet --release --manifest-path "$work/Cargo.toml" --target-dir "$target"
+	else
+		cargo build --quiet --release --manifest-path "$work/Cargo.toml" --target-dir "$target"
+	fi
 	local binary="$target/release/probe"
 	local bytes
 	bytes=$(stat -c '%s' "$binary")
@@ -165,6 +172,11 @@ fn main() {
 RS
 )
 probe opus-decode-encode kodecs-opus '' "$opus_roundtrip"
+
+if [[ $check_only == --check ]]; then
+	echo 'bench-size: Rust probe compile checks passed' >&2
+	exit 0
+fi
 
 lib_rows=()
 add_library() {

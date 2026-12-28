@@ -110,7 +110,19 @@ impl Layout {
 				}
 				(at(0, chroma_start, left, top / 2, luma)?, None)
 			}
-			(true, false) => (at(1, 0, left, top / 2, stride(1, width.div_ceil(2) * 2))?, None),
+			(true, false) => {
+				let explicit = format.planes[1].stride;
+				if !explicit.is_multiple_of(2) {
+					return Err(io::Error::new(
+						io::ErrorKind::InvalidData,
+						format!(
+							"the non-contiguous {} chroma stride must be even: {explicit}",
+							format.fourcc
+						),
+					));
+				}
+				(at(1, 0, left, top / 2, stride(1, width.div_ceil(2) * 2))?, None)
+			}
 			(false, true) => {
 				let chroma = luma.div_ceil(2);
 				let v_start = chroma_start + chroma * height.div_ceil(2);

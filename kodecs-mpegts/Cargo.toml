@@ -10,6 +10,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+exclude = ["tests/proptest-regressions/"]
 
 [features]
 # Exposes the fuzz target bodies and seeds to the `fuzz/` harness through the `fuzz`

@@ -25,7 +25,7 @@ interop:
 # Run the ignored kodecs-nvenc tests against the host NVIDIA driver on Linux, among them NVDEC's
 # decode of every ITU H.264 stream in scope.
 [doc("Test NVENC and NVDEC on NVIDIA hardware.")]
-nvidia: fetch-tests
+nvidia: (fetch-tests "kodecs-nvenc")
 	#!/usr/bin/env bash
 	set -euo pipefail
 	[[ "$(uname -s)" == Linux ]] || { echo "just nvidia needs Linux" >&2; exit 1; }
@@ -40,7 +40,7 @@ nvidia: fetch-tests
 # node lacks an encoder, decoder, or video processor the tests use. They include every H.264
 # conformance stream.
 [doc("Test VA-API on each Intel and AMD render node.")]
-vaapi: fetch-tests
+vaapi: (fetch-tests "kodecs-vaapi")
 	#!/usr/bin/env bash
 	set -euo pipefail
 	[[ "$(uname -s)" == Linux ]] || { echo "just vaapi needs Linux" >&2; exit 1; }

@@ -76,11 +76,13 @@ struct DeterministicRng {
 }
 
 impl DeterministicRng {
+	const LANE_XOR: u64 = 0x9e37_79b9_7f4a_7c15;
+
 	fn from_seed(seed: [u8; 32]) -> Self {
 		Self {
 			state: std::array::from_fn(|index| {
 				u64::from_le_bytes(seed[index * 8..][..8].try_into().unwrap())
-					^ 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(index as u64 + 1)
+					^ Self::LANE_XOR.wrapping_mul(index as u64 + 1)
 			}),
 		}
 	}
@@ -92,7 +94,10 @@ impl DeterministicRng {
 
 	fn fill_bytes(&mut self, output: &mut [u8]) {
 		for chunk in output.chunks_mut(8) {
-			let mut x = self.state[0];
+			// Mix the next lane before the xorshift. Rotating the lanes below means every
+			// output eventually depends on all four, and a zero lane cannot stay zero when
+			// another lane is live.
+			let mut x = self.state[0] ^ self.state[1].rotate_left(17);
 			x ^= x << 13;
 			x ^= x >> 7;
 			x ^= x << 17;
