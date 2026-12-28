@@ -39,6 +39,8 @@ reference: fetch
 # of its passes as `just bench` setup. `just compression live-qp camera` prints one mode on the
 # sources whose names start with `camera`, and `just compression speed` how long kodecs-h264 takes
 # a picture at live bitrates (`just compression speed camera 1,2,4,8` on each count of threads).
+# `just compression variable camera` sweeps `Rate::Variable` from 5 to 14 Mbit/s on 1080p sources,
+# scaling those rungs for 720p sources.
 [positional-arguments]
 [doc("Measure H.264 compression quality or encoder speed.")]
 compression *args: fetch

@@ -329,3 +329,155 @@ fn kodecs_rate() {
 		}
 	}
 }
+
+/// `camera-1080p` keeps improving as `Rate::Variable` gets more bits, including across the
+/// 5--9 Mbit/s range whose IDR debt previously starved its following P pictures.
+#[test]
+fn kodecs_variable_camera_quality_rises() {
+	use std::num::{NonZeroU32, NonZeroUsize};
+
+	use kodecs_h264::encode::{Config, Rate as KodecsRate};
+
+	let source = Source::open("camera-1080p").unwrap();
+	for profile in [Profile::ConstrainedBaseline, Profile::Main] {
+		let (mut previous_psnr, mut previous_ssim) = (None, None);
+		for target in [5_000_000, 6_000_000, 7_000_000, 8_000_000, 9_000_000, 10_000_000] {
+			let mut config = Config::new(
+				source.frames[0].width as u32,
+				source.frames[0].height as u32,
+				source.fps,
+			);
+			config.rate = KodecsRate::Variable {
+				bitrate: NonZeroU32::new(target).unwrap(),
+			};
+			config.profile = profile;
+			config.threads = NonZeroUsize::MIN;
+			let mut encoder = kodecs::Encoder::with_config(config).unwrap();
+			let key = source.frames.len() / 2;
+			let encoded = encode::encode(
+				&mut encoder,
+				source.frames.iter().enumerate().map(|(n, frame)| (frame, n == key)),
+			)
+			.unwrap();
+			check_encoded(&source, &encoded).unwrap();
+			let reconstruction = encoded.reconstruction.as_ref().unwrap();
+			let quality = metrics::quality(&source.frames, reconstruction);
+			for (frame, qp, bits, budget, fill) in idr_telemetry(&source, &encoded, target) {
+				eprintln!(
+					"{profile:?} {target}: IDR {frame} QP {qp}, {bits} bits, planned {budget:.0}, fill {fill:.0}"
+				);
+			}
+			assert!(
+				previous_psnr.is_none_or(|last: f64| quality.psnr >= last),
+				"{profile:?} at {target}: PSNR {:.3} regressed from {:.3}",
+				quality.psnr,
+				previous_psnr.unwrap_or(f64::NAN)
+			);
+			assert!(
+				previous_ssim.is_none_or(|last: f64| quality.ssim >= last),
+				"{profile:?} at {target}: SSIM {:.6} regressed from {:.6}",
+				quality.ssim,
+				previous_ssim.unwrap_or(f64::NAN)
+			);
+			previous_psnr = Some(quality.psnr);
+			previous_ssim = Some(quality.ssim);
+		}
+	}
+}
+
+/// The first and midpoint IDR's planned and actual budgets, from the same bucket recurrence as
+/// [`Control`](kodecs_h264::encode)'s one-second variable mode. This makes the plateau diagnosis
+/// reproducible without exposing rate-control state in the public encoder API.
+fn idr_telemetry(source: &Source, encoded: &Encoded, target: u32) -> Vec<(usize, i32, usize, f64, f64)> {
+	let fps = f64::from(source.fps.0) / f64::from(source.fps.1);
+	let frame = f64::from(target) / fps;
+	let window = fps.max(1.0);
+	let buffer = f64::from(target);
+	let mut fill = 0.0;
+	let mut rows = Vec::new();
+	let mut parser = Parser::new(encoded.stream.len());
+	for index in 0..encoded.units.len() {
+		let unit = encoded.unit(index);
+		let mut rest = unit;
+		let mut qp = None;
+		let mut idr = false;
+		while let Some(parsed) = parser.next(&mut rest).unwrap() {
+			if let Unit::Slice { nal, header, .. } = parsed {
+				qp = Some(header.slice_qp);
+				idr = nal.type_ == NaluType::SliceIdr;
+			}
+		}
+		if idr {
+			let budget = frame - fill / window;
+			let key_space = (buffer - fill) / 4.0;
+			rows.push((
+				index,
+				qp.expect("an IDR slice QP"),
+				unit.len() * 8,
+				budget.max(key_space),
+				fill,
+			));
+		}
+		fill = (fill + unit.len() as f64 * 8.0 - frame).max(0.0);
+	}
+	rows
+}
+
+/// The still-source quality at the midpoint rung remains at least the pre-change quarter-window
+/// baseline in both rate modes. The thresholds are rounded down by 0.01 dB from that measurement.
+#[test]
+fn kodecs_variable_and_constant_still_sources_preserve_quality() {
+	use std::num::{NonZeroU32, NonZeroUsize};
+
+	use kodecs_h264::encode::{Config, Rate as KodecsRate};
+
+	let minimum = |name: &str, profile| match (name, profile) {
+		("screen-720p", Profile::ConstrainedBaseline) => 43.37,
+		("screen-720p", Profile::Main) => 47.53,
+		("screen-1080p", Profile::ConstrainedBaseline) => 56.83,
+		("screen-1080p", Profile::Main) => 56.94,
+		("slides-720p", Profile::ConstrainedBaseline) => 68.93,
+		("slides-720p", Profile::Main) => 70.28,
+		("slides-1080p", Profile::ConstrainedBaseline) => 51.83,
+		("slides-1080p", Profile::Main) => 76.83,
+		_ => panic!("no still-source threshold for {name} {profile:?}"),
+	};
+	for name in ["screen-720p", "screen-1080p", "slides-720p", "slides-1080p"] {
+		let source = Source::open(name).unwrap();
+		let pixels = (source.frames[0].width * source.frames[0].height) as u64;
+		let target = (8_000_000 * pixels / (1920 * 1080)) as u32;
+		for profile in [Profile::ConstrainedBaseline, Profile::Main] {
+			for rate in [
+				KodecsRate::Variable {
+					bitrate: NonZeroU32::new(target).unwrap(),
+				},
+				KodecsRate::Constant {
+					bitrate: NonZeroU32::new(target).unwrap(),
+				},
+			] {
+				let mut config = Config::new(
+					source.frames[0].width as u32,
+					source.frames[0].height as u32,
+					source.fps,
+				);
+				config.rate = rate;
+				config.profile = profile;
+				config.threads = NonZeroUsize::MIN;
+				let mut encoder = kodecs::Encoder::with_config(config).unwrap();
+				let key = source.frames.len() / 2;
+				let encoded = encode::encode(
+					&mut encoder,
+					source.frames.iter().enumerate().map(|(n, frame)| (frame, n == key)),
+				)
+				.unwrap();
+				let quality = metrics::quality(&source.frames, encoded.reconstruction.as_ref().unwrap());
+				assert!(
+					quality.psnr >= minimum(name, profile),
+					"{name} {profile:?} {rate:?}: PSNR {:.3} below baseline {:.3}",
+					quality.psnr,
+					minimum(name, profile)
+				);
+			}
+		}
+	}
+}

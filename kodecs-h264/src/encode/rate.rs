@@ -43,6 +43,26 @@ fn scale(qp: u8) -> f64 {
 	(QSTEP[usize::from(qp % 6)] * f64::from(1u32 << (qp / 6))).sqrt()
 }
 
+/// An IDR picture's bits fall with `Qstep` to this power at high rate, below QP 20, while inter
+/// pictures and lower-rate IDRs follow [`scale`]'s square root. The pivot keeps the models
+/// continuous.
+const IDR_HIGH_RATE_QP: u8 = 20;
+const IDR_HIGH_RATE_EXPONENT: f64 = 0.75;
+
+fn idr_scale(qp: u8) -> f64 {
+	let base = scale(qp);
+	if qp < IDR_HIGH_RATE_QP {
+		let pivot = scale(IDR_HIGH_RATE_QP);
+		pivot * (base / pivot).powf(2.0 * IDR_HIGH_RATE_EXPONENT)
+	} else {
+		base
+	}
+}
+
+fn picture_scale(idr: bool, qp: u8) -> f64 {
+	if idr { idr_scale(qp) } else { scale(qp) }
+}
+
 /// The most a P picture's QP falls below the last one's, as x264's `qpstep`, so an easy frame's
 /// mispredicted bits don't overspend. It rises freely, so a scene change pays at once.
 const STEP: u8 = 4;
@@ -72,12 +92,12 @@ impl Model {
 		}
 	}
 
-	fn predict(&self, complexity: f64, qp: u8) -> f64 {
-		self.bits / self.complexity * complexity / scale(qp)
+	fn predict(&self, complexity: f64, qp: u8, idr: bool) -> f64 {
+		self.bits / self.complexity * complexity / picture_scale(idr, qp)
 	}
 
-	fn update(&mut self, complexity: f64, qp: u8, bits: f64) {
-		self.bits = self.bits * DECAY + bits * scale(qp);
+	fn update(&mut self, complexity: f64, qp: u8, bits: f64, idr: bool) {
+		self.bits = self.bits * DECAY + bits * picture_scale(idr, qp);
 		self.complexity = self.complexity * DECAY + complexity;
 	}
 }
@@ -146,7 +166,7 @@ impl Control {
 		let model = self.models[usize::from(!idr)];
 		let lowest = |budget: f64| {
 			(0..51)
-				.find(|&qp| model.predict(complexity, qp) <= budget)
+				.find(|&qp| model.predict(complexity, qp, idr) <= budget)
 				.unwrap_or(51)
 		};
 		let space = self.buffer - self.fill;
@@ -180,8 +200,9 @@ impl Control {
 	/// to 51, so a picture whose bits barely fall with QP takes a few attempts, not one per QP.
 	pub fn retry(&self, idr: bool, qp: u8, bits: usize, first: bool) -> u8 {
 		let (room, bits) = (self.room(idr), bits as f64);
+		let scale = picture_scale(idr, qp);
 		let predicted = (qp + 1..51)
-			.find(|&next| bits * scale(qp) / scale(next) <= room)
+			.find(|&next| bits * scale / picture_scale(idr, next) <= room)
 			.unwrap_or(51);
 		if first {
 			predicted
@@ -197,7 +218,7 @@ impl Control {
 	pub fn commit(&mut self, idr: bool, complexity: u64, qp: u8, bits: usize) {
 		let (complexity, bits) = (complexity as f64, bits as f64);
 		if complexity >= self.least {
-			self.models[usize::from(!idr)].update(complexity, qp, bits);
+			self.models[usize::from(!idr)].update(complexity, qp, bits, idr);
 		}
 		let fill = (self.fill + bits - self.frame).max(0.0);
 		self.fill = if qp == 51 {
