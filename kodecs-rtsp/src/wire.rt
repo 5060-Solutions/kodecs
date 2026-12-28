@@ -1,0 +1,119 @@
+//! RTSP/1.0 response heads. The caller retains at most one unfinished message.
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Debug)]
+pub enum Error {
+    Header,
+    Sequence,
+    Session,
+    Transport,
+    Channel,
+    Url,
+    Sdp,
+    Challenge,
+    Limit,
+    State,
+    Status(u16),
+}
+
+// One interleaved payload worth of storage for each half of a control message.
+// A channel pair per stream, with the same limit on fields in each list.
+pub const MAX_BYTES: usize = 65535;
+pub const MAX_STREAMS: usize = 128;
+
+pub fn clean(text: &str) -> bool {
+    for &b in text.as_bytes() {
+        if (b < 32 && b != 9) || b == 127 { return false; }
+    }
+    true
+}
+
+pub fn token(text: &str) -> bool {
+    for &b in text.as_bytes() {
+        if !b.is_ascii_alphanumeric() && !b"!#$%&'*+-.^_`|~".contains(&b) { return false; }
+    }
+    !text.is_empty()
+}
+
+pub fn decimal(text: &str) -> Option<u32> {
+    for &b in text.as_bytes() {
+        if !b.is_ascii_digit() { return None; }
+    }
+    text.parse::<u32>().ok()
+}
+
+#[derive(Drop)]
+pub struct Header {
+    pub status: u16,
+    pub cseq: u32,
+    pub length: usize,
+    pub session: String,
+    pub transport: String,
+    pub base: String,
+    pub location: String,
+    pub info: String,
+    pub challenges: Vec<String>,
+    pub content_type: String,
+}
+
+fn field(slot: &mut String, value: &str) -> Result<(), Error> {
+    if !slot.is_empty() || value.is_empty() { return Err(Error::Header); }
+    slot.push_str(value);
+    Ok(())
+}
+
+/// Parse the head without its final CRLF CRLF.
+pub fn header(text: &str) -> Result<Header, Error> {
+    if text.len() > MAX_BYTES { return Err(Error::Limit); }
+    let mut lines = text.split("\r\n");
+    let status = lines.next().ok_or(Error::Header)?;
+    if !clean(status) { return Err(Error::Header); }
+    let tail = status.strip_prefix("RTSP/1.0 ").ok_or(Error::Header)?;
+    let (code, _) = tail.split_once(' ').ok_or(Error::Header)?;
+    let number = decimal(code).ok_or(Error::Header)?;
+    if code.len() != 3 || number < 100 || number > 599 { return Err(Error::Header); }
+    let mut h = Header {
+        status: number as u16, cseq: 0, length: 0, session: String::new(),
+        transport: String::new(), base: String::new(), location: String::new(), info: String::new(),
+        challenges: Vec::new(), content_type: String::new(),
+    };
+    let mut length = None;
+    let mut seq = None;
+    let mut count: usize = 0;
+    for line in lines {
+        if count >= MAX_STREAMS { return Err(Error::Limit); }
+        count += 1;
+        let (name, raw) = line.split_once(':').ok_or(Error::Header)?;
+        if !token(name) || !clean(raw) { return Err(Error::Header); }
+        let value = raw.trim_ascii();
+        if name.eq_ignore_ascii_case("CSeq") {
+            if seq.is_some() { return Err(Error::Sequence); }
+            seq = Some(decimal(value).ok_or(Error::Sequence)?);
+        } else if name.eq_ignore_ascii_case("Content-Length") {
+            if length.is_some() { return Err(Error::Header); }
+            let n = decimal(value).ok_or(Error::Header)? as usize;
+            if n > MAX_BYTES { return Err(Error::Limit); }
+            length = Some(n);
+        } else if name.eq_ignore_ascii_case("Session") {
+            field(&mut h.session, value)?;
+        } else if name.eq_ignore_ascii_case("Transport") {
+            field(&mut h.transport, value)?;
+        } else if name.eq_ignore_ascii_case("Content-Base") {
+            field(&mut h.base, value)?;
+        } else if name.eq_ignore_ascii_case("Content-Location") {
+            // Advisory behind Content-Base, so an odd one never fails the reply.
+            if h.location.is_empty() { h.location.push_str(value); }
+        } else if name.eq_ignore_ascii_case("RTP-Info") {
+            // A comma-separated list, which may also arrive as one field per stream.
+            if !h.info.is_empty() { h.info.push(','); }
+            h.info.push_str(value);
+        } else if name.eq_ignore_ascii_case("Content-Type") {
+            field(&mut h.content_type, value)?;
+        } else if name.eq_ignore_ascii_case("WWW-Authenticate") {
+            h.challenges.push(value.to_string());
+        } else if name.eq_ignore_ascii_case("Transfer-Encoding") {
+            return Err(Error::Header);
+        }
+    }
+    h.cseq = seq.ok_or(Error::Sequence)?;
+    h.length = length.unwrap_or(0);
+    Ok(h)
+}

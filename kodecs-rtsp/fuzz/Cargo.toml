@@ -1,0 +1,35 @@
+[package]
+name = "kodecs-rtsp-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kodecs-rtsp = { path = ".." }
+
+[[bin]]
+name = "rtsp_response"
+path = "fuzz_targets/rtsp_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sdp"
+path = "fuzz_targets/sdp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "auth_challenge"
+path = "fuzz_targets/auth_challenge.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

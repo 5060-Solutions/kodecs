@@ -1,0 +1,13 @@
+[rs]
+targets = ["host", "asan", "wasm32", "armv7"]
+exports = [
+  "kodecs_rtsp::auth::challenge",
+  "kodecs_rtsp::sdp::describe",
+  "kodecs_rtsp::sdp::content_base",
+  "kodecs_rtsp::session::impl-Driver::new",
+  "kodecs_rtsp::session::impl-Driver::request",
+  "kodecs_rtsp::session::impl-Driver::receive",
+  "kodecs_rtsp::session::impl-Driver::deadline",
+  "kodecs_rtsp::session::impl-Driver::teardown",
+  "kodecs_rtsp::session::impl-Driver::incomplete",
+]

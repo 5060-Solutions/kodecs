@@ -1,0 +1,33 @@
+[package]
+name = "kodecs-rtsp"
+version = "0.1.0"
+description = "A bounded sans-I/O RTSP 1.0 client, SDP parser, and authentication"
+readme = "README.md"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+include = [
+    "/build.rs",
+    "/src/**",
+    "/tests/**",
+    "/fuzz/regressions/**",
+    "/mir/**",
+    "/snek.toml",
+    "/README.md",
+    "/LICENSE*",
+]
+keywords = ["rtsp", "sdp", "streaming", "sans-io"]
+categories = ["multimedia", "network-programming", "parser-implementations"]
+
+[dependencies]
+base64 = "0.23"
+bytes = "1"
+md-5 = "0.11"
+sha2 = "0.11"
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

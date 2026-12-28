@@ -18,6 +18,9 @@ versions, and release gating.
 
 - **RTP and RTCP framing**: parse the interleaved payloads the session hands
   out.
+  - Depacketize only the payload type the session selected
+    (`Stream::payload_type`) and count the others, since an `m=` line can also list
+    telephone-event or rtx, which share the channel.
   - Extend each stream's 32-bit RTP timestamps to 64 bits across wraps, counting
     from its first packet. Frames may step back for B-frame reordering, and a
     clock jump is reported as it is, since `moq-rtsp` ends the session on one.
@@ -67,10 +70,6 @@ versions, and release gating.
 ## Hosts
 
 - linux - `just ci` and Rattle proof checks run on Linux
-
-## Required
-
-- [Build the kodecs-rtsp session, SDP, and auth core](/quest/m2/kodecs-rtsp/session-sdp-auth.md) - provides the crate scaffold, RTSP state machine, SDP config extraction, and redacted errors
 
 ## Closes
 

@@ -24,3 +24,7 @@ git_tag_name = "{{ package }}-v{{ version }}"
 [[package]]
 name = "kodecs-mp4"
 release = false
+
+[[package]]
+name = "kodecs-rtsp"
+release = false

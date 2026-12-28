@@ -1,0 +1,406 @@
+//! One outstanding RTSP request. Feeding input stops at a message boundary,
+//! so neither events nor writes can accumulate behind a slow caller.
+use crate::auth::{Algorithm, Challenge, choose};
+use crate::sdp::{Codec, Description, content_base, content_location, describe, resolve};
+use crate::wire::{Error, Header, MAX_BYTES, MAX_STREAMS, decimal, header, token};
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Phase { Describe, Setup, Play, Streaming, Keepalive, Teardown, Closed }
+
+#[derive(Drop)]
+struct Track {
+    stream: usize,
+    url: String,
+    channels: Option<(u8, u8)>,
+}
+
+#[derive(Drop)]
+pub struct Request {
+    pub method: String,
+    pub url: String,
+    pub cseq: u32,
+    pub session: String,
+    pub channels: Option<(u8, u8)>,
+    pub challenge: Option<Challenge>,
+    pub count: u32,
+}
+
+#[derive(Drop)]
+pub struct Origin {
+    pub url: String,
+    pub sequence: Option<u16>,
+    pub timestamp: Option<u32>,
+}
+
+#[derive(Drop)]
+pub enum Signal {
+    More,
+    Described(Description),
+    Setup { stream: usize, rtp: u8, rtcp: u8 },
+    Playing(Vec<Origin>),
+    Frame { stream: usize, channel: u8, payload: Vec<u8> },
+    Closed,
+}
+
+#[derive(Drop)]
+pub struct Driver {
+    url: String,
+    base: String,
+    phase: Phase,
+    tracks: Vec<Track>,
+    next: usize,
+    id: String,
+    interval: u64,
+    deadline: Option<u64>,
+    cseq: u32,
+    sent: Option<u64>,
+    authenticated: bool,
+    challenge: Option<Challenge>,
+    count: u32,
+    retried: bool,
+    stopping: bool,
+    // The current head, then its body once `head` holds the parsed fields.
+    message: Vec<u8>,
+    head: Option<Header>,
+    // An interleaved prefix, then its payload once `frame` holds the prefix.
+    packet: Vec<u8>,
+    frame: Option<(u8, usize)>,
+}
+
+fn session(value: &str) -> Result<(&str, Option<u64>), Error> {
+    let mut fields = value.split(';');
+    let id = fields.next().ok_or(Error::Session)?.trim_ascii();
+    if id.is_empty() { return Err(Error::Session); }
+    for &b in id.as_bytes() {
+        if !(33..=126).contains(&b) { return Err(Error::Session); }
+    }
+    let mut interval = None;
+    for field in fields {
+        if field.trim_ascii().is_empty() { continue; }
+        let (name, seconds) = field.split_once('=').ok_or(Error::Session)?;
+        if !name.trim_ascii().eq_ignore_ascii_case("timeout") || interval.is_some() {
+            return Err(Error::Session);
+        }
+        let n = decimal(seconds.trim_ascii()).ok_or(Error::Session)?;
+        if n == 0 { return Err(Error::Session); }
+        interval = Some(n as u64 * 500);
+    }
+    Ok((id, interval))
+}
+
+fn transport(value: &str) -> Result<(u8, u8), Error> {
+    let mut fields = value.split(';');
+    let profile = fields.next().ok_or(Error::Transport)?;
+    if !profile.trim_ascii().eq_ignore_ascii_case("RTP/AVP/TCP") || value.contains(',') {
+        return Err(Error::Transport);
+    }
+    let mut pair = None;
+    for item in fields {
+        let field = item.trim_ascii();
+        if field.is_empty() { continue; }
+        if field.eq_ignore_ascii_case("multicast") { return Err(Error::Transport); }
+        if let Some((name, channels)) = field.split_once('=') {
+            let key = name.trim_ascii();
+            if !token(key) || channels.trim_ascii().is_empty() ||
+                key.eq_ignore_ascii_case("multicast") || key.eq_ignore_ascii_case("unicast") ||
+                key.eq_ignore_ascii_case("client_port") || key.eq_ignore_ascii_case("server_port") ||
+                key.eq_ignore_ascii_case("port") { return Err(Error::Transport); }
+            if key.eq_ignore_ascii_case("interleaved") {
+                // A lone channel implies the next one for RTCP, as the request asked.
+                let (first, second) = channels.split_once('-').unwrap_or((channels, ""));
+                let a = decimal(first.trim_ascii()).ok_or(Error::Transport)?;
+                if pair.is_some() || a >= 255 { return Err(Error::Transport); }
+                if channels.contains('-') && decimal(second.trim_ascii()) != Some(a + 1) {
+                    return Err(Error::Transport);
+                }
+                pair = Some((a as u8, (a + 1) as u8));
+            }
+        } else if !field.eq_ignore_ascii_case("unicast") { return Err(Error::Transport); }
+    }
+    pair.ok_or(Error::Transport)
+}
+
+fn origin(base: &str, entry: &str) -> Result<Origin, Error> {
+    let mut url = None;
+    let mut sequence = None;
+    let mut timestamp = None;
+    for item in entry.split(';') {
+        if item.trim_ascii().is_empty() { continue; }
+        let (k, v) = item.trim_ascii().split_once('=').ok_or(Error::Header)?;
+        if !token(k) || v.is_empty() { return Err(Error::Header); }
+        if k.eq_ignore_ascii_case("url") {
+            if url.is_some() { return Err(Error::Header); }
+            url = Some(resolve(base, v)?);
+        } else if k.eq_ignore_ascii_case("seq") {
+            if sequence.is_some() { return Err(Error::Header); }
+            if let Some(n) = decimal(v) {
+                if n <= 65535 { sequence = Some(n as u16); }
+            }
+        } else if k.eq_ignore_ascii_case("rtptime") {
+            if timestamp.is_some() { return Err(Error::Header); }
+            timestamp = decimal(v);
+        }
+    }
+    let url = url.ok_or(Error::Header)?;
+    Ok(Origin { url, sequence, timestamp })
+}
+
+fn origins(base: &str, info: &str) -> Result<Vec<Origin>, Error> {
+    let mut out = Vec::new();
+    let mut remaining = MAX_BYTES;
+    let mut malformed = false;
+    if info.is_empty() { return Ok(out); }
+    for entry in info.split(',') {
+        if entry.trim_ascii().is_empty() { continue; }
+        if out.len() >= MAX_STREAMS { return Err(Error::Limit); }
+        let parsed = match origin(base, entry) {
+            Ok(origin) => origin,
+            Err(Error::Limit) => return Err(Error::Limit),
+            Err(_) => {
+                malformed = true;
+                continue;
+            }
+        };
+        remaining = remaining.checked_sub(parsed.url.len()).ok_or(Error::Limit)?;
+        out.push(parsed);
+    }
+    if malformed { Ok(Vec::new()) } else { Ok(out) }
+}
+
+impl Driver {
+    pub fn new(url: &str, authenticated: bool) -> Result<Driver, Error> {
+        let base = resolve(url, "")?;
+        Ok(Driver {
+            url: url.to_string(), base, phase: Phase::Describe, tracks: Vec::new(),
+            next: 0, id: String::new(), interval: 30000, deadline: None, cseq: 0, sent: None,
+            authenticated, challenge: None, count: 0, retried: false, stopping: false,
+            message: Vec::new(), head: None, packet: Vec::new(), frame: None,
+        })
+    }
+
+    pub fn deadline(&self) -> Option<u64> { self.deadline }
+
+    pub fn teardown(&mut self) -> Result<(), Error> {
+        if self.phase == Phase::Closed || self.phase == Phase::Teardown { return Ok(()); }
+        if self.id.is_empty() { return Err(Error::State); }
+        self.stopping = true;
+        self.deadline = None;
+        if self.sent.is_none() { self.phase = Phase::Teardown; }
+        Ok(())
+    }
+
+    fn stream(&self, ch: u8) -> Option<usize> {
+        for track in &self.tracks {
+            if let Some((a, b)) = track.channels {
+                if ch == a || ch == b { return Some(track.stream); }
+            }
+        }
+        None
+    }
+
+    // Some cameras write a frame into the middle of a response head. Its `$` is
+    // told from header text by a negotiated channel id that text cannot contain.
+    fn splices(&self, ch: u8) -> bool {
+        ch < 32 && ch != 9 && ch != 10 && ch != 13 && self.stream(ch).is_some()
+    }
+
+    fn available(&self) -> Result<(u8, u8), Error> {
+        for i in 0..128u32 {
+            let a = (i * 2) as u8;
+            let b = (i * 2 + 1) as u8;
+            if self.stream(a).is_none() && self.stream(b).is_none() { return Ok((a, b)); }
+        }
+        Err(Error::Channel)
+    }
+
+    pub fn request(&mut self, now: u64) -> Result<Option<Request>, Error> {
+        if self.sent.is_some() || self.phase == Phase::Closed { return Ok(None); }
+        if self.phase == Phase::Streaming {
+            if now < self.deadline.ok_or(Error::State)? { return Ok(None); }
+            self.phase = Phase::Keepalive;
+            self.deadline = None;
+        }
+        let mut channels = None;
+        let mut url = self.url.clone();
+        let method = match self.phase {
+            Phase::Describe => "DESCRIBE",
+            Phase::Setup => {
+                let track = self.tracks.get(self.next).ok_or(Error::State)?;
+                url = track.url.clone();
+                channels = Some(self.available()?);
+                "SETUP"
+            }
+            Phase::Play => "PLAY",
+            Phase::Keepalive => "OPTIONS",
+            Phase::Teardown => "TEARDOWN",
+            _ => return Err(Error::State),
+        };
+        self.cseq = self.cseq.checked_add(1).ok_or(Error::Limit)?;
+        if self.challenge.is_some() {
+            self.count = self.count.checked_add(1).ok_or(Error::Limit)?;
+        }
+        self.sent = Some(now);
+        Ok(Some(Request { method: method.to_string(), url, cseq: self.cseq,
+            session: self.id.clone(), channels, challenge: self.challenge.clone(), count: self.count }))
+    }
+
+    fn retry(&mut self, h: &Header) -> Result<Signal, Error> {
+        if !self.authenticated || self.retried { return Err(Error::Status(401)); }
+        let next = match choose(&h.challenges) {
+            Ok(next) => next,
+            Err(e) => return Err(if self.challenge.is_some() { Error::Status(401) } else { e }),
+        };
+        if let Some(old) = self.challenge.as_ref() {
+            // Cameras can rotate the nonce during playback without sending stale=true.
+            let rotation = self.phase == Phase::Keepalive || self.phase == Phase::Teardown;
+            if (!rotation && !next.stale) || next.algorithm == Algorithm::Basic || old.algorithm != next.algorithm ||
+                old.sess != next.sess || old.realm != next.realm || old.nonce == next.nonce ||
+                (old.auth && !next.auth) { return Err(Error::Status(401)); }
+            self.retried = true;
+        }
+        self.count = 0;
+        self.challenge = Some(next);
+        Ok(Signal::More)
+    }
+
+    fn described(&mut self, h: &Header, body: &[u8]) -> Result<Signal, Error> {
+        let kind = h.content_type.split(';').next().unwrap_or("").trim_ascii();
+        if !h.content_type.is_empty() && !kind.eq_ignore_ascii_case("application/sdp") { return Err(Error::Sdp); }
+        // RFC 2326 C.1.1 order, ending at the request URL. Both are pinned to its authority.
+        if let Ok(base) = content_base(&self.url, &h.base) { self.base = base; }
+        else if let Ok(base) = content_location(&self.url, &h.location) { self.base = base; }
+        let text = std::str::from_utf8(body).map_err(|_| Error::Sdp)?;
+        let desc = describe(&self.base, text)?;
+        self.url = desc.control.clone();
+        for (i, m) in desc.media.iter().enumerate() {
+            if !matches!(m.codec, Codec::Unsupported) {
+                self.tracks.push(Track { stream: i, url: m.control.clone(), channels: None });
+            }
+        }
+        self.phase = if self.tracks.is_empty() { Phase::Closed } else { Phase::Setup };
+        Ok(Signal::Described(desc))
+    }
+
+    fn response(&mut self, now: u64, h: Header, body: &[u8]) -> Result<Signal, Error> {
+        let sent = self.sent.ok_or(Error::Sequence)?;
+        if h.cseq != self.cseq { return Err(Error::Sequence); }
+        if h.status < 200 { return Ok(Signal::More); }
+        self.sent = None;
+        if h.status == 401 { return self.retry(&h); }
+        self.retried = false;
+        // Cameras refuse OPTIONS yet still count it as activity. An expired session
+        // may also refuse TEARDOWN because there is nothing left to close. Redirects stay errors.
+        let refused = self.phase == Phase::Keepalive && h.status >= 400 ||
+            self.phase == Phase::Teardown && h.status == 454;
+        if h.status >= 300 && !refused { return Err(Error::Status(h.status)); }
+        if self.phase == Phase::Describe { return self.described(&h, body); }
+        if !refused && !h.session.is_empty() {
+            let (id, interval) = session(&h.session)?;
+            if self.id.is_empty() { self.id.push_str(id); }
+            if self.id.as_str() != id { return Err(Error::Session); }
+            if let Some(half) = interval { self.interval = half; }
+        } else if self.phase == Phase::Setup { return Err(Error::Session); }
+        let event = match self.phase {
+            Phase::Setup => {
+                let (rtp, rtcp) = transport(&h.transport)?;
+                if self.stream(rtp).is_some() || self.stream(rtcp).is_some() { return Err(Error::Channel); }
+                let track = self.tracks.get_mut(self.next).ok_or(Error::State)?;
+                track.channels = Some((rtp, rtcp));
+                let stream = track.stream;
+                self.next = self.next.checked_add(1).ok_or(Error::Limit)?;
+                if self.next == self.tracks.len() { self.phase = Phase::Play; }
+                Signal::Setup { stream, rtp, rtcp }
+            }
+            Phase::Play => {
+                self.phase = Phase::Streaming;
+                Signal::Playing(origins(&self.base, &h.info)?)
+            }
+            Phase::Keepalive => {
+                self.phase = Phase::Streaming;
+                Signal::More
+            }
+            Phase::Teardown => {
+                self.phase = Phase::Closed;
+                return Ok(Signal::Closed);
+            }
+            _ => return Err(Error::State),
+        };
+        if self.stopping { self.phase = Phase::Teardown; }
+        if self.phase == Phase::Streaming {
+            // A slow reply consumes part of the server's timeout. Wake from the
+            // request time so a delayed reply cannot extend that timeout.
+            let due = sent.checked_add(self.interval).ok_or(Error::Limit)?;
+            self.deadline = Some(if now > due { now } else { due });
+        }
+        Ok(event)
+    }
+
+    pub fn incomplete(&self) -> bool {
+        !self.message.is_empty() || !self.packet.is_empty() || self.head.is_some() || self.frame.is_some() || self.sent.is_some()
+    }
+
+    fn append(&mut self, byte: u8) -> Result<(), Error> {
+        if self.message.len() >= MAX_BYTES { return Err(Error::Limit); }
+        self.message.push(byte);
+        Ok(())
+    }
+
+    pub fn receive(&mut self, now: u64, data: &[u8]) -> Result<(usize, Signal), Error> {
+        if self.phase == Phase::Closed { return Ok((data.len(), Signal::More)); }
+        for (index, &byte) in data.iter().enumerate() {
+            let used = index.checked_add(1).ok_or(Error::Limit)?;
+            if let Some((channel, size)) = self.frame {
+                if self.packet.len() >= MAX_BYTES { return Err(Error::Limit); }
+                self.packet.push(byte);
+                if self.packet.len() == size {
+                    self.frame = None;
+                    let payload = std::mem::take(&mut self.packet);
+                    // Some cameras also send the streams that were never set up.
+                    let Some(stream) = self.stream(channel) else { continue; };
+                    return Ok((used, Signal::Frame { stream, channel, payload }));
+                }
+                continue;
+            }
+            if !self.packet.is_empty() {
+                if self.packet.len() > 1 || self.message.is_empty() || self.splices(byte) {
+                    self.packet.push(byte);
+                    if self.packet.len() == 4 {
+                        let channel = self.packet[1];
+                        let n = u16::from_be_bytes([self.packet[2], self.packet[3]]);
+                        if n > 0 { self.frame = Some((channel, n as usize)); }
+                        self.packet.clear();
+                    }
+                    continue;
+                }
+                // The held `$` was header text after all.
+                self.packet.clear();
+                self.append(b'$')?;
+            }
+            // A body is opaque for its whole Content-Length. RFC 7826 section 14
+            // puts frames between messages, and SDP text may contain `$`.
+            if self.head.is_none() {
+                if byte == b'$' {
+                    self.packet.push(byte);
+                    continue;
+                }
+                // Blank lines between messages belong to neither.
+                if self.message.is_empty() && (byte == b'\r' || byte == b'\n') { continue; }
+            }
+            self.append(byte)?;
+            if let Some(h) = self.head.as_ref() {
+                if self.message.len() == h.length {
+                    let h = self.head.take().ok_or(Error::State)?;
+                    let body = std::mem::take(&mut self.message);
+                    return Ok((used, self.response(now, h, &body)?));
+                }
+            } else if self.message.ends_with(b"\r\n\r\n") {
+                let raw = std::str::from_utf8(&self.message).map_err(|_| Error::Header)?;
+                let h = header(raw.strip_suffix("\r\n\r\n").ok_or(Error::Header)?)?;
+                self.message.clear();
+                if h.length == 0 { return Ok((used, self.response(now, h, &[])?)); }
+                self.head = Some(h);
+            }
+        }
+        Ok((data.len(), Signal::More))
+    }
+}

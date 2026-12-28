@@ -1,0 +1,171 @@
+//! RFC 7616/7617 challenge lists, including quoted commas and quoted pairs.
+use crate::wire::{Error, MAX_BYTES, clean, token};
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Algorithm { Basic, Md5, Sha256 }
+
+#[derive(Clone, Drop)]
+pub struct Challenge {
+    pub algorithm: Algorithm,
+    pub realm: String,
+    pub nonce: String,
+    pub opaque: Option<String>,
+    pub auth: bool,
+    pub stale: bool,
+    pub sess: bool,
+}
+
+#[derive(Drop)]
+struct Offer {
+    scheme: String,
+    realm: Option<String>,
+    nonce: Option<String>,
+    algorithm: Option<String>,
+    qop: Option<String>,
+    opaque: Option<String>,
+    stale: Option<String>,
+    userhash: Option<String>,
+    malformed: bool,
+}
+
+fn empty(scheme: &str) -> Offer {
+    Offer {
+        scheme: scheme.to_string(), realm: None, nonce: None, algorithm: None,
+        qop: None, opaque: None, stale: None, userhash: None, malformed: false,
+    }
+}
+
+/// The strongest usable challenge so far, and whether the peer offered Digest at all.
+#[derive(Drop)]
+struct Choice {
+    best: Option<Challenge>,
+    digest: bool,
+}
+
+/// Skip a challenge this client cannot answer. A skipped Digest still rules out Basic.
+fn accept(offer: Offer, choice: &mut Choice) {
+    let basic = offer.scheme.eq_ignore_ascii_case("Basic");
+    if !basic && !offer.scheme.eq_ignore_ascii_case("Digest") { return; }
+    if !basic { choice.digest = true; }
+    if offer.malformed { return; }
+    let Some(realm) = offer.realm else { return; };
+    let mut algorithm = Algorithm::Basic;
+    let mut sess = false;
+    let mut nonce = String::new();
+    let mut auth = false;
+    let mut stale = false;
+    if !basic {
+        let Some(value) = offer.nonce else { return; };
+        if value.is_empty() { return; }
+        nonce = value;
+        let name = offer.algorithm.unwrap_or("MD5".to_string());
+        sess = name.eq_ignore_ascii_case("MD5-sess") || name.eq_ignore_ascii_case("SHA-256-sess");
+        if name.eq_ignore_ascii_case("MD5") || name.eq_ignore_ascii_case("MD5-sess") {
+            algorithm = Algorithm::Md5;
+        } else if name.eq_ignore_ascii_case("SHA-256") || name.eq_ignore_ascii_case("SHA-256-sess") {
+            algorithm = Algorithm::Sha256;
+        } else { return; }
+        if let Some(qop) = offer.qop {
+            for mode in qop.split(',') {
+                if mode.trim_ascii().eq_ignore_ascii_case("auth") { auth = true; }
+            }
+            if !auth { return; }
+        }
+        if let Some(value) = offer.stale {
+            stale = value.eq_ignore_ascii_case("true");
+            if !stale && !value.eq_ignore_ascii_case("false") { return; }
+        }
+        if let Some(hash) = offer.userhash {
+            if !hash.eq_ignore_ascii_case("false") { return; }
+        }
+    }
+    if let Some(old) = choice.best.as_ref() {
+        if old.algorithm == Algorithm::Sha256 || basic || old.algorithm == algorithm { return; }
+    }
+    choice.best = Some(Challenge { algorithm, realm, nonce, opaque: offer.opaque, auth, stale, sess });
+}
+
+fn parameter(offer: &mut Offer, part: &str) -> Result<(), Error> {
+    let (left, right) = part.split_once('=').ok_or(Error::Challenge)?;
+    let key = left.trim_ascii_end();
+    let raw = right.trim_ascii_start();
+    if !token(key) { return Err(Error::Challenge); }
+    let mut value = String::new();
+    if let Some(rest) = raw.strip_prefix('"') {
+        let middle = rest.strip_suffix('"').ok_or(Error::Challenge)?;
+        let mut escape = false;
+        for ch in middle.chars() {
+            if escape { value.push(ch); escape = false; }
+            else if ch == '\\' { escape = true; }
+            else if ch == '"' { return Err(Error::Challenge); }
+            else { value.push(ch); }
+        }
+        if escape { return Err(Error::Challenge); }
+    } else {
+        if !token(raw) { return Err(Error::Challenge); }
+        value.push_str(raw);
+    }
+    let slot = if key.eq_ignore_ascii_case("realm") { &mut offer.realm }
+        else if key.eq_ignore_ascii_case("nonce") { &mut offer.nonce }
+        else if key.eq_ignore_ascii_case("algorithm") { &mut offer.algorithm }
+        else if key.eq_ignore_ascii_case("qop") { &mut offer.qop }
+        else if key.eq_ignore_ascii_case("opaque") { &mut offer.opaque }
+        else if key.eq_ignore_ascii_case("stale") { &mut offer.stale }
+        else if key.eq_ignore_ascii_case("userhash") { &mut offer.userhash }
+        else { return Ok(()); };
+    if slot.is_some() { return Err(Error::Challenge); }
+    *slot = Some(value);
+    Ok(())
+}
+
+// One comma-separated item: a parameter, or a scheme that may carry its first one.
+fn add(offer: &mut Offer, choice: &mut Choice, item: &str) {
+    let part = item.trim_ascii();
+    if part.is_empty() { return; }
+    let (word, rest) = part.split_once(' ').unwrap_or((part, ""));
+    let mut param = part;
+    if token(word) && !rest.trim_ascii_start().starts_with('=') {
+        let old = std::mem::replace(offer, empty(word));
+        accept(old, choice);
+        param = rest.trim_ascii_start();
+    }
+    if param.is_empty() { return; }
+    if offer.scheme.eq_ignore_ascii_case("Digest") || offer.scheme.eq_ignore_ascii_case("Basic") {
+        if parameter(offer, param).is_err() { offer.malformed = true; }
+    }
+}
+
+/// Pick the strongest challenge. Offering any Digest rules out Basic, so an
+/// algorithm or qop this client lacks never sends the password in the clear.
+pub fn choose(headers: &[String]) -> Result<Challenge, Error> {
+    let mut choice = Choice { best: None, digest: false };
+    for line in headers {
+        if line.len() > MAX_BYTES || !clean(line) { return Err(Error::Challenge); }
+        let mut offer = empty("");
+        let mut item = String::new();
+        let mut quoted = false;
+        let mut escape = false;
+        for ch in line.chars() {
+            if ch == ',' && !quoted {
+                add(&mut offer, &mut choice, &item);
+                item.clear();
+            } else {
+                item.push(ch);
+                if escape { escape = false; }
+                else if ch == '"' { quoted = !quoted; }
+                else if ch == '\\' && quoted { escape = true; }
+            }
+        }
+        if quoted || escape { return Err(Error::Challenge); }
+        add(&mut offer, &mut choice, &item);
+        accept(offer, &mut choice);
+    }
+    let best = choice.best.ok_or(Error::Challenge)?;
+    if choice.digest && best.algorithm == Algorithm::Basic { return Err(Error::Challenge); }
+    Ok(best)
+}
+
+pub fn challenge(line: &str) -> Result<Challenge, Error> {
+    if line.len() > MAX_BYTES { return Err(Error::Limit); }
+    choose(&[line.to_string()])
+}
