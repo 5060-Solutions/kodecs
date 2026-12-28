@@ -88,7 +88,20 @@ impl Demux {
 	/// Read with explicit metadata, sample-count and media limits.
 	pub fn with_limits(limits: super::Limits) -> Self {
 		Self {
-			inner: api::Stream::new(limits.into()),
+			inner: api::Stream::new(limits.into(), false),
+		}
+	}
+
+	/// Read standalone fragments with recoverable decode timing.
+	///
+	/// Supply any track defaults with [Self::set_defaults]. Initialization
+	/// segments and absolute file offsets are refused. Each selected track
+	/// fragment must contain nonempty samples and each sample except its
+	/// last must have a duration, including across run boundaries. Validation
+	/// precedes the first sample event for the fragment.
+	pub fn standalone(limits: super::Limits) -> Self {
+		Self {
+			inner: api::Stream::new(limits.into(), true),
 		}
 	}
 

@@ -375,9 +375,11 @@ struct Tables<'a> {
     sync: Option<Table<'a>>,
 }
 
-fn tables(stbl: &[u8]) -> Result<Tables<'_>, Fault> {
+fn tables(stbl: &[u8], left: u64) -> Result<Tables<'_>, Fault> {
     if unique(stbl, Some(STBL), STZ2)?.is_some() { return Err(Fault::Unsupported(STZ2)); }
     let sizes = table(STSZ, required(stbl, Some(STBL), STSZ)?)?;
+    // Refuse impossible counts before comparing with the other tables.
+    if sizes.count as u64 > left { return Err(Fault::TooManySamples(sizes.count as u64)); }
     let durations = table(STTS, required(stbl, Some(STBL), STTS)?)?;
     let map = table(STSC, required(stbl, Some(STBL), STSC)?)?;
     let compositions = optional(stbl, CTTS)?;
@@ -573,7 +575,7 @@ impl Timeline {
     pub fn list(&mut self, stbl: &[u8], media: Media<'_>, budget: &mut Budget) -> Result<(), Fault>
         ensures bounded { length self.new.samples + budget.new.left ≤ length self.old.samples + budget.old.left }
     {
-        let t = tables(stbl)?;
+        let t = tables(stbl, budget.left)?;
         budget.charge(t.sizes.count as u64)?;
         let Some(chunks) = t.chunks else { return Ok(()) };
         let mut durations = Runs::new(t.durations);

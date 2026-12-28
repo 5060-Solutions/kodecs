@@ -196,8 +196,13 @@ pub fn defaults(kind: u32, data: &[u8]) -> Result<Defaults, Fault> {
     let (_, bits) = r.full(kind, 0, if kind == TFHD { 0x03003b } else { 0 })?;
     let id = r.word()?;
     let base = if bits & 1 != 0 { Some(r.long()?) } else { None };
-    // An index of 0 names no description, as some muxers write it.
-    let description = match r.optional(kind == TREX || bits & 2 != 0)? { Some(0) => None, it => it };
+    // Some muxers write zero for the first description. An explicit tfhd
+    // index still overrides trex, even when the encoded value was zero.
+    let description = match r.optional(kind == TREX || bits & 2 != 0)? {
+        Some(0) if kind == TFHD => Some(1),
+        Some(0) => None,
+        it => it,
+    };
     let duration = r.optional(kind == TREX || bits & 8 != 0)?;
     let size = r.optional(kind == TREX || bits & 16 != 0)?;
     let flags = r.optional(kind == TREX || bits & 32 != 0)?;

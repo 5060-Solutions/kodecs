@@ -18,7 +18,7 @@ pub(crate) const fn id(kind: &[u8; 4]) -> u32 {
 pub(crate) fn required<'a>(data: &'a [u8], parent: Option<u32>, kind: &[u8; 4]) -> Result<&'a [u8]> {
 	api::unique(data, parent, id(kind))
 		.map_err(Error::fault)?
-		.ok_or(Error::Invalid(FourCC::new(*kind)))
+		.ok_or(Error::Missing(FourCC::new(*kind)))
 }
 
 // A flat sibling cursor. Descent is only through the fixed typed grammar in

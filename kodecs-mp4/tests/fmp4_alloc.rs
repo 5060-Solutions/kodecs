@@ -49,7 +49,13 @@ fn header_only(data: &[u8], kind: &[u8; 4]) {
 	let mut reader = Demux::new();
 	let (_, header) = measured(&mut reader, b"\0\0\0\x08free");
 	let (result, used) = measured(&mut reader, data);
-	assert_eq!(result, Err(Error::TooLarge(FourCC::new(*kind))));
+	assert_eq!(
+		result,
+		Err(Error::MetadataTooLarge {
+			kind: FourCC::new(*kind),
+			size: (data.len() - 8) as u64
+		})
+	);
 	assert!(used <= header, "{used} vs {header}");
 }
 
@@ -105,10 +111,17 @@ fn fieldless_counts_cost_one_cursor_per_run_and_no_media_allocations() {
 	let repeated = |n| fragment(&fields(1, &run(n).repeat(1000)), 1);
 	let mut reader = Demux::new();
 	let (result, small) = measured(&mut reader, &repeated(1));
-	assert_eq!(result, Err(Error::Invalid(FourCC::new(*b"mdat"))));
+	assert_eq!(
+		result,
+		Err(Error::SampleRangeOutOfBounds {
+			start: 1,
+			size: 1,
+			len: 1
+		})
+	);
 	let mut reader = Demux::new();
 	let (result, huge) = measured(&mut reader, &repeated(u32::MAX));
-	assert_eq!(result, Err(Error::TooLarge(FourCC::new(*b"trun"))));
+	assert_eq!(result, Err(Error::TooManyFragmentSamples(u64::from(u32::MAX) * 1000)));
 	assert!(huge <= small);
 	let mut reader = Demux::with_limits(Limits {
 		metadata: 1024,
@@ -116,12 +129,19 @@ fn fieldless_counts_cost_one_cursor_per_run_and_no_media_allocations() {
 		media: u64::MAX,
 	});
 	let (result, used) = measured(&mut reader, &fragment(&fields(1, &run(u32::MAX)), 1));
-	assert_eq!(result, Err(Error::Invalid(FourCC::new(*b"mdat"))));
+	assert_eq!(
+		result,
+		Err(Error::SampleRangeOutOfBounds {
+			start: 1,
+			size: 1,
+			len: 1
+		})
+	);
 	assert!(used <= one_cursor);
 	let half = run(count / 2);
 	let tracks = [fields(1, &half), fields(2, &[half, run(1)].concat())].concat();
 	let (result, used) = measured(&mut Demux::new(), &fragment(&tracks, count + 1));
-	assert_eq!(result, Err(Error::TooLarge(FourCC::new(*b"trun"))));
+	assert_eq!(result, Err(Error::TooManyFragmentSamples(u64::from(count) + 1)));
 	assert!(used <= one_cursor + tracks.len());
 }
 

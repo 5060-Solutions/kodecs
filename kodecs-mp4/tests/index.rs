@@ -88,7 +88,7 @@ fn an_indexer_ends_with_its_first_error() {
 	assert_eq!(indexer.push(&[]), Err(Error::Eof));
 	assert_eq!(indexer.finish().unwrap_err(), Error::Eof);
 	for file in [&[][..], b"\r\n", &mdat(1)] {
-		assert_eq!(Index::parse(file).unwrap_err(), Error::Invalid(kind(b"moov")));
+		assert_eq!(Index::parse(file).unwrap_err(), Error::Missing(kind(b"moov")));
 	}
 }
 
@@ -332,6 +332,8 @@ fn unsupported_and_ambiguous_tables_are_named() {
 fn tables_past_the_file_are_refused() {
 	let mut track = Track::audio(3);
 	track.constant = Some((SIZE, u32::MAX));
+	// Even when the other tables disagree, report the impossible count.
+	assert_eq!(index(3, &track), Err(Error::TooManyFileSamples(u64::from(u32::MAX))));
 	track.stts = vec![[u32::MAX, 1]];
 	track.stsc = vec![[1, u32::MAX, 1]];
 	assert_eq!(index(3, &track), Err(Error::TooManyFileSamples(u64::from(u32::MAX))));
@@ -400,7 +402,7 @@ fn boxes_end_with_the_file() {
 		Err(Error::Truncated(kind(b"moof")))
 	);
 	assert_eq!(with(b"\0\0\0\x07free"), Err(Error::Invalid(kind(b"free"))));
-	assert_eq!(with(&file[mdat(3).len()..]), Err(Error::Invalid(kind(b"moov"))));
+	assert_eq!(with(&file[mdat(3).len()..]), Err(Error::Duplicate(kind(b"moov"))));
 	// A box with a 64-bit size, whose mdat starts 16 bytes in.
 	let mut track = Track::audio(3);
 	track.chunks = Some(vec![16]);
@@ -689,6 +691,7 @@ fn fragment_defaults() {
 		(1, Some(2), false),
 		(2, Some(1), true),
 		(1, Some(0), true),
+		(2, Some(0), true),
 	] {
 		let trex = [1, movie, 100, 10, 0];
 		let result = match fragment {

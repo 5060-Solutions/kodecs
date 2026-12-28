@@ -20,8 +20,38 @@ pub enum Error {
 	Eof,
 	/// An announced box body is incomplete.
 	Truncated(FourCC),
-	/// Invalid size, version, flags, field, or missing required box.
+	/// Invalid size, version, flags or field.
 	Invalid(FourCC),
+	/// Required box missing from its parent or segment.
+	Missing(FourCC),
+	/// A box that must be unique occurred twice.
+	Duplicate(FourCC),
+	/// The declared metadata body exceeds the configured limit.
+	MetadataTooLarge {
+		/// Metadata box type.
+		kind: FourCC,
+		/// Declared body length, excluding the box header.
+		size: u64,
+	},
+	/// Declared sample count through the track fragment that exceeded the limit.
+	TooManyFragmentSamples(u64),
+	/// A standalone fragment specifies an absolute file offset.
+	AbsoluteBaseDataOffset,
+	/// A media sample must contain at least one byte.
+	EmptySample,
+	/// The next sample's decode time cannot be recovered.
+	MissingSampleDuration,
+	/// A track's next run starts before its preceding run ends.
+	BackwardsDataOffset,
+	/// The first sample that runs past a fragment's media payload.
+	SampleRangeOutOfBounds {
+		/// Byte offset from the beginning of the payload.
+		start: u64,
+		/// Sample size in bytes.
+		size: u32,
+		/// Declared payload size in bytes.
+		len: u64,
+	},
 	/// Encoded size is not representable.
 	TooLarge(FourCC),
 	/// Insufficient space for a buffered metadata write.
@@ -63,6 +93,18 @@ impl Error {
 			Fault::Truncated => Self::Eof,
 			Fault::ShortBody(kind) => Self::Truncated(kind.into()),
 			Fault::Invalid(kind) => Self::Invalid(kind.into()),
+			Fault::Missing(kind) => Self::Missing(kind.into()),
+			Fault::Duplicate(kind) => Self::Duplicate(kind.into()),
+			Fault::MetadataLimit(kind, size) => Self::MetadataTooLarge {
+				kind: kind.into(),
+				size,
+			},
+			Fault::FragmentLimit(count) => Self::TooManyFragmentSamples(count),
+			Fault::AbsoluteBase => Self::AbsoluteBaseDataOffset,
+			Fault::EmptySample => Self::EmptySample,
+			Fault::MissingDuration => Self::MissingSampleDuration,
+			Fault::Backwards => Self::BackwardsDataOffset,
+			Fault::Range(start, size, len) => Self::SampleRangeOutOfBounds { start, size, len },
 			Fault::TooLarge(kind) => Self::TooLarge(kind.into()),
 			Fault::Unsupported(kind) => Self::Unsupported(kind.into()),
 			Fault::Table(reason) => Self::InvalidSampleTable(match reason {
@@ -94,7 +136,21 @@ impl core::fmt::Display for Error {
 		match self {
 			Self::Eof => f.write_str("truncated MP4 field"),
 			Self::Truncated(k) => write!(f, "truncated MP4 box {k}"),
-			Self::Invalid(k) => write!(f, "invalid or missing MP4 box {k}"),
+			Self::Invalid(k) => write!(f, "invalid MP4 box {k}"),
+			Self::Missing(k) => write!(f, "missing MP4 box {k}"),
+			Self::Duplicate(k) => write!(f, "duplicate MP4 box {k}"),
+			Self::MetadataTooLarge { kind, size } => write!(f, "MP4 box {kind} declares {size} bytes of metadata"),
+			Self::TooManyFragmentSamples(n) => write!(f, "too many samples in MP4 fragment ({n})"),
+			Self::AbsoluteBaseDataOffset => f.write_str("absolute base offset in standalone MP4 fragment"),
+			Self::EmptySample => f.write_str("empty MP4 sample"),
+			Self::MissingSampleDuration => f.write_str("missing MP4 sample duration before another sample"),
+			Self::BackwardsDataOffset => f.write_str("backwards MP4 track data offset"),
+			Self::SampleRangeOutOfBounds { start, size, len } => {
+				write!(
+					f,
+					"MP4 sample of {size} bytes at offset {start} exceeds {len} bytes of media"
+				)
+			}
 			Self::TooLarge(k) => write!(f, "MP4 box {k} is too large"),
 			Self::OutputOverflow => f.write_str("MP4 output length overflow"),
 			Self::Unsupported(k) => write!(f, "unsupported MP4 box {k}"),

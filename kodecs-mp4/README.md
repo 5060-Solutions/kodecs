@@ -47,6 +47,21 @@ or edits. Each sample has one `Start`, one or more borrowed `Data` spans, and
 one `End`. A single input chunk can cross several samples. Finish at EOF to
 catch truncation. Discard the reader on error, even if it already sent events.
 
+Use `Demux::standalone(limits)` for fragments received without a file
+origin. Supply cached track defaults with `set_defaults`. This reader
+rejects absolute offsets, empty samples and missing durations before a
+later sample in the same track fragment. The regular reader can resolve
+absolute offsets from the start of the stream and skips empty samples.
+Both report the first out-of-bounds sample relative to its media payload.
+
+`Mux::new(limits)` writes CMAF's explicit `default-base-is-moof` flag.
+For byte compatibility with fragments written by mp4-atom 0.18.0, use
+`Mux::mp4_atom(limits)`. It uses an implicit base for the single track,
+prefers signed offsets and writes a lone sample's flags in the run header.
+Use `None` for omitted fields. When only some durations are known, it
+writes zero for each unknown duration. Such a run can preserve presentation
+timestamps even when a standalone reader cannot reconstruct decode times.
+
 ## Record and index
 
 Start with `ftyp` and a fragmented `moov` from `Mux::init` or another packager.

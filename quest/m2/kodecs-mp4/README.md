@@ -1,56 +1,31 @@
-# [M] Sans-IO ISOBMFF, fMP4/CMAF, and MP4 container engine (kodecs-mp4)
+# [XS] Publish the first kodecs-mp4 release
 
 ## Goal
 
-A sans-IO `kodecs-mp4` owns bounded zero-copy ISOBMFF box framing plus MP4/CMAF
-demux, mux, and indexing without `mp4-atom` or `moq-mux`'s metadata pre-scanner.
-
-Non-goals: exposing a general-purpose low-level `boxes` module replacing
-`mp4-atom`; pulling MoQ or `hang` concepts into `kodecs`; publishing to
-crates.io before `moq-dev/moq`'s evaluation renders a keep verdict.
+`kodecs-mp4` is on crates.io and release-plz manages later versions, so
+`moq-dev/moq` can adopt it by version.
 
 ## Plan
 
-Imported from [#540](https://github.com/moq-dev/kodecs/issues/540) (building on
-`moq-dev/moq#13793` and paired with `moq-dev/moq`'s
-`quest/0.24/kodecs-mp4.md`).
+Decided 2026-12-28 (afk, /quest-afk): keep the crate after the
+[pre-publish evaluation](https://github.com/moq-dev/kodecs/pull/772).
+The local adapter preserves the HLS packaging digest and distinguishes
+the fragment and index failures checked by the downstream suites.
 
-`kodecs-mp4` is written in native Rattle via `snek` (gated on
-shared Rattle workspace plumbing and snek pin bump for the shared `snek`
-toolchain, R2 MIR fetch/upload, and offline crates.io `.rs` materialization),
-reconciling and graduating the non-MoQ ISOBMFF/fMP4 container modules from
-`kixel-ai/rattle2` (`moq_mux_core`'s `fmp4.rt`, `edit.rt`, `time.rt`,
-`whole.rt`, `written.rt`; `mux_init`; `mux_write`; `mux_timing`; `mux_cut`)
-with battle-tested ISOBMFF field logic and fixtures from `kixelated/mp4-atom`
-v0.18.0 (`MIT OR Apache-2.0`). MoQ-specific catalog and broadcast modules
-(`mux_catalog`, `mux_carry`, `mux_order`, `mux_scale`, `mux_sets`, `mux_size`)
-stay out of `kodecs` in `moq-dev/moq` per `AGENTS.md`. Dropping `mp4-atom`'s
-owned `Any` AST, I/O traits, and unused box families lets hostile-input bounds
-hold by construction (proven `#![total]` / `#![never_panics]` in Rattle MIR),
-structurally eliminating `moq-mux`'s 621-line `fmp4/metadata.rs` shadow
-pre-scanner.
+- Follow the new crate steps in `.release-plz.toml`. Run
+  `python just/rattle.py release cargo publish -p kodecs-mp4` in the
+  development shell from the landed tree to include the generated Rust.
+  Tag that commit `kodecs-mp4-v<version>` and add the trusted publisher.
+- Then delete the crate's `release = false` entry and this quest in one PR.
+  Update the unreleased entries in `README.md` and `llms.txt` there too.
 
-The thin Rust API shell stays focused on the high-level sans-IO engine
-(`fmp4::{Demux, Mux}`, `mp4::{Index, Writer}`) plus minimal typed init and
-fragment inspection helpers needed by `hang` and `moq-hls`, with plain `.rs`
-sources materialized in crates.io tarballs so downstream builds need no `snek`
-and no network. Internal box layout remains private, and sample entries keep
-raw codec configuration bytes so per-codec parsers stay outside `kodecs-mp4`.
+## Waiting
 
-Keep `kodecs-mp4` excluded in `.release-plz.toml` with `release = false` (not
-`Cargo.toml`'s `publish = false`, per `.release-plz.toml`) while building the
-crate so `.github/workflows/release.yml` does not attempt to publish an
-unregistered crate prematurely. Per `AGENTS.md`, evaluate the finished crate in
-`moq-dev/moq` through an uncommitted `[patch.crates-io]` / local path override
-(~12,300 non-test LOC extracted: `fmp4` ~8,130, `mp4`/`mp4.rs`/`isobmff.rs`
-~4,205) and follow `.release-plz.toml`'s first-release procedure only on `moq`'s
-keep verdict.
+- Maintainer (action): publish the first `kodecs-mp4` version by hand, tag it,
+  and add its crates.io trusted publisher as `.release-plz.toml` describes.
+  `cargo info kodecs-mp4 --registry crates-io` shows the version once done.
 
-The 2026-12-28 pre-publish evaluation was repeated against the uncommitted
-`moq` patch at `a37df1a` and dropped because the wider swap still changed the
-HLS packaging digest and lost error distinctions. The durationless producer
-failure from that initial trial was fixed here in `ba4afc28` and covered by
-`all_optionals_have_uniform_presence_and_durationless_runs_are_allowed`, so it
-is not a remaining blocker. The first-release gate remains. A future keep verdict must then
-follow the first-release steps and add the crate to the root `README.md` and
-`llms.txt`.
+## Related
+
+- [#540](https://github.com/moq-dev/kodecs/issues/540) - container extraction
+- [moq-dev/moq#13816](https://github.com/moq-dev/moq/issues/13816) - adoption after publication

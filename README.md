@@ -85,6 +85,7 @@ The table describes the workspace. Releases on crates.io are versioned independe
 | [kodecs-h265](rattle/kodecs_h265) [↗](https://crates.io/crates/kodecs-h265 "crates.io") | Parse HEVC parameter sets and slice headers | Rust | Proven Rattle syntax, differential fuzzing | BSD-3-Clause and MIT |
 | [kodecs-opus](kodecs-opus) [↗](https://crates.io/crates/kodecs-opus "crates.io") | Encode mono/stereo, decode multistream, inspect packets | Rattle and Rust | Rattle-proven SILK, framing, and range coding, libopus comparisons | BSD-3-Clause |
 | [kodecs-flv](kodecs-flv) | Read and write FLV files and bare Enhanced RTMP messages | Rattle and Rust | Proven MIR, wire round trips | MIT or Apache-2.0 |
+| [kodecs-mp4](kodecs-mp4) (unreleased) | Stream fMP4/CMAF and index, record or repair MP4 files | Rattle and Rust | Proven MIR, wire fixtures and fuzz replay | MIT or Apache-2.0 |
 | [kodecs-mpegts](kodecs-mpegts) [↗](https://crates.io/crates/kodecs-mpegts "crates.io") | Demux, packetize, recover clocks and schedule transport streams | Rattle and Rust | Rattle MIR proofs, property tests and fuzz replay | MIT or Apache-2.0 |
 | [kodecs-rtmp](kodecs-rtmp) [↗](https://crates.io/crates/kodecs-rtmp "crates.io") | Serve, dial, publish and play RTMP | Rust | Bounded parsing, model tests, FFmpeg interop | MIT |
 | [kodecs-rtsp](kodecs-rtsp) | Sans-IO RTSP 1.0 client, RTP depacketizers and RTCP sender reports | Rattle, Rust | MIR proof, redacted errors, fuzz targets | MIT or Apache-2.0 |

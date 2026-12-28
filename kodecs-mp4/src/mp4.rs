@@ -313,7 +313,7 @@ impl Indexer {
 			return Err(Error::Eof);
 		}
 		if self.movie.is_none() {
-			return Err(Error::Invalid(FourCC::new(*b"moov")));
+			return Err(Error::Missing(FourCC::new(*b"moov")));
 		}
 		let tracks = self.tracks.into_iter().map(|(track, timeline)| Track {
 			samples: timeline
@@ -343,7 +343,7 @@ impl Indexer {
 		match &top.kind.to_be_bytes() {
 			b"moov" => {
 				if self.movie.replace(at..top.end).is_some() {
-					return Err(Error::Invalid(top.kind.into()));
+					return Err(Error::Duplicate(top.kind.into()));
 				}
 			}
 			// Read after the moov, which says what tracks they are for.

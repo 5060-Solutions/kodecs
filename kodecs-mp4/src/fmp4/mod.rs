@@ -52,7 +52,7 @@ impl Stream {
 	/// Start reading with explicit limits.
 	pub fn new(limits: Limits) -> Self {
 		Self {
-			inner: api::Stream::new(limits.into()),
+			inner: api::Stream::new(limits.into(), false),
 		}
 	}
 
@@ -122,8 +122,9 @@ impl From<Limits> for api::Limits {
 	}
 }
 
-/// A sample in decode order. Every entry in a run must specify the same
-/// fields. An omitted size or duration uses the corresponding track default.
+/// A sample in decode order. Entries in a run specify the same fields,
+/// except for mixed durations with [Mux::mp4_atom]. An omitted column uses
+/// the corresponding track default.
 #[derive(Clone, Copy, Debug)]
 pub struct Input<'a> {
 	/// Bytes to forward unchanged.
@@ -190,12 +191,25 @@ impl Run {
 /// Writes initialization segments and fragments. No sample data is retained.
 pub struct Mux {
 	limits: Limits,
+	legacy: bool,
 }
 
 impl Mux {
 	/// Use the same limits as the consumer.
 	pub fn new(limits: Limits) -> Self {
-		Self { limits }
+		Self { limits, legacy: false }
+	}
+
+	/// Encode fragments with the layout used by mp4-atom 0.18.0.
+	///
+	/// This keeps an implicit base for the single track, prefers version 1
+	/// signed composition offsets and uses first-sample flags for a lone
+	/// sample. In a run with mixed duration presence, omitted durations are
+	/// written as zero (unknown), overriding track defaults. An all-absent
+	/// column still inherits the track default. Other fields must be uniform.
+	/// Use [Self::new] for CMAF's explicit default-base-is-moof flag.
+	pub fn mp4_atom(limits: Limits) -> Self {
+		Self { limits, legacy: true }
 	}
 
 	/// Synthesize an initialization segment. `brands` is the raw `ftyp` body
@@ -241,7 +255,7 @@ impl Mux {
 	/// An empty slice writes a duration-is-empty fragment.
 	pub fn fragment(&self, run: Run, samples: &[Input<'_>], mut emit: impl FnMut(&[u8])) -> Result<u64> {
 		if samples.len() as u64 > self.limits.samples {
-			return Err(Error::TooLarge(FourCC::new(*b"trun")));
+			return Err(Error::TooManyFragmentSamples(samples.len() as u64));
 		}
 		let d = run.defaults;
 		let info = api::Run {
@@ -249,6 +263,7 @@ impl Mux {
 			sequence: run.sequence,
 			base: run.decode_time,
 			first_flags: run.first_flags,
+			legacy: self.legacy,
 			defaults: api::Defaults {
 				id: d.id,
 				description: d.description,

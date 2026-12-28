@@ -98,17 +98,17 @@ fn probe(data: &[u8]) -> Result<()> {
 
 /// Exercise the streaming fMP4 event path at arbitrary input boundaries.
 pub fn fmp4(data: &[u8]) {
-	let mut demux = crate::fmp4::Demux::with_limits(crate::fmp4::Limits {
+	use crate::fmp4::{Demux, Limits};
+	let limits = Limits {
 		metadata: 2 * 1024 * 1024,
 		samples: 131_072,
 		media: 64 * 1024 * 1024,
-	});
-	for chunk in data.chunks(97) {
-		if demux.push(chunk, |_| {}).is_err() {
-			return;
+	};
+	for mut demux in [Demux::with_limits(limits), Demux::standalone(limits)] {
+		if data.chunks(97).all(|chunk| demux.push(chunk, |_| {}).is_ok()) {
+			let _ = demux.finish();
 		}
 	}
-	let _ = demux.finish();
 }
 
 /// Build one bounded fragment, then feed it back through the streaming reader.
@@ -167,7 +167,7 @@ pub fn fmp4_roundtrip(data: &[u8]) {
 		})
 		.collect::<Vec<_>>();
 	let mut second = Vec::new();
-	if crate::fmp4::Mux::new(crate::fmp4::Limits {
+	if crate::fmp4::Mux::mp4_atom(crate::fmp4::Limits {
 		metadata: 2 * 1024 * 1024,
 		samples: 4,
 		media: 1024 * 1024,

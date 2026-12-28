@@ -123,7 +123,7 @@ fn disjoint_runs_in_wire_order() {
 		samples: 3,
 		media: 9,
 	});
-	assert_eq!(limited.push(&data, |_| {}), Err(Error::TooLarge(FourCC::new(*b"trun"))));
+	assert_eq!(limited.push(&data, |_| {}), Err(Error::TooManyFragmentSamples(4)));
 }
 
 #[test]
@@ -152,6 +152,7 @@ fn absolute_base_offsets_follow_the_stream_position() {
 	let moof = fragment(prefix.len() as u64, i32::try_from(data_start - prefix.len()).unwrap());
 	let bytes = [prefix, moof, boxed(b"mdat", b"abc")].concat();
 	let samples = decode(&bytes, usize::MAX).unwrap();
+	assert_eq!(standalone(&bytes), Err(Error::AbsoluteBaseDataOffset));
 	assert_eq!(samples.len(), 1);
 	assert_eq!(samples[0].1, b"abc");
 }
@@ -341,6 +342,12 @@ fn ignored_tracks_still_advance_the_media_cursor() {
 	let first = make(0, 0);
 	let data = i32::try_from(first.len() + 8).unwrap();
 	out.extend([make(data, data + 3), boxed(b"mdat", b"abcXYZ")].concat());
+	let mut limited = Demux::with_limits(Limits {
+		metadata: out.len(),
+		samples: 1,
+		media: 6,
+	});
+	assert_eq!(limited.push(&out, |_| {}), Err(Error::TooManyFragmentSamples(2)));
 	let samples = decode(&out, usize::MAX).unwrap();
 	assert_eq!(samples.len(), 1);
 	assert_eq!(samples[0].1, b"abc");
@@ -623,4 +630,160 @@ fn cmaf_packager_initializations() {
 		}
 		reader.finish().unwrap();
 	}
+}
+
+fn standalone(bytes: &[u8]) -> Result<()> {
+	let mut demux = Demux::standalone(Limits {
+		metadata: bytes.len(),
+		samples: 8,
+		media: 32,
+	});
+	for part in bytes.chunks(3) {
+		demux.push(part, |_| {})?;
+	}
+	demux.finish()
+}
+
+#[test]
+fn standalone_requires_media_and_timing_before_emitting_samples() {
+	assert_eq!(standalone(&implicit_base_fragment(&[3])), Ok(()));
+	assert_eq!(standalone(&implicit_base_fragment(&[0, 3])), Err(Error::EmptySample));
+	assert_eq!(
+		standalone(&implicit_base_fragment(&[3, 3])),
+		Err(Error::MissingSampleDuration)
+	);
+	assert_eq!(standalone(&trex_only_fragment(1)), Err(Error::EmptySample));
+	let make = |time: bool, runs: &[u8]| {
+		let mut traf = boxed(b"tfhd", &words(&[0x10, 1, 2]));
+		if time {
+			traf.extend(boxed(b"tfdt", &words(&[0, 0])));
+		}
+		traf.extend(runs);
+		boxed(
+			b"moof",
+			&[boxed(b"mfhd", &words(&[0, 1])), boxed(b"traf", &traf)].concat(),
+		)
+	};
+	let single = boxed(b"trun", &words(&[0, 1]));
+	let mdat = boxed(b"mdat", b"abcd");
+	for (header, kind) in [
+		(make(false, &single), *b"tfdt"),
+		(make(true, &[]), *b"trun"),
+		(boxed(b"moof", &boxed(b"mfhd", &words(&[0, 1]))), *b"traf"),
+		(Vec::new(), *b"moof"),
+	] {
+		assert_eq!(
+			standalone(&[header, mdat.clone()].concat()),
+			Err(Error::Missing(FourCC::new(kind)))
+		);
+	}
+	let moof = make(true, &single);
+	let through_eof = b"\0\0\0\0free";
+	assert_eq!(standalone(through_eof), Err(Error::Missing(FourCC::new(*b"moof"))));
+	assert_eq!(
+		standalone(&[moof.as_slice(), through_eof].concat()),
+		Err(Error::Missing(FourCC::new(*b"mdat")))
+	);
+	assert_eq!(
+		standalone(&moof[..moof.len() - 1]),
+		Err(Error::Truncated(FourCC::new(*b"moof")))
+	);
+	assert_eq!(standalone(&moof), Err(Error::Missing(FourCC::new(*b"mdat"))));
+	assert_eq!(
+		standalone(&[moof.clone(), moof.clone()].concat()),
+		Err(Error::Duplicate(FourCC::new(*b"moof")))
+	);
+	assert_eq!(
+		standalone(&[moof, mdat[..9].to_vec()].concat()),
+		Err(Error::Truncated(FourCC::new(*b"mdat")))
+	);
+	for first in [single.clone(), boxed(b"trun", &words(&[0x100, 1, 0]))] {
+		let bytes = [make(true, &[first, single.clone()].concat()), mdat.clone()].concat();
+		let mut reader = Demux::standalone(Limits {
+			metadata: bytes.len(),
+			samples: 2,
+			media: 4,
+		});
+		assert_eq!(
+			reader.push(&bytes, |e| assert!(matches!(e, Event::Fragment(_)))),
+			Err(Error::MissingSampleDuration)
+		);
+	}
+	let timed = boxed(b"trun", &words(&[0x300, 2, 1, 3, 1, 2]));
+	assert_eq!(
+		standalone(&[make(true, &timed), mdat].concat()),
+		Err(Error::SampleRangeOutOfBounds {
+			start: 3,
+			size: 2,
+			len: 4
+		})
+	);
+}
+
+#[test]
+fn mp4_atom_fragment_wire_layout() {
+	let mux = Mux::mp4_atom(Limits {
+		metadata: 256,
+		samples: 3,
+		media: 8,
+	});
+	let run = Run::new(1, 0x3000, 0x41eb00);
+	let sync = Input {
+		composition: None,
+		..Input::new(b"sample", 90_000, 0x0200_0000, 0).unwrap()
+	};
+	let mut bytes = Vec::new();
+	mux.fragment(run, &[sync], |part| bytes.extend(part)).unwrap();
+	// Independent mp4-atom 0.18.0 header for a single sample. tfhd uses
+	// the implicit base and trun stores flags ahead of duration and size.
+	let traf = [
+		boxed(b"tfhd", &words(&[0, 1])),
+		boxed(b"tfdt", &words(&[1 << 24, 0, 0x41eb00])),
+		boxed(b"trun", &words(&[0x01000305, 1, 108, 0x02000000, 90_000, 6])),
+	]
+	.concat();
+	let header = boxed(
+		b"moof",
+		&[boxed(b"mfhd", &words(&[0, 0x3000])), boxed(b"traf", &traf)].concat(),
+	);
+	assert_eq!(bytes, [header, boxed(b"mdat", b"sample")].concat());
+	assert_eq!(standalone(&bytes), Ok(()));
+	let wide = Input::new(b"ab", 1, 0, i64::from(u32::MAX)).unwrap();
+	bytes.clear();
+	mux.fragment(run, &[wide], |part| bytes.extend(part)).unwrap();
+	assert_eq!(decode(&bytes, 1).unwrap()[0].0.composition, i64::from(u32::MAX));
+}
+
+#[test]
+fn mp4_atom_preserves_mixed_open_gop_timing() {
+	let mux = Mux::mp4_atom(Limits {
+		metadata: 256,
+		samples: 3,
+		media: 8,
+	});
+	let mut bytes = Vec::new();
+	let row = Input::new(b"x", 270, 0x10000, -630).unwrap();
+	let rows = [
+		Input {
+			duration: None,
+			flags: Some(0x02000000),
+			composition: Some(0),
+			..row
+		},
+		row,
+		Input { duration: None, ..row },
+	];
+	let end = mux
+		.fragment(Run::new(1, 1, 9000), &rows, |part| bytes.extend(part))
+		.unwrap();
+	assert_eq!(end, 9270);
+	let samples = decode(&bytes, 5).unwrap();
+	assert_eq!(
+		samples
+			.iter()
+			.map(|(s, _)| (s.pts, s.duration, s.sync))
+			.collect::<Vec<_>>(),
+		[(9000, None, true), (8370, Some(270), false), (8640, None, false)]
+	);
+	assert_eq!(standalone(&bytes), Err(Error::MissingSampleDuration));
 }

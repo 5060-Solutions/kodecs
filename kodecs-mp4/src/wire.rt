@@ -5,6 +5,16 @@ pub enum Fault {
     Truncated,
     ShortBody(u32),
     Invalid(u32),
+    Missing(u32),
+    Duplicate(u32),
+    MetadataLimit(u32, u64),
+    FragmentLimit(u64),
+    AbsoluteBase,
+    EmptySample,
+    MissingDuration,
+    Backwards,
+    // First offending sample's offset and size, and payload length.
+    Range(u64, u32, u64),
     TooLarge(u32),
     /// A box that a file may have, but not one that we read.
     Unsupported(u32),
@@ -179,10 +189,10 @@ pub fn find(data: &[u8], parent: Option<u32>, kind: u32) -> Result<Option<BoxRef
 /// Validate the whole extent, including trailing siblings after a match.
 pub fn unique(data: &[u8], parent: Option<u32>, kind: u32) -> Result<Option<&[u8]>, Fault> {
     let Some(child) = find(data, parent, kind)? else { return Ok(None) };
-    if find(child.rest, parent, kind)?.is_some() { return Err(Fault::Invalid(kind)); }
+    if find(child.rest, parent, kind)?.is_some() { return Err(Fault::Duplicate(kind)); }
     Ok(Some(child.body))
 }
 
 pub fn required(data: &[u8], parent: Option<u32>, kind: u32) -> Result<&[u8], Fault> {
-    unique(data, parent, kind)?.ok_or(Fault::Invalid(kind))
+    unique(data, parent, kind)?.ok_or(Fault::Missing(kind))
 }
