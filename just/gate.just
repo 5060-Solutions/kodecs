@@ -244,7 +244,7 @@ clippy *crates:
 				--no-deps --all-features --locked
 		fi
 	fi
-	# kodecs-h264's syntax alone, as kodecs-h265 takes it, which the workspace's feature
+	# kodecs-h264's syntax alone, as kodecs-mpegts takes it, which the workspace's feature
 	# unification would otherwise hide.
 	syntax=()
 	for crate in kodecs-h264 kodecs-h265 kodecs-mpegts; do

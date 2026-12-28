@@ -1,7 +1,7 @@
 use super::*;
+use std::sync::Arc;
 
 use bytes::Bytes;
-use std::sync::Arc;
 
 /// A time before the media clock's zero is refused, even one under a microsecond that integer
 /// division would truncate to 0.
@@ -150,7 +150,7 @@ fn hevc_times_only_a_first_slice_segment() {
 
 	let first = hex(FIRST);
 	assert_eq!(
-		hevc_picture(&mut ctx, kodecs_h265::Nalu::new(&first, usize::MAX).unwrap())
+		hevc_picture(&mut ctx, &kodecs_h265::Nalu::new(&first, usize::MAX).unwrap())
 			.unwrap()
 			.0
 			.pic_order_cnt_lsb,
@@ -160,10 +160,10 @@ fn hevc_times_only_a_first_slice_segment() {
 	// The second slice parses, but carries a POC only by inheritance from the first.
 	let second = hex(SECOND);
 	assert!(
-		ctx.parse_slice_header(kodecs_h265::Nalu::new(&second, usize::MAX).unwrap())
+		ctx.parse_slice(&kodecs_h265::Nalu::new(&second, usize::MAX).unwrap())
 			.is_ok()
 	);
-	assert!(hevc_picture(&mut ctx, kodecs_h265::Nalu::new(&second, usize::MAX).unwrap()).is_err());
+	assert!(hevc_picture(&mut ctx, &kodecs_h265::Nalu::new(&second, usize::MAX).unwrap()).is_err());
 
 	// Neither an SEI with an invalid header (nuh_temporal_id_plus1 0) nor a truncated PPS of
 	// an id the picture does not use costs it its POC.

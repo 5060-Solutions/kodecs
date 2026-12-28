@@ -300,7 +300,7 @@ impl DecodeError {
 
 	fn stream(error: anyhow::Error) -> Self {
 		use kodecs_h264::Error as Avc;
-		use kodecs_h265::Error as Hevc;
+		use kodecs_h265::ParseError as Hevc;
 		use DecodeErrorKind::*;
 		let kind = if let Some(kind) = error.downcast_ref::<DecodeErrorKind>() {
 			*kind

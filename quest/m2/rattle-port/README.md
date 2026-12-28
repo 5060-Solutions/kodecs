@@ -127,6 +127,5 @@ Shared rules for every child quest in this epic:
 
 ## Related
 
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - graduates the first codec consumers on top of the shared pipeline
 - [kodecs-mp4](/quest/m2/kodecs-mp4/README.md) - new container crate written in native Rattle
 - [#556](https://github.com/moq-dev/kodecs/issues/556) - `kodecs-aac` Rattle-first codec (float-DSP spike [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352) completed in `bbcd7c6a1`)

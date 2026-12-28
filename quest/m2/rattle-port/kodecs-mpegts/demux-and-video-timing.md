@@ -30,10 +30,6 @@ its video timing consumes the graduated codec.
 
 - linux - run demux, timing, damage/fuzz, and Rattle proof checks here.
 
-## Required
-
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md)
-
 ## Related
 
 - [#618](https://github.com/moq-dev/kodecs/pull/618) - preserve structured error variants

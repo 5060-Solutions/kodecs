@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use kodecs_h265::{NaluType, PocOutput, Slice};
+use kodecs_h265::{PocOutput, SliceHeader};
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Reference {
@@ -18,7 +18,7 @@ pub enum Reference {
 pub struct PictureData {
 	// Fields extracted from the slice header. These are the CamelCase
 	// variables, unless noted otherwise.
-	pub nalu_type: NaluType,
+	pub nalu_type: u8,
 	pub no_rasl_output_flag: bool,
 	pub pic_output_flag: bool,
 	pub valid_for_prev_tid0_pic: bool,
@@ -38,7 +38,7 @@ pub struct PictureData {
 impl Default for PictureData {
 	fn default() -> Self {
 		Self {
-			nalu_type: NaluType::TrailN,
+			nalu_type: 0,
 			no_rasl_output_flag: false,
 			pic_output_flag: false,
 			valid_for_prev_tid0_pic: false,
@@ -57,10 +57,9 @@ impl Default for PictureData {
 
 impl PictureData {
 	/// Instantiates a new `PictureData` from a slice and its checked POC output.
-	pub(crate) fn new_from_poc(slice: &Slice, poc: PocOutput) -> Self {
-		let hdr = &slice.header;
+	pub(crate) fn new_from_poc(hdr: &SliceHeader, nalu_type: u8, poc: PocOutput) -> Self {
 		Self {
-			nalu_type: slice.nalu.header.type_,
+			nalu_type,
 			no_rasl_output_flag: poc.no_rasl_output_flag,
 			no_output_of_prior_pics_flag: poc.no_output_of_prior_pics_flag,
 			pic_output_flag: hdr.pic_output_flag,

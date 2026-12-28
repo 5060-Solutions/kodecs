@@ -94,23 +94,24 @@ impl Parser {
 	}
 
 	pub fn hevc(&mut self, nal: &[u8]) -> Result<String, JsError> {
-		use hevc::NaluType;
 		let n = hevc::Nalu::new(nal, self.budget).map_err(error)?;
-		Ok(match n.header.type_ {
-			NaluType::Vps => {
-				let v = self.hevc.parse_vps(&n).map_err(error)?;
+		Ok(match n.kind() {
+			32 => {
+				let id = self.hevc.parse_vps(&n).map_err(error)?;
+				let v = self.hevc.vps(id).ok_or_else(|| error("Missing VPS"))?;
 				format!(
 					"VPS · {}\nMax layer ID  {}\nTemporal nesting  {}",
 					v.video_parameter_set_id, v.max_layer_id, v.temporal_id_nesting_flag
 				)
 			}
-			NaluType::Sps => {
-				let s = self.hevc.parse_sps(&n).map_err(error)?;
+			33 => {
+				let id = self.hevc.parse_sps(&n).map_err(error)?;
+				let s = self.hevc.sps(id).ok_or_else(|| error("Missing SPS"))?;
 				let vui = &s.vui_parameters;
 				format!(
 					"SPS · {} × {}\nID  {}\nProfile IDC  {}\nLuma depth  {}\nVUI present  {}\nVUI time scale  {}\nVUI tick  {}",
-					s.width(),
-					s.height(),
+					s.pic_width_in_luma_samples,
+					s.pic_height_in_luma_samples,
 					s.seq_parameter_set_id,
 					s.profile_tier_level.general.profile_idc,
 					8 + s.bit_depth_luma_minus8,
@@ -119,27 +120,64 @@ impl Parser {
 					vui.num_units_in_tick
 				)
 			}
-			NaluType::Pps => {
-				let p = self.hevc.parse_pps(&n).map_err(error)?;
+			34 => {
+				let id = self.hevc.parse_pps(&n).map_err(error)?;
+				let p = self.hevc.pps(id).ok_or_else(|| error("Missing PPS"))?;
 				format!(
 					"PPS · {}\nSPS ID  {}\nTiles  {}",
 					p.pic_parameter_set_id, p.seq_parameter_set_id, p.tiles_enabled_flag
 				)
 			}
-			kind if kind.is_slice() => {
-				let h = self.hevc.parse_slice_header(n).map_err(error)?.header;
+			kind if n.is_slice() => {
+				let h = self.hevc.parse_slice(&n).map_err(error)?;
 				let name = if h.dependent_slice_segment_flag {
 					"Dependent".to_string()
 				} else {
 					format!("{:?}", h.type_)
 				};
 				format!(
-					"{name} slice · {kind:?}\nPPS ID  {}\nSegment address  {}\nFirst segment  {}",
-					h.pic_parameter_set_id, h.segment_address, h.first_slice_segment_in_pic_flag
+					"{name} slice · {}\nPPS ID  {}\nSegment address  {}\nFirst segment  {}",
+					hevc_name(kind),
+					h.pic_parameter_set_id,
+					h.segment_address,
+					h.first_slice_segment_in_pic_flag
 				)
 			}
-			kind => format!("{kind:?}"),
+			kind => hevc_name(kind).to_owned(),
 		})
+	}
+}
+
+/// Names a NAL unit type (H.265 Table 7-1).
+fn hevc_name(kind: u8) -> &'static str {
+	match kind {
+		0 => "TRAIL_N",
+		1 => "TRAIL_R",
+		2 => "TSA_N",
+		3 => "TSA_R",
+		4 => "STSA_N",
+		5 => "STSA_R",
+		6 => "RADL_N",
+		7 => "RADL_R",
+		8 => "RASL_N",
+		9 => "RASL_R",
+		16 => "BLA_W_LP",
+		17 => "BLA_W_RADL",
+		18 => "BLA_N_LP",
+		19 => "IDR_W_RADL",
+		20 => "IDR_N_LP",
+		21 => "CRA",
+		32 => "VPS",
+		33 => "SPS",
+		34 => "PPS",
+		35 => "AUD",
+		36 => "EOS",
+		37 => "EOB",
+		38 => "FD",
+		39 => "PREFIX_SEI",
+		40 => "SUFFIX_SEI",
+		48..=63 => "Unspecified",
+		_ => "Reserved",
 	}
 }
 

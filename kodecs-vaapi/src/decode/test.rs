@@ -56,7 +56,7 @@ fn a_failed_access_unit_returns_the_pictures_due() {
 	use crate::mock::{Mock, State};
 
 	let path = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-		.join("../kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
+		.join("../rattle/kodecs_h265/tests/data/main_64x64_bframes_10f.h265");
 	let stream = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
 	// The parameter sets and the IDR picture, an end of sequence that bumps it out of the DPB,
 	// then a truncated SPS that fails to parse.
@@ -73,7 +73,7 @@ fn a_failed_access_unit_returns_the_pictures_due() {
 	assert!(alternate.starts_with("decode the stream: "), "{alternate}");
 	let error = anyhow::Error::from(failed);
 	assert_eq!(format!("{error:#}"), alternate);
-	assert!(error.chain().any(|cause| cause.is::<kodecs_h265::Error>()));
+	assert!(error.chain().any(|cause| cause.is::<kodecs_h265::ParseError>()));
 	assert_eq!(decoder.receive(&mut Vec::new()).unwrap().unwrap().timestamp, 0);
 	decoder.submit(&unit, 1).expect_err("bad SPS");
 	assert_eq!(decoder.receive_exported().unwrap().unwrap().timestamp, 1);

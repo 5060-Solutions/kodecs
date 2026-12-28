@@ -85,7 +85,6 @@ paths = [
     "kodecs-h264-reference/",
     "kodecs-h264/",
     "kodecs-h264-harness/",
-    "kodecs-h265/",
     "rattle/rbsp/",
     "rattle/kodecs_h265/",
 ]
@@ -160,13 +159,11 @@ dev_shell = "nightly"
 paths = ["kodecs-vaapi/"]
 inputs = [
     "kodecs-h264/",
-    "kodecs-h265/",
     "kodecs-h264-harness/",
     "inputs/h264-conformance.txt",
     "inputs/h264-clips.txt",
     "inputs/h264-sources.txt",
     "kodecs-h264/tests/data/",
-    "kodecs-h265/tests/data/",
     "rattle/kodecs_h265/",
     "rattle/rbsp/",
 ]
@@ -187,13 +184,11 @@ paths = ["kodecs-nvenc/"]
 # Miri compiles the NVDEC integration tests even though it skips the GPU tests.
 inputs = [
     "kodecs-h264/",
-    "kodecs-h265/",
     "kodecs-h264-harness/",
     "inputs/h264-conformance.txt",
     "inputs/h264-clips.txt",
     "inputs/h264-sources.txt",
     "kodecs-h264/tests/data/",
-    "kodecs-h265/tests/data/",
     "rattle/kodecs_h265/",
     "rattle/rbsp/",
 ]

@@ -4,22 +4,23 @@ use crate::decode::{Decoder as VaDecoder, Inner};
 use crate::mock::{Mock, State, SurfaceStatus};
 use crate::VAEntrypoint;
 
-const STREAM: &[u8] = include_bytes!("../../../../kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
+pub(super) const STREAM: &[u8] =
+	include_bytes!("../../../../rattle/kodecs_h265/tests/data/main_64x64_bframes_10f.h265");
 
 /// Pick NAL units in order, skipping intervening pictures and SEI.
-fn unit(stream: &[u8], kinds: &[NaluType]) -> Vec<u8> {
+fn unit(stream: &[u8], kinds: &[u8]) -> Vec<u8> {
 	let mut nalus = nalus(stream).unwrap().map(Result::unwrap);
 	let mut unit = Vec::new();
 	for &kind in kinds {
-		let nalu = nalus.find(|nalu| nalu.header.type_ == kind).unwrap();
+		let nalu = nalus.find(|nalu| nalu.kind() == kind).unwrap();
 		unit.extend_from_slice(&[0, 0, 1]);
-		unit.extend_from_slice(nalu.as_ref());
+		unit.extend_from_slice(nalu.data());
 	}
 	unit
 }
 
 fn idr() -> Vec<u8> {
-	unit(STREAM, &[NaluType::IdrNLp])
+	unit(STREAM, &[20])
 }
 
 /// The stream's first P header with a single short-term reference at POC - 2.
@@ -34,9 +35,7 @@ fn decoder() -> (VaDecoder, Arc<Mock>) {
 	let (display, mock) = Mock::open(State::default());
 	let mut decoder = VaDecoder::from_display(display, Codec::H265).unwrap();
 	decoder.bounds_mut().depth = 3.try_into().unwrap();
-	decoder
-		.submit(&unit(STREAM, &[NaluType::Sps, NaluType::Pps]), 0)
-		.unwrap();
+	decoder.submit(&unit(STREAM, &[33, 34]), 0).unwrap();
 	(decoder, mock)
 }
 
@@ -76,10 +75,33 @@ fn rejected_trailing_pictures_preserve_the_references_and_output_order() {
 	assert_eq!(frames.iter().map(|f| f.timestamp).collect::<Vec<_>>(), [0, 2, 4]);
 }
 
+#[test]
+fn dependent_segments_require_the_same_sequence() {
+	let stream = include_bytes!("../../../../rattle/kodecs_h265/tests/data/main_200x130_wpp_slices_5f.h265");
+	let mut pps = unit(stream, &[34]);
+	pps[5] |= 0x20; // dependent_slice_segments_enabled_flag after two zero ids.
+	let mut sps = unit(stream, &[33]);
+	let idr = unit(stream, &[20]);
+	// IDR, not first, PPS 0, dependent, CTB address 1 (six bits for 35 CTBs),
+	// zero entry points, byte alignment and slice data.
+	let dependent = [0, 0, 1, 0x28, 1, 0x30, 0x70, 0xc0];
+	let (mut decoder, _mock) = decoder();
+	decoder.submit(&sps, 0).unwrap();
+	decoder.submit(&pps, 0).unwrap();
+	decoder.submit(&[&idr[..], &dependent].concat(), 1).unwrap();
+
+	// Change only general_level_idc. The reinterpreted PPS is still identical.
+	assert_eq!(sps[20], 60);
+	sps[20] = 90;
+	let error = decoder.submit(&[&idr[..], &sps, &dependent].concat(), 2).unwrap_err();
+	assert_eq!(error.kind, DecodeErrorKind::Malformed);
+	assert!(format!("{error:#}").contains("dependent slice segment changes parameter sets"));
+}
+
 /// The stream's PPS with `output_flag_present_flag` set, the bit after its two zero ids and
 /// `dependent_slice_segments_enabled_flag`.
 fn pps_with_output_flag() -> Vec<u8> {
-	let mut pps = unit(STREAM, &[NaluType::Pps]);
+	let mut pps = unit(STREAM, &[34]);
 	assert_eq!(pps[5] & 0xd0, 0xc0, "ids of 0 and a clear output_flag_present_flag");
 	pps[5] |= 0x10;
 	pps
@@ -231,17 +253,15 @@ fn rejected_sequence_change_restores_the_active_context_and_pending_output() {
 	let sequence = h265(&decoder).sequence.clone().unwrap();
 
 	// The 200x130 parameter sets and the first P slice, without its IDR.
-	let other = include_bytes!("../../../../kodecs-h265/tests/data/main_200x130_wpp_slices_5f.h265");
-	let change = unit(other, &[NaluType::Sps, NaluType::Pps, NaluType::TrailR]);
+	let other = include_bytes!("../../../../rattle/kodecs_h265/tests/data/main_200x130_wpp_slices_5f.h265");
+	let change = unit(other, &[33, 34, 1]);
 	let error = decoder.submit(&change, 99).unwrap_err();
 	assert_eq!(error.kind, DecodeErrorKind::MissingReference);
 	assert!(Rc::ptr_eq(h265(&decoder).sequence.as_ref().unwrap(), &sequence));
 	assert_eq!(mock.state().live_contexts(), 1);
 	assert_eq!(decoder.receive(&mut Vec::new()).unwrap().unwrap().timestamp, 0);
 	assert!(decoder.receive(&mut Vec::new()).unwrap().is_none());
-	decoder
-		.submit(&unit(STREAM, &[NaluType::Sps, NaluType::Pps]), 0)
-		.unwrap();
+	decoder.submit(&unit(STREAM, &[33, 34]), 0).unwrap();
 	decoder.submit(&p(2), 2).unwrap();
 }
 
@@ -259,7 +279,7 @@ fn failed_idr_setup_keeps_the_old_references() {
 
 #[test]
 fn rejected_random_access_drains_old_output_but_never_reuses_old_references() {
-	for picture in [idr(), unit(STREAM, &[NaluType::Cra])] {
+	for picture in [idr(), unit(STREAM, &[21])] {
 		let (mut decoder, mock) = decoder();
 		decoder.submit(&idr(), 0).unwrap();
 		refuse_picture(&mut decoder, &mock, &picture);
@@ -274,10 +294,10 @@ fn rejected_random_access_drains_old_output_but_never_reuses_old_references() {
 #[test]
 fn failed_first_cra_still_skips_rasl_and_allows_a_replacement_cra() {
 	let (mut decoder, mock) = decoder();
-	let cra = unit(STREAM, &[NaluType::Cra]);
+	let cra = unit(STREAM, &[21]);
 	refuse_picture(&mut decoder, &mock, &cra);
 	let mut rasl = p(2);
-	rasl[3] = NaluType::RaslR.value() << 1;
+	rasl[3] = 9 << 1;
 	decoder.submit(&rasl, 1).expect("skip RASL with missing references");
 	decoder.submit(&cra, 2).unwrap();
 	decoder.submit(&rasl, 3).expect("replacement CRA starts the stream");
@@ -293,12 +313,12 @@ fn failed_mid_stream_cra_skips_its_rasl_pictures() {
 	let (mut decoder, mock) = decoder();
 	decoder.submit(&idr(), 0).unwrap();
 	decoder.submit(&p(2), 2).unwrap();
-	refuse_picture(&mut decoder, &mock, &unit(STREAM, &[NaluType::Cra]));
+	refuse_picture(&mut decoder, &mock, &unit(STREAM, &[21]));
 	let mut rasl = p(4);
-	rasl[3] = NaluType::RaslR.value() << 1;
+	rasl[3] = 9 << 1;
 	decoder.submit(&rasl, 4).expect("skip RASL with missing references");
 	// Those of the next CRA picture lead back across the failure as well.
-	decoder.submit(&unit(STREAM, &[NaluType::Cra]), 5).unwrap();
+	decoder.submit(&unit(STREAM, &[21]), 5).unwrap();
 	decoder.submit(&rasl, 6).expect("the next CRA starts the stream over");
 	let frames = decoder.flush_frames().unwrap();
 	assert_eq!(frames.iter().map(|f| f.timestamp).collect::<Vec<_>>(), [0, 2, 5]);
@@ -308,12 +328,12 @@ fn failed_mid_stream_cra_skips_its_rasl_pictures() {
 #[test]
 fn a_skipped_rasl_picture_keeps_the_active_sequence() {
 	let (mut decoder, mock) = decoder();
-	decoder.submit(&unit(STREAM, &[NaluType::Cra]), 0).unwrap();
+	decoder.submit(&unit(STREAM, &[21]), 0).unwrap();
 	let sequence = h265(&decoder).sequence.clone().unwrap();
-	let other = include_bytes!("../../../../kodecs-h265/tests/data/main_200x130_wpp_slices_5f.h265");
-	let mut rasl = unit(other, &[NaluType::TrailR]);
-	rasl[3] = NaluType::RaslR.value() << 1;
-	let change = [unit(other, &[NaluType::Sps, NaluType::Pps]), rasl].concat();
+	let other = include_bytes!("../../../../rattle/kodecs_h265/tests/data/main_200x130_wpp_slices_5f.h265");
+	let mut rasl = unit(other, &[1]);
+	rasl[3] = 9 << 1;
+	let change = [unit(other, &[33, 34]), rasl].concat();
 	mock.take_calls();
 	decoder.submit(&change, 1).expect("skip RASL with missing references");
 	assert!(Rc::ptr_eq(h265(&decoder).sequence.as_ref().unwrap(), &sequence));
@@ -326,11 +346,11 @@ fn a_skipped_rasl_picture_keeps_the_active_sequence() {
 
 #[test]
 fn damage_after_an_end_marker_cannot_roll_back_a_finished_picture() {
-	for end in [NaluType::Eos, NaluType::Eob] {
+	for end in [36, 37] {
 		let (mut decoder, _mock) = decoder();
 		decoder.submit(&idr(), 0).unwrap();
 		let mut picture = p(2).to_vec();
-		picture.extend_from_slice(&[0, 0, 1, end.value() << 1, 1, 0, 0, 1, 2, 1, 0x40]);
+		picture.extend_from_slice(&[0, 0, 1, end << 1, 1, 0, 0, 1, 2, 1, 0x40]);
 		assert_eq!(
 			decoder.submit(&picture, 2).unwrap_err().kind,
 			DecodeErrorKind::Malformed
@@ -344,16 +364,29 @@ fn damage_after_an_end_marker_cannot_roll_back_a_finished_picture() {
 
 #[test]
 fn only_a_cra_gets_no_rasl_output_from_eos() {
-	for (kind, expected) in [(NaluType::RaslR, false), (NaluType::Cra, true)] {
-		let bytes = [kind.value() << 1, 1];
-		let slice = Slice {
-			nalu: Nalu::new(&bytes, MAX_ACCESS_UNIT_BYTES).unwrap(),
-			header: SliceHeader::default(),
-		};
-		let poc = kodecs_h265::PocTracker::default()
-			.derive(slice.nalu.header, &slice.header, &Sps::default())
-			.unwrap()
-			.0;
-		assert_eq!(poc.no_rasl_output_flag, expected, "{kind:?}");
+	let mut parser = Parser::new(MAX_ACCESS_UNIT_BYTES);
+	let header = nalus(STREAM)
+		.unwrap()
+		.flatten()
+		.find_map(|nalu| match nalu.kind() {
+			33 => {
+				parser.parse_sps(&nalu).unwrap();
+				None
+			}
+			34 => {
+				parser.parse_pps(&nalu).unwrap();
+				None
+			}
+			1 => Some(parser.parse_slice(&nalu).unwrap()),
+			_ => None,
+		})
+		.unwrap();
+	let mut tracker = kodecs_h265::PocTracker::seeded(false, false, Some((0, 0)));
+	tracker.end_of_sequence();
+	for (kind, expected) in [(9, false), (21, true)] {
+		let bytes = [kind << 1, 1];
+		let nalu = Nalu::new(&bytes, MAX_ACCESS_UNIT_BYTES).unwrap();
+		let (poc, _) = tracker.derive(&nalu, &header, 4).unwrap();
+		assert_eq!(poc.no_rasl_output_flag, expected, "{kind}");
 	}
 }

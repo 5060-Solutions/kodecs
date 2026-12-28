@@ -3,8 +3,6 @@
 //! kodecs-h264 owns AVC syntax and kodecs-h265 HEVC syntax. Only owned POC state
 //! survives between calls.
 
-use std::sync::Arc;
-
 use bytes::Bytes;
 /// Keep explicit PTS in the source scale and inferred POC times in microseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,8 +62,8 @@ pub struct Clock {
 	/// Updated in place as each access unit parses, since kodecs-h264's parser has no `Clone` to
 	/// stage an update with, and dropped when a parameter set fails.
 	avc_ctx: Option<kodecs_h264::Parser>,
-	hevc_ctx: Option<Arc<kodecs_h265::Parser>>,
-	hevc_update: Option<Option<Arc<kodecs_h265::Parser>>>,
+	hevc_ctx: Option<kodecs_h265::Parser>,
+	hevc_update: Option<Option<kodecs_h265::Parser>>,
 	/// The retained parameter-set revision last offered by [`bootstrap`](Self::bootstrap).
 	bootstrapped: Option<u64>,
 }
@@ -218,8 +216,9 @@ impl Clock {
 		// The assembly already bounds an access unit, so the parser needs no budget of its own.
 		let mut ctx = self
 			.hevc_ctx
-			.clone()
-			.unwrap_or_else(|| Arc::new(kodecs_h265::Parser::new(usize::MAX)));
+			.as_ref()
+			.map(kodecs_h265::Parser::duplicate)
+			.unwrap_or_else(|| kodecs_h265::Parser::new(usize::MAX));
 		let parsed = (|| {
 			let bootstrap: Vec<_> = if self.hevc_ctx.is_none() {
 				params.cloned().collect()
@@ -229,36 +228,33 @@ impl Clock {
 			for bytes in bootstrap.into_iter().chain(nals(&unit.data).map_err(Failure::Picture)?) {
 				// Only parameter sets and slices bear on timing; a damaged SEI or metadata unit must
 				// not cost the access unit its clock.
-				let kind = kodecs_h265::NaluType::new(bytes.first().map_or(0, |byte| byte >> 1 & 0x3f));
-				if !kind.is_vcl() && kind != kodecs_h265::NaluType::Sps && kind != kodecs_h265::NaluType::Pps {
+				// Table 7-1. Classify before validating the header so a broken set still clears the clock.
+				let kind = bytes.first().map_or(0, |byte| byte >> 1 & 0x3f);
+				if !matches!(kind, 0..=31 | 33 | 34) {
 					continue;
 				}
-				let failure = if kind.is_vcl() { Failure::Picture } else { Failure::Sets };
+				let failure = if kind < 32 { Failure::Picture } else { Failure::Sets };
 				let nal = kodecs_h265::Nalu::new(&bytes, usize::MAX).map_err(|err| failure(err.to_string()))?;
-				let header = nal.header;
-				match header.type_ {
-					// Pictures are timed by their base layer, whose slices only reference its own sets.
-					kodecs_h265::NaluType::Sps | kodecs_h265::NaluType::Pps if header.nuh_layer_id > 0 => {}
-					kodecs_h265::NaluType::Sps => {
-						Arc::make_mut(&mut ctx)
-							.parse_sps(&nal)
-							.map_err(|err| Failure::Sets(err.to_string()))?;
+				match nal.kind() {
+					// Only the base layer's parameter sets time pictures.
+					33 | 34 if nal.layer() > 0 => {}
+					33 => {
+						ctx.parse_sps(&nal).map_err(|err| Failure::Sets(err.to_string()))?;
 					}
-					kodecs_h265::NaluType::Pps => {
-						// A refused PPS whose id reads drops that id from the parser, so only slices
-						// naming it lose their clock; one without a readable id could leave any set stale.
-						if let Err(err) = Arc::make_mut(&mut ctx).parse_pps(&nal) {
+					34 => {
+						// A refused PPS with a readable id removes just that set.
+						if let Err(err) = ctx.parse_pps(&nal) {
 							kodecs_h265::Pps::peek_id(nal.payload()).map_err(|_| Failure::Sets(err.to_string()))?;
 						}
 					}
-					kind if kind.is_vcl() => {
-						if header.nuh_layer_id > 0 {
+					0..=31 => {
+						if nal.layer() > 0 {
 							return Err(Failure::UnsupportedMultilayer);
 						}
-						let (hdr, sps, _width, rate) = hevc_picture(Arc::make_mut(&mut ctx), nal)?;
+						let (hdr, log2_max_lsb_minus4, rate) = hevc_picture(&mut ctx, &nal)?;
 						let tracker = self.hevc.unwrap_or_default();
 						let (output, update) = tracker
-							.derive(header, &hdr, &sps)
+							.derive(&nal, &hdr, log2_max_lsb_minus4)
 							.map_err(|err| Failure::Picture(err.to_string()))?;
 						return Ok((output.pic_order_cnt, rate, output.no_rasl_output_flag, tracker, update));
 					}
@@ -320,7 +316,7 @@ impl Failure {
 	}
 }
 
-/// The first slice header, its SPS, and any proportional clock of the picture whose first slice
+/// The first slice header, the width of its POC LSB less 4, and any proportional clock of the picture whose first slice
 /// segment `nal` is. A slice brings the PPS it names up to date with a changed SPS.
 #[expect(
 	clippy::arithmetic_side_effects,
@@ -328,26 +324,25 @@ impl Failure {
 )]
 fn hevc_picture(
 	ctx: &mut kodecs_h265::Parser,
-	nal: kodecs_h265::Nalu,
-) -> std::result::Result<(kodecs_h265::SliceHeader, Arc<kodecs_h265::Sps>, u32, Option<Rate>), Failure> {
-	let hdr = ctx
-		.parse_slice_header(nal)
-		.map_err(|err| match err {
-			kodecs_h265::Error::MissingPps(_) | kodecs_h265::Error::MissingSps(_) => {
-				Failure::MissingSets(err.to_string())
-			}
-			_ => Failure::Picture(err.to_string()),
-		})?
-		.header;
+	nal: &kodecs_h265::Nalu<'_>,
+) -> std::result::Result<(kodecs_h265::SliceHeader, u8, Option<Rate>), Failure> {
+	let hdr = ctx.parse_slice(nal).map_err(|err| match err {
+		kodecs_h265::ParseError::MissingPps(_) | kodecs_h265::ParseError::MissingSps(_) => {
+			Failure::MissingSets(err.to_string())
+		}
+		_ => Failure::Picture(err.to_string()),
+	})?;
 	// Only an access unit's first slice segment times it; a later or dependent one carries
 	// no POC of its own.
 	if !hdr.first_slice_segment_in_pic_flag {
 		return Err(Failure::Picture("missing first independent HEVC slice".to_owned()));
 	}
 	let pps = ctx
-		.get_pps(hdr.pic_parameter_set_id)
+		.pps(hdr.pic_parameter_set_id)
 		.ok_or_else(|| Failure::MissingSets("missing HEVC PPS".to_owned()))?;
-	let sps = Arc::clone(&pps.sps);
+	let sps = ctx
+		.sps(pps.seq_parameter_set_id)
+		.ok_or_else(|| Failure::MissingSets("missing HEVC SPS".to_owned()))?;
 	let vui = &sps.vui_parameters;
 	let rate = (sps.vui_parameters_present_flag && vui.timing_info_present_flag && vui.poc_proportional_to_timing_flag)
 		.then(|| {
@@ -357,8 +352,7 @@ fn hevc_picture(
 			)
 		})
 		.flatten();
-	let width = u32::from(sps.log2_max_pic_order_cnt_lsb_minus4) + 4;
-	Ok((hdr, sps, width, rate))
+	Ok((hdr, sps.log2_max_pic_order_cnt_lsb_minus4, rate))
 }
 
 fn nals(mut data: &[u8]) -> Result<Vec<Bytes>, String> {

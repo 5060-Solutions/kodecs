@@ -18,7 +18,9 @@ demo-build:
 	cp -a demo/web/. demo/dist/
 	bun install --cwd demo --frozen-lockfile
 	bun build demo/node_modules/mp4box/dist/mp4box.all.mjs --minify --outfile demo/dist/mp4box.js
-	for crate in kodecs-h265 kodecs-opus; do cp "$crate/LICENSE" "demo/dist/assets/$crate.txt"; done
+	cp rattle/kodecs_h265/LICENSE demo/dist/assets/kodecs-h265.txt
+	cp rattle/kodecs_h265/LICENSE-rbsp-MIT demo/dist/assets/kodecs-h265-rbsp.txt
+	cp kodecs-opus/LICENSE demo/dist/assets/kodecs-opus.txt
 	cp LICENSE-MIT demo/dist/assets/kodecs.txt
 	cp demo/node_modules/mp4box/LICENSE demo/dist/assets/mp4box.txt
 	wasm-bindgen demo/wasm/target/wasm32-unknown-unknown/release/kodecs_demo_wasm.wasm --out-dir demo/dist/pkg --target web

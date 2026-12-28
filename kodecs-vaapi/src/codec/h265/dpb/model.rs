@@ -336,9 +336,11 @@ fn conforming(decoded: &[Decoded], sequence: usize) -> bool {
 #[test]
 #[cfg_attr(miri, ignore = "replays hundreds of thousands of histories through safe code")]
 fn history() {
-	let mut sps = Sps::default();
+	let mut sps = crate::codec::h265::test_sets().0;
 	sps.max_dec_pic_buffering_minus1[0] = (MAX_NUM_PICS - 1) as u8;
 	sps.max_num_reorder_pics[0] = MAX_NUM_REORDER;
+	// The model has no latency limit, so only reordering makes a picture due.
+	sps.max_latency_increase_plus1[0] = 0;
 	if let Err(err) = klaw::history(Model { sps })
 		.up_to(6)
 		.cover("bumped_full", |_, obs| obs.bumped_full)

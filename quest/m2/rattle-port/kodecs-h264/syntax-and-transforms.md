@@ -11,8 +11,7 @@ transform SIMD once the Rattle contracts cover them.
 
 Decided 2026-12-26 (maintainer, `/quest-plan`): land syntax and transform
 kernels as the first independently usable H.264 port child. It requires the
-graduated `rbsp` from `kodecs-h265-rattle.md` and consumes shared workspace
-plumbing rather than duplicating PR #642's CI setup.
+graduated `rattle/rbsp` and uses the shared workspace plumbing.
 
 - Graduate `rattle/kodecs_h264` on top of `rbsp`, including the streaming EBSP
   reader when [rattle2#290](https://github.com/kixel-ai/rattle2/issues/290)
@@ -37,10 +36,6 @@ plumbing rather than duplicating PR #642's CI setup.
 ## Hosts
 
 - linux - run syntax, transform, conformance, and Rattle proof checks here.
-
-## Required
-
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md)
 
 ## Related
 

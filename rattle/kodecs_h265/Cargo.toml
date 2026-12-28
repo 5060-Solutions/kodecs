@@ -1,0 +1,29 @@
+[package]
+name = "kodecs-h265"
+version = "0.4.5"
+description = "H.265 bitstream parsing: NAL units, VPS, SPS with VUI and HRD, PPS, and slice headers"
+authors = ["The ChromiumOS Authors", "Discord", "Luke Curley <kixelated@gmail.com>"]
+# The parser retains cros-codecs' license and the bundled rbsp code includes MIT portions.
+license = "BSD-3-Clause AND MIT"
+readme = "README.md"
+include = [
+    "/build.rs",
+    "/LICENSE*",
+    "/mir/cases.txt",
+    "/mir/rpkg.sha256",
+    "/proofs/**",
+    "/README.md",
+    "/MIGRATE.md",
+    "/snek.toml",
+    "/specs/**",
+    "/src/**",
+    "/tests/**",
+]
+keywords = ["h265", "hevc", "bitstream", "parser", "sps"]
+categories = ["multimedia::video", "parser-implementations"]
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

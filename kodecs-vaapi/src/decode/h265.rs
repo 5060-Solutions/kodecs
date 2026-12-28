@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context as _};
-use kodecs_h265::{Level, Nalu, NaluType, Parser, Pps, ScalingLists, Slice, SliceHeader, Sps};
+use kodecs_h265::{Nalu, ParseError, Parser, Pps, ScalingLists, SliceHeader, SliceType, Sps};
 
 use super::{run, Bounds, DecodeErrorKind, Format, Handle, Health, Sequence};
 use crate::codec::h265::dpb::{Dpb, DpbEntry};
@@ -38,6 +38,28 @@ const MAX_ACCESS_UNIT_BYTES: usize = 800_000 * 1_100 / 8;
 
 /// The most reference pictures a VA picture parameter buffer lists.
 const MAX_VA_REFERENCES: usize = 15;
+/// MaxLumaPs for Level 6.2, Table A.8.
+const MAX_LUMA_SAMPLES_LEVEL_6_2: u32 = 35_651_584;
+
+/// A parsed slice and the parameter sets it used.
+struct Slice<'a> {
+	nalu: Nalu<'a>,
+	header: SliceHeader,
+	pps: Pps,
+	sps: Arc<Sps>,
+}
+
+impl Slice<'_> {
+	fn inherit(&mut self, independent: &Slice<'_>) -> anyhow::Result<()> {
+		// The native PPS only names its SPS. A refreshed PPS can compare equal
+		// even when a replacement SPS changes the syntax of the slice header.
+		if self.pps != independent.pps || self.sps != independent.sps {
+			bail!("dependent slice segment changes parameter sets");
+		}
+		self.header.inherit(&independent.header);
+		Ok(())
+	}
+}
 
 /// The H.265 decoder.
 pub(super) struct Decoder {
@@ -122,7 +144,7 @@ impl RefPicSet {
 	/// 8.3.4: the reference picture lists of a slice, each as long as the
 	/// slice's active reference count.
 	fn ref_pic_lists(&self, hdr: &SliceHeader) -> anyhow::Result<[Vec<Option<DpbEntry<Handle>>>; 2]> {
-		if !hdr.type_.is_p() && !hdr.type_.is_b() {
+		if matches!(hdr.type_, SliceType::I) {
 			return Ok(Default::default());
 		}
 
@@ -159,7 +181,7 @@ impl RefPicSet {
 			rplm.ref_pic_list_modification_flag_l0,
 			&rplm.list_entry_l0,
 		);
-		let list1 = if hdr.type_.is_b() {
+		let list1 = if matches!(hdr.type_, SliceType::B) {
 			build(
 				&temp1,
 				hdr.num_ref_idx_l1_active_minus1,
@@ -220,7 +242,8 @@ impl Decoder {
 
 	fn submit_inner(&mut self, access_unit: &[u8], timestamp: u64, rollback: &mut Rollback) -> anyhow::Result<()> {
 		// A skipped RASL still owns its dependent segments until the picture ends.
-		let mut current: Option<(SliceHeader, Arc<Pps>, Option<CurrentPicture<'_>>)> = None;
+		let mut independent = None;
+		let mut current = None;
 		let mut started = false;
 
 		for nalu in nalus(access_unit)? {
@@ -229,7 +252,7 @@ impl Decoder {
 				Err((kind, e)) => {
 					// A damaged parameter set's id is unreadable, so every set it may have
 					// replaced goes: slices fail until the stream sends them again.
-					if !kind.is_slice() {
+					if !(kind <= 9 || (16..=21).contains(&kind)) {
 						self.parser = Parser::new(MAX_ACCESS_UNIT_BYTES);
 					}
 					return Err(anyhow!(e).context(format!("parse {kind:?} header")));
@@ -237,23 +260,37 @@ impl Decoder {
 			};
 			// A base-layer decoder discards the NAL units of every other layer
 			// (Annex A), whose parameter set ids would collide with its own.
-			if nalu.header.nuh_layer_id > 0 {
+			if nalu.layer() > 0 {
 				continue;
 			}
-			match nalu.header.type_ {
-				NaluType::Vps => {
+			match nalu.kind() {
+				32 => {
 					self.parser.parse_vps(&nalu).context("parse VPS")?;
 				}
-				NaluType::Sps => {
+				33 => {
 					self.parser.parse_sps(&nalu).context("parse SPS")?;
 				}
-				NaluType::Pps => {
+				34 => {
 					self.parser.parse_pps(&nalu).context("parse PPS")?;
 				}
-				kind if kind.is_slice() => {
-					let mut slice = self.parser.parse_slice_header(nalu).context("parse slice header")?;
+				kind if kind <= 9 || (16..=21).contains(&kind) => {
+					let header = self.parser.parse_slice(&nalu).context("parse slice header")?;
+					let pps = self
+						.parser
+						.pps(header.pic_parameter_set_id)
+						.context("slice refers to an unknown PPS")?;
+					let sps = self
+						.parser
+						.sps(pps.seq_parameter_set_id)
+						.context("PPS refers to an unknown SPS")?;
+					let mut slice = Slice {
+						nalu,
+						header,
+						pps,
+						sps: Arc::new(sps),
+					};
 
-					if current.is_none() || slice.header.first_slice_segment_in_pic_flag {
+					if independent.is_none() || slice.header.first_slice_segment_in_pic_flag {
 						if started {
 							return Err(
 								anyhow!(DecodeErrorKind::Limit).context("access unit starts a second H.265 picture")
@@ -261,43 +298,33 @@ impl Decoder {
 						}
 						started = true;
 					}
-					let pps = self
-						.parser
-						.get_pps(slice.header.pic_parameter_set_id)
-						.context("slice refers to an unknown PPS")?
-						.clone();
-					if let Some((header, active_pps, _)) = current.as_mut() {
-						if slice.header.dependent_slice_segment_flag {
-							if !Arc::ptr_eq(&pps, active_pps) {
-								bail!("dependent slice segment changes PPS");
-							}
-							slice
-								.replace_header(header.clone())
-								.context("replace dependent slice header")?;
-						} else {
-							*header = slice.header.clone();
-							*active_pps = pps;
-						}
-					} else {
-						if slice.header.dependent_slice_segment_flag {
-							bail!("dependent slice segment without an independent segment in this picture");
-						}
-						let picture = self.begin_picture(&slice, timestamp, rollback)?;
-						current = Some((slice.header.clone(), pps, picture));
+					let dependent = slice.header.dependent_slice_segment_flag;
+					if dependent {
+						slice.inherit(
+							independent
+								.as_ref()
+								.context("dependent slice segment without an independent segment in this picture")?,
+						)?;
+					} else if independent.is_none() {
+						current = self.begin_picture(&slice, timestamp, rollback)?;
 					}
-					if let Some((_, _, Some(picture))) = current.as_mut() {
-						self.decode_slice(picture, slice)?;
+					if let Some(picture) = current.as_mut() {
+						self.decode_slice(picture, &slice)?;
+					}
+					if !dependent {
+						independent = Some(slice);
 					}
 				}
-				kind @ (NaluType::Eos | NaluType::Eob) => {
-					if let Some((_, _, Some(picture))) = current.take() {
+				kind @ (36 | 37) => {
+					independent = None;
+					if let Some(picture) = current.take() {
 						self.finish_picture(picture, rollback)?;
 					}
 					*rollback = Rollback::None;
 					// What follows decodes without reference to anything before,
 					// so nothing before has to wait for it.
 					self.drain();
-					if kind == NaluType::Eos {
+					if kind == 36 {
 						self.poc_tracker.end_of_sequence();
 					} else {
 						self.poc_tracker.end_of_bitstream();
@@ -309,7 +336,7 @@ impl Decoder {
 
 		// Finishing here rather than on the next unit's first slice keeps the
 		// hardware from holding a half-submitted picture between calls.
-		if let Some((_, _, Some(picture))) = current.take() {
+		if let Some(picture) = current {
 			self.finish_picture(picture, rollback)?;
 		}
 
@@ -367,17 +394,13 @@ impl Decoder {
 		rollback: &mut Rollback,
 	) -> anyhow::Result<Option<CurrentPicture<'a>>> {
 		// Before the sequence it names, which nothing else may ever use, can replace the active one.
-		if slice.nalu.header.type_.is_rasl() && self.irap_no_rasl_output_flag {
+		if (8..=9).contains(&slice.nalu.kind()) && self.irap_no_rasl_output_flag {
 			tracing::debug!("skipping RASL picture with POC LSB {}", slice.header.pic_order_cnt_lsb);
 			return Ok(None);
 		}
 
-		let pps = Arc::clone(
-			self.parser
-				.get_pps(slice.header.pic_parameter_set_id)
-				.context("slice refers to an unknown PPS")?,
-		);
-		let sps = Arc::clone(&pps.sps);
+		let pps = &slice.pps;
+		let sps = Arc::clone(&slice.sps);
 		let sequence_before = self.sequence.clone();
 		*rollback = Rollback::Restore {
 			dpb: self.dpb.snapshot(),
@@ -401,9 +424,9 @@ impl Decoder {
 		let max_pic_order_cnt_lsb = 1 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
 		let (poc, poc_update) = self
 			.poc_tracker
-			.derive(slice.nalu.header, &slice.header, &sps)
+			.derive(&slice.nalu, &slice.header, sps.log2_max_pic_order_cnt_lsb_minus4)
 			.context("picture order count overflows")?;
-		let pic = PictureData::new_from_poc(slice, poc);
+		let pic = PictureData::new_from_poc(&slice.header, slice.nalu.kind(), poc);
 
 		let rps = self.derive_rps(slice, &sps, &pic, max_pic_order_cnt_lsb)?;
 		self.update_dpb_before_decoding(&pic, &sps);
@@ -421,14 +444,14 @@ impl Decoder {
 		let handle = sequence.handle(timestamp)?;
 
 		let mut picture = Picture::new(Rc::clone(&sequence.context), handle.clone());
-		let pic_param = build_pic_param(&pic, handle.surface.id(), &references, &rps, &sps, &pps);
+		let pic_param = build_pic_param(&pic, handle.surface.id(), &references, &rps, &sps, pps);
 		picture.add_param(&pic_param)?;
-		if let Some(lists) = scaling_lists(&sps, &pps) {
+		if let Some(lists) = scaling_lists(&sps, pps) {
 			let iq = build_iq_matrix(lists);
 			picture.add_param(&iq)?;
 		}
 
-		if pic.nalu_type.is_irap() {
+		if (16..=23).contains(&pic.nalu_type) {
 			self.irap_no_rasl_output_flag = pic.no_rasl_output_flag;
 			*rollback = Rollback::Drain;
 		}
@@ -458,12 +481,12 @@ impl Decoder {
 	) -> anyhow::Result<RefPicSet> {
 		let hdr = &slice.header;
 
-		if pic.nalu_type.is_irap() && pic.no_rasl_output_flag {
+		if (16..=23).contains(&pic.nalu_type) && pic.no_rasl_output_flag {
 			self.dpb.mark_all_as_unused_for_ref();
 		}
 
 		let mut rps = RefPicSet::default();
-		if !pic.nalu_type.is_idr() {
+		if !matches!(pic.nalu_type, 19 | 20) {
 			let poc = pic.pic_order_cnt_val;
 
 			// 8-5: the long-term pictures, found by the low bits of their order
@@ -556,7 +579,7 @@ impl Decoder {
 	/// C.5.2.2: empties the DPB at a picture that starts the stream over, and
 	/// otherwise outputs and removes pictures until the current one fits.
 	fn update_dpb_before_decoding(&mut self, pic: &PictureData, sps: &Sps) {
-		if pic.nalu_type.is_irap() && pic.no_rasl_output_flag {
+		if (16..=23).contains(&pic.nalu_type) && pic.no_rasl_output_flag {
 			if pic.no_output_of_prior_pics_flag {
 				self.dpb.clear();
 			} else {
@@ -575,19 +598,18 @@ impl Decoder {
 
 	/// Hands the driver one slice. The slice before it goes now; this one waits
 	/// for the next, or for [`Decoder::finish_picture`] to mark it as the last.
-	fn decode_slice<'a>(&mut self, current: &mut CurrentPicture<'a>, slice: Slice<'a>) -> anyhow::Result<()> {
+	fn decode_slice<'a>(&mut self, current: &mut CurrentPicture<'a>, slice: &Slice<'a>) -> anyhow::Result<()> {
 		// A slice may refer to a different PPS than the one that started the
 		// picture, as long as it names the same sequence.
-		let pps = Arc::clone(
-			self.parser
-				.get_pps(slice.header.pic_parameter_set_id)
-				.context("slice refers to an unknown PPS")?,
-		);
+		let sps = &slice.sps;
 		self.bounds.check(
-			(pps.sps.width(), pps.sps.height()),
-			pps.sps.profile_tier_level.general_level_idc,
+			(
+				u32::from(sps.pic_width_in_luma_samples),
+				u32::from(sps.pic_height_in_luma_samples),
+			),
+			sps.profile_tier_level.general_level_idc,
 		)?;
-		if format(&pps.sps)? != format(&current.sps)? {
+		if format(sps)? != format(&current.sps)? {
 			bail!("invalid stream: the sequence changed between slices of one picture");
 		}
 
@@ -609,10 +631,10 @@ impl Decoder {
 				}
 			}
 		}
-		let slice_param = build_slice_param(&slice, &pps.sps, &list0, &list1, &current.references)?;
+		let slice_param = build_slice_param(slice, sps, &list0, &list1, &current.references)?;
 
-		if let Some((param, data)) = current.last_slice.take() {
-			add_slice(&mut current.picture, &param, data.as_ref())?;
+		if let Some((param, nalu)) = current.last_slice.take() {
+			add_slice(&mut current.picture, &param, nalu.data())?;
 		}
 		current.last_slice = Some((slice_param, slice.nalu));
 
@@ -631,10 +653,10 @@ impl Decoder {
 			..
 		} = current;
 
-		if let Some((mut param, data)) = last_slice {
+		if let Some((mut param, nalu)) = last_slice {
 			// Safe because the union is the initialized integer bitfield view.
 			unsafe { param.LongSliceFlags.fields.set_LastSliceOfPic(1) };
-			add_slice(&mut picture, &param, data.as_ref())?;
+			add_slice(&mut picture, &param, nalu.data())?;
 		}
 		if let Err(error) = run(picture, current.references.iter().map(|entry| &entry.1)) {
 			if error.is_mid() {
@@ -704,7 +726,7 @@ impl Decoder {
 /// leave the decoder on the set it replaced; any other damaged unit (an SEI, an enhancement
 /// layer's, say) is skipped. An access unit larger than any level allows is refused before it is
 /// scanned, which bounds each unit within the parser's budget.
-fn nalus(access_unit: &[u8]) -> anyhow::Result<impl Iterator<Item = Result<Nalu<'_>, (NaluType, kodecs_h265::Error)>>> {
+fn nalus(access_unit: &[u8]) -> anyhow::Result<impl Iterator<Item = Result<Nalu<'_>, (u8, ParseError)>>> {
 	if access_unit.len() > MAX_ACCESS_UNIT_BYTES {
 		return Err(anyhow!(DecodeErrorKind::Limit).context(format!(
 			"access unit of {} bytes exceeds the {MAX_ACCESS_UNIT_BYTES} any level allows",
@@ -723,13 +745,11 @@ fn nalus(access_unit: &[u8]) -> anyhow::Result<impl Iterator<Item = Result<Nalu<
 	})
 	.filter(|bytes| bytes.iter().any(|&byte| byte != 0))
 	.filter_map(|bytes| {
-		let kind = NaluType::new(bytes[0] >> 1);
+		let kind = (bytes[0] >> 1) & 0x3f;
 		let layer = (bytes[0] & 1) << 5 | bytes.get(1).map_or(0, |byte| byte >> 3);
 		match Nalu::new(bytes, MAX_ACCESS_UNIT_BYTES) {
 			Ok(nalu) => Some(Ok(nalu)),
-			Err(e)
-				if layer == 0 && (kind.is_slice() || matches!(kind, NaluType::Vps | NaluType::Sps | NaluType::Pps)) =>
-			{
+			Err(e) if layer == 0 && (kind <= 9 || (16..=21).contains(&kind) || matches!(kind, 32..=34)) => {
 				Some(Err((kind, e)))
 			}
 			Err(_) => None,
@@ -748,7 +768,7 @@ fn format(sps: &Sps) -> anyhow::Result<Format> {
 	if ptl.general_level_idc == 255 {
 		return Err(anyhow!(DecodeErrorKind::Limit).context("H.265 Level 8.5 is outside the decoder's bounded scope"));
 	}
-	if sps.pic_size_in_samples_y > Level::L6_2.max_luma_ps() {
+	if sps.pic_size_in_samples_y > MAX_LUMA_SAMPLES_LEVEL_6_2 {
 		return Err(anyhow!(DecodeErrorKind::Limit).context(format!(
 			"H.265 picture has {} luma samples, past Level 6.2",
 			sps.pic_size_in_samples_y
@@ -790,7 +810,10 @@ fn format(sps: &Sps) -> anyhow::Result<Format> {
 	} else {
 		(0, 0)
 	};
-	let coded = (sps.width(), sps.height());
+	let coded = (
+		u32::from(sps.pic_width_in_luma_samples),
+		u32::from(sps.pic_height_in_luma_samples),
+	);
 	let width = crop_right
 		.checked_mul(2)
 		.and_then(|crop| coded.0.checked_sub(crop))
@@ -807,7 +830,7 @@ fn format(sps: &Sps) -> anyhow::Result<Format> {
 	// so a stream that understates its level still fits.
 	let highest = usize::from(sps.max_sub_layers_minus1);
 	let buffering = usize::from(sps.max_dec_pic_buffering_minus1[highest]) + 1;
-	let max_dpb_frames = sps.max_dpb_size().max(buffering).min(MAX_DPB_SIZE);
+	let max_dpb_frames = sps.clone().max_dpb_size().max(buffering).min(MAX_DPB_SIZE);
 
 	Ok(Format {
 		codec: Codec::H265,
@@ -902,7 +925,7 @@ fn build_pic_param(
 	};
 
 	// RapPicFlag: BLA_W_LP through CRA_NUT, the IRAP pictures less the reserved types.
-	let rap_pic_flag = (16..=21).contains(&pic.nalu_type.value());
+	let rap_pic_flag = (16..=21).contains(&pic.nalu_type);
 	let slice_parsing_fields = {
 		let mut bits = bindings::_VAPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1::default();
 		bits.set_lists_modification_present_flag(u32::from(pps.lists_modification_present_flag));
@@ -919,8 +942,8 @@ fn build_pic_param(
 			pps.slice_segment_header_extension_present_flag,
 		));
 		bits.set_RapPicFlag(u32::from(rap_pic_flag));
-		bits.set_IdrPicFlag(u32::from(pic.nalu_type.is_idr()));
-		bits.set_IntraPicFlag(u32::from(pic.nalu_type.is_irap()));
+		bits.set_IdrPicFlag(u32::from(matches!(pic.nalu_type, 19 | 20)));
+		bits.set_IntraPicFlag(u32::from((16..=23).contains(&pic.nalu_type)));
 		bindings::_VAPictureParameterBufferHEVC__bindgen_ty_2 { bits }
 	};
 
@@ -1066,7 +1089,11 @@ fn build_slice_param(
 		let mut bits = bindings::_VASliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::default();
 		bits.set_LastSliceOfPic(0);
 		bits.set_dependent_slice_segment_flag(u32::from(hdr.dependent_slice_segment_flag));
-		bits.set_slice_type(hdr.type_ as u32);
+		bits.set_slice_type(match hdr.type_ {
+			SliceType::B => 0,
+			SliceType::P => 1,
+			SliceType::I => 2,
+		});
 		bits.set_color_plane_id(u32::from(hdr.colour_plane_id));
 		bits.set_slice_sao_luma_flag(u32::from(hdr.sao_luma_flag));
 		bits.set_slice_sao_chroma_flag(u32::from(hdr.sao_chroma_flag));
@@ -1093,7 +1120,7 @@ fn build_slice_param(
 		let offset = half_range + delta_offset - ((half_range * weight) >> pwt.chroma_log2_weight_denom);
 		offset.clamp(-half_range, half_range - 1) as i8
 	};
-	let b = hdr.type_.is_b();
+	let b = matches!(hdr.type_, SliceType::B);
 	let mut chroma_offset_l0 = [[0; 2]; MAX_VA_REFERENCES];
 	let mut chroma_offset_l1 = [[0; 2]; MAX_VA_REFERENCES];
 	for i in 0..MAX_VA_REFERENCES {
@@ -1124,7 +1151,7 @@ fn build_slice_param(
 	};
 
 	Ok(bindings::VASliceParameterBufferHEVC {
-		slice_data_size: u32::try_from(slice.nalu.as_ref().len()).context("slice NAL unit too large")?,
+		slice_data_size: u32::try_from(slice.nalu.data().len()).context("slice NAL unit too large")?,
 		slice_data_offset: 0,
 		slice_data_flag: VA_SLICE_DATA_FLAG_ALL,
 		slice_data_byte_offset: hdr.header_bit_size / 8,
@@ -1160,6 +1187,9 @@ fn build_slice_param(
 }
 
 #[cfg(test)]
+mod test;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 
@@ -1174,11 +1204,16 @@ mod tests {
 		let stream = [sei.clone(), good.clone(), vec![0, 0, 1]].concat();
 		let ok: Vec<_> = nalus(&stream).unwrap().collect::<Result<_, _>>().unwrap();
 		assert_eq!(ok.len(), 1);
-		assert_eq!(ok[0].header.type_, NaluType::Pps);
+		assert_eq!(ok[0].kind(), 34);
 
 		assert!(nalus(&[good.clone(), pps, sei].concat())
 			.unwrap()
 			.any(|nalu| nalu.is_err()));
+		// forbidden_zero_bit must not hide the NAL type of a damaged PPS or slice.
+		for kind in [34, 1, 20] {
+			let damaged = unit([0x80 | (kind << 1), 1]);
+			assert!(matches!(nalus(&damaged).unwrap().next(), Some(Err((k, _))) if k == kind));
+		}
 
 		// An enhancement layer's (nuh_layer_id 1) damaged PPS is skipped with its layer.
 		let layered = unit([0x44, 0x08]);
@@ -1194,14 +1229,12 @@ mod tests {
 
 	/// An SPS this decoder takes: Main, 8-bit 4:2:0, 64x64.
 	fn main_sps() -> Sps {
-		let mut sps = Sps {
-			chroma_format_idc: 1,
-			pic_width_in_luma_samples: 64,
-			pic_height_in_luma_samples: 64,
-			..Default::default()
-		};
-		sps.profile_tier_level.general.profile_idc = 1;
-		sps
+		let nalu = nalus(test::STREAM)
+			.unwrap()
+			.flatten()
+			.find(|nalu| nalu.kind() == 33)
+			.unwrap();
+		Sps::parse(&nalu).unwrap()
 	}
 
 	#[test]
@@ -1218,23 +1251,28 @@ mod tests {
 	/// A trailing picture whose slice_pic_order_cnt_lsb is `lsb`, after a
 	/// prevTid0Pic at `prev_msb` and `prev_lsb`, with MaxPicOrderCntLsb 256.
 	fn trailing_poc(prev_msb: i32, prev_lsb: i32, lsb: u16) -> Option<i32> {
-		let slice = Slice {
-			header: SliceHeader {
-				pic_order_cnt_lsb: lsb,
-				..Default::default()
-			},
-			// TRAIL_R in the base layer at TemporalId 0.
-			nalu: Nalu::new(&[0x02, 0x01], MAX_ACCESS_UNIT_BYTES).unwrap(),
+		let mut parser = Parser::new(MAX_ACCESS_UNIT_BYTES);
+		let mut units = kodecs_h265::Units::new(test::STREAM);
+		let (nalu, mut header) = loop {
+			let nalu = units.next(MAX_ACCESS_UNIT_BYTES).unwrap().unwrap();
+			match nalu.kind() {
+				33 => {
+					parser.parse_sps(&nalu).unwrap();
+				}
+				34 => {
+					parser.parse_pps(&nalu).unwrap();
+				}
+				kind if kind <= 9 => {
+					break (nalu, parser.parse_slice(&nalu).unwrap());
+				}
+				_ => {}
+			}
 		};
-		let tracker = kodecs_h265::PocTracker::seeded(false, false, Some((i64::from(prev_msb), i64::from(prev_lsb))));
-		let sps = Sps {
-			log2_max_pic_order_cnt_lsb_minus4: 4,
-			..Default::default()
-		};
-		tracker
-			.derive(slice.nalu.header, &slice.header, &sps)
+		header.pic_order_cnt_lsb = lsb;
+		kodecs_h265::PocTracker::seeded(false, false, Some((i64::from(prev_msb), i64::from(prev_lsb))))
+			.derive(&nalu, &header, 4)
 			.ok()
-			.and_then(|(poc, _)| i32::try_from(poc.pic_order_cnt).ok())
+			.map(|(poc, _)| i32::try_from(poc.pic_order_cnt).unwrap())
 	}
 
 	/// 8.3.1: the lsb wrapping either way moves the msb a whole cycle, and an
@@ -1265,6 +1303,3 @@ mod tests {
 		);
 	}
 }
-
-#[cfg(test)]
-mod test;

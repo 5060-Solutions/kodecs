@@ -385,9 +385,6 @@ dependencies = [
 [[package]]
 name = "kodecs-h265"
 version = "0.4.5"
-dependencies = [
- "kodecs-h264",
-]
 
 [[package]]
 name = "kodecs-mp4"

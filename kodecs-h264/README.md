@@ -127,7 +127,7 @@ is progressive 8-bit 4:2:0 within its level.
   each with a handle of any type `H`.
 
 `Decoder` and `Encoder` sit behind the default `decode` and `encode` features;
-`default-features = false` leaves the syntax alone, as `kodecs-h265` takes it.
+`default-features = false` leaves the syntax alone, as `kodecs-mpegts` takes it.
 The `dpb` feature, which `decode` brings, adds only the buffer.
 
 The parsers refuse malformed input, frames larger than their level allows, slice

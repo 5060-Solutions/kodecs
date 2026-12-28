@@ -31,9 +31,6 @@ version = "0.6.2"
 [[package]]
 name = "kodecs-h265"
 version = "0.4.4"
-dependencies = [
- "kodecs-h264",
-]
 
 [[package]]
 name = "kodecs-opus"

@@ -1,0 +1,158 @@
+//! Picture order counts (8.3.1), and where access units start.
+
+use crate::error::ParseError;
+use crate::nal::{self, Nalu};
+use crate::slice::SliceHeader;
+
+const CRA: u8 = 21;
+
+/// Classifies the start of a NAL unit without its start code.
+///
+/// The first result is whether the unit starts a base-layer picture or its leading non-VCL data. The second is whether it is
+/// a VCL slice. Only the bytes that clauses 7.4.2.4.4 and F.7.4.2.4.4 need are read.
+pub fn au_boundary(nal: &[u8]) -> Result<(bool, bool), ParseError> {
+    let (kind, layer, _) = nal::read_header(nal)?;
+    let slice = nal::is_slice(kind);
+    let first = if slice {
+        match nal.get(2) {
+            Some(byte) => *byte >= 128,
+            None => return Err(ParseError::Eof),
+        }
+    } else {
+        32 <= kind && kind <= 35 || kind == 39 || 41 <= kind && kind <= 44 || 48 <= kind && kind <= 55
+    };
+    Ok((first && layer == 0, slice))
+}
+
+/// The derived picture order count.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct PocOutput {
+    /// `PicOrderCntMsb`, which fits an `i32`.
+    pub pic_order_cnt_msb: i64,
+    /// `slice_pic_order_cnt_lsb`, widened to the output type.
+    pub slice_pic_order_cnt_lsb: i64,
+    /// `PicOrderCntVal`, which fits an `i32`.
+    pub pic_order_cnt: i64,
+    /// `NoRaslOutputFlag` for this picture.
+    pub no_rasl_output_flag: bool,
+    /// `NoOutputOfPriorPicsFlag` for this picture.
+    pub no_output_of_prior_pics_flag: bool,
+    /// Whether this picture becomes `prevTid0Pic` after it is stored.
+    pub valid_for_prev_tid0_pic: bool,
+}
+
+/// A state transition returned by [`PocTracker::derive`].
+#[derive(Clone, Copy, Drop)]
+pub struct PocUpdate {
+    /// `PicOrderCntMsb` and `slice_pic_order_cnt_lsb` of `prevTid0Pic`.
+    prev: Option<(i64, i64)>,
+}
+
+/// The picture order state between pictures.
+#[derive(Clone, Copy, Drop)]
+pub struct PocTracker {
+    /// `PicOrderCntMsb` and `slice_pic_order_cnt_lsb` of `prevTid0Pic`.
+    prev: Option<(i64, i64)>,
+    first_picture_in_bitstream: bool,
+    first_picture_after_eos: bool,
+}
+
+impl PocTracker {
+    /// The state at the start of a stream.
+    pub fn new() -> PocTracker {
+        PocTracker { prev: None, first_picture_in_bitstream: true, first_picture_after_eos: true }
+    }
+
+    /// A tracker with the stream-start state, and the `PicOrderCntMsb` and `slice_pic_order_cnt_lsb` of the previous
+    /// TemporalId 0 picture, if there is one.
+    pub fn seeded(first_picture_in_bitstream: bool, first_picture_after_eos: bool, prev: Option<(i64, i64)>) -> PocTracker {
+        PocTracker { prev, first_picture_in_bitstream, first_picture_after_eos }
+    }
+
+    /// Derives a picture from its first slice, without changing this tracker.
+    ///
+    /// `log2_max_pic_order_cnt_lsb_minus4` is the field of that name of the picture's SPS.
+    pub fn derive(
+        &self,
+        nalu: &Nalu<'_>,
+        header: &SliceHeader,
+        log2_max_pic_order_cnt_lsb_minus4: u8,
+    ) -> Result<(PocOutput, PocUpdate), ParseError> {
+        let kind = nalu.kind();
+        // An IDR or BLA picture, or a CRA picture that starts a sequence.
+        let restarts = 16 <= kind && kind <= 20
+            || kind == CRA && (self.first_picture_in_bitstream || self.first_picture_after_eos || self.prev.is_none());
+        if log2_max_pic_order_cnt_lsb_minus4 > 12 {
+            return Err(ParseError::Range(log2_max_pic_order_cnt_lsb_minus4 as i64, 0, 12));
+        }
+        let half = 8i64 << log2_max_pic_order_cnt_lsb_minus4;
+        let lsb = header.pic_order_cnt_lsb as i64;
+        let msb = match self.prev {
+            Some((prev_msb, prev_lsb)) if !restarts => {
+                // Equation (8-1).
+                let step = if lsb < prev_lsb && prev_lsb.saturating_sub(lsb) >= half {
+                    2 * half
+                } else if lsb > prev_lsb && lsb.saturating_sub(prev_lsb) > half {
+                    -2 * half
+                } else {
+                    0
+                };
+                fit(prev_msb.saturating_add(step))?
+            }
+            _ => 0,
+        };
+        let pic_order_cnt = fit(msb + lsb)?;
+        // Not a RADL, RASL or sub-layer non-reference picture.
+        let valid_for_prev_tid0_pic = nalu.temporal_id() == 0 && !(6 <= kind && kind <= 9 || kind <= 14 && kind % 2 == 0);
+        let no_output_of_prior_pics_flag =
+            restarts && !self.first_picture_in_bitstream && (kind == CRA || header.no_output_of_prior_pics_flag);
+        let output = PocOutput {
+            pic_order_cnt_msb: msb,
+            slice_pic_order_cnt_lsb: lsb,
+            pic_order_cnt,
+            no_rasl_output_flag: restarts,
+            no_output_of_prior_pics_flag,
+            valid_for_prev_tid0_pic,
+        };
+        Ok((output, PocUpdate { prev: if valid_for_prev_tid0_pic { Some((msb, lsb)) } else { self.prev } }))
+    }
+
+    /// Commits a state transition that [`PocTracker::derive`] returned, once its picture is stored.
+    pub fn commit(&mut self, update: PocUpdate) {
+        *self = PocTracker { prev: update.prev, first_picture_in_bitstream: false, first_picture_after_eos: false };
+    }
+
+    /// Discards the picture state after a decoder reset.
+    pub fn reset(&mut self) {
+        *self = PocTracker::new();
+    }
+
+    /// Marks the next picture as following an end-of-sequence NAL unit.
+    pub fn end_of_sequence(&mut self) {
+        self.prev = None;
+        self.first_picture_after_eos = true;
+    }
+
+    /// Marks the next picture as starting a new bitstream after an end-of-bitstream NAL unit.
+    pub fn end_of_bitstream(&mut self) {
+        self.prev = None;
+        self.first_picture_in_bitstream = true;
+    }
+
+    /// Whether the next committed picture starts the bitstream.
+    pub fn is_first_picture_in_bitstream(&self) -> bool {
+        self.first_picture_in_bitstream
+    }
+
+    /// Whether the next committed picture follows an end-of-sequence NAL unit.
+    pub fn is_first_picture_after_eos(&self) -> bool {
+        self.first_picture_after_eos
+    }
+}
+
+/// `value`, which the specification bounds to 32 bits.
+fn fit(value: i64) -> Result<i64, ParseError>
+    ensures { (it : _) → result ≡ Ok it → specs.Within 2147483648 2147483647 it }
+{
+    if value < -0x8000_0000 || value > 0x7fff_ffff { Err(ParseError::Fit(value)) } else { Ok(value) }
+}
