@@ -123,12 +123,13 @@ Main profile encoding, and the encoder's half sample cache. Regenerate it on Lin
 For [browser timings, pixel comparisons and the full WASM module size](demo/README.md#browser-measurements),
 run `nix develop .#demo --command just demo-test`.
 
-Five workspace members are for testing and benchmarking only.
+Six workspace members are for testing and benchmarking only.
 [`kodecs-aac-harness`](kodecs-aac-harness) checks AAC-LC and HE-AAC decoding against reference PCM, direct `f64` transforms and FFmpeg, and AAC-LC encoding against FFmpeg and quality bounds.
 [`kodecs-aec-harness`](kodecs-aec-harness) checks echo cancellation, noise suppression and gain control in synthetic rooms, and measures speed and WebAssembly size.
 [`kodecs-h264-harness`](kodecs-h264-harness) checks H.264 conformance and encoder reconstructions, and benchmarks kodecs-h264's decoder kernels.
 [`kodecs-h264-reference`](kodecs-h264-reference) compares H.264 codecs with OpenH264, FFmpeg and x264, scores video quality with libvmaf, and checks H.265 parsing against FFmpeg.
 [`kodecs-opus-harness`](kodecs-opus-harness) checks the Rust port against C libopus.
+[`kodecs-rbsp-harness`](kodecs-rbsp-harness) checks SIMD start code search against the Rattle interpreter and a scalar scan.
 
 Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) on the host and put `quest` on `PATH` before entering the Nix dev shell.
 Run the following commands from the checkout to use the same tools as the merge queue.

@@ -1,0 +1,13 @@
+[package]
+name = "kodecs-rbsp-harness"
+description = "Check the translated RBSP start code search against Rattle and a scalar reference"
+authors = ["Luke Curley <kixelated@gmail.com>"]
+version = "0.0.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

@@ -75,6 +75,7 @@ run = "just clippy $QUEST_UNITS"
 [tests.clippy.unit_inputs]
 kodecs-h264-harness = ["inputs/h264-conformance.txt", "inputs/h264-clips.txt", "inputs/h264-sources.txt"]
 kodecs-opus-harness = ["inputs/opus.txt"]
+kodecs-rbsp-harness = ["rattle/rbsp/"]
 
 # Only kodecs-h264-reference needs the reference libraries and bindgen.
 [tests.clippy-reference]
@@ -110,6 +111,7 @@ run = "just test-sandboxed $QUEST_UNITS"
 [tests.test.unit_inputs]
 kodecs-h264-harness = ["inputs/h264-conformance.txt", "inputs/h264-clips.txt", "inputs/h264-sources.txt"]
 kodecs-opus-harness = ["inputs/opus.txt"]
+kodecs-rbsp-harness = ["rattle/rbsp/"]
 
 [tests.test-host]
 tier = "gate"
@@ -127,6 +129,7 @@ run = "just doctest $QUEST_UNITS"
 [tests.doctest.unit_inputs]
 kodecs-h264-harness = ["inputs/h264-conformance.txt", "inputs/h264-clips.txt", "inputs/h264-sources.txt"]
 kodecs-opus-harness = ["inputs/opus.txt"]
+kodecs-rbsp-harness = ["rattle/rbsp/"]
 
 # Include all sources so new modules imported by the proof crate also trigger verification.
 [tests.verify]

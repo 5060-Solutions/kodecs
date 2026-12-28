@@ -123,6 +123,9 @@ def built_crates(crates):
     uses = dependencies(packages)
     users = {path: {user for user, used in uses.items() if path in used} for path in uses}
     built = reach(reach(touched, users), uses)
+    # The harness builds this standalone Rattle program directly from build.rs.
+    if Path("kodecs-rbsp-harness").resolve() in built:
+        built.add(Path("rattle/rbsp").resolve())
     rattle_users = {}
     for crate, manifest in crates.items():
         for dep in manifest.get("deps", []) + manifest.get("program-deps", []):

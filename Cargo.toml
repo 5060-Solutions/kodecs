@@ -16,6 +16,7 @@ members = [
     "kodecs-opus",
     "kodecs-opus-harness",
     "kodecs-pipewire",
+    "kodecs-rbsp-harness",
     "kodecs-rtmp",
     "kodecs-rtsp",
     "kodecs-srt",
@@ -41,6 +42,7 @@ default-members = [
     "kodecs-opus",
     "kodecs-opus-harness",
     "kodecs-pipewire",
+    "kodecs-rbsp-harness",
     "kodecs-rtmp",
     "kodecs-rtsp",
     "kodecs-srt",
@@ -90,6 +92,7 @@ kodecs-vaapi.opt-level = 3
 kodecs-mpegts.opt-level = 3
 kodecs-opus.opt-level = 3
 kodecs-opus-harness.opt-level = 3
+kodecs-rbsp-harness.opt-level = 3
 kodecs-rtmp.opt-level = 3
 kodecs-srt.opt-level = 3
 rawzip.opt-level = 3

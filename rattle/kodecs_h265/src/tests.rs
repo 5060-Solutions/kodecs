@@ -22,7 +22,7 @@ fn translation_matches_the_interpreter() {
 		);
 		compared += 1;
 	}
-	assert!(compared > 0, "missing interpreter answers");
+	assert_eq!(compared, 181);
 }
 
 fn sps_from(bytes: &[u8]) -> Result<Sps, ParseError> {
@@ -41,7 +41,7 @@ fn default_lists() -> ScalingLists {
 	sps_from(vectors::SPS).unwrap().scaling_list
 }
 
-/// The byte budget the tests parse under, larger than any unit they hold.
+/// Default byte budget for the test fixtures.
 pub(crate) const MAX_BYTES: usize = 1 << 20;
 
 /// The streams under `tests/data`: libx265's, and a camera's from an MPEG-TS capture.
@@ -339,6 +339,24 @@ fn vectors_read_their_fields() {
 	assert!(inter.short_term_ref_pic_set[1].inter_ref_pic_set_prediction_flag);
 }
 
+/// Callers can set any public SPS field, even outside the range of a valid stream.
+#[test]
+fn any_sps_has_a_window() {
+	let mut sps = sps_from(vectors::SPS).unwrap();
+	assert_eq!(
+		sps.pic_size_in_ctbs_y,
+		sps.pic_width_in_ctbs_y * sps.pic_height_in_ctbs_y
+	);
+	sps.conf_win_left_offset = u32::MAX;
+	sps.conf_win_bottom_offset = u32::MAX;
+	sps.chroma_array_type = 200;
+	sps.pic_size_in_samples_y = u32::MAX;
+	sps.profile_tier_level.general_level_idc = 255;
+	let shown = sps.clone().visible_rectangle();
+	assert_eq!((shown.min.x, shown.max.y), (u32::MAX, 0));
+	assert_eq!(sps.max_dpb_size(), 6);
+}
+
 #[test]
 fn constraint_indicator_flags() {
 	// The NAL carries an emulation prevention byte between the four trailing zeros.
@@ -429,7 +447,7 @@ fn truncations_are_refused() {
 	assert_eq!(vps_from(vectors::SPS), Err(ParseError::NalType(33)));
 }
 
-/// A syntax element of a synthetic SPS RBSP.
+/// A syntax element of a synthetic RBSP.
 #[derive(Clone, Copy)]
 enum Field {
 	/// `u(n)`: the low `n` bits of the value.
@@ -469,8 +487,8 @@ const BLOCKS: &[Field] = &[Ue(0), Ue(1), Ue(0), Ue(2), Ue(0), Ue(0)];
 /// The RBSP ends: no PCM, RPS, long-term pictures, VUI or extension.
 const END: &[Field] = &[U(2, 0), U(1, 0), Ue(0), U(1, 0), U(2, 0), U(1, 0), U(1, 0)];
 
-/// An SPS NAL unit holding `fields`, with its trailing bits and emulation prevention.
-fn synthetic(fields: &[&[Field]]) -> Vec<u8> {
+/// The bytes with trailing bits and the bit offset where those bits start.
+fn rbsp(fields: &[&[Field]]) -> (Vec<u8>, usize) {
 	let mut bits = Vec::new();
 	let mut push = |n: u32, value: u64| bits.extend((0..n).rev().map(|bit| value >> bit & 1 == 1));
 	for field in fields.iter().copied().flatten() {
@@ -490,21 +508,31 @@ fn synthetic(fields: &[&[Field]]) -> Vec<u8> {
 		}
 	}
 	// rbsp_trailing_bits: the stop bit, then zeros to the byte.
+	let align = bits.len();
 	bits.push(true);
 	bits.resize(bits.len().next_multiple_of(8), false);
 	let rbsp: Vec<u8> = bits
 		.chunks(8)
 		.map(|byte| byte.iter().fold(0, |out, &bit| out << 1 | u8::from(bit)))
 		.collect();
-	let mut nal = vec![0x42, 0x01];
+	(rbsp, align)
+}
+
+fn escape(rbsp: &[u8]) -> Vec<u8> {
+	let mut nal = Vec::new();
 	// Insert an emulation prevention byte before 00 00 {00,01,02,03} (7.3.1.1).
-	for byte in rbsp {
+	for &byte in rbsp {
 		if byte <= 3 && nal.ends_with(&[0, 0]) {
 			nal.push(3);
 		}
 		nal.push(byte);
 	}
 	nal
+}
+
+/// An SPS NAL unit holding `fields`, with its trailing bits and emulation prevention.
+fn synthetic(fields: &[&[Field]]) -> Vec<u8> {
+	[&[0x42, 0x01][..], &escape(&rbsp(fields).0)].concat()
 }
 
 /// Every branch the vectors leave out: PCM, long-term pictures, a VUI with sub-picture HRD
@@ -1187,6 +1215,225 @@ fn long_slice_headers_are_read_whole() {
 		let header = parser.parse_slice(&Nalu::new(&slice, MAX_BYTES).unwrap()).unwrap();
 		assert_eq!(header.header_bit_size, whole, "{length}");
 	}
+}
+
+/// As in parser.rt, slice parsing starts with a 256-byte prefix and doubles it as needed.
+const PREFIX: usize = 256;
+
+/// 128 by 256 CTBs, with wavefront entry points and a slice header extension.
+fn sets(max_bytes: usize) -> Parser {
+	let mut parser = Parser::new(max_bytes);
+	let sps = synthetic(&[
+		&[U(8, 1), U(64, 0), U(24, 0), U(8, 186)], // level 6.2
+		&[Ue(0), Ue(0), Ue(4096), Ue(8192), U(1, 0)],
+		&[Ue(0), Ue(0), Ue(0), U(1, 0), Ue(5), Ue(0), Ue(0)],
+		&[Ue(0), Ue(2), Ue(0), Ue(0), Ue(0), Ue(0)], // 32x32 CTBs
+		&[U(1, 0)],
+		END,
+	]);
+	let mut pps = synthetic(&[&[
+		Ue(0),
+		Ue(0),
+		U(7, 0),
+		Ue(0),
+		Ue(0),
+		Ue(0),
+		U(3, 0),
+		Ue(0),
+		Ue(0),
+		U(6, 1), // no tiles, entropy_coding_sync_enabled_flag
+		U(4, 0),
+		Ue(0),
+		U(2, 2), // slice_segment_header_extension_present_flag, no PPS extension
+	]]);
+	pps[0] = 34 << 1;
+	assert_eq!(parser.parse_sps(&Nalu::new(&sps, MAX_BYTES).unwrap()), Ok(0));
+	assert_eq!(parser.parse_pps(&Nalu::new(&pps, MAX_BYTES).unwrap()), Ok(0));
+	parser
+}
+
+/// An unescaped IDR header and the bit offset where byte alignment begins.
+fn header(entry_points: &[u32], extension: &[u8]) -> (Vec<u8>, usize) {
+	let mut fields = vec![U(2, 2), Ue(0), Ue(2), Ue(0), Ue(entry_points.len() as u32)];
+	if !entry_points.is_empty() {
+		fields.push(Ue(31));
+		fields.extend(entry_points.iter().map(|&offset| U(32, offset.into())));
+	}
+	fields.push(Ue(extension.len() as u32));
+	fields.extend(extension.iter().map(|&byte| U(8, byte.into())));
+	rbsp(&[&fields])
+}
+
+/// Fill a header to exactly `length` bytes without escapes. Entry points take up whatever
+/// won't fit in the extension, which is limited to 256 bytes.
+fn header_of(length: usize) -> (Vec<u8>, usize) {
+	let entries = vec![u32::MAX; length.saturating_sub(200) / 4];
+	// Signalling a nonempty extension can take up to 16 extra bits.
+	let left = length - header(&entries, &[]).0.len();
+	(left - 2..=left)
+		.map(|n| header(&entries, &vec![0xff; n]))
+		.find(|(bytes, _)| bytes.len() == length)
+		.unwrap()
+}
+
+fn parse_idr(parser: &mut Parser, payload: &[u8]) -> Result<SliceHeader, ParseError> {
+	let unit = [&[19 << 1, 1], payload].concat();
+	parser.parse_slice(&Nalu::new(&unit, MAX_BYTES)?)
+}
+
+/// Unescape in one pass up to the first forbidden sequence. Record the output offset of each escape.
+fn unescape_whole(payload: &[u8]) -> (Vec<u8>, Vec<usize>) {
+	let (mut out, mut escapes, mut zeros) = (Vec::new(), Vec::new(), 0);
+	for (i, byte) in payload.iter().enumerate() {
+		if zeros == 2 && *byte <= 3 {
+			if *byte != 3 || payload.get(i + 1).is_some_and(|it| *it > 3) {
+				break;
+			}
+			escapes.push(out.len());
+			zeros = 0;
+			continue;
+		}
+		out.push(*byte);
+		zeros = if *byte == 0 { zeros + 1 } else { 0 };
+	}
+	(out, escapes)
+}
+
+/// With the syntax before the extension intact, only alignment, slice data and the
+/// number of escapes can change the result. Check them without cutting the payload.
+fn expected(whole: &SliceHeader, align: usize, payload: &[u8]) -> Result<SliceHeader, ParseError> {
+	let end = payload.iter().rposition(|it| *it != 0).map_or(0, |it| it + 1);
+	let (out, escapes) = unescape_whole(&payload[..end]);
+	let Some(last) = out.get(align / 8) else {
+		return Err(ParseError::Eof);
+	};
+	let rest = last << (align % 8);
+	if rest != 0x80 {
+		let one = rest & 0x80 != 0;
+		return Err(ParseError::Invalid(if one {
+			"alignment_bit_equal_to_zero"
+		} else {
+			"alignment_bit_equal_to_one"
+		}));
+	}
+	let size = align / 8 + 1;
+	let data = &out[size..];
+	let mut bits = data.iter().enumerate();
+	if !bits.any(|(i, it)| if i == 0 { it & 0x7f != 0 } else { *it != 0 }) {
+		let missing = "slice segment header without slice data";
+		return Err(ParseError::Invalid(missing));
+	}
+	let mut header = whole.clone();
+	let before = escapes.iter().filter(|it| **it <= size);
+	header.n_emulation_prevention_bytes = before.count() as u32;
+	Ok(header)
+}
+
+/// Place valid escapes and forbidden runs on either side of a prefix cut, in both headers and slice data.
+#[test]
+fn a_cut_changes_no_answer() {
+	let mut parser = sets(MAX_BYTES);
+	let runs: [&[u8]; 14] = [
+		&[0, 0, 0],
+		&[0, 0, 1],
+		&[0, 0, 2],
+		&[0, 0, 3, 0],
+		&[0, 0, 3, 1],
+		&[0, 0, 3, 2],
+		&[0, 0, 3, 3],
+		&[0, 0, 3, 4],
+		&[0, 0, 3, 0, 0, 3, 0, 0, 3],
+		&[0, 0, 3, 0, 0, 3, 0x80],
+		&[0, 0, 3, 0, 0, 0],
+		&[0, 0, 0x80],
+		&[0x80],
+		&[0, 0x80, 0, 0],
+	];
+	let zeros = [0, 0, 3].repeat(PREFIX);
+	let mut tails = vec![vec![], vec![0x80], vec![0xff; 600], zeros.clone()];
+	for end in [&[1][..], &[4], &[0, 1], &[0, 0, 1], &[0, 0, 3, 1]] {
+		tails.push([&zeros[..], end].concat());
+	}
+	let (mut accepted, mut rejected) = (false, false);
+	let limits: &[usize] = if cfg!(miri) { &[PREFIX] } else { &[PREFIX, 2 * PREFIX] };
+	for limit in limits {
+		// Long before it, right around it and after it.
+		for length in [
+			100,
+			limit - 4,
+			limit - 3,
+			limit - 2,
+			limit - 1,
+			*limit,
+			limit + 1,
+			limit + 40,
+		] {
+			let (bytes, align) = header_of(length);
+			let whole = parse_idr(&mut parser, &[&bytes[..], &[0xff]].concat()).expect("a header");
+			assert_eq!(whole.header_bit_size, 16 + 8 * length as u32);
+			for at in limit - 4..=limit + 2 {
+				for run in runs {
+					for (index, tail) in tails.iter().enumerate() {
+						if cfg!(miri) && !(at + 7 * index + 31 * run.len() + length).is_multiple_of(151) {
+							continue;
+						}
+						// Fill any gap after a short header with escaped zeros, then overwrite the run.
+						let mut payload = bytes.clone();
+						payload.extend([0, 0, 3].into_iter().cycle().take(at.saturating_sub(length)));
+						payload.splice(at..payload.len().min(at + run.len()), run.iter().copied());
+						payload.extend(tail);
+						let result = parse_idr(&mut parser, &payload);
+						assert_eq!(result, expected(&whole, align, &payload), "{payload:02x?}");
+						accepted |= result.is_ok();
+						rejected |= result.is_err();
+					}
+				}
+			}
+		}
+	}
+	assert!(accepted && rejected);
+}
+
+/// Exercise up to 255 entry points and 256 extension bytes, including escaped zero runs.
+#[test]
+fn a_long_header_is_read_whole() {
+	let mut parser = sets(MAX_BYTES);
+	for (count, length) in [(0, 0), (0, 256), (60, 0), (61, 7), (127, 0), (255, 0), (255, 256)] {
+		let entries: Vec<u32> = (0..count).map(|it| it % 3 * 0x101).collect();
+		let (mut bytes, align) = header(&entries, &vec![0; length]);
+		let size = bytes.len();
+		bytes.extend([0xff; 5000]);
+		let said = parse_idr(&mut parser, &escape(&bytes)).expect("a header");
+		assert_eq!(said.entry_point_offset_minus1, entries);
+		assert_eq!(said.header_bit_size, 16 + 8 * size as u32);
+		let escapes = escape(&bytes[..size]).len() - size;
+		assert_eq!(said.n_emulation_prevention_bytes, escapes as u32);
+		// The two zeros before the forbidden 02 may reach the alignment bit. With
+		// no extension, replacing the last byte also removes the length code's one.
+		let cut = [&escape(&bytes[..size - 1])[..], &[0, 0, 2], &[0xff; 5000]].concat();
+		let error = if length == 0 {
+			ParseError::Eof
+		} else {
+			expected(&said, align, &cut).unwrap_err()
+		};
+		assert_eq!(
+			parse_idr(&mut parser, &cut),
+			Err(error),
+			"{count} entries, {length} bytes"
+		);
+	}
+}
+
+/// The payload exceeds a BitReader's limit, but only the prefix containing the header is needed.
+#[test]
+#[cfg_attr(miri, ignore = "it takes 256 MiB")]
+fn a_huge_slice_has_a_header() {
+	let mut parser = sets(usize::MAX);
+	let mut unit = vec![19 << 1, 1];
+	unit.extend(header_of(300).0);
+	unit.resize(2 + 0x1000_0001, 0xff);
+	let header = parser.parse_slice(&Nalu::new(&unit, usize::MAX).unwrap()).unwrap();
+	assert_eq!(header.header_bit_size, 16 + 8 * 300);
 }
 
 /// A dependent slice segment takes the fields of the independent one before it.

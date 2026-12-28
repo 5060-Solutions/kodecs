@@ -34,7 +34,7 @@ API, changing HEVC wire acceptance semantics (outside fixing layer-aware
 
 - ✅ **Ship `0.6.0` directly after the regression-test quest rather than waiting
   on `moq-dev/moq` adopting `0.5.0`** (Maintainer): putting
-  [kodecs-h265-rbsp-regression-tests.md](/quest/m2/kodecs-h265-rbsp-regression-tests.md)
+  kodecs-h265-rbsp-regression-tests.md
   in `## Required` ensures all 181 H.265 `stream_cases` inputs and boundary
   tests exist in the repo to run differential `0.5.0`-vs-`0.6.0` parity checks
   during this refactor (step 6), while letting `moq-dev/moq` migrate once
@@ -226,10 +226,6 @@ API, changing HEVC wire acceptance semantics (outside fixing layer-aware
 ## Hosts
 
 - linux - `just rattle-prove` and `just ci` run on Linux
-
-## Required
-
-- [kodecs-h265-rbsp-regression-tests.md](/quest/m2/kodecs-h265-rbsp-regression-tests.md) - run the breaking API refactor against the full 181-stream H.265 regression suite
 
 ## Closes
 
