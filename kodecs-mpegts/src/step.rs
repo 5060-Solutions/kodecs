@@ -7,7 +7,7 @@
 //!
 //! The step is judged the way ffmpeg infers an unflagged one: the program clock and every
 //! elementary stream that keeps a timestamp cadence step together, forward by more than
-//! `LEAP` or back by any amount short of the 33-bit wrap. TR 101 290's 100 ms bound would
+//! ten seconds or back by any amount short of the 33-bit wrap. TR 101 290's 100 ms bound would
 //! read SRT loss as a step. One clock stepping alone, such as a corrupt PCR or a stream whose
 //! PTS jumps, is not a new source and is left to the import. After a flagged break, the
 //! streams stepping back is a rewind; one stepping forward splices as before.
@@ -24,16 +24,18 @@ use crate::Pid;
 use super::demux::{self, Cursor, Demux};
 use super::error::Result;
 use super::health::{Continuation, PTS_LIMIT};
+#[cfg(test)]
 use super::mux_rate::PCR_WRAP;
 use super::psi::{Pat, PatUpdate, PesStart, Pmt};
-use crate::clock::{Delta, PCR_HZ, ProgramClock};
+#[cfg(test)]
+use crate::clock::PCR_HZ;
+use crate::clock::ProgramClock;
+use crate::engine::{Ballot, Motion, Outcome, Vote};
 use crate::packet::{Listing, PatReader, Payload, PmtReader, adaptation_valid, discontinuity_indicator, payload, pcr};
 use crate::pes::STAGING_BYTES_MAX;
 use crate::work::work;
 
-/// A forward step beyond this is another timeline: ffmpeg's `dts_delta_threshold`.
-pub(crate) const LEAP: Duration = Duration::from_secs(10);
-const PTS_HZ: u64 = 90_000;
+#[cfg(test)]
 const PTS_WRAP: u64 = 1 << 33;
 
 /// How the source changed, ending an import's identity.
@@ -181,44 +183,6 @@ struct Seen {
 	ticks: u64,
 	/// The program clock when it was routed.
 	at: Option<u64>,
-}
-
-/// Which way a clock stepped.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Way {
-	Back,
-	Leap,
-}
-
-/// One clock reading against the last.
-#[derive(Clone, Copy)]
-enum Reading {
-	Inline,
-	Stepped(Way, Duration),
-}
-
-impl Reading {
-	#[expect(
-		clippy::arithmetic_side_effects,
-		reason = "the longest possible clock step is half the 42-bit PCR wrap"
-	)]
-	fn new(last: u64, value: u64, wrap: u64, hz: u64) -> Self {
-		let duration = |ticks: u64| {
-			Duration::from_nanos(u64::try_from(u128::from(ticks) * 1_000_000_000 / u128::from(hz)).unwrap_or(u64::MAX))
-		};
-		match Delta::between(last, value, wrap) {
-			Delta::Back(ticks) => Self::Stepped(Way::Back, duration(ticks)),
-			Delta::Forward(ticks) if duration(ticks) > LEAP => Self::Stepped(Way::Leap, duration(ticks)),
-			Delta::Forward(_) => Self::Inline,
-		}
-	}
-
-	fn way(self) -> Option<Way> {
-		match self {
-			Self::Inline => None,
-			Self::Stepped(way, _) => Some(way),
-		}
-	}
 }
 
 /// The clock readings one packet carries.
@@ -369,21 +333,14 @@ struct Remap {
 struct Ahead {
 	/// The input offset of that packet, where a new identity starts.
 	at: u64,
-	/// The way it stepped and by how much, or `None` for the clock PID's flagged break, which
-	/// ends the identity only if the streams step back.
-	stepped: Option<(Way, Duration)>,
-	/// Whether the PCR still has to step with it.
-	pcr: bool,
+	/// Bounded state shared with the native step detector.
+	ballot: Ballot,
 	/// The PIDs that still have to step with it.
 	pids: HashSet<Pid>,
 	/// The PIDs whose first PES since was judged.
 	heard: HashSet<Pid>,
 	/// The PES headers begun on the timed PIDs, as read ahead.
 	headers: Headers,
-	/// How far back the first PID to step back went, which a flagged rewind reports.
-	back: Option<Duration>,
-	/// The first PCR read since, which times how long the silent streams are waited for.
-	since: Option<u64>,
 	/// Where to read on from, never before `at`.
 	cursor: Cursor,
 	/// PAT sections completed while reading ahead, including across input chunks.
@@ -482,25 +439,8 @@ impl Steps {
 		cursor: Cursor,
 	) -> Option<Ahead> {
 		let last_pcr = self.last_pcr;
-		let stepped = if marks.flagged {
-			None
-		} else {
-			// Without a clock to step with them, the streams alone say nothing of the source.
-			last_pcr?;
-			let pcr = marks
-				.pcr
-				.zip(last_pcr)
-				.map(|(value, last)| Reading::new(last, value, PCR_WRAP, PCR_HZ));
-			let pes = marks
-				.pes
-				.zip(self.pids.get(&pid))
-				.map(|(value, last)| Reading::new(last.ticks, value, PTS_WRAP, PTS_HZ));
-			let stepped = [pcr, pes].into_iter().flatten().find_map(|reading| match reading {
-				Reading::Stepped(way, by) => Some((way, by)),
-				Reading::Inline => None,
-			});
-			Some(stepped?)
-		};
+		let pes = self.pids.get(&pid).map(|last| last.ticks).zip(marks.pes);
+		let change = crate::engine::trigger(marks.flagged, last_pcr, marks.pcr, pes)?;
 		work(self.pids.len());
 		work(self.headers.0.len());
 		// A PID that kept TR 101 290's PTS cadence up to here is expected to step too.
@@ -508,12 +448,7 @@ impl Steps {
 			.pids
 			.iter()
 			.filter(|(pid, seen)| {
-				(routes.timed)(**pid)
-					&& match (seen.at, routes.now(demux)) {
-						(_, None) => true,
-						(Some(at), Some(now)) => now.saturating_sub(at) <= PTS_LIMIT,
-						(None, Some(_)) => false,
-					}
+				(routes.timed)(**pid) && crate::engine::cadenced(seen.at, routes.now(demux), PTS_LIMIT)
 			})
 			.map(|(pid, _)| *pid)
 			.collect();
@@ -522,13 +457,15 @@ impl Steps {
 		}
 		Some(Ahead {
 			at,
-			stepped,
-			pcr: !marks.flagged && last_pcr.is_some(),
+			ballot: Ballot {
+				change,
+				need_pcr: !matches!(change, Motion::Flagged),
+				since: None,
+				back: None,
+			},
 			pids,
 			heard: HashSet::new(),
 			headers: self.headers.clone(),
-			back: None,
-			since: None,
 			cursor,
 			pat: None,
 			pmt: routes.pmt_pid.map(|pid| (pid, demux.pmt_reader(pid))),
@@ -566,7 +503,7 @@ impl Ahead {
 	) -> Option<Result<Step, u64>> {
 		loop {
 			// Held no longer than the import stages bytes awaiting a timestamp.
-			if self.cursor.at - self.at > STAGING_BYTES_MAX as u64 {
+			if !crate::engine::in_budget(self.at, self.cursor.at, STAGING_BYTES_MAX as u64) {
 				return Some(Err(self.cursor.at));
 			}
 			let packet = demux.peek(&mut self.cursor)?;
@@ -596,53 +533,27 @@ impl Ahead {
 			};
 			let marks = Marks::read(&packet, self.clock_pid, source.is_some_and(routes.timed), &self.headers);
 
-			if self.pcr && marks.flagged {
-				// The break declares a forward splice. Only streams rewinding make it a restart.
-				if matches!(self.stepped, Some((Way::Leap, _))) {
-					return Some(Err(end));
-				}
-				self.stepped = None;
-				self.pcr = false;
+			// Each old route votes at most once, even after a PMT remap.
+			let pes = source.and_then(|pid| {
+				let last = pids.get(&pid)?;
+				let value = marks.pes?;
+				(!self.heard.contains(&pid)).then_some((pid, (last.ticks, value)))
+			});
+			match crate::engine::vote(
+				self.ballot,
+				marks.flagged,
+				last_pcr,
+				marks.pcr,
+				pes.map(|(_, times)| times),
+				PTS_LIMIT,
+			) {
+				Vote::Reject => return Some(Err(end)),
+				Vote::Timeout => return self.verdict(end, true),
+				Vote::Continue(next) => self.ballot = next,
 			}
-			if self.pcr
-				&& let (Some(value), Some(last)) = (marks.pcr, last_pcr)
-			{
-				let reading = Reading::new(last, value, PCR_WRAP, PCR_HZ);
-				if reading.way() != self.stepped.map(|(way, _)| way) {
-					return Some(Err(end));
-				}
-				self.pcr = false;
-			}
-			// A cadenced stream speaks within TR 101 290's PTS interval, so one still silent
-			// that long after the step dropped out with the old source: those that spoke decide.
-			if let Some(value) = marks.pcr {
-				let since = *self.since.get_or_insert(value);
-				if let Delta::Forward(elapsed) = Delta::between(since, value, PCR_WRAP)
-					&& elapsed >= PTS_LIMIT
-					&& !self.pcr
-				{
-					return Some(self.verdict(end, !self.heard.is_empty()));
-				}
-			}
-			// Every PID with a timestamp to step from has its say, once: a sparse one too, which
-			// only the cadenced ones are waited for.
-			if let Some(pid) = source
-				&& let (Some(value), Some(last)) = (marks.pes, pids.get(&pid))
-				&& self.heard.insert(pid)
-			{
+			if let Some((pid, _)) = pes {
+				self.heard.insert(pid);
 				self.pids.remove(&pid);
-				let reading = Reading::new(last.ticks, value, PTS_WRAP, PTS_HZ);
-				let wanted = match self.stepped {
-					Some((way, _)) => way,
-					None => Way::Back,
-				};
-				let Reading::Stepped(way, by) = reading else {
-					return Some(Err(end));
-				};
-				if way != wanted {
-					return Some(Err(end));
-				}
-				self.back.get_or_insert(by);
 			}
 			self.headers.apply(pid, marks.begun);
 
@@ -652,32 +563,26 @@ impl Ahead {
 			{
 				for pmt in reader.push(pkt, packet.continuation, &mut 0) {
 					if pmt.matches(routes.program) {
-						if pmt.pcr_pid.is_none() && self.pcr {
-							// The outstanding PCR vote can no longer arrive.
+						let Some(next) =
+							crate::engine::revised(self.ballot, pmt.pcr_pid != self.clock_pid, pmt.pcr_pid.is_some())
+						else {
 							return Some(Err(end));
-						}
+						};
+						self.ballot = next;
 						self.revise(&pmt, routes);
 					}
 				}
 			}
 
-			// A clock alone, such as one corrupt PCR, needs a stream to step with it.
-			if !self.pcr && self.pids.is_empty() && (self.stepped.is_none() || !self.heard.is_empty()) {
-				return Some(self.verdict(end, true));
+			if let Some(result) = self.verdict(end, false) {
+				return Some(result);
 			}
 		}
 	}
 
 	/// Update the speculative routes without changing what the import will replay.
 	fn revise(&mut self, pmt: &Pmt, routes: &Routes) {
-		let clock = pmt.pcr_pid;
-		if clock != self.clock_pid {
-			self.clock_pid = clock;
-			if clock.is_some() {
-				self.pcr = self.stepped.is_some();
-			}
-			self.since = None;
-		}
+		self.clock_pid = pmt.pcr_pid;
 		let new = Listing::table(pmt);
 		let old = self.remap.as_ref().map_or(routes.listed, |remap| &remap.listed);
 		if *old == new {
@@ -703,15 +608,17 @@ impl Ahead {
 		self.remap = Some(Remap { listed: new, origins });
 	}
 
-	/// The step every clock heard from agreed on, `stepped` when that is enough to end the
-	/// identity, or the offset judged through when it is not.
-	fn verdict(&self, end: u64, stepped: bool) -> Result<Step, u64> {
-		match self.stepped {
-			Some((Way::Back, by)) if stepped => Ok(Step::Rewind { by, flagged: false }),
-			Some((Way::Leap, by)) if stepped => Ok(Step::Leap { by }),
-			Some(_) => Err(end),
-			// A flagged break no PID has stepped back from is a splice.
-			None => self.back.map(|by| Step::Rewind { by, flagged: true }).ok_or(end),
+	fn verdict(&self, end: u64, timeout: bool) -> Option<Result<Step, u64>> {
+		match crate::engine::verdict(self.ballot, timeout, !self.heard.is_empty(), !self.pids.is_empty()) {
+			Outcome::Wait => None,
+			Outcome::Route => Some(Err(end)),
+			Outcome::Rewind(ns, flagged) => Some(Ok(Step::Rewind {
+				by: Duration::from_nanos(ns),
+				flagged,
+			})),
+			Outcome::Leap(ns) => Some(Ok(Step::Leap {
+				by: Duration::from_nanos(ns),
+			})),
 		}
 	}
 }

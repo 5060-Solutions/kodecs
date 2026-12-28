@@ -21,27 +21,7 @@ pub const SI_PIDS: &[Pid] = &[
 /// (fast) rate rather than being dropped. Keyed by `table_id` rather than PID because that is the granularity the
 /// spec defines: the EIT PID alone carries tables wanting 2s and 30s.
 pub fn si_interval(table_id: u8) -> Option<Duration> {
-	match table_id {
-		// NIT actual/other.
-		0x40..=0x41 => Some(Duration::from_secs(10)),
-		// SDT actual.
-		0x42 => Some(Duration::from_secs(2)),
-		// SDT other.
-		0x46 => Some(Duration::from_secs(10)),
-		// BAT.
-		0x4A => Some(Duration::from_secs(10)),
-		// EIT now/next actual.
-		0x4E => Some(Duration::from_secs(2)),
-		// EIT now/next other.
-		0x4F => Some(Duration::from_secs(10)),
-		// EIT schedule actual.
-		0x50..=0x5F => Some(Duration::from_secs(10)),
-		// EIT schedule other.
-		0x60..=0x6F => Some(Duration::from_secs(30)),
-		// TDT and TOT.
-		0x70 | 0x73 => Some(Duration::from_secs(30)),
-		_ => None,
-	}
+	crate::engine::interval(table_id).map(Duration::from_secs)
 }
 /// A sub-table's identity within its `(PID, table_id)` entry: what a revised
 /// generation replaces.
@@ -66,48 +46,17 @@ pub enum Identity {
 }
 
 /// Compute a section's sub-table identity.
-#[expect(clippy::indexing_slicing, reason = "long_form requires all eight header bytes")]
 pub fn identity(section: &[u8]) -> Identity {
-	if !long_form(section) {
-		return Identity::Table;
-	}
-	let ext = u16::from_be_bytes([section[3], section[4]]);
-	Identity::Sub {
-		ext,
-		scope: scope(section),
-	}
-}
-
-/// The table-specific bytes that extend the generic identity, for the two table
-/// families whose `table_id_extension` alone is ambiguous (#2842).
-///
-/// These are fixed offsets of published ETSI EN 300 468 layouts, gated on
-/// `table_id`; reading them narrows *identity*, not what export claims to
-/// understand (the sections stay opaque bytes).
-#[expect(
-	clippy::indexing_slicing,
-	reason = "a long header is present and each table-specific offset has a length guard"
-)]
-fn scope(section: &[u8]) -> u32 {
-	match section[0] {
-		// SDT other: the extension is a transport_stream_id, unique only within a
-		// network; original_network_id at bytes 8..10 disambiguates.
-		0x46 if section.len() >= 10 => u32::from(u16::from_be_bytes([section[8], section[9]])),
-		// EIT: the extension is a service_id, unique only within a transport stream;
-		// transport_stream_id at 8..10 and original_network_id at 10..12 disambiguate.
-		0x4E..=0x6F if section.len() >= 12 => u32::from_be_bytes([section[8], section[9], section[10], section[11]]),
-		_ => 0,
+	match crate::engine::identity(section) {
+		Some((ext, scope)) => Identity::Sub { ext, scope },
+		None => Identity::Table,
 	}
 }
 
 /// Whether the section has a complete long-form header (syntax indicator set and
 /// the 8 header bytes present).
-#[expect(
-	clippy::indexing_slicing,
-	reason = "the eight-byte length check precedes the syntax bit"
-)]
 pub fn long_form(section: &[u8]) -> bool {
-	section.len() >= 8 && section[1] & 0x80 != 0
+	crate::engine::identity(section).is_some()
 }
 
 /// Split a frame payload back into its individual sections (they are
@@ -123,7 +72,9 @@ pub fn split_sections(payload: &Bytes) -> Vec<Bytes> {
 	let mut off = 0;
 	while payload.len() >= off + 3 {
 		work(1);
-		let len = 3 + ((((payload[off + 1] & 0x0f) as usize) << 8) | payload[off + 2] as usize);
+		let Some(len) = crate::engine::section_size(&payload[off..]) else {
+			break;
+		};
 		if payload.len() < off + len {
 			break;
 		}
@@ -173,13 +124,8 @@ pub fn sdt_service<'a>(sections: impl IntoIterator<Item = &'a Bytes>, service: u
 /// One section-framed verbatim frame must be exactly one section: at least the
 /// 3-byte header and a total length matching the declared section_length.
 /// Structural only (no table semantics); the bytes are still carried verbatim.
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "the three-byte length check precedes the 12-bit section length"
-)]
 pub fn is_complete_section(section: &[u8]) -> bool {
-	section.len() >= 3 && section.len() == 3 + ((((section[1] & 0x0f) as usize) << 8) | section[2] as usize)
+	crate::engine::section_size(section) == Some(section.len())
 }
 
 #[cfg(test)]

@@ -1,0 +1,34 @@
+//! Advance on the source PCR until a splice. The Rust byte queue drains
+//! the old run before beginning the new timebase.
+use crate::clock::{forward, splice, PCR_WRAP};
+
+pub fn sample_step(last: u64, raw: u64, changed: bool, flagged: bool, single: bool) -> Option<u64> {
+    let by = forward(last, raw, true);
+    if changed || splice(by, flagged && !(single && last == raw)) { None } else { Some(by) }
+}
+
+pub fn restart_ticks(located: u64, last_micros: Option<u64>) -> Option<u64> {
+    Some(located.max(last_micros.unwrap_or(0).checked_mul(27)?))
+}
+
+// Back-project the first run with the first measured rate. Lift both
+// samples by whole PCR periods if the opening byte would precede zero.
+pub fn lift(opening: u64, first: u64, at: u64, start: u64, ticks: u64) -> Option<(u64, u64)> {
+    if first <= opening || first - opening <= 10 { return Some((start, ticks)); }
+    if at <= first || ticks < start { return None; }
+    let back = ((first - opening) as u128 * (ticks - start) as u128).div_ceil((at - first) as u128);
+    let eras = back.saturating_sub(start as u128).div_ceil(PCR_WRAP as u128);
+    if eras > u64::MAX as u128 { return None; }
+    let add = (eras as u64).checked_mul(PCR_WRAP)?;
+    Some((start.checked_add(add)?, ticks.checked_add(add)?))
+}
+
+pub fn releasable(at: u64, last: u64, samples: usize, interpolate: bool, immediate: bool) -> bool {
+    !interpolate || immediate || (samples >= 2 && last >= 10 && at <= last - 10)
+}
+
+pub fn release_micros(ticks: u64, previous: u64) -> u64
+    ensures { previous ≤ result }
+{
+    previous.max(ticks / 27)
+}

@@ -1,0 +1,45 @@
+//! DVB length-delimited descriptor and Opus access unit readers.
+pub fn descriptor(data: &[u8]) -> Option<(u8, usize)> {
+    if data.len() < 2 { return None; }
+    let end = 2 + data[1] as usize;
+    if end > data.len() { None } else { Some((data[0], end)) }
+}
+
+pub fn bits(data: &[u8], start: usize, width: u8) -> Option<(usize, u32)> {
+    let end = start.checked_add(width as usize)?;
+    let mut i = start;
+    let mut value = 0u32;
+    'bits: while i < end {
+        let byte = *data.get(i / 8)?;
+        value = value << 1 | ((byte >> (7 - i % 8)) & 1) as u32;
+        i += 1;
+    }
+    Some((end, value))
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum OpusError { Truncated, Sync(u8, u8), Size, Overflow, Extension, Payload }
+
+pub fn opus_control(data: &[u8]) -> Result<(usize, usize), OpusError>
+    ensures { (v : _) → result ≡ Ok v → (3 ≤ v.0) × (v.0 ≤ length data.now) }
+{
+    if data.len() < 2 { return Err(OpusError::Truncated); }
+    let flags = data[1];
+    if data[0] != 127 || flags & 0xe0 != 0xe0 { return Err(OpusError::Sync(data[0], flags)); }
+    let mut pos = 2;
+    let mut size = 0usize;
+    'lacing: loop {
+        if pos >= data.len() { return Err(OpusError::Size); }
+        let b = data[pos];
+        pos += 1;
+        size = size.checked_add(b as usize).ok_or(OpusError::Overflow)?;
+        if b != 255 { break; }
+    }
+    if flags & 16 != 0 { pos += 2; }
+    if flags & 8 != 0 { pos += 2; }
+    if flags & 4 != 0 {
+        pos += 1 + *data.get(pos).ok_or(OpusError::Extension)? as usize;
+    }
+    if pos > data.len() { return Err(OpusError::Payload); }
+    Ok((pos, size))
+}

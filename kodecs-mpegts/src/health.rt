@@ -1,0 +1,89 @@
+//! ETSI TR 101 290. A shared interval survives removal of other clock
+//! PIDs. Only the next advancing PCR (or declared break) opens a new one.
+const PCR_LIMIT: u64 = 2_700_000;
+
+pub fn lapsed(now: u64, last: u64, shared: bool, missing: bool) -> bool
+    ensures grace { shared ≡ true → now ≤ last + 5400000 → result ≡ false }
+    ensures shared_outage { shared ≡ true → missing ≡ false → last + 5400000 < now → result ≡ true }
+    ensures lone { shared ≡ false → now ≤ last + 2700000 → result ≡ false }
+    ensures lone_outage { shared ≡ false → missing ≡ false → last + 2700000 < now → result ≡ true }
+    ensures counted_once { missing ≡ true → result ≡ false }
+{
+    !missing && now.saturating_sub(last) > if shared { 2 * PCR_LIMIT } else { PCR_LIMIT }
+}
+
+// The shell owns the PID map. A frozen clock can incur an outage, but
+// cannot restart the timer, shorten its grace or end a previous outage.
+pub fn grade_pcr(now: u64, last: u64, shared: bool, missing: bool, multiple: bool,
+                 frozen: bool, backwards: bool, forward: Option<u64>) -> (bool, bool, bool, bool, Option<u64>)
+    ensures restart { frozen ≡ false → multiple ≡ false → result.0 ≡ false }
+    ensures keep { frozen ≡ true → result.0 ≡ shared }
+{
+    let expired = lapsed(now, last, shared, missing);
+    let outage = expired || missing;
+    if frozen { return (shared, outage, expired, false, None); }
+    let jump = forward.is_some_and(|by| by > PCR_LIMIT);
+    (multiple, outage, expired || (jump && !outage), backwards || jump,
+     forward.filter(|by| *by <= 27_000_000))
+}
+
+pub fn run_clock(previous: u64, same_beat: bool, step: Option<u64>, idle: bool) -> (u64, bool) {
+    let ran = if same_beat { previous.saturating_add(step.unwrap_or(0)) } else { 0 };
+    (ran, idle || ran > PCR_LIMIT)
+}
+
+pub fn reading(floor: u64, anchor: u64, packets: u64, rate: Option<u64>, nanos: u128) -> u64
+    ensures { floor ≤ result }
+{
+    let elapsed = match rate {
+        Some(r) if r > 0 => packets as u128 * 1504 * 27_000_000 / r as u128,
+        _ => nanos.saturating_mul(27) / 1000,
+    };
+    floor.max(anchor.saturating_add(elapsed.min(u64::MAX as u128) as u64))
+}
+
+pub fn anchor(graded: u64, previous: u64, step: Option<u64>, outage: bool) -> (u64, u64) {
+    let source = previous.saturating_add(step.unwrap_or(0));
+    let floor = graded.max(source);
+    (floor, if outage || step.is_none() { floor } else { source })
+}
+
+pub fn late_intervals(last: u64, now: u64, limit: u64) -> u64 {
+    now.saturating_sub(last).saturating_sub(1) / limit.max(1)
+}
+
+// ISO/IEC 13818-1 G.1. Two bad sync bytes lose the grid, five good ones acquire it.
+pub fn sync_byte(acquired: bool, run: u8, good: bool) -> (bool, u8) {
+    if acquired == good { return (acquired, 0); }
+    let next = run.saturating_add(1);
+    if next >= if acquired { 2 } else { 5 } { (good, 0) } else { (acquired, next) }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Chain { Corrupt, Duplicate, Broken, Contiguous }
+
+// Duplicates may refresh PCR and OPCR but nothing else.
+fn duplicate(last: &[u8], p: &[u8]) -> bool {
+    if last.len() != 188 || p.len() != 188 { return false; }
+    if last == p { return true; }
+    if last[3] & 32 == 0 || last[..6] != p[..6] { return false; }
+    let mut end: usize = 6;
+    if last[5] & 16 != 0 { end += 6; }
+    if last[5] & 8 != 0 { end += 6; }
+    let field = 5 + last[4] as usize;
+    end != 6 && end <= field && field <= 188 && last[end..] == p[end..]
+}
+
+pub fn continuity(cc: Option<u8>, last: &[u8], p: &[u8]) -> Chain {
+    if p.len() != 188 || p[1] & 128 != 0 { return Chain::Corrupt; }
+    let control = p[3] / 16 % 4;
+    if control % 2 != 0 && duplicate(last, p) { return Chain::Duplicate; }
+    let expected = match control {
+        0 => None,
+        2 => cc,
+        _ => cc.map(|n| n.wrapping_add(1) % 16),
+    };
+    if crate::packet::indicator(p, 128) || expected.is_some_and(|n| n != p[3] % 16) {
+        Chain::Broken
+    } else { Chain::Contiguous }
+}

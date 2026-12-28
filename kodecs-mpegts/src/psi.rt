@@ -1,0 +1,57 @@
+//! Sections are self-delimiting. The 4096 byte private-section cap applies
+//! at assembly, separately from PAT/PMT encoding and opaque SI splitting.
+pub fn section_size(data: &[u8]) -> Option<usize>
+    ensures { (n : _) → result ≡ Some n → (3 ≤ n) × (n ≤ 4098) }
+{
+    if data.len() < 3 { return None; }
+    Some(3 + (data[1] as usize % 16) * 256 + data[2] as usize)
+}
+
+// None discards stuffing or junk. Zero retains the incomplete prefix.
+pub fn assembled(data: &[u8]) -> Option<usize>
+    ensures emit { (n : _) → result ≡ Some n → (n ≤ 4096) × (n ≤ length data.now) }
+    ensures held { result ≡ Some 0 → length data.now < 4096 }
+{
+    if data.first() == Some(&255) { return None; }
+    if data.len() < 3 { return Some(0); }
+    let n = section_size(data)?;
+    if n > 4096 { None } else if data.len() < n { Some(0) } else { Some(n) }
+}
+
+pub fn pointer(data: &[u8]) -> Option<usize>
+    ensures { (n : _) → result ≡ Some n → (0 < n) × (n ≤ length data.now) }
+{
+    let at = *data.first()? as usize + 1;
+    if at <= data.len() { Some(at) } else { None }
+}
+
+// CRC-32/MPEG-2, Annex A. The polynomial is applied MSB first, no final XOR.
+pub fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    let mut i: usize = 0;
+    'bytes: while i < bytes.len() {
+        crc ^= (bytes[i] as u32) << 24;
+        let mut bit: u8 = 0;
+        'bits: while bit < 8 {
+            crc = (crc << 1) ^ if crc >> 31 != 0 { 0x04c1_1db7 } else { 0 };
+            bit += 1;
+        }
+        i += 1;
+    }
+    crc
+}
+
+pub fn table_header(s: &[u8]) -> Option<(u16, u8, bool, u8, u8)> {
+    if s.len() < 12 || s[1] & 0x80 == 0 || section_size(s)? != s.len() || crc32(s) != 0 { return None; }
+    Some((u16::from_be_bytes([s[3], s[4]]), s[5] / 2 % 32, s[5] % 2 == 1, s[6], s[7]))
+}
+
+// The PMT program descriptor field has a two-byte PCR PID. The ES loop
+// has the same form with a leading stream type.
+pub fn info(data: &[u8], stream: bool) -> Option<(u16, usize)> {
+    let i = if stream { 1 } else { 0 };
+    if data.len() < i + 4 { return None; }
+    let pid = u16::from_be_bytes([data[i], data[i+1]]) % 8192;
+    let end = i + 4 + (data[i+2] as usize % 16) * 256 + data[i+3] as usize;
+    if end > data.len() { None } else { Some((pid, end)) }
+}

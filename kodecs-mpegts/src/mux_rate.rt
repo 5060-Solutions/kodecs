@@ -1,0 +1,39 @@
+//! Windowed PCR multiplex measurement. A packet is 188 bytes and the
+//! system clock runs at 27 MHz. Widen before scaling long packet counts.
+const SCALE: u128 = 1504 * 27_000_000;
+const ROUNDING: u64 = 13_500; // half a millisecond
+
+pub fn rate(packets: u64, ticks: u64) -> u64 {
+    (packets as u128 * SCALE / ticks.max(1) as u128).min(u64::MAX as u128) as u64
+}
+
+// A PAT/PMT pair can raise a sample, only rounding can lower it.
+pub fn measure(last: u64, pcr: u64, packets: u64) -> Option<(u64, u64, Option<u64>)> {
+    let ticks = crate::clock::forward(last, pcr, true);
+    if ticks == 0 || ticks > 27_000_000 { return None; }
+    let floor = rate(packets.saturating_sub(2), ticks)
+        .min(rate(packets.saturating_sub(1), ticks + ROUNDING));
+    let ceil = if ticks > ROUNDING { Some(rate(packets.saturating_add(1), ticks - ROUNDING)) } else { None };
+    Some((ticks, floor, ceil))
+}
+
+// Half-second samples allow 20 parts per thousand wandering. A stable
+// window must drop by more than 10 parts per thousand to lower the rate.
+pub fn agrees(floor: u64, sample: u64, target: u64) -> bool {
+    sample.saturating_sub(target).max(target.saturating_sub(sample)) as u128 * 1000 <= target as u128 * 20
+        && floor.saturating_sub(sample) as u128 * 1000 <= sample as u128 * 20
+}
+
+pub fn publish(previous: Option<u64>, measured: u64, ticks: u64, bursts: usize, dips: usize,
+               consistent: bool, supported: bool) -> Option<u64> {
+    if bursts > 1 || dips > 1 || !consistent {
+        return if bursts > 1 || !supported { None } else { previous };
+    }
+    let Some(old) = previous else { return Some(measured) };
+    let drifted = if measured > old {
+        (measured - old) as u128 > SCALE.div_ceil(ticks.max(1) as u128)
+    } else {
+        (old - measured) as u128 * 1000 > old as u128 * 10
+    };
+    if drifted { Some(measured) } else { previous }
+}

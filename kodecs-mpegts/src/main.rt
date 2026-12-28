@@ -1,0 +1,17 @@
+//! Proven pure-integer MPEG-TS framing, PSI/PES, clock, and scheduling cores.
+#![total]
+#![never_panics]
+pub mod packet;
+pub mod psi;
+pub mod si;
+pub mod descriptor;
+pub mod pes;
+pub mod clock;
+pub mod release_clock;
+pub mod health;
+pub mod damage;
+pub mod mux_rate;
+pub mod schedule;
+pub mod step;
+pub mod cases;
+fn main() -> u8 { 0 }

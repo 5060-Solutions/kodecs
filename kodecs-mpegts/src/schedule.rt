@@ -1,0 +1,243 @@
+//! ISO/IEC 13818-1 T-STD. The shell owns packet bytes, PID queues and
+//! completions. All times are nanoseconds, including signed times before
+//! the grid origin. Pace retains the fractional phase across slot changes.
+const SLOT: u128 = 25_000_000;
+const PACKET: u128 = 1504_000_000_000;
+const WRAP: u128 = 2576980377600;
+const SLOT_TICKS: u128 = 675_000;
+
+pub fn slot_at(nanos: u128) -> u128
+    ensures { (result * 25000000 ≤ nanos) × (nanos < (result + 1) * 25000000) }
+{
+    nanos / SLOT
+}
+
+pub fn grid_pcr(index: u128) -> u128
+    ensures { result < 2576980377600 }
+{
+    (index % WRAP * SLOT_TICKS + WRAP - SLOT_TICKS) % WRAP
+}
+
+pub fn before(index: u128, from: u128, at: u128, rate: u64) -> u128
+    ensures { index ≤ from → result ≡ 0 }
+{
+    if index <= from { return 0; }
+    index.saturating_mul(SLOT).saturating_mul(rate as u128).saturating_sub(at) / PACKET
+}
+
+pub fn packet_time(packet: u128, at: u128, rate: u64) -> u128 {
+    at.saturating_add(packet.saturating_mul(PACKET)) / rate.max(1) as u128
+}
+
+pub fn packet_at(time: u128, at: u128, rate: u64) -> u128 {
+    time.saturating_mul(rate as u128).saturating_sub(at).div_ceil(PACKET)
+}
+
+// PCR is sampled at the last bit of the base, ten bytes into a packet.
+pub fn paced_pcr(packet: u128, at: u128, rate: u64) -> u128
+    ensures { result < 2576980377600 }
+{
+    let nanos = at.saturating_add(packet.saturating_mul(PACKET)).saturating_add(80_000_000_000);
+    let ticks = (nanos / 1000 * 27 + nanos % 1000 * 27 / 1000) / rate.max(1) as u128;
+    (ticks % WRAP + WRAP - SLOT_TICKS) % WRAP
+}
+
+pub fn through(packets: u64, elementary: u64, transport: Option<u64>, leak: Option<u64>) -> u128 {
+    let tb = transport.map(|r| packets as u128 * PACKET / r.max(1) as u128).unwrap_or(0);
+    let mb = leak.map(|r| elementary as u128 * 8_000_000_000 / r.max(1) as u128).unwrap_or(0);
+    tb.max(mb)
+}
+
+fn quota(index: u128, rate: u64, payload: bool) -> u128 {
+    let denominator = if payload { 1472_000_000_000 } else { PACKET };
+    let per = rate as u128 * SLOT;
+    let phase = (index % denominator) * (per % denominator) % denominator;
+    (phase + per) / denominator
+}
+
+// Always allow a lane to make progress, even on a clock-only slot.
+pub fn per_slot(index: u128, clock: bool, rate: u64, leak: Option<u64>) -> u64
+    ensures { 1 ≤ result }
+{
+    let tb = quota(index, rate, false).saturating_sub(if clock { 1 } else { 0 });
+    let mb = leak.map(|r| quota(index, r, true)).unwrap_or(tb);
+    tb.min(mb).max(1).min(u64::MAX as u128) as u64
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Release {
+    pub place: Option<u128>,
+    pub padded: bool,
+    pub clocked: u128,
+    pub started: bool,
+    pub led: Option<u128>,
+    pub immediate: bool,
+    pub due: u128,
+    pub ahead: u128,
+    pub start: u128,
+}
+
+pub fn release_slot(unit: Release) -> u128 {
+    if let Some(at) = unit.place {
+        let slot = if unit.padded { at / SLOT } else { at.div_ceil(SLOT) };
+        return (slot + 1).max(unit.clocked);
+    }
+    if unit.started { return 0; }
+    if let Some(led) = unit.led { return led; }
+    if unit.immediate { return 0; }
+    unit.due.saturating_sub(unit.ahead).min(unit.start)
+}
+
+pub fn next_slot(next: Option<u128>, first: Option<u128>, known: Option<u128>,
+                 si: Option<u128>, backfill: u128) -> Option<u128>
+    ensures { (n i : _) → next ≡ Some n → result ≡ Some i → n ≤ i }
+{
+    let Some(n) = next else { return first };
+    let Some(target) = first.or(known) else { return Some(n) };
+    Some(n.max(target.min(si.unwrap_or(target)).saturating_sub(backfill)))
+}
+
+pub fn blocked(placed_or_late: bool, padded: bool, opens: u128, from: u128, wait: u128, released: u128, by: u128) -> bool
+    ensures { placed_or_late ≡ false → padded ≡ true → by < released → result ≡ true }
+{
+    if placed_or_late { opens > from.saturating_add(wait) }
+    else { released > by.saturating_add(if padded { 0 } else { wait }) }
+}
+
+pub fn can_admit(buffered: usize, bytes: usize, capacity: usize) -> bool
+    ensures fits { result ≡ true → buffered + bytes ≤ capacity }
+    ensures full { result ≡ false → capacity < buffered + bytes }
+{
+    buffered.checked_add(bytes).is_some_and(|total| total <= capacity)
+}
+
+// One candidate in deadline order, after decoder removals at this position.
+// A PCR on this TB at the next slot needs another full packet of room.
+#[derive(Clone, Copy, Drop)]
+pub struct Candidate {
+    pub now: i128,
+    pub next: i128,
+    pub end: i128,
+    pub last: i128,
+    pub since: i128,
+    pub duration: i128,
+    pub capacity: Option<i128>,
+    pub clocked: bool,
+    pub leak: Option<u64>,
+    pub elementary: usize,
+    pub mb: Option<i128>,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Transfer {
+    pub arrived: i128,
+    pub since: i128,
+    pub done: i128,
+    pub leaked: Option<i128>,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Admission { Wait(i128), Skip, Send(Transfer) }
+
+pub fn transport(c: Candidate) -> Admission
+    ensures capacity {
+        (t : _) (cap : ℤ) → result ≡ types.Send t → c.capacity ≡ Some cap →
+            (c.duration ≤ℤ cap) × (c.last +ℤ c.duration ≤ℤ c.now +ℤ cap)
+    }
+    ensures clock {
+        (t : _) (cap : ℤ) → result ≡ types.Send t → c.capacity ≡ Some cap → c.clocked ≡ true →
+            (c.last +ℤ c.duration +ℤ c.duration ≤ℤ c.end +ℤ cap) ×
+            (c.now +ℤ c.duration +ℤ c.duration ≤ℤ c.end +ℤ cap)
+    }
+    ensures leak {
+        (t : _) (rate : ℕ) → result ≡ types.Send t → c.leak ≡ Some rate →
+            (0 < rate) × (t.leaked ≢ None) ×
+            ((empty : ℤ) → t.leaked ≡ Some empty →
+                empty -ℤ c.now ≤ℤ pos (4000000 * max rate 2000000 / rate))
+    }
+    ensures delivery { (t : _) → result ≡ types.Send t → (c.next ≤ℤ t.arrived) × (t.arrived ≤ℤ t.done) }
+{
+    let free = c.last.max(c.now);
+    let since = if c.last.saturating_add(38) <= c.now { c.now } else { c.since };
+    let Some(drained) = free.checked_add(c.duration) else { return Admission::Skip };
+    if let Some(capacity) = c.capacity {
+        let Some(held) = drained.checked_sub(c.now) else { return Admission::Skip };
+        if held > capacity {
+            return Admission::Wait(drained.saturating_sub(capacity));
+        }
+        if c.clocked {
+            let Some(limit) = c.end.checked_add(capacity) else { return Admission::Skip };
+            let Some(with_clock) = drained.checked_add(c.duration) else { return Admission::Skip };
+            if with_clock > limit { return Admission::Skip; }
+        }
+    }
+    let arrived = drained.max(c.next);
+    let mut done = arrived;
+    let mut leaked = None;
+    if let Some(rate) = c.leak {
+        if rate == 0 { return Admission::Skip; }
+        let bits = c.elementary as u128 * 8_000_000_000;
+        let start = c.mb.unwrap_or(free).max(free);
+        let Some(empty) = start.checked_add(bits.div_ceil(rate as u128) as i128) else { return Admission::Skip };
+        // ISO 13818-1 2.14.3.1 gives BSmux 4 ms at the larger of Rbx and 2 Mb/s.
+        let room = (4_000_000 * rate.max(2_000_000) as u128 / rate as u128) as i128;
+        if empty.saturating_sub(c.now) > room {
+            return Admission::Wait(empty.saturating_sub(room));
+        }
+        done = done.max(empty);
+        leaked = Some(empty);
+    }
+    Admission::Send(Transfer { arrived, since, done, leaked })
+}
+
+// Bsys must still fit after a rate drop to the minimum Rxsys. Reserve
+// the next clock packet on a system PID before committing this one.
+pub fn system_buffer(now: i128, arrived: i128, end: i128, duration: i128,
+                     previous: i128, floored: i128, hold: i128, clock: bool) -> (i128, i128, Option<i128>)
+    ensures bounded { result.2 ≡ None → result.1 -ℤ arrived ≤ℤ pos 153600000 }
+    ensures clock_room { result.2 ≡ None → clock ≡ true → result.1 -ℤ end +ℤ pos 18800000 ≤ℤ pos 153600000 }
+{
+    let floor_hold: i128 = 18_800_000;
+    let room: i128 = 153_600_000;
+    let empty = previous.max(now).saturating_add(hold);
+    let low = floored.max(now).saturating_add(floor_hold);
+    let ready = if low.saturating_sub(arrived) > room {
+        Some(floored.saturating_add(floor_hold).saturating_sub(duration).saturating_sub(room))
+    } else if clock && low.saturating_sub(end) > room - floor_hold { Some(end) }
+    else { None };
+    (empty, low, ready)
+}
+
+// Packet zero can start before the timeline origin.
+fn on_grid(packet: u128, at: u128, rate: u64) -> Option<i128> {
+    let nanos = packet_time(packet, at, rate);
+    if nanos > i128::MAX as u128 { return None; }
+    Some(nanos as i128 - SLOT as i128)
+}
+
+// H.222.0 (08/2023) 2.4.2.7 requires each TB to empty at least once a second.
+// A PCR arriving less than one system tick after the last packet extends the
+// busy stretch through the end of that PCR packet.
+pub fn transport_busy(arrived: i128, since: i128, duration: Option<i128>,
+                      index: u128, from: u128, at: u128, rate: u64) -> Option<i128>
+    ensures { (t : ℤ) → result ≡ Some t → (arrived ≤ℤ t) × (t -ℤ since ≤ℤ pos 1000000000) }
+{
+    let mut next = index;
+    let mut busy = arrived;
+    'clocks: loop {
+        if busy.saturating_sub(since) > 1_000_000_000 { return None; }
+        let Some(hold) = duration else { return Some(busy) };
+        if hold <= 0 || rate == 0 { return None; }
+        next = next.checked_add(1)?;
+        let start_packet = before(next, from, at, rate);
+        let start = on_grid(start_packet, at, rate)?;
+        if busy.checked_add(38)? <= start { return Some(busy); }
+        let end = on_grid(start_packet.checked_add(1)?, at, rate)?;
+        busy = busy.max(start).checked_add(hold)?.max(end);
+    }
+}
+
+pub fn in_time(done: i128, decode: i128) -> bool
+    ensures on_time { result ≡ true → done ≤ℤ decode }
+    ensures late { result ≡ false → decode <ℤ done }
+{ done <= decode }

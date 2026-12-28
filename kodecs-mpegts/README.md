@@ -4,6 +4,16 @@ A sans-io MPEG transport stream engine for 188-byte packets. The caller owns
 I/O, clocks and delivery. The crate reads and writes packets, reassembles
 sections and PES, recovers PCR timing and schedules output on a T-STD grid.
 
+## Safety and verification
+
+The pure-integer framing, clock, health, rate and scheduling cores are native
+Rattle with `#![total]` and `#![never_panics]`. Rattle proves the 64-bit
+`core` and `alloc` MIR. The generated `mir2rs` runtime contains isolated
+`unsafe` code. Each handwritten shell forbids `unsafe` and retains the Rust
+`bytes::Bytes` and `std::time::Instant` interfaces. The translation, `rustc`,
+shells and their integration are verified by Rust tests, property tests,
+conformance and fuzz replay rather than by the MIR proof.
+
 ## Reading a stream
 
 Feed `demux::Demux` one chunk at a time with its monotonic arrival and optional

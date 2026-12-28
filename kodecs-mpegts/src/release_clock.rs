@@ -7,10 +7,11 @@ use std::time::Instant;
 
 use super::error::unsupported;
 use super::health::Multiplex;
+#[cfg(test)]
 use super::mux_rate::PCR_WRAP;
 use super::psi;
 use crate::Error;
-use crate::clock::{PCR_OFFSET, Sample, TICKS_PER_MICRO, locate, splice, step};
+use crate::clock::{PCR_OFFSET, Sample, locate};
 use crate::packet::{PatReader, PmtReader, adaptation_valid, discontinuity_indicator, pcr};
 use crate::pes::STAGING_BYTES_MAX;
 use crate::work::work;
@@ -371,10 +372,8 @@ impl<T> Clock<T> {
 		} else {
 			payload
 		};
-		if self.pending_bytes + payload.len() as u64 > STAGING_BYTES_MAX as u64 {
-			return Err(crate::Error::Limit(crate::error::LimitKind::ReleaseClockBuffer));
-		}
-		self.pending_bytes += payload.len() as u64;
+		self.pending_bytes = crate::engine::reserve(self.pending_bytes as usize, payload.len(), STAGING_BYTES_MAX)
+			.ok_or(crate::Error::Limit(crate::error::LimitKind::ReleaseClockBuffer))? as u64;
 		self.pending.push_back((
 			at,
 			Timed {
@@ -398,21 +397,25 @@ impl<T> Clock<T> {
 		let flagged = std::mem::take(&mut self.pending_break);
 		let mut ticks = raw;
 		if let Some((last_pid, last_raw, last)) = self.last {
-			let step = step(last_raw, raw);
-			let flagged = flagged && !(self.samples.len() == 1 && last_raw == raw);
-			if last_pid != pid || splice(step, flagged) {
+			if let Some(by) =
+				crate::engine::sample_step(last_raw, raw, last_pid != pid, flagged, self.samples.len() == 1)
+			{
+				ticks = last
+					.ticks
+					.checked_add(by)
+					.ok_or_else(|| unsupported!("invalid PCR interval"))?;
+			} else {
 				self.drain(false, false)?;
 				// The packet count at the boundary is known unless the transport lost bytes.
-				ticks = match self.samples.is_empty() {
+				let located = match self.samples.is_empty() {
 					true => last.ticks,
 					false => locate(at, &self.samples).ok_or_else(|| unsupported!("invalid PCR interval"))?,
-				}
-				.max(self.last_micros.unwrap_or_default() * TICKS_PER_MICRO);
+				};
+				ticks = crate::engine::restart_ticks(located, self.last_micros)
+					.ok_or_else(|| unsupported!("invalid PCR interval"))?;
 				self.samples.clear();
 				self.restarts += 1;
 				self.after_loss = true;
-			} else {
-				ticks = last.ticks + step;
 			}
 		}
 
@@ -422,16 +425,9 @@ impl<T> Clock<T> {
 		if self.last_micros.is_none()
 			&& let [first] = self.samples.make_contiguous()
 			&& let Some((opening, _)) = self.pending.front()
-			&& *opening < first.at - PCR_OFFSET
 		{
-			let back =
-				(u128::from(first.at - opening) * u128::from(ticks - first.ticks)).div_ceil(u128::from(at - first.at));
-			let eras = back
-				.saturating_sub(u128::from(first.ticks))
-				.div_ceil(u128::from(PCR_WRAP));
-			let lift = eras as u64 * PCR_WRAP;
-			first.ticks += lift;
-			ticks += lift;
+			(first.ticks, ticks) = crate::engine::lift(*opening, first.at, at, first.ticks, ticks)
+				.ok_or_else(|| unsupported!("invalid PCR interval"))?;
 		}
 		let sample = Sample { at, ticks };
 		self.last = Some((pid, raw, sample));
@@ -449,7 +445,7 @@ impl<T> Clock<T> {
 		};
 		while let Some((at, _)) = self.pending.front() {
 			work(1);
-			if interpolating && !immediate && (self.samples.len() < 2 || *at > last.at - PCR_OFFSET) {
+			if !crate::engine::releasable(*at, last.at, self.samples.len(), interpolating, immediate) {
 				break;
 			}
 			let timestamp = self.timestamp(*at)?.ok_or_else(|| unsupported!("missing PCR sample"))?;
@@ -467,7 +463,7 @@ impl<T> Clock<T> {
 		} else {
 			locate(at, &self.samples).ok_or_else(|| unsupported!("invalid PCR interval"))?
 		};
-		let micros = self.last_micros.unwrap_or_default().max(ticks / TICKS_PER_MICRO);
+		let micros = crate::engine::release_micros(ticks, self.last_micros.unwrap_or_default());
 		Ok(Some(Duration::from_micros(micros)))
 	}
 

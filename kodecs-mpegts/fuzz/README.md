@@ -58,5 +58,5 @@ Nothing panics, and:
 
 ## When something fails
 
-Fix the bug, then commit the input under `regressions/<target>/`, which `tests/fuzz.rs`
+Fix the bug, then commit the input under `../tests/fuzz-regressions/<target>/`, which `tests/fuzz.rs`
 replays as part of the normal test suite.

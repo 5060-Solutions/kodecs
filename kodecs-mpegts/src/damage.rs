@@ -36,11 +36,15 @@ impl Log {
 			std::collections::btree_map::Entry::Occupied(mut entry) => {
 				let burst = entry.get_mut();
 				// A PID's quiet interval can end before the global summary cadence.
-				let first = now.duration_since(burst.last) >= INTERVAL;
+				let (pending, first) = crate::engine::record(
+					burst.pending,
+					now.duration_since(burst.last).as_nanos(),
+					INTERVAL.as_nanos(),
+				);
 				if first {
 					burst.flush(pid);
 				} else {
-					burst.pending = burst.pending.saturating_add(1);
+					burst.pending = pending;
 				}
 				burst.last = now;
 				first

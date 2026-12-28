@@ -49,7 +49,7 @@ impl Retained {
 			}
 			// `fetch_update` is deprecated in Rust 1.99, and its replacement needs 1.95.
 			let mut held = used.load(Ordering::Relaxed);
-			while let Some(sum) = held.checked_add(add).filter(|&sum| sum <= max) {
+			while let Some(sum) = crate::engine::reserve(held, add, max) {
 				match used.compare_exchange_weak(held, sum, Ordering::Relaxed, Ordering::Relaxed) {
 					Ok(_) => return true,
 					Err(now) => held = now,
@@ -228,10 +228,7 @@ impl Pes {
 	}
 	/// Append the next payload, up to the declared packet length.
 	pub fn push(&mut self, bytes: &[u8]) -> Result<()> {
-		let len = self
-			.data_len
-			.map_or(bytes.len(), |len| len - self.data.len())
-			.min(bytes.len());
+		let len = crate::engine::append(self.data.len(), bytes.len(), self.data_len);
 		self.retained.grow(len, 0)?;
 		self.data.extend_from_slice(&bytes[..len]);
 		Ok(())

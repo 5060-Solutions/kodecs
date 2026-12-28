@@ -189,7 +189,7 @@ impl Listing {
 /// section), and SCTE-35 (0x86) in a program whose descriptors carry the 'CUEI' registration.
 /// 0x86 is also a DTS audio type, so without it the stream is not read as cues.
 pub(crate) fn section_framed(stream_type: u8, cuei: bool) -> bool {
-	matches!(stream_type, 0x05 | 0x0a..=0x0d) || (cuei && stream_type == StreamType::Scte35 as u8)
+	crate::engine::framed(stream_type, cuei)
 }
 
 /// Whether a packet's adaptation field sets `discontinuity_indicator`.
@@ -198,26 +198,13 @@ pub(crate) fn section_framed(stream_type: u8, cuei: bool) -> bool {
 /// stream, and additionally a system time-base break on the program's PCR PID. It rides an
 /// adaptation-only packet (a clock packet with no payload) as readily as a payload one.
 pub fn discontinuity_indicator(pkt: &[u8; 188]) -> bool {
-	pkt[3] & 0x20 != 0 && pkt[4] > 0 && pkt[5] & 0x80 != 0
+	crate::engine::indicator(pkt, 0x80)
 }
 
 /// The PCR a packet's adaptation field carries, in 27 MHz ticks, so below the 2^33 * 300
 /// wrap. `None` for an extension past 299, which no clock counts to.
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "33 base bits times 300 plus the extension fits u64"
-)]
 pub fn pcr(pkt: &[u8; 188]) -> Option<u64> {
-	if pkt[3] & 0x20 == 0 || pkt[4] < 7 || pkt[5] & 0x10 == 0 {
-		return None;
-	}
-	let base = (u64::from(pkt[6]) << 25)
-		| (u64::from(pkt[7]) << 17)
-		| (u64::from(pkt[8]) << 9)
-		| (u64::from(pkt[9]) << 1)
-		| (u64::from(pkt[10]) >> 7);
-	let ext = (u64::from(pkt[10] & 0x01) << 8) | u64::from(pkt[11]);
-	(ext < 300).then_some(base * 300 + ext)
+	crate::engine::pcr(pkt)
 }
 /// Locks onto the 188-byte packet grid of a TS byte stream.
 ///
@@ -235,53 +222,17 @@ impl Framer {
 	/// Where the next whole packet in `buf` at or after `*off` starts, advancing `*off` past
 	/// it. `None` once no confirmed packet remains, with `*off` at the first byte the next
 	/// call still needs.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		clippy::indexing_slicing,
-		reason = "the outer loop requires a whole packet and memchr returns an offset inside the remaining slice"
-	)]
 	pub fn next(&mut self, buf: &[u8], off: &mut usize) -> Option<usize> {
-		while buf.len().saturating_sub(*off) >= crate::packet::PACKET_SIZE {
-			if self.synced && buf[*off] == 0x47 {
-				work(1);
-				let at = *off;
-				*off += crate::packet::PACKET_SIZE;
-				return Some(at);
-			}
-			self.synced = false;
-			// Scan (SIMD via memchr) for a candidate whose next packet also begins with 0x47,
-			// confirming the 188 stride before locking onto it. Striding past a false
-			// candidate would route one bogus packet; jumping a flat 188 instead would only
-			// re-align on exact multiples and could desync forever.
-			loop {
-				let Some(rel) = memchr::memchr(0x47, &buf[*off..]) else {
-					// No sync byte left: the buffer is junk, drop it.
-					work(buf.len() - *off);
-					*off = buf.len();
-					break;
-				};
-				work(rel + 1);
-				*off += rel;
-				match buf.get(*off + crate::packet::PACKET_SIZE) {
-					// Next packet also starts with a sync byte: lock onto this candidate.
-					Some(&0x47) => {
-						self.synced = true;
-						break;
-					}
-					// The byte 188 ahead isn't a sync byte: this 0x47 was payload, keep scanning.
-					Some(_) => *off += 1,
-					// Can't confirm yet (candidate is near the buffer tail). Stay unsynced so
-					// it's re-confirmed next call (with the trailing bytes) instead of trusted.
-					None => break,
-				}
-			}
-			// Unsynced means the buffer had no confirmable sync byte, or the candidate is
-			// pending confirmation; either way there's nothing to route until more arrives.
-			if !self.synced {
-				return None;
-			}
-		}
-		None
+		let (next, synced, packet) = crate::engine::frame(buf, *off, self.synced);
+		work(
+			packet
+				.unwrap_or(next)
+				.saturating_sub(*off)
+				.saturating_add(usize::from(packet.is_some())),
+		);
+		self.synced = synced;
+		*off = next;
+		packet
 	}
 }
 
@@ -338,39 +289,8 @@ impl PmtReader {
 
 /// Whether every adaptation field fits inside the length its packet declares, and a PCR
 /// it carries is one.
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "the fixed fields and two u8 length fields fit usize"
-)]
 pub fn adaptation_valid(pkt: &[u8; crate::packet::PACKET_SIZE]) -> bool {
-	if pkt[3] & 0x20 == 0 {
-		return true;
-	}
-	// Without payload the adaptation field fills the packet; with payload it leaves a byte.
-	let length = usize::from(pkt[4]);
-	if (pkt[3] & 0x10 == 0 && length != 183) || (pkt[3] & 0x10 != 0 && length > 182) {
-		return false;
-	}
-	let Some(field) = pkt.get(5..5 + usize::from(pkt[4])) else {
-		return false;
-	};
-	let Some(&flags) = field.first() else {
-		return true;
-	};
-	if flags & 0x10 != 0 && field.len() >= 7 && pcr(pkt).is_none() {
-		return false;
-	}
-	let mut off =
-		1 + usize::from(flags & 0x10 != 0) * 6 + usize::from(flags & 0x08 != 0) * 6 + usize::from(flags & 0x04 != 0);
-	for flag in [0x02, 0x01] {
-		if flags & flag != 0 {
-			let Some(&len) = field.get(off) else {
-				return false;
-			};
-			off += 1 + usize::from(len);
-		}
-	}
-	off <= field.len()
+	crate::engine::adaptation_valid(pkt)
 }
 
 /// Where a packet's payload is.
@@ -385,15 +305,10 @@ pub enum Payload<'a> {
 
 /// Locate the payload and distinguish absent data from a malformed adaptation field.
 pub fn payload(pkt: &[u8; crate::packet::PACKET_SIZE]) -> Payload<'_> {
-	let afc = (pkt[3] >> 4) & 0x3;
-	if afc & 0x1 == 0 {
-		return Payload::None;
-	}
-	let off = if afc & 0x2 != 0 { 5 + pkt[4] as usize } else { 4 };
-	match pkt.get(off..) {
-		Some([]) => Payload::None,
-		Some(payload) => Payload::Bytes(payload),
-		None => Payload::Malformed,
+	match crate::engine::payload(pkt) {
+		Ok(Some(at)) => pkt.get(at..).map_or(Payload::Malformed, Payload::Bytes),
+		Ok(None) => Payload::None,
+		Err(()) => Payload::Malformed,
 	}
 }
 
@@ -491,25 +406,21 @@ impl SectionReassembler {
 		if pusi {
 			// pointer_field: payload[1..1+ptr] is the tail of the section already in
 			// progress; a fresh section starts at 1+ptr.
-			let ptr = payload[0] as usize;
-			if 1 + ptr > payload.len() {
-				// pointer_field points past the payload: malformed packet. Drop the
-				// partial and resync at the next PUSI rather than slicing out of bounds
-				// or treating the bytes as a valid continuation.
+			let Some(start) = crate::engine::pointer(payload) else {
 				self.acc.clear();
 				return;
-			}
+			};
 			if !self.acc.is_empty() {
 				// Complete the section in progress with its tail. With nothing in
 				// progress (stream just joined, or a reset dropped the partial) these
 				// bytes are an orphaned fragment, so skip straight to the pointer_field.
-				self.acc.extend_from_slice(&payload[1..1 + ptr]);
-				self.drain(out, clock, end - (payload.len() - 1 - ptr) as u64);
+				self.acc.extend_from_slice(&payload[1..start]);
+				self.drain(out, clock, end - (payload.len() - start) as u64);
 			}
 			// The pointer_field is a hard section boundary: drop any leftover partial
 			// and start the section it points to.
 			self.acc.clear();
-			self.acc.extend_from_slice(&payload[1 + ptr..]);
+			self.acc.extend_from_slice(&payload[start..]);
 			self.span = clock.and_then(|clock| clock.span(end - self.acc.len() as u64));
 			self.drain(out, clock, end);
 		} else if !self.acc.is_empty() {
@@ -530,30 +441,14 @@ impl SectionReassembler {
 	/// private-section table on the PID); only 0xff stuffing is dropped.
 	fn drain(&mut self, out: &mut Vec<(Option<Span>, Vec<u8>)>, clock: Option<&ProgramClock>, end: u64) {
 		loop {
-			match self.acc.first() {
-				None => return,
-				// table_id 0xff is stuffing: the rest of the section area is padding.
-				Some(&0xff) => {
+			let full = match crate::engine::assembled(&self.acc) {
+				None => {
 					self.acc.clear();
 					return;
 				}
-				_ => {}
-			}
-			if self.acc.len() < 3 {
-				return;
-			}
-			let section_length = (((self.acc[1] & 0x0f) as usize) << 8) | self.acc[2] as usize;
-			// section_length tops out at 4093 per spec (12-bit field, top 2 bits zero). A
-			// larger value means we are misparsing garbage, so drop and resync at the next
-			// pointer_field rather than buffering up to ~4 KB of junk.
-			if section_length > 4093 {
-				self.acc.clear();
-				return;
-			}
-			let full = 3 + section_length;
-			if self.acc.len() < full {
-				return;
-			}
+				Some(0) => return,
+				Some(n) => n,
+			};
 			work(self.acc.len());
 			out.push((self.span.take(), self.acc.drain(..full).collect()));
 			self.span = clock.and_then(|clock| clock.span(end - self.acc.len() as u64));
@@ -562,7 +457,7 @@ impl SectionReassembler {
 }
 /// Whether a packet's adaptation field sets `random_access_indicator`.
 pub fn random_access_indicator(pkt: &[u8; crate::packet::PACKET_SIZE]) -> bool {
-	pkt[3] & 0x20 != 0 && pkt[4] > 0 && pkt[5] & 0x40 != 0
+	crate::engine::indicator(pkt, 0x40)
 }
 /// The packet sizes a sync byte can recur at: 188, BDAV's 192, and 204 with Reed-Solomon parity.
 const PACKET_SIZES: [usize; 3] = [crate::packet::PACKET_SIZE, 192, 204];

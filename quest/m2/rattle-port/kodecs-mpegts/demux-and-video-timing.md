@@ -32,7 +32,6 @@ its video timing consumes the graduated codec.
 
 ## Required
 
-- [framing and clocks](/quest/m2/rattle-port/kodecs-mpegts/framing-and-clocks.md)
 - [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md)
 
 ## Related

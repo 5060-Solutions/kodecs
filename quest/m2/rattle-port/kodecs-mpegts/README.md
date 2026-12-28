@@ -27,5 +27,4 @@ generated runtime, and offline plain `.rs` package verification.
 
 ## Related
 
-- [framing and clocks](/quest/m2/rattle-port/kodecs-mpegts/framing-and-clocks.md)
 - [demux and video timing](/quest/m2/rattle-port/kodecs-mpegts/demux-and-video-timing.md)

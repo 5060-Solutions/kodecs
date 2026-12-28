@@ -9,6 +9,7 @@ use bytes::{Bytes, BytesMut};
 use rustc_hash::FxHashMap;
 
 use crate::Pid;
+use crate::engine::{self, Admission, Candidate, grid_pcr, slot_at};
 use crate::health::Continuation;
 use crate::packet::PmtReader;
 use crate::psi::HOLD;
@@ -206,8 +207,6 @@ pub const PAYLOAD: usize = crate::packet::PACKET_SIZE - 4;
 /// this the media had an outage rather than a coarse cadence, and a dense clock history for
 /// a span that carried no bytes only stalls anything pacing on the asserted values.
 const BACKFILL: u128 = 40;
-/// The longest a transport buffer may go without emptying (H.222.0 (08/2023) 2.4.2.7).
-const TB_EMPTY: Duration = Duration::from_secs(1);
 /// How many slots after the one its first program tables finish in a timeline that
 /// [opens](Schedule::open) holds what a reader places on the program clock. The reader learns
 /// the clock PID from the PMT, so it times nothing by the PCR opening their slot; the next
@@ -225,12 +224,6 @@ const PCR_WRAP: u128 = (1 << 33) * 300;
 /// slot's bytes are timed up to its boundary.
 pub fn slot(by: Duration) -> u128 {
 	slot_at(by.as_nanos())
-}
-
-/// [`slot`] of a time in nanoseconds on the schedule's timeline.
-#[expect(clippy::arithmetic_side_effects, reason = "the PCR interval is a positive constant")]
-fn slot_at(nanos: u128) -> u128 {
-	nanos / PCR_INTERVAL.as_nanos()
 }
 
 /// `nanos` as a [`Duration`], or the longest where it overflows one.
@@ -252,8 +245,8 @@ pub fn ahead(buffer: Option<&Buffer>, window: u128) -> u128 {
 	}
 }
 
-/// One slot in system clock ticks.
-const SLOT_TICKS: u128 = PCR_INTERVAL.as_nanos() * SYSTEM_CLOCK / 1_000_000_000;
+// Keep the public timing constants and the integer grid in schedule.rt in lockstep.
+const _: () = assert!(PCR_INTERVAL.as_nanos() == 25_000_000 && crate::clock::PCR_OFFSET == 10);
 
 /// The most a unit may decode before the media's zero, as a group's leading frames do at a
 /// timeline's start.
@@ -268,17 +261,6 @@ fn origin(window: Duration) -> Duration {
 	const _: () = assert!(1_000_000_000_u128.is_multiple_of(TABLE_REPEAT.as_nanos()));
 	let lead = LEAD.saturating_add(window).saturating_add(PCR_INTERVAL);
 	Duration::from_secs(lead.as_secs().saturating_add(u64::from(lead.subsec_nanos() > 0)))
-}
-
-/// The PCR, in system clock ticks on the schedule's timeline, that opens slot `index`: one slot
-/// behind its boundary, so the slot's bytes are timed up to that boundary. It backs off through
-/// the 33-bit wrap rather than saturating, since the wire field is a circular clock.
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "the slot is reduced to one PCR period before scaling"
-)]
-fn grid_pcr(index: u128) -> u128 {
-	(index % PCR_WRAP * SLOT_TICKS + PCR_WRAP - SLOT_TICKS) % PCR_WRAP
 }
 
 /// One packet in bits.
@@ -336,13 +318,7 @@ impl Pace {
 
 	/// How many packets the rate carries from [`Self::from`] up to slot `index`'s boundary.
 	fn before(&self, index: u128) -> u128 {
-		match index.checked_sub(self.from) {
-			None | Some(0) => 0,
-			Some(_) => {
-				(index * PCR_INTERVAL.as_nanos() * u128::from(self.rate)).saturating_sub(self.at)
-					/ (BITS * 1_000_000_000)
-			}
-		}
+		engine::before(index, self.from, self.at, self.rate)
 	}
 
 	/// When the rate's `packet`th packet from [`Self::from`] starts, in nanoseconds.
@@ -350,15 +326,19 @@ impl Pace {
 	// aarch64 at opt-level 3: https://github.com/moq-dev/kodecs/issues/532.
 	#[cfg_attr(target_arch = "aarch64", inline(never))]
 	fn time(&self, packet: u128) -> u128 {
-		(self.at + packet * BITS * 1_000_000_000) / u128::from(self.rate)
+		engine::packet_time(packet, self.at, self.rate)
+	}
+
+	// The lookahead computes packet times too. Keep the same aarch64 guard as Pace::time.
+	#[cfg_attr(target_arch = "aarch64", inline(never))]
+	fn transport_busy(&self, index: u128, arrived: i128, since: i128, duration: Option<i128>) -> Option<i128> {
+		engine::transport_busy(arrived, since, duration, index, self.from, self.at, self.rate)
 	}
 
 	/// The first of the rate's packets from [`Self::from`] that starts at or after `time`, in
 	/// nanoseconds: the inverse of [`Self::time`].
 	fn packet_at(&self, time: u128) -> u128 {
-		(time * u128::from(self.rate))
-			.saturating_sub(self.at)
-			.div_ceil(BITS * 1_000_000_000)
+		engine::packet_at(time, self.at, self.rate)
 	}
 
 	/// When slot `index`'s first byte goes out, before backing off one slot like its PCR.
@@ -385,14 +365,10 @@ impl Pace {
 	/// The PCR that opens slot `index` marks [`crate::clock::PCR_OFFSET`], one slot behind like
 	/// [`grid_pcr`], in one rounding from the exact packet time.
 	fn pcr(&self, index: u128) -> u128 {
-		let rate = u128::from(self.rate);
-		// The system clock is 27 ticks a microsecond.
-		let bits = self.before(index) * BITS + u128::from(crate::clock::PCR_OFFSET) * 8;
-		let nanos = self.at + bits * 1_000_000_000;
-		let at = (nanos / 1_000 * 27 + nanos % 1_000 * 27 / 1_000) / rate;
-		(at % PCR_WRAP + PCR_WRAP - SLOT_TICKS) % PCR_WRAP
+		engine::paced_pcr(self.before(index), self.at, self.rate)
 	}
 }
+
 const _: () = assert!(SYSTEM_CLOCK * 1_000 == 27 * 1_000_000_000);
 
 /// A PID's buffers in a receiver, as the schedule respects them (ISO 13818-1 2.4.2).
@@ -459,10 +435,7 @@ impl Buffer {
 	/// How long the receiver takes to pass one packet on into the decoder buffer: through the
 	/// transport buffer at Rx and, for video, its payload through MB at Rbx, which overlap.
 	pub fn drain(&self) -> Duration {
-		let through = |bytes: usize, rate: u64| Duration::from_nanos(bytes as u64 * 8_000_000_000 / rate.max(1));
-		let transport = through(crate::packet::PACKET_SIZE, self.rate);
-		self.leak
-			.map_or(transport, |leak| transport.max(through(PAYLOAD, leak)))
+		duration(engine::through(1, PAYLOAD as u64, Some(self.rate), self.leak))
 	}
 
 	/// The rate whole packets pass on at, in bits per second: Rx, or for video less where Rbx passes
@@ -490,25 +463,14 @@ impl Buffer {
 	/// no slot rounds on its own. At least one, or a PID too slow for both the clock packet and
 	/// one of its own would never finish a unit.
 	fn per_slot(&self, index: u128, clock: bool) -> usize {
-		let through = |rate: u64, bytes: usize| {
-			// Only the change in the fractional part depends on the slot index.
-			let denominator = bytes as u128 * 8_000_000_000;
-			let per = u128::from(rate) * PCR_INTERVAL.as_nanos();
-			let before = |index: u128| (index % denominator) * (per % denominator) % denominator;
-			(before(index) + per) / denominator
-		};
-		let packets = through(self.rate, crate::packet::PACKET_SIZE).saturating_sub(u128::from(clock));
-		let packets = self.leak.map_or(packets, |leak| packets.min(through(leak, PAYLOAD)));
-		packets.max(1) as usize
+		match usize::try_from(engine::per_slot(index, clock, self.rate, self.leak)) {
+			Ok(packets) => packets,
+			Err(_) => usize::MAX,
+		}
 	}
 }
 
-/// Bsys in bytes: the main buffer TBsys passes the program's system packets on into (ISO
-/// 13818-1 2.4.2.3).
-const BSYS: u128 = 1536;
-
-/// Rsys, how fast a receiver removes system data from Bsys at multiplex `rate`, in bits per
-/// second (ISO 13818-1 2.4.2.3, equation 2-7).
+/// Minimum system buffer rate under ISO 13818-1 2.4.2.3.
 fn system_rate(rate: u64) -> u128 {
 	(u128::from(rate) / 500).max(80_000)
 }
@@ -1050,15 +1012,13 @@ impl Passing {
 
 /// How long `packets` with `elementary` bytes past their PES headers take to pass through `buffer`, or
 /// through the multiplex at `rate` without one.
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "rates are positive, and products fit u128"
-)]
 fn passes(buffer: Option<Buffer>, rate: Option<u64>, packets: u64, elementary: u64) -> u128 {
-	let takes = |bytes: u128, rate: Option<u64>| rate.map_or(0, |rate| bytes * 8_000_000_000 / u128::from(rate));
-	let transport = buffer.map(|buffer| buffer.rate).or(rate);
-	let leak = buffer.and_then(|buffer| buffer.leak);
-	takes(u128::from(packets) * crate::packet::PACKET_SIZE as u128, transport).max(takes(elementary.into(), leak))
+	engine::through(
+		packets,
+		elementary,
+		buffer.map(|buffer| buffer.rate).or(rate),
+		buffer.and_then(|buffer| buffer.leak),
+	)
 }
 
 /// Where a slot has reached in one lane: the unit at `at` is its next, once those before it have
@@ -2039,12 +1999,15 @@ impl<T> Schedule<T> {
 		// Late media on a PID without a buffer passes at the multiplex rate, which bounds it instead.
 		let rate = self.rate().filter(|_| late && place.is_none());
 		let (released, opens) = self.opens(pid, timing.by, rate);
-		let blocked = if place.is_some() || late {
-			opens > from + wait
-		} else {
-			// Only at a multiplex rate does it fail the export to miss its deadline.
-			released > timing.by + if self.pace.is_some() { 0 } else { wait }
-		};
+		let blocked = engine::blocked(
+			place.is_some() || late,
+			self.pace.is_some(),
+			opens,
+			from,
+			wait,
+			released,
+			timing.by,
+		);
 		if blocked && !packets.is_empty() {
 			return Err(Error::Blocked(pid));
 		}
@@ -2262,30 +2225,18 @@ impl<T> Schedule<T> {
 	/// and otherwise the first that opens at or after it, as nothing times the packets
 	/// within an unpadded slot. Slot `index` opens one slot behind its boundary ([`grid_pcr`]).
 	/// On a timeline that [opens](Self::open), it waits for the opening's PCR interval too.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		reason = "media times are bounded by Duration and computed in u128 nanoseconds"
-	)]
 	fn release(&self, unit: &Queued<T>) -> u128 {
-		if let Some((place, _)) = unit.place {
-			let slot = PCR_INTERVAL.as_nanos();
-			let release = match self.pace {
-				Some(_) => place / slot + 1,
-				None => place.div_ceil(slot) + 1,
-			};
-			return release.max(self.clocked);
-		}
-		if unit.sent > 0 {
-			return 0;
-		}
-		if let Some(led) = unit.led() {
-			return led.from;
-		}
-		if unit.late || unit.copy.is_some() {
-			return 0;
-		}
-		let ahead = ahead(self.buffer(unit.pid), self.window);
-		unit.due.saturating_sub(ahead).min(unit.start)
+		engine::release_slot(engine::Release {
+			place: unit.place.map(|(place, _)| place),
+			padded: self.pace.is_some(),
+			clocked: self.clocked,
+			started: unit.sent > 0,
+			led: unit.led().map(|led| led.from),
+			immediate: unit.late || unit.copy.is_some(),
+			due: unit.due,
+			ahead: ahead(self.buffer(unit.pid), self.window),
+			start: unit.start,
+		})
 	}
 
 	/// The slot [`Self::next`] lays out next, with `known` as it would be given.
@@ -2296,19 +2247,7 @@ impl<T> Schedule<T> {
 			.filter_map(|lane| lane.iter().find(|unit| !unit.idle()))
 			.map(|unit| self.release(unit))
 			.min();
-		match (self.next, first) {
-			(None, None) => None,
-			(None, Some(first)) => Some(first),
-			// Skip the empty slots of a long gap, keeping the second before what comes next.
-			(Some(next), first) => {
-				// An opening's PCR interval runs slot by slot to the SI it holds, which goes out on a
-				// clock the reader has measured.
-				let target = first
-					.or(known)
-					.map(|target| self.si_from().map_or(target, |si| target.min(si)));
-				Some(next.max(target.map_or(0, |target| target.saturating_sub(BACKFILL))))
-			}
-		}
+		engine::next_slot(self.next, first, known, self.si_from(), BACKFILL)
 	}
 
 	/// The slot [`Self::advance`] lays out next, `None` if none is settled yet. How many are follows
@@ -2819,7 +2758,7 @@ impl<T> Schedule<T> {
 					}
 					if let Some(size) = size {
 						let held = occupancy.entry(pid).or_default();
-						if *held + PAYLOAD > size {
+						if !engine::can_admit(*held, PAYLOAD, size) {
 							break;
 						}
 						*held += PAYLOAD;
@@ -2940,7 +2879,6 @@ impl<T> Schedule<T> {
 			.system
 			.map(|(empty, rsys)| time(0) + ((empty - time(0)).max(0) as u128 * rsys).div_ceil(floor) as i128);
 		let floor_hold = (crate::packet::PACKET_SIZE as u128 * 8 * 1_000_000_000).div_ceil(floor) as i128;
-		let floor_room = (BSYS * 8 * 1_000_000_000 / floor) as i128;
 		// The transport buffer every slot's PCR rides and how long it holds the packet carrying
 		// it, which each later slot's PCR may add to a busy stretch without the chance to wait.
 		let clock_buffer = clock.map(|(pid, buffer)| (self.transport_buffer(pid), buffer.passes() as i128));
@@ -3071,91 +3009,60 @@ impl<T> Schedule<T> {
 				let (last, since) = self.transport.get(&tb).copied().unwrap_or((now, now));
 				// A receiver reads time off the PCR, to a system clock tick, so the buffer counts as
 				// empty only once its last packet has left a tick before this one arrives.
-				let empty = last + TICK <= now;
-				let since = if empty { now } else { since };
-				let drained = last.max(now) + duration as i128;
-				if let Some(buffer) = buffer {
-					let capacity = buffer.capacity();
-					if drained - now > capacity as i128 {
-						let ready = drained - capacity as i128;
+				let transfer = engine::transport(Candidate {
+					now,
+					next: time(position + 1),
+					end: time(count),
+					last,
+					since,
+					duration: duration as i128,
+					capacity: buffer.map(|b| b.capacity() as i128),
+					clocked: clock_buffers.contains_key(&tb),
+					leak: buffer.and_then(|b| b.leak),
+					elementary: elementary(packet).len(),
+					mb: self.mb.get(&pid).copied(),
+				});
+				let engine::Transfer {
+					arrived,
+					since,
+					done,
+					leaked,
+				} = match transfer {
+					Admission::Wait(ready) => {
 						waiting.push(Reverse((ready, lane)));
 						continue;
 					}
-					// The next slot's mandatory clock packet must fit even at a full buffer.
-					if clock_buffers.contains_key(&tb) && drained > time(count) + capacity as i128 - duration as i128 {
-						continue;
-					}
-				}
-				// Video's payload goes on from MB into EB at Rbx as it leaves the transport
-				// buffer, its PES header discarded, so only payload counts against the leak. MB
-				// runs up to BSmux ahead of the leak, 4 ms of the larger of Rbx and 2 Mb/s: the
-				// room 2.14.3.1 gives it for the multiplex's other PIDs, so the leak never idles
-				// while they take a few positions, and BSoh is left for the PES headers.
-				let leak = buffer.and_then(|buffer| buffer.leak).map(|leak| {
-					let free = last.max(now);
-					let from = self.mb.get(&pid).copied().unwrap_or(free).max(free);
-					let bits = elementary(packet).len() as u128 * 8 * 1_000_000_000;
-					let leaked = from + bits.div_ceil(u128::from(leak)) as i128;
-					let room = 4_000_000 * u128::from(leak.max(2_000_000)) / u128::from(leak);
-					(leaked, room as i128)
-				});
-				if let Some((leaked, capacity)) = leak
-					&& leaked - now > capacity
-				{
-					waiting.push(Reverse((leaked - capacity, lane)));
-					continue;
-				}
-				// No byte leaves the transport buffer before it has arrived: below Rx, the
-				// multiplex rate decides when the packet's last byte gets there.
-				let arrived = drained.max(time(position + 1));
-				let done = leak.map_or(arrived, |(leaked, _)| arrived.max(leaked));
-				// TBsys passes a system packet whole into Bsys, each byte as it leaves (2.4.2.3),
-				// and Bsys empties at Rsys whenever it holds one, so it holds the most as the
-				// packet's last byte gets there. Past BSsys at the floor the packet waits for Bsys
-				// to drain: from the time this gives, it fits whatever TBsys then holds. With the
-				// clock on TBsys, the next slot's clock packet must fit after it, or it waits for
-				// the next slot, as starting later in this one leaves more at its end.
+					Admission::Skip => continue,
+					Admission::Send(transfer) => transfer,
+				};
 				let bsys = (tb == Pid::PAT).then(|| {
-					let before = self.system.map_or(i128::MIN, |(empty, _)| empty);
-					let empty = before.max(last.max(now)) + hold;
-					let floor_before = floored.unwrap_or(i128::MIN);
-					let floor_empty = floor_before.max(last.max(now)) + floor_hold;
-					let clocked = clock_buffers.contains_key(&Pid::PAT)
-						&& (floor_empty - time(count)).max(0) as u128 * floor
-							> (BSYS - crate::packet::PACKET_SIZE as u128) * 8 * 1_000_000_000;
-					let ready = match floor_empty - arrived > floor_room {
-						true => Some(floor_before + floor_hold - duration as i128 - floor_room),
-						false => clocked.then_some(time(count)),
-					};
-					(empty, floor_empty, ready)
+					engine::system_buffer(
+						last.max(now),
+						arrived,
+						time(count),
+						duration as i128,
+						self.system.map_or(i128::MIN, |(empty, _)| empty),
+						floored.unwrap_or(i128::MIN),
+						hold,
+						clock_buffers.contains_key(&Pid::PAT),
+					)
 				});
 				if let Some((_, _, Some(ready))) = bsys {
 					waiting.push(Reverse((ready, lane)));
 					continue;
 				}
-				// A transport buffer must empty at least once a second (2.4.2.3), so a PID kept
-				// busy that long waits for it to. Every later slot's clock packet that arrives
-				// before the buffer empties extends the stretch without the chance to wait.
-				let mut busy = arrived;
-				if let Some(&duration) = clock_buffers.get(&tb) {
-					let mut next = index + 1;
-					while busy - since <= TB_EMPTY.as_nanos() as i128 {
-						let start = (pace.before(next) - first) as usize;
-						if busy + TICK <= time(start) {
-							break;
-						}
-						busy = (busy.max(time(start)) + duration).max(time(start + 1));
-						next += 1;
-					}
-				}
-				if busy - since > TB_EMPTY.as_nanos() as i128 {
+				// Wait for an empty TB if this packet and subsequent PCRs keep it busy too long.
+				if pace
+					.transport_busy(index, arrived, since, clock_buffers.get(&tb).copied())
+					.is_none()
+				{
 					waiting.push(Reverse((last + TICK, lane)));
 					continue;
 				}
 				let size = unit.decoder(buffer);
 				let bytes = size.map_or(0, |_| payload(packet).len());
 				if let Some(size) = size
-					&& occupancy.get(&pid).copied().unwrap_or(0) + bytes > size
+					&& !engine::can_admit(occupancy.get(&pid).copied().unwrap_or(0), bytes, size)
 				{
 					if let Some(event) = removals.peek() {
 						let ready = event.0 as i128;
@@ -3163,7 +3070,7 @@ impl<T> Schedule<T> {
 					}
 					continue;
 				}
-				if !self.ended && unit.bound() && done > unit.decode_at(unit.sent) as i128 {
+				if !self.ended && unit.bound() && !engine::in_time(done, unit.decode_at(unit.sent) as i128) {
 					return Err(self.missed(unit, index, rate));
 				}
 				self.transport.insert(tb, (arrived, since));
@@ -3171,7 +3078,7 @@ impl<T> Schedule<T> {
 					self.system = Some((empty, rsys));
 					floored = Some(floor_empty);
 				}
-				if let Some((leaked, _)) = leak {
+				if let Some(leaked) = leaked {
 					self.mb.insert(pid, leaked);
 				}
 				positions.push(position);

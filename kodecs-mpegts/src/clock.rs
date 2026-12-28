@@ -8,10 +8,6 @@ pub const PCR_HZ: u64 = 27_000_000;
 /// PCR ticks in a microsecond.
 pub const TICKS_PER_MICRO: u64 = PCR_HZ / 1_000_000;
 
-/// The longest step forward taken as elapsed time, in PCR ticks: the media-aware import's
-/// [`LEAP`](super::step::LEAP).
-const LEAP_TICKS: u64 = super::step::LEAP.as_micros() as u64 * TICKS_PER_MICRO;
-
 /// The bytes a PCR sits into its packet: four of header, the adaptation field's length and flags,
 /// and the five bytes the 33-bit base ends in.
 pub const PCR_OFFSET: u64 = 10;
@@ -39,39 +35,21 @@ pub fn locate(at: u64, samples: &VecDeque<Sample>) -> Option<u64> {
 }
 
 /// The PCR time of the byte at `at` on the line through `a` and `b`.
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "the product of two u64 deltas fits u128 and the sample span is nonzero"
-)]
 fn along(at: u64, a: Sample, b: Sample) -> Option<u64> {
-	let span = std::num::NonZeroU128::new(u128::from(b.at.checked_sub(a.at)?))?;
-	let ticks = u128::from(b.ticks.checked_sub(a.ticks)?);
-	let delta = u128::from(at.abs_diff(a.at)) * ticks;
-	if at >= a.at {
-		a.ticks.checked_add((delta / span).try_into().ok()?)
-	} else {
-		Some(
-			a.ticks
-				.saturating_sub(delta.div_ceil(span.get()).try_into().unwrap_or(u64::MAX)),
-		)
-	}
+	crate::engine::along(at, a.at, a.ticks, b.at, b.ticks)
 }
 
 /// The PCR ticks from `from` forward to `to`, through the wrap: a step back reads as most of the
 /// period.
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "both operands are reduced modulo the 42-bit PCR period"
-)]
 pub fn step(from: u64, to: u64) -> u64 {
-	(to % PCR_WRAP + PCR_WRAP - from % PCR_WRAP) % PCR_WRAP
+	crate::engine::forward(from, to, true)
 }
 
 /// A PCR step that belongs to another clock instead of extending this one: any a
 /// `discontinuity_indicator` declares, and any back or too far forward to be elapsed time. A
 /// step back wraps to more than half the period, far past the leap threshold.
 pub fn splice(step: u64, flagged: bool) -> bool {
-	flagged || step > LEAP_TICKS
+	crate::engine::splice(step, flagged)
 }
 
 /// The step between two readings of a clock that wraps: forward by up to half the range,
@@ -86,16 +64,11 @@ pub(crate) enum Delta {
 
 impl Delta {
 	/// From `last` to `value`, both below `wrap`.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		reason = "both supported clock periods fit 42 bits and are nonzero"
-	)]
 	pub fn between(last: u64, value: u64, wrap: u64) -> Self {
-		let step = (value % wrap + wrap - last % wrap) % wrap;
-		if step <= wrap / 2 {
-			Self::Forward(step)
-		} else {
-			Self::Back(wrap - step)
+		debug_assert!(wrap == PCR_WRAP || wrap == 1 << 33);
+		match crate::engine::delta(last, value, wrap == PCR_WRAP) {
+			(true, ticks) => Self::Forward(ticks),
+			(false, ticks) => Self::Back(ticks),
 		}
 	}
 }
@@ -193,10 +166,6 @@ pub struct ProgramClock {
 	meter: Meter,
 }
 
-#[expect(
-	clippy::arithmetic_side_effects,
-	reason = "PCR steps fit 42 bits, packet counts only grow, and products are widened to u128"
-)]
 impl ProgramClock {
 	/// The clock on `pid`, reading `elapsed` before its first PCR, on a multiplex whose rate already
 	/// has a `verdict`. Its generations are its own among the clocks of other PIDs.
@@ -259,22 +228,20 @@ impl ProgramClock {
 				Some(_) => pcr.count.saturating_sub(self.since),
 				None => 0,
 			};
-			let spanned = self.paced(packets);
-			let ticks = match kind {
-				// What an open interval was charged stays charged, or a small step after a long
-				// silence would freeze the clock for as long as it lasted.
-				Step::Forward(step) if step <= MAX_INTERVAL => {
-					self.pace.0 += step;
-					self.pace.1 += packets;
-					step.max(spanned.saturating_sub(MAX_INTERVAL))
-				}
-				_ => spanned,
+			let step = match kind {
+				Step::Forward(by) => Some(by),
+				_ => None,
 			};
-			self.elapsed = self.elapsed.saturating_add(ticks).max(self.floor);
+			(self.elapsed, self.pace.0, self.pace.1) = crate::engine::advance_clock(
+				self.elapsed,
+				self.floor,
+				self.pace.0,
+				self.pace.1,
+				packets,
+				step,
+				broken,
+			);
 			self.since = pcr.count;
-			if broken {
-				self.pace = (0, 0);
-			}
 			self.meter.pcr(pcr.raw, pcr.count);
 		}
 
@@ -310,12 +277,7 @@ impl ProgramClock {
 	/// Ticks `packets` span at the pace measured, or none until that covers 1 s: a loss empties one
 	/// interval, and its pace alone would read the next as many times its length.
 	fn paced(&self, packets: u64) -> u64 {
-		let (ticks, total) = self.pace;
-		match total {
-			0 => 0,
-			_ if ticks < MAX_INTERVAL => 0,
-			_ => u64::try_from(u128::from(packets) * u128::from(ticks) / u128::from(total)).unwrap_or(u64::MAX),
-		}
+		crate::engine::paced(self.pace.0, self.pace.1, packets)
 	}
 
 	/// The last PCR.
@@ -512,15 +474,7 @@ pub struct PtsUnwrap {
 impl PtsUnwrap {
 	/// The wrap offset `raw` falls in, nearest the last.
 	fn era(&self, raw: u64) -> i64 {
-		const WRAP: i64 = 1 << 33;
-		let Some(last) = self.last else {
-			return self.offset;
-		};
-		match (raw & ((1 << 33) - 1)) as i64 - last as i64 {
-			diff if diff < -WRAP / 2 => self.offset.saturating_add(WRAP),
-			diff if diff > WRAP / 2 => self.offset.saturating_sub(WRAP),
-			_ => self.offset,
-		}
+		crate::engine::era(self.last, self.offset, raw)
 	}
 
 	/// Unwrap `raw` and make it the history the next reading follows.

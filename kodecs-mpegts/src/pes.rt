@@ -1,0 +1,74 @@
+//! PES framing and accounting. Keep Rust's diagnostic strings in the shell.
+#[derive(Clone, Copy, Drop)]
+pub enum PesError { Prefix, Marker, Dts, Length, Truncated, TimePrefix, TimeMarker, Extension }
+
+pub fn optional(id: u8) -> bool {
+    !matches!(id, 0xbc | 0xbe | 0xbf | 0xf0 | 0xf1 | 0xf2 | 0xf8 | 0xff)
+}
+
+pub fn video(stream: u8) -> bool {
+    matches!(stream, 1 | 2 | 0x10 | 0x1b | 0x1e..=0x26 | 0x28..=0x2b | 0x31..=0x35 | 0x42 | 0xd1 | 0xea)
+}
+
+// The next required size is also the bound on a retained prefix.
+pub fn header_len(p: &[u8]) -> Result<usize, PesError>
+    ensures { (n : _) → result ≡ Ok n → (6 ≤ n) × (n ≤ 264) }
+{
+    if (p.len() >= 1 && p[0] != 0) || (p.len() >= 2 && p[1] != 0) || (p.len() >= 3 && p[2] != 1) {
+        return Err(PesError::Prefix);
+    }
+    if p.len() < 6 || !optional(p[3]) { return Ok(6); }
+    if p.len() < 9 { return Ok(9); }
+    if p[6] & 0xc0 != 0x80 { return Err(PesError::Marker); }
+    if p[7] & 0xc0 == 0x40 { return Err(PesError::Dts); }
+    let size = u16::from_be_bytes([p[4], p[5]]) as usize;
+    let len = p[8] as usize;
+    if size != 0 && size < 3 + len { return Err(PesError::Length); }
+    Ok(9 + len)
+}
+
+fn timestamp(bytes: &[u8], prefix: u8) -> Result<u64, PesError>
+    ensures { (t : _) → result ≡ Ok t → t < 8589934592 }
+{
+    if bytes.len() < 5 { return Err(PesError::Truncated); }
+    if bytes[0] / 16 != prefix { return Err(PesError::TimePrefix); }
+    if bytes[0] % 2 == 0 || bytes[2] % 2 == 0 || bytes[4] % 2 == 0 { return Err(PesError::TimeMarker); }
+    let high = bytes[0] as u64 / 2 % 8;
+    let middle = u16::from_be_bytes([bytes[1], bytes[2]]) as u64 / 2;
+    let low = u16::from_be_bytes([bytes[3], bytes[4]]) as u64 / 2;
+    Ok((high * 32768 + middle) * 32768 + low)
+}
+
+pub fn pes_start(p: &[u8]) -> Result<(usize, u8, Option<u64>, Option<u64>, Option<usize>), PesError> {
+    let n = header_len(p)?;
+    if p.len() < n { return Err(PesError::Truncated); }
+    let size = u16::from_be_bytes([p[4], p[5]]) as usize;
+    if n == 6 { return Ok((n, p[3], None, None, Some(size))); }
+    if n < 9 { return Err(PesError::Truncated); }
+    let len = if size == 0 { None } else { Some(size.checked_sub(n - 6).ok_or(PesError::Length)?) };
+    let fields = &p[9..n];
+    let (pts, dts) = match p[7] / 64 {
+        2 => (Some(timestamp(fields, 2)?), None),
+        3 => {
+            let pts = timestamp(fields, 3)?;
+            let dts = timestamp(fields.get(5..).ok_or(PesError::Truncated)?, 1)?;
+            (Some(pts), Some(dts))
+        }
+        _ => (None, None),
+    };
+    Ok((n, p[3], pts, dts, len))
+}
+
+pub fn reserve(held: usize, add: usize, limit: usize) -> Option<usize>
+    ensures { (n : _) → result ≡ Some n → (n ≡ held + add) × (n ≤ limit) }
+{
+    let n = held.checked_add(add)?;
+    if n > limit { None } else { Some(n) }
+}
+
+pub fn append(held: usize, offered: usize, declared: Option<usize>) -> usize
+    ensures available { result ≤ offered }
+    ensures bounded { (n : _) → declared ≡ Some n → held ≤ n → held + result ≤ n }
+{
+    match declared { Some(n) => offered.min(n.saturating_sub(held)), None => offered }
+}

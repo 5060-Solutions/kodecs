@@ -259,20 +259,10 @@ struct Bits<'a> {
 
 impl Bits<'_> {
 	/// MSB first. A single channel has a zero-width stream count field.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		reason = "at most 255 mappings and two counts of at most eight bits"
-	)]
 	fn read(&mut self, width: u8) -> Result<u32> {
-		let mut value = 0;
-		for _ in 0..width {
-			let byte = self
-				.data
-				.get(self.pos / 8)
-				.context("truncated Opus channel configuration")?;
-			value = (value << 1) | u32::from((byte >> (7 - self.pos % 8)) & 1);
-			self.pos += 1;
-		}
+		let (pos, value) =
+			crate::engine::bits(self.data, self.pos, width).context("truncated Opus channel configuration")?;
+		self.pos = pos;
 		Ok(value)
 	}
 }
@@ -293,48 +283,18 @@ pub fn opus_packets(mut data: &[u8]) -> Result<Vec<&[u8]>> {
 }
 
 /// Parse one Opus-in-TS access-unit control header, returning `(header_len, payload_size)`.
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "two sync bytes are required first and the checked cursor skips at most 260 optional bytes"
-)]
 pub(crate) fn parse_opus_control_header(data: &[u8]) -> Result<(usize, usize)> {
-	ensure!(data.len() >= 2, "Opus control header truncated");
-	// 11-bit 0x3FF sync: byte 0 == 0x7F and the top 3 bits of byte 1 == 0b111.
-	ensure!(
-		data[0] == 0x7f && (data[1] & 0xe0) == 0xe0,
-		"invalid Opus control header sync (0x{:02x}{:02x})",
-		data[0],
-		data[1]
-	);
-	let start_trim = (data[1] & 0x10) != 0;
-	let end_trim = (data[1] & 0x08) != 0;
-	let control_ext = (data[1] & 0x04) != 0;
-
-	let mut pos = 2;
-	// au_size: sum a run of 0xFF bytes plus the final byte < 0xFF.
-	let mut size = 0usize;
-	loop {
-		let b = *data.get(pos).context("Opus au_size truncated")?;
-		pos += 1;
-		size = size.checked_add(b as usize).context("Opus size overflow")?;
-		if b != 0xff {
-			break;
-		}
-	}
-	// Each trim field is 16 bits; the control extension is a length byte plus that many bytes.
-	if start_trim {
-		pos += 2;
-	}
-	if end_trim {
-		pos += 2;
-	}
-	if control_ext {
-		let len = *data.get(pos).context("Opus control extension truncated")? as usize;
-		pos += 1 + len;
-	}
-	ensure!(pos <= data.len(), "Opus control header exceeds payload");
-	Ok((pos, size))
+	use crate::engine::OpusError::*;
+	crate::engine::opus_control(data).map_err(|error| {
+		crate::Error::Malformed(match error {
+			Truncated => "Opus control header truncated".into(),
+			Sync(a, b) => format!("invalid Opus control header sync (0x{a:02x}{b:02x})"),
+			Size => "Opus au_size truncated".into(),
+			Overflow => "Opus size overflow".into(),
+			Extension => "Opus control extension truncated".into(),
+			Payload => "Opus control header exceeds payload".into(),
+		})
+	})
 }
 /// The two PMT descriptors for an Opus elementary stream: the `Opus` registration
 /// descriptor (which sets the codec) and the DVB extension descriptor 0x80 carrying

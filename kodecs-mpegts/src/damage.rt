@@ -1,0 +1,7 @@
+//! Damage summaries count only units after the first warning. The shell
+//! supplies elapsed monotonic time and emits the old count on a new burst.
+pub fn record(pending: u64, quiet_nanos: u128, interval: u128) -> (u64, bool)
+    ensures { interval ≤ quiet_nanos → (result.0 ≡ 0) × (result.1 ≡ true) }
+{
+    if quiet_nanos >= interval { (0, true) } else { (pending.saturating_add(1), false) }
+}

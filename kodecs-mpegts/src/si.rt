@@ -1,0 +1,22 @@
+//! DVB maximum repetition periods in seconds (ETSI TS 101 211).
+pub fn interval(table: u8) -> Option<u64> {
+    match table {
+        0x40 | 0x41 | 0x46 | 0x4a | 0x4f..=0x5f => Some(10),
+        0x42 | 0x4e => Some(2),
+        0x60..=0x70 | 0x73 => Some(30),
+        _ => None,
+    }
+}
+
+// EN 300 468 disambiguates SDT-other by network and EIT by network
+// and transport stream. Short tables occupy one latest-value slot.
+pub fn identity(section: &[u8]) -> Option<(u16, u32)> {
+    if section.len() < 8 || section[1] & 128 == 0 { return None; }
+    let scope = match section[0] {
+        0x46 if section.len() >= 10 => u16::from_be_bytes([section[8], section[9]]) as u32,
+        0x4e..=0x6f if section.len() >= 12 =>
+            u32::from_be_bytes([section[8], section[9], section[10], section[11]]),
+        _ => 0,
+    };
+    Some((u16::from_be_bytes([section[3], section[4]]), scope))
+}

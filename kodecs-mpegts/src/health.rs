@@ -21,21 +21,17 @@ use crate::Pid;
 use rustc_hash::FxHashMap;
 use std::time::Instant;
 
-use super::mux_rate::{MAX_INTERVAL, PACKET_BITS};
 use super::psi::{PAT_TABLE_ID, PMT_TABLE_ID};
 use crate::clock::{PCR_HZ, Step};
 use crate::packet::{Payload, discontinuity_indicator, payload};
 
 /// `PAT_error_2` and `PMT_error_2`: each table recurs at least every 0.5 s.
 const TABLE_LIMIT: u64 = PCR_HZ / 2;
-/// `PCR_repetition_error` and `PCR_discontinuity_indicator_error`: 100 ms. The 40 ms limit
-/// left TS 101 154 in 2005.
-const PCR_LIMIT: u64 = PCR_HZ / 10;
 /// `PTS_error`: 700 ms.
 pub(crate) const PTS_LIMIT: u64 = PCR_HZ * 7 / 10;
 /// ISO/IEC 13818-1 G.1: sync is lost after two consecutive corrupt sync bytes, and acquired
 /// after five consecutive correct ones.
-const SYNC_LOST: u8 = 2;
+#[cfg(test)]
 const SYNC_ACQUIRED: u8 = 5;
 const SYNC_BYTE: u8 = 0x47;
 
@@ -255,8 +251,7 @@ impl Progress {
 	/// up to one limit apart. Silence is then certain only past twice the limit. An arriving
 	/// PCR is still graded on its own value against the single limit.
 	fn lapsed(&self, now: u64) -> bool {
-		let limit = if self.shared_interval { 2 * PCR_LIMIT } else { PCR_LIMIT };
-		!self.missing && now.saturating_sub(self.last) > limit
+		crate::engine::lapsed(now, self.last, self.shared_interval, self.missing)
 	}
 }
 
@@ -337,46 +332,38 @@ impl Intervals {
 		let Some(progress) = self.pcr.get_mut(&pid) else {
 			return;
 		};
-		if progress.lapsed(graded) {
-			errors.pid(pid).pcr_repetition_error += 1;
-			progress.missing = true;
-		}
-		let step = match std::mem::replace(&mut progress.started, true) {
-			true => step,
-			false => Step::Start,
+		let step = if std::mem::replace(&mut progress.started, true) {
+			step
+		} else {
+			Step::Start
 		};
-		// Nothing else may tell that the clock followed stopped, on input read faster than it was
-		// sent. The step its last PCR fell in says nothing.
-		if progress.ran.0 != self.clock.beats {
-			progress.ran = (self.clock.beats, 0);
-		} else if let Step::Forward(step) = step
-			&& step <= MAX_INTERVAL
-		{
-			progress.ran.1 += step;
+		let (shared, outage, repeated, discontinuous, forward) = crate::engine::grade_pcr(
+			graded,
+			progress.last,
+			progress.shared_interval,
+			progress.missing,
+			shared_interval,
+			step == Step::Frozen,
+			step == Step::Back,
+			match step {
+				Step::Forward(by) => Some(by),
+				_ => None,
+			},
+		);
+		errors.count(pid, u64::from(repeated), |pid| &mut pid.pcr_repetition_error);
+		errors.count(pid, u64::from(discontinuous), |pid| {
+			&mut pid.pcr_discontinuity_indicator_error
+		});
+		let (ran, idle) = crate::engine::run_clock(progress.ran.1, progress.ran.0 == self.clock.beats, forward, idle);
+		progress.ran = (self.clock.beats, ran);
+		progress.shared_interval = shared;
+		progress.missing = outage && step == Step::Frozen;
+		if step == Step::Frozen {
+			return;
 		}
-		let idle = idle || progress.ran.1 > PCR_LIMIT;
-		let forward = match step {
-			// A frozen value is no progress.
-			Step::Frozen => return,
-			Step::Start => None,
-			Step::Forward(step) => {
-				if step > PCR_LIMIT {
-					let errors = errors.pid(pid);
-					errors.pcr_repetition_error += u64::from(!progress.missing);
-					errors.pcr_discontinuity_indicator_error += 1;
-				}
-				Some(step).filter(|&step| step <= MAX_INTERVAL)
-			}
-			Step::Back => {
-				errors.pid(pid).pcr_discontinuity_indicator_error += 1;
-				None
-			}
-		};
-		let outage = std::mem::take(&mut progress.missing);
 		if idle {
 			self.clock.pid = Some(pid);
 		}
-		progress.shared_interval = shared_interval;
 		progress.last = match self.clock.pid == Some(pid) {
 			true => self.clock.pcr(pid, forward, outage, rate),
 			false => self.clock.now(),
@@ -510,16 +497,9 @@ impl Clock {
 		let (Some((ticks, from)), Some(read)) = (self.anchor, self.read) else {
 			return self.floor;
 		};
-		let elapsed = match self.rate {
-			Some(rate) => {
-				let packets = read.count.saturating_sub(from.count);
-				(u128::from(packets) * u128::from(PACKET_BITS) * u128::from(PCR_HZ) / u128::from(rate)) as u64
-			}
-			None => arrival.map_or(0, |arrival| {
-				(arrival.duration_since(from.arrival).as_nanos() * u128::from(PCR_HZ) / 1_000_000_000) as u64
-			}),
-		};
-		self.floor.max(ticks.saturating_add(elapsed))
+		let packets = read.count.saturating_sub(from.count);
+		let nanos = arrival.map_or(0, |arrival| arrival.duration_since(from.arrival).as_nanos());
+		crate::engine::reading(self.floor, ticks, packets, self.rate, nanos)
 	}
 
 	/// Through when the input is graded.
@@ -539,11 +519,11 @@ impl Clock {
 		self.beats += 1;
 		let extends = self.anchored.replace(pid) == Some(pid);
 		let step = step.filter(|_| extends);
-		let source = self.anchor.map_or(0, |(ticks, _)| ticks) + step.unwrap_or(0);
-		self.floor = self.graded().max(source);
-		// Ordinary jitter must not accumulate into extra PCR time. Only a counted outage or
-		// a clock reset restarts the PCR timeline at the reading.
-		let reading = if outage || step.is_none() { self.floor } else { source };
+		// Restart a counted outage at the reading. Ordinary jitter must not
+		// accumulate into extra PCR time.
+		let (floor, reading) =
+			crate::engine::anchor(self.graded(), self.anchor.map_or(0, |(ticks, _)| ticks), step, outage);
+		self.floor = floor;
 		self.anchor = self.read.map(|read| (reading, read));
 		self.rate = rate;
 		reading
@@ -571,9 +551,8 @@ struct Timer {
 impl Timer {
 	/// How many times `limit` ran out since by `now`, so an outage counts once per limit it lasts
 	/// rather than once in all.
-	#[expect(clippy::arithmetic_side_effects, reason = "limit is a positive TR 101 290 interval")]
 	fn late(&self, now: u64, limit: u64) -> u64 {
-		now.saturating_sub(self.last).saturating_sub(1) / limit
+		crate::engine::late_intervals(self.last, now, limit)
 	}
 
 	/// It occurred at the packet just read. Returns how many times `limit` ran out before.
@@ -642,27 +621,15 @@ impl Sync {
 	}
 
 	fn byte(&mut self, good: bool, errors: &mut Errors) {
-		if self.acquired {
-			if good {
-				self.run = 0;
-				return;
-			}
+		let was = self.acquired;
+		(self.acquired, self.run) = crate::engine::sync_byte(was, self.run, good);
+		if was && !good {
 			errors.sync_byte_error += 1;
-			self.run += 1;
-			if self.run >= SYNC_LOST {
-				errors.ts_sync_loss += 1;
-				self.acquired = false;
-				self.run = 0;
-				self.next = None;
-			}
-		} else if good {
-			self.run += 1;
-			if self.run >= SYNC_ACQUIRED {
-				self.acquired = true;
-				self.run = 0;
-			}
-		} else {
-			self.run = 0;
+		}
+		if was && !self.acquired {
+			errors.ts_sync_loss += 1;
+		}
+		if !good && !self.acquired {
 			self.next = None;
 		}
 	}
@@ -699,37 +666,6 @@ pub enum Continuation {
 	Corrupt,
 }
 
-/// Whether two packets differ only in the clock fields a retransmission may refresh.
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "PCR and OPCR occupy fixed six-byte fields inside a 188-byte packet"
-)]
-fn is_duplicate(last: &[u8; 188], pkt: &[u8; 188]) -> bool {
-	if last == pkt {
-		return true;
-	}
-
-	// A refreshed clock requires the same adaptation-field shape in both packets. Comparing
-	// through the flags byte also pins the PID, payload-unit start, counter, length, and every
-	// other header bit before any bytes are ignored.
-	let afc = (last[3] >> 4) & 0x3;
-	if afc & 0x2 == 0 || last[..6] != pkt[..6] {
-		return false;
-	}
-
-	let af_len = last[4] as usize;
-	let flags = last[5];
-	let clock_len = usize::from(flags & 0x10 != 0) * 6 + usize::from(flags & 0x08 != 0) * 6;
-	let clock_end = 6 + clock_len;
-	let adaptation_end = 5 + af_len;
-	if clock_len == 0 || clock_end > adaptation_end || adaptation_end > last.len() {
-		return false;
-	}
-
-	last[clock_end..] == pkt[clock_end..]
-}
-
 impl Continuity {
 	/// Classify one 188-byte packet and take it into the chain.
 	fn observe(&mut self, pkt: &[u8; 188]) -> Continuation {
@@ -761,36 +697,14 @@ impl Continuity {
 	}
 
 	/// Classify one 188-byte packet were it next, leaving the chain as it is.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		reason = "the continuity counter is a four-bit field"
-	)]
 	fn judge(&self, pkt: &[u8; 188]) -> Continuation {
-		// transport_error_indicator: the demodulator flagged this packet as corrupt, so its
-		// payload can't be trusted (and only a PAT or PMT has its CRC-32 checked).
-		if pkt[1] & 0x80 != 0 {
-			return Continuation::Corrupt;
-		}
-
-		let (afc, cc) = ((pkt[3] >> 4) & 0x3, pkt[3] & 0x0f);
-		// The counter this packet carries if it follows on: a payload packet advances it, an
-		// adaptation-only one repeats it, and the reserved control carries neither.
-		let next = match afc {
-			0 => None,
-			2 => self.last_cc,
-			_ => self.last_cc.map(|last| (last + 1) & 0x0f),
-		};
-		// A retransmission repeats the counter, and so does a loss of exactly 15 packets.
-		// Only the bytes tell them apart, which is why the counter alone can't decide: taking
-		// every repeat for a duplicate would carry a partial straight across that loss and
-		// join it to unrelated bytes.
-		if afc & 0x1 != 0 && self.last_pkt.as_ref().is_some_and(|last| is_duplicate(last, pkt)) {
-			return Continuation::Duplicate;
-		}
-		// A discontinuity can ride on an adaptation-only packet, and it counts just the same.
-		match discontinuity_indicator(pkt) || next.is_some_and(|next| cc != next) {
-			true => Continuation::Broken,
-			false => Continuation::Contiguous,
+		use crate::engine::Chain;
+		let last = self.last_pkt.as_ref().map_or(&[][..], |p| p.as_slice());
+		match crate::engine::continuity(self.last_cc, last, pkt) {
+			Chain::Contiguous => Continuation::Contiguous,
+			Chain::Corrupt => Continuation::Corrupt,
+			Chain::Broken => Continuation::Broken,
+			Chain::Duplicate => Continuation::Duplicate,
 		}
 	}
 }

@@ -17,11 +17,12 @@ fn seeds_are_accepted() {
 	}
 }
 
-/// Replay the inputs committed under `fuzz/regressions/`, so a bug the fuzzer found stays fixed.
+/// Replay the inputs committed under `tests/fuzz-regressions/`, so a bug the fuzzer found stays fixed.
 #[test]
 fn regressions() {
 	let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-		.join("fuzz/regressions");
+		.join("tests/fuzz-regressions");
+	assert!(root.is_dir(), "missing regression corpus at {}", root.display());
 	for (name, target) in TARGETS {
 		let dir = root.join(name);
 		// Skip only a missing directory, so an unreadable one fails instead of passing empty.

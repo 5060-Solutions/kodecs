@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use ThisTarget, length, ◌≤◌, ◌-◌, ◌^◌, ◌≤ℤ◌, ⊤
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.kodecs_mpegts.crate.given as given
+
+abbrev pub packet-frame {𝓁} : given.packet-frame-given {𝓁, _}
+packet-frame = record { candidates = λ _. ⊤; candidates-measure = λ now. length now.data - now.i }
+
+abbrev pub psi-crc32 {𝓁} : given.psi-crc32-given {𝓁, _}
+psi-crc32 = record {
+  bytes = λ now. now.i ≤ length now.bytes.now;
+  bytes-measure = λ now. length now.bytes - now.i;
+  bits = λ now. now.bit ≤ 8;
+  bits-measure = λ now. 8 - now.bit;
+}
+
+abbrev pub descriptor-bits {𝓁} : given.descriptor-bits-given {𝓁, _}
+descriptor-bits = record { bits = λ _. ⊤; bits-measure = λ now. now.end - now.i }
+
+abbrev pub descriptor-opus_control {𝓁} : given.descriptor-opus_control-given {𝓁, _}
+descriptor-opus_control = record {
+  lacing = λ now. 2 ≤ now.pos;
+  lacing-measure = λ now. length now.data - now.pos;
+}
+
+abbrev pub schedule-transport_busy {𝓁} : given.schedule-transport_busy-given {𝓁, _}
+schedule-transport_busy = record {
+  clocks = λ now. now.args.arrived ≤ℤ now.busy;
+  clocks-measure = λ now. 2 ^ 128 - now.next;
+}

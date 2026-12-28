@@ -17,28 +17,8 @@ use crate::descriptor::Descriptor;
 use crate::work::work;
 
 /// CRC-32/MPEG-2 (ISO/IEC 13818-1 Annex A), MSB first with no final XOR.
-#[expect(clippy::indexing_slicing, reason = "both table indices are in 0..256")]
 pub(crate) fn checksum(bytes: &[u8]) -> u32 {
-	// A static keeps unoptimized builds from copying the table for each lookup.
-	static TABLE: [u32; 256] = {
-		let mut table = [0; 256];
-		let mut i = 0;
-		while i < table.len() {
-			let mut crc = (i as u32) << 24;
-			let mut bit = 0;
-			while bit < 8 {
-				crc = (crc << 1) ^ if crc >> 31 != 0 { 0x04c1_1db7 } else { 0 };
-				bit += 1;
-			}
-			table[i] = crc;
-			i += 1;
-		}
-		table
-	};
-	bytes.iter().fold(u32::MAX, |crc, &byte| {
-		let index = (crc >> 24) as u8 ^ byte;
-		(crc << 8) ^ TABLE[usize::from(index)]
-	})
+	crate::engine::crc32(bytes)
 }
 
 /// Whether a section's trailing CRC-32/MPEG-2 matches the bytes before it.
@@ -142,17 +122,13 @@ impl<'a> Header<'a> {
 		reason = "a long section must contain the eight-byte header and four-byte CRC before field access"
 	)]
 	fn parse(section: &'a [u8]) -> Option<Self> {
-		// section_syntax_indicator: PAT and PMT always use the long form.
-		if section.len() < 12 || !crate::si::is_complete_section(section) || !crc_ok(section) || section[1] & 0x80 == 0
-		{
-			return None;
-		}
+		let (extension, version, current, number, last) = crate::engine::table_header(section)?;
 		Some(Self {
-			extension: u16::from_be_bytes([section[3], section[4]]),
-			version: (section[5] >> 1) & 0x1f,
-			current: section[5] & 0x01 != 0,
-			number: section[6],
-			last: section[7],
+			extension,
+			version,
+			current,
+			number,
+			last,
 			body: &section[8..section.len() - 4],
 		})
 	}
@@ -161,11 +137,6 @@ impl<'a> Header<'a> {
 /// A 13-bit PID behind three reserved bits.
 fn pid(bytes: [u8; 2]) -> Pid {
 	Pid::field(bytes)
-}
-
-/// A 12-bit length behind four reserved or unused bits.
-fn length(bytes: [u8; 2]) -> usize {
-	usize::from(u16::from_be_bytes(bytes) & 0x0fff)
 }
 
 /// One program the PAT lists.
@@ -395,7 +366,6 @@ impl Pmt {
 	/// claims more than one section (a PMT never does), one longer than a PMT section may be
 	/// (1,024 bytes), or one whose lengths overrun it.
 	#[expect(
-		clippy::arithmetic_side_effects,
 		clippy::indexing_slicing,
 		reason = "program and stream headers are checked before reading, loops are length-checked and indices refer to inserted streams"
 	)]
@@ -408,27 +378,20 @@ impl Pmt {
 			return None;
 		}
 		let body = header.body;
-		if body.len() < 4 {
-			return None;
-		}
-		let pcr_pid = Some(pid([body[0], body[1]])).filter(|&pid| pid != Pid::NULL);
-		let info_len = length([body[2], body[3]]);
-		let program_info = descriptors(body.get(4..4 + info_len)?)?;
-
-		let mut rest = &body[4 + info_len..];
+		let (clock, end) = crate::engine::info(body, false)?;
+		let pcr_pid = Some(Pid(clock)).filter(|&pid| pid != Pid::NULL);
+		let program_info = descriptors(&body[4..end])?;
+		let mut rest = &body[end..];
 		let mut streams = Vec::new();
 		// A PID the loop lists again takes the later entry, in the earlier one's place.
 		let mut index = HashMap::new();
 		while !rest.is_empty() {
 			work(1);
-			if rest.len() < 5 {
-				return None;
-			}
-			let len = length([rest[3], rest[4]]);
+			let (pid, end) = crate::engine::info(rest, true)?;
 			let es = Es {
 				stream_type: rest[0],
-				pid: pid([rest[1], rest[2]]),
-				descriptors: descriptors(rest.get(5..5 + len)?)?,
+				pid: Pid(pid),
+				descriptors: descriptors(&rest[5..end])?,
 			};
 			match index.entry(es.pid) {
 				Entry::Occupied(entry) => streams[*entry.get()] = es,
@@ -437,7 +400,7 @@ impl Pmt {
 					streams.push(es);
 				}
 			}
-			rest = &rest[5 + len..];
+			rest = &rest[end..];
 		}
 		Some(Self {
 			program_number: header.extension,
@@ -457,15 +420,13 @@ fn descriptors(mut data: &[u8]) -> Option<Vec<Descriptor>> {
 	let mut out = Vec::new();
 	while !data.is_empty() {
 		work(1);
-		let [tag, len, ..] = *data else {
-			return None;
-		};
-		let body = data.get(2..2 + usize::from(len))?;
+		let (tag, end) = crate::engine::descriptor(data)?;
+		let body = &data[2..end];
 		out.push(Descriptor {
 			tag,
 			data: bytes::Bytes::copy_from_slice(body),
 		});
-		data = &data[2 + usize::from(len)..];
+		data = &data[end..];
 	}
 	Some(out)
 }
@@ -488,36 +449,27 @@ pub struct PesStart<'a> {
 	pub data: &'a [u8],
 }
 
-#[expect(
-	clippy::indexing_slicing,
-	reason = "the start code, fixed fields and declared optional header are checked in increasing length order"
-)]
+fn pes_error(error: crate::engine::PesError) -> crate::Error {
+	use crate::engine::PesError::*;
+	crate::Error::Malformed(
+		match error {
+			Prefix => "missing PES start code prefix",
+			Marker => "unexpected PES header marker bits",
+			Dts => "PES DTS without a PTS",
+			Length => "PES packet length shorter than its header",
+			Truncated => "PES header truncated",
+			TimePrefix => "unexpected PES timestamp prefix",
+			TimeMarker => "unexpected PES timestamp marker bit",
+			Extension => "PES extension runs past its header",
+		}
+		.into(),
+	)
+}
+
 impl<'a> PesStart<'a> {
 	/// The next header boundary needed before parsing, capped by the 8-bit optional length.
 	pub fn header_len(payload: &[u8]) -> Result<usize> {
-		let prefix = payload.len().min(3);
-		ensure!(
-			payload[..prefix] == [0, 0, 1][..prefix],
-			"missing PES start code prefix"
-		);
-		if payload.len() < 6 {
-			return Ok(6);
-		}
-		if !has_optional_header(payload[3]) {
-			return Ok(6);
-		}
-		if payload.len() < 9 {
-			return Ok(9);
-		}
-		ensure!(payload[6] & 0xc0 == 0x80, "unexpected PES header marker bits");
-		ensure!(payload[7] & 0xc0 != 0x40, "PES DTS without a PTS");
-		let len = usize::from(payload[8]);
-		let packet_len = usize::from(u16::from_be_bytes([payload[4], payload[5]]));
-		ensure!(
-			packet_len == 0 || packet_len >= 3 + len,
-			"PES packet length shorter than its header"
-		);
-		Ok(9 + len)
+		crate::engine::header_len(payload).map_err(pes_error)
 	}
 
 	/// Parse a complete clear PES header and its following payload.
@@ -527,49 +479,15 @@ impl<'a> PesStart<'a> {
 	/// must be assembled before parsing; malformed headers are refused. A scrambled one parses,
 	/// for its stream to refuse: [`Self::scrambled`].
 	pub fn parse(payload: &'a [u8]) -> Result<Self> {
-		let header_len = Self::header_len(payload)?;
-		ensure!(payload.len() >= header_len, "PES header truncated");
-		let stream_id = payload[3];
-		let packet_len = usize::from(u16::from_be_bytes([payload[4], payload[5]]));
-
-		// Streams that carry no optional header (ISO/IEC 13818-1 table 2-21).
-		if header_len == 6 {
-			return Ok(Self {
-				header: &payload[..6],
-				stream_id,
-				pts: None,
-				dts: None,
-				data_len: Some(packet_len),
-				data: &payload[6..],
-			});
-		}
-
-		let (pts_flag, dts_flag) = (payload[7] & 0x80 != 0, payload[7] & 0x40 != 0);
-		let header_len = usize::from(payload[8]);
-		let optional = payload.get(9..9 + header_len).context("PES header truncated")?;
-		let data_len = match packet_len {
-			0 => None,
-			len => Some(
-				len.checked_sub(3 + header_len)
-					.context("PES packet length shorter than its header")?,
-			),
-		};
-
-		let (pts, dts) = match (pts_flag, dts_flag) {
-			(false, _) => (None, None),
-			(true, false) => (Some(timestamp(optional.get(..5), 0b0010)?), None),
-			(true, true) => (
-				Some(timestamp(optional.get(..5), 0b0011)?),
-				Some(timestamp(optional.get(5..10), 0b0001)?),
-			),
-		};
+		let (len, stream_id, pts, dts, data_len) = crate::engine::pes_start(payload).map_err(pes_error)?;
+		let (header, data) = payload.split_at_checked(len).context("PES header truncated")?;
 		Ok(Self {
-			header: &payload[..9 + header_len],
+			header,
 			stream_id,
 			pts,
 			dts,
 			data_len,
-			data: &payload[9 + header_len..],
+			data,
 		})
 	}
 }
@@ -653,34 +571,14 @@ impl PesStart<'_> {
 /// padding, private_stream_2, the ECM and EMM streams, DSMCC, H.222.1 type E and the program
 /// stream directory (ISO 13818-1 table 2-21).
 pub fn has_optional_header(stream_id: u8) -> bool {
-	!matches!(stream_id, 0xbc | 0xbe | 0xbf | 0xf0 | 0xf1 | 0xf2 | 0xf8 | 0xff)
+	crate::engine::optional(stream_id)
 }
 
 /// Whether a PMT `stream_type` carries video (ISO 13818-1 Table 2-34, AVS's 0x42, Dirac's 0xD1,
 /// and VC-1's 0xEA), whose PES alone may leave `PES_packet_length` unbounded. A video stream
 /// carried under a private stream type (0x06 with a registration descriptor) is not recognized.
 pub fn is_video_stream_type(stream_type: u8) -> bool {
-	matches!(
-		stream_type,
-		0x01 | 0x02 | 0x10 | 0x1b | 0x1e..=0x26 | 0x28..=0x2b | 0x31..=0x35 | 0x42 | 0xd1 | 0xea
-	)
-}
-
-/// A 33-bit PTS or DTS behind its 4-bit prefix and three marker bits.
-fn timestamp(bytes: Option<&[u8]>, prefix: u8) -> Result<u64> {
-	let bytes = bytes
-		.and_then(|bytes| bytes.first_chunk::<5>())
-		.context("PES header truncated")?;
-	ensure!(bytes[0] >> 4 == prefix, "unexpected PES timestamp prefix");
-	ensure!(
-		bytes[0] & 1 == 1 && bytes[2] & 1 == 1 && bytes[4] & 1 == 1,
-		"unexpected PES timestamp marker bit"
-	);
-	Ok((u64::from(bytes[0] >> 1 & 0x07) << 30)
-		| (u64::from(bytes[1]) << 22)
-		| (u64::from(bytes[2] >> 1) << 15)
-		| (u64::from(bytes[3]) << 7)
-		| u64::from(bytes[4] >> 1))
+	crate::engine::video(stream_type)
 }
 
 /// A long-form section with a valid CRC around `body`.

@@ -1,0 +1,73 @@
+//! ISO/IEC 13818-1. Framing grades sync, field readers also work on a
+//! damaged sync byte so callers can diagnose adaptation errors separately.
+
+pub fn indicator(packet: &[u8], flag: u8) -> bool {
+    packet.len() == 188 && packet[3] & 32 != 0 && packet[4] != 0 && packet[5] & flag != 0
+}
+
+pub fn pcr(packet: &[u8]) -> Option<u64>
+    ensures { (ticks : _) → result ≡ Some ticks → ticks < 2576980377600 }
+{
+    if !indicator(packet, 16) || packet.len() != 188 || packet[4] < 7 { return None; }
+    let ext = (packet[10] as u64 % 2) * 256 + packet[11] as u64;
+    if ext >= 300 { return None; }
+    let high = u32::from_be_bytes([packet[6], packet[7], packet[8], packet[9]]);
+    let base = high as u64 * 2 + packet[10] as u64 / 128;
+    Some(base * 300 + ext)
+}
+
+pub fn adaptation_valid(p: &[u8]) -> bool {
+    if p.len() != 188 { return false; }
+    if p[3] & 32 == 0 { return true; }
+    let length = p[4] as usize;
+    if p[3] & 16 == 0 {
+        if length != 183 { return false; }
+    } else if length > 182 { return false; }
+    if length == 0 { return true; }
+    let flags = p[5];
+    let mut off: usize = 1;
+    if flags & 16 != 0 {
+        if pcr(p).is_none() { return false; }
+        off += 6;
+    }
+    if flags & 8 != 0 { off += 6; }
+    if flags & 4 != 0 { off += 1; }
+    if flags & 2 != 0 {
+        if off >= length { return false; }
+        off += 1 + p[5 + off] as usize;
+    }
+    if flags & 1 != 0 {
+        if off >= length { return false; }
+        off += 1 + p[5 + off] as usize;
+    }
+    off <= length
+}
+
+pub fn payload(p: &[u8]) -> Result<Option<usize>, ()>
+    ensures { (at : _) → result ≡ Ok (Some at) → (4 ≤ at) × (at < 188) }
+{
+    if p.len() != 188 { return Err(()); }
+    if p[3] & 16 == 0 { return Ok(None); }
+    let at = if p[3] & 32 == 0 { 4 } else { 5 + p[4] as usize };
+    if at > 188 { Err(()) } else if at == 188 { Ok(None) } else { Ok(Some(at)) }
+}
+
+// One transition per candidate. An unconfirmed sync byte must survive a
+// split read. Once locked only a bad sync drops the lock.
+pub fn frame(data: &[u8], offset: usize, synced: bool) -> (usize, bool, Option<usize>) {
+    if offset > data.len() || data.len() - offset < 188 { return (offset, synced, None); }
+    let mut i = offset;
+    'candidates: while i < data.len() {
+        if data[i] == 0x47 {
+            if synced && i == offset { return (i + 188, true, Some(i)); }
+            if data.len() - i <= 188 { return (i, false, None); }
+            if data[i + 188] == 0x47 { return (i + 188, true, Some(i)); }
+        }
+        i += 1;
+    }
+    (data.len(), false, None)
+}
+
+pub fn framed(stream: u8, cuei: bool) -> bool {
+    matches!(stream, 5 | 10..=13) || (cuei && stream == 0x86)
+}

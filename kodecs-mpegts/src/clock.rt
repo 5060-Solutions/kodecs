@@ -1,0 +1,67 @@
+//! The two modular clocks in ISO/IEC 13818-1, in their native tick units.
+pub const PCR_WRAP: u64 = 2576980377600;
+const PTS_WRAP: u64 = 8589934592;
+const SECOND: u64 = 27000000;
+
+pub fn forward(from: u64, to: u64, pcr: bool) -> u64
+    ensures pcr_step { pcr ≡ true → result < 2576980377600 }
+    ensures pts_step { pcr ≡ false → result < 8589934592 }
+    ensures pcr_wrap { pcr ≡ true → (from + result) % 2576980377600 ≡ to % 2576980377600 }
+    ensures pts_wrap { pcr ≡ false → (from + result) % 8589934592 ≡ to % 8589934592 }
+{
+    let wrap = if pcr { PCR_WRAP } else { PTS_WRAP };
+    (to % wrap + wrap - from % wrap) % wrap
+}
+
+// At exactly half the period, prefer forward progress.
+pub fn delta(from: u64, to: u64, pcr: bool) -> (bool, u64) {
+    let step = forward(from, to, pcr);
+    let wrap = if pcr { PCR_WRAP } else { PTS_WRAP };
+    if step <= wrap / 2 { (true, step) } else { (false, wrap - step) }
+}
+
+pub fn along(at: u64, a: u64, start: u64, b: u64, end: u64) -> Option<u64> {
+    if b <= a || end < start { return None; }
+    let span = (b - a) as u128;
+    let ticks = (end - start) as u128;
+    if at >= a {
+        let offset = (at - a) as u128 * ticks / span;
+        if offset > u64::MAX as u128 { return None; }
+        start.checked_add(offset as u64)
+    } else {
+        let offset = ((a - at) as u128 * ticks).div_ceil(span);
+        Some(start.saturating_sub(offset.min(u64::MAX as u128) as u64))
+    }
+}
+
+pub fn era(last: Option<u64>, offset: i64, raw: u64) -> i64 {
+    let Some(previous) = last else { return offset };
+    let value = raw % PTS_WRAP;
+    let prev = previous % PTS_WRAP;
+    if prev > value + PTS_WRAP / 2 { offset.saturating_add(8589934592) }
+    else if value > prev + PTS_WRAP / 2 { offset.saturating_sub(8589934592) }
+    else { offset }
+}
+
+pub fn splice(ticks: u64, flagged: bool) -> bool {
+    flagged || ticks > 10 * SECOND
+}
+
+pub fn paced(ticks: u64, total: u64, packets: u64) -> u64 {
+    if total == 0 || ticks < SECOND { return 0; }
+    ((packets as u128 * ticks as u128 / total as u128).min(u64::MAX as u128)) as u64
+}
+
+// Only valid intervals measure pace. Don't charge a long silence twice.
+pub fn advance_clock(elapsed: u64, floor: u64, ticks: u64, total: u64, packets: u64,
+                     step: Option<u64>, broken: bool) -> (u64, u64, u64) {
+    let spanned = paced(ticks, total, packets);
+    if let Some(by) = step {
+        if by <= SECOND && !broken {
+            let add = by.max(spanned.saturating_sub(SECOND));
+            return (elapsed.saturating_add(add).max(floor), ticks.saturating_add(by), total.saturating_add(packets));
+        }
+    }
+    let now = elapsed.saturating_add(spanned).max(floor);
+    if broken { (now, 0, 0) } else { (now, ticks, total) }
+}

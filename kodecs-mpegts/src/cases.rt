@@ -1,0 +1,7 @@
+//! Cross the generated API with the same inputs as Rattle's interpreter.
+pub fn wire_case(data: &[u8]) -> u64 {
+    let crc = crate::psi::crc32(data) as u64;
+    let pcr = crate::packet::pcr(data).unwrap_or(0);
+    let valid = crate::packet::adaptation_valid(data);
+    crate::clock::forward(crc, pcr, valid)
+}

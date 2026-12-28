@@ -4,13 +4,27 @@ version = "0.3.1"
 description = "Sans-io MPEG transport stream demultiplexing, packetization, T-STD scheduling and clock recovery"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 readme = "README.md"
+# Include the materialized Rust even though Git ignores it.
+include = [
+    "/build.rs",
+    "/LICENSE*",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/mir/**",
+    "/proofs/**",
+    "/snek.toml",
+    "/src/**",
+    "/tests/**",
+    "!/tests/proptest-regressions/**",
+    "/benches/**",
+    "/examples/**",
+]
 keywords = ["mpegts", "mpeg", "transport-stream", "mux", "demux"]
 categories = ["multimedia", "parser-implementations", "encoding"]
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-exclude = ["tests/proptest-regressions/"]
 
 [features]
 # Exposes the fuzz target bodies and seeds to the `fuzz/` harness through the `fuzz`
