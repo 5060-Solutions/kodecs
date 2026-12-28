@@ -15,20 +15,35 @@ const START_CODE: [u8; 4] = [0, 0, 0, 1];
 /// Accumulates an RBSP, most significant bit first.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct BitWriter {
+	/// The bits written, in whole words.
 	bytes: Vec<u8>,
-	/// Bits used in the last byte, 0 when it is whole.
-	used: u8,
+	/// The bits after them, lowest last, under any older ones.
+	word: u64,
+	/// How many bits that is, under 64.
+	used: u32,
 }
 
 impl BitWriter {
+	/// Writes the low `n` bits of `value`, under 64, and whose others are zero.
+	#[inline]
+	fn put(&mut self, n: u32, value: u64) {
+		debug_assert!(n < 64 && value >> n == 0);
+		let free = 64 - self.used;
+		if n < free {
+			self.word = self.word << n | value;
+			self.used += n;
+		} else {
+			// `n` is under 64, so `free` is too.
+			let left = n - free;
+			self.bytes
+				.extend_from_slice(&(self.word << free | value >> left).to_be_bytes());
+			self.word = value;
+			self.used = left;
+		}
+	}
+
 	pub(crate) fn bit(&mut self, bit: bool) {
-		if self.used == 0 {
-			self.bytes.push(0);
-		}
-		if bit {
-			*self.bytes.last_mut().expect("pushed above") |= 0x80 >> self.used;
-		}
-		self.used = (self.used + 1) % 8;
+		self.put(1, bit.into());
 	}
 
 	/// Writes `u(n)`, refusing a value that needs more than `n` bits.
@@ -36,9 +51,7 @@ impl BitWriter {
 		if n > 32 || u64::from(value) >> n != 0 {
 			return Err(Error::Range);
 		}
-		for i in (0..n).rev() {
-			self.bit((value >> i) & 1 == 1);
-		}
+		self.put(n, value.into());
 		Ok(())
 	}
 
@@ -47,12 +60,10 @@ impl BitWriter {
 		if value == u32::MAX {
 			return Err(Error::Range);
 		}
+		// As many zeros as bits follow the leading one.
 		let code = value + 1;
-		let len = 32 - code.leading_zeros();
-		for _ in 1..len {
-			self.bit(false);
-		}
-		self.bits(len, code)
+		self.put(2 * code.ilog2() + 1, code.into());
+		Ok(())
 	}
 
 	/// Writes `ue(v)` of `value - offset`, the `_minus1` and `_minus4` form.
@@ -73,13 +84,13 @@ impl BitWriter {
 	/// The bits written.
 	#[cfg(feature = "encode")]
 	pub(crate) fn len(&self) -> usize {
-		8 * self.bytes.len() - usize::from((8 - self.used) % 8)
+		8 * self.bytes.len() + self.used as usize
 	}
 
 	/// Whether the next bit starts a byte.
 	#[cfg(feature = "encode")]
 	pub(crate) fn byte_aligned(&self) -> bool {
-		self.used == 0
+		self.used.is_multiple_of(8)
 	}
 
 	/// Appends every bit `other` holds.
@@ -87,30 +98,19 @@ impl BitWriter {
 	pub(crate) fn append(&mut self, other: &BitWriter) {
 		if self.used == 0 {
 			self.bytes.extend_from_slice(&other.bytes);
-			self.used = other.used;
-			return;
-		}
-		let whole = other.bytes.len() - usize::from(other.used != 0);
-		for &byte in &other.bytes[..whole] {
-			self.byte(byte);
-		}
-		if other.used != 0 {
-			let last = other.bytes[whole];
-			for i in 0..other.used {
-				self.bit(last & (0x80 >> i) != 0);
+		} else {
+			self.bytes.reserve(other.bytes.len());
+			for half in other.bytes.as_chunks().0 {
+				self.put(32, u32::from_be_bytes(*half).into());
 			}
 		}
+		self.put(other.used, other.word & ((1 << other.used) - 1));
 	}
 
 	/// Writes 8 bits.
 	#[cfg(feature = "encode")]
 	pub(crate) fn byte(&mut self, value: u8) {
-		if self.used == 0 {
-			self.bytes.push(value);
-		} else {
-			*self.bytes.last_mut().expect("a partial byte") |= value >> self.used;
-			self.bytes.push(value << (8 - self.used));
-		}
+		self.put(8, value.into());
 	}
 
 	/// Empties the writer.
@@ -120,20 +120,28 @@ impl BitWriter {
 		self.used = 0;
 	}
 
+	/// Writes zeros up to a whole byte, returning how many.
+	fn pad(&mut self) -> u8 {
+		let zeros = self.used.wrapping_neg() % 8;
+		self.put(zeros, 0);
+		zeros as u8
+	}
+
 	/// The whole bytes written, once [`byte_aligned`](Self::byte_aligned).
-	#[cfg(feature = "encode")]
-	pub(crate) fn into_bytes(self) -> Vec<u8> {
-		debug_assert!(self.byte_aligned());
+	pub(crate) fn into_bytes(mut self) -> Vec<u8> {
+		debug_assert!(self.used.is_multiple_of(8));
+		if self.used > 0 {
+			let word = (self.word << (64 - self.used)).to_be_bytes();
+			self.bytes.extend_from_slice(&word[..self.used as usize / 8]);
+		}
 		self.bytes
 	}
 
 	/// Writes `rbsp_trailing_bits()` (7.3.2.11).
 	pub(crate) fn trailing(mut self) -> Vec<u8> {
 		self.bit(true);
-		while self.used != 0 {
-			self.bit(false);
-		}
-		self.bytes
+		self.pad();
+		self.into_bytes()
 	}
 }
 
@@ -626,10 +634,11 @@ impl SliceHeader {
 	/// emulation prevention byte, since the slice data after it decides whether one is needed.
 	/// In data partition A, `slice_id` comes first, at that same point.
 	pub fn write(&self, nal: NaluHeader, sps: &Sps, pps: &Pps, out: &mut Vec<u8>) -> Result<u8, Error> {
-		let w = slice_bits(self, nal, sps, pps)?;
-		let padding = (8 - w.used) % 8;
-		self::nal(nal, &w.bytes, out)?;
-		if w.bytes.ends_with(&[0, 0]) && out.ends_with(&[0, 0, 3]) {
+		let mut w = slice_bits(self, nal, sps, pps)?;
+		let padding = w.pad();
+		let bytes = w.into_bytes();
+		self::nal(nal, &bytes, out)?;
+		if bytes.ends_with(&[0, 0]) && out.ends_with(&[0, 0, 3]) {
 			out.pop();
 		}
 		Ok(padding)
@@ -951,6 +960,50 @@ mod tests {
 			assert_eq!(r.read_se(), Ok(v));
 		}
 		assert!(!r.more_data());
+	}
+
+	/// Any mix of writes, appended at any alignment, gives the bits it would one at a time.
+	#[cfg(feature = "encode")]
+	#[test]
+	fn writes_match_single_bits() {
+		let mut rng = crate::rng::Rng::new(5);
+		for _ in 0..500 {
+			let (mut all, mut want) = (BitWriter::default(), Vec::new());
+			for _ in 0..rng.below(4) {
+				let (mut w, start) = (BitWriter::default(), want.len());
+				let mut push = |n: u32, value: u64| want.extend((0..n).rev().map(|i| value >> i & 1 == 1));
+				for _ in 0..rng.below(40) {
+					let n = rng.below(33) as u32;
+					let value = (rng.next() as u32).checked_shr(32 - n).unwrap_or(0);
+					match rng.below(4) {
+						0 => {
+							w.bit(value & 1 == 1);
+							push(1, (value & 1).into());
+						}
+						1 => {
+							w.byte(value as u8);
+							push(8, (value as u8).into());
+						}
+						2 if value < u32::MAX => {
+							w.ue(value).unwrap();
+							push((value + 1).ilog2(), 0);
+							push((value + 1).ilog2() + 1, (value + 1).into());
+						}
+						_ => {
+							w.bits(n, value).unwrap();
+							push(n, value.into());
+						}
+					}
+				}
+				assert_eq!(w.len(), want.len() - start);
+				all.append(&w);
+				assert_eq!((all.len(), all.byte_aligned()), (want.len(), want.len() % 8 == 0));
+			}
+			want.push(true);
+			want.resize(want.len().next_multiple_of(8), false);
+			let bits = |byte: u8| (0..8).rev().map(move |i| byte >> i & 1 == 1);
+			assert!(all.trailing().into_iter().flat_map(bits).eq(want));
+		}
 	}
 
 	#[test]

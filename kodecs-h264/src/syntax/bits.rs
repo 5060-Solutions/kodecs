@@ -476,25 +476,85 @@ pub fn unescape_prefix(ebsp: &[u8]) -> (Vec<u8>, Result<(), Error>) {
 	ensures old(out).len() <= final(out).len() <= old(out).len() + 2 * rbsp.len(),
 ))]
 pub fn escape(rbsp: &[u8], out: &mut Vec<u8>) {
-	let mut zeros: u8 = 0;
-	let mut i = 0;
+	out.reserve(rbsp.len());
+	// The first byte not yet copied, which is after the last byte inserted.
+	let mut from: usize = 0;
+	let mut i: usize = 0;
 	#[cfg_attr(verus_keep_ghost, verus_spec(
-		invariant i <= rbsp.len(), zeros <= 2, old(out).len() + i <= out.len() <= old(out).len() + 2 * i - zeros,
-		decreases rbsp.len() - i,
+		invariant
+			from <= i,
+			from <= rbsp.len(),
+			old(out).len() + from <= out.len() <= old(out).len() + 2 * from,
+		decreases rbsp.len() + 2 - i,
 	))]
 	while i < rbsp.len() {
-		let byte = rbsp[i];
-		if zeros == 2 && byte <= 3 {
-			out.push(3);
-			zeros = 0;
+		i = next_zero(rbsp, i);
+		if rbsp.len() - i < 2 {
+			break;
 		}
-		out.push(byte);
-		zeros = if byte == 0 { zeros + 1 } else { 0 };
-		i += 1;
+		if rbsp[i + 1] != 0 {
+			i += 2;
+		} else if rbsp.len() - i > 2 && rbsp[i + 2] > 3 {
+			i += 3;
+		} else {
+			// A final cabac_zero_word must also survive Annex B trailing-zero removal (7.4.1).
+			i += 2;
+			out.extend_from_slice(&rbsp[from..i]);
+			out.push(3);
+			from = i;
+		}
 	}
-	// A final cabac_zero_word must survive Annex B trailing-zero removal (7.4.1).
-	if zeros == 2 {
-		out.push(3);
+	out.extend_from_slice(&rbsp[from..]);
+}
+
+/// The first zero byte at or after `from`, or the length where there is none.
+// Trusted: safe slice iterators, opaque to Verus, which stay in `bytes`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus_spec(at =>
+	requires from <= bytes.len(),
+	ensures from <= at <= bytes.len(),
+))]
+pub(crate) fn next_zero(bytes: &[u8], from: usize) -> usize {
+	let rest = &bytes[from..];
+	let words = rest.as_chunks::<16>().0.iter();
+	let skip = from + 16 * words.take_while(|word| !word.contains(&0)).count();
+	let zero = bytes[skip..].iter().position(|&byte| byte == 0);
+	zero.map_or(bytes.len(), |zero| skip + zero)
+}
+
+#[cfg(test)]
+#[test]
+fn escape_matches_counting_zeros() {
+	let mut rng = crate::rng::Rng::new(3);
+	for len in 0..400 {
+		// Mostly zeros and small values, with a few runs of others.
+		let few = len % 4 + 1;
+		let rbsp: Vec<u8> = (0..len)
+			.map(|_| {
+				if rng.below(8) < few {
+					rng.below(5) as u8
+				} else {
+					rng.next() as u8
+				}
+			})
+			.collect();
+		let mut want = vec![9, 0, 0];
+		let mut zeros = 0;
+		for &byte in &rbsp {
+			if zeros == 2 && byte <= 3 {
+				want.push(3);
+				zeros = 0;
+			}
+			want.push(byte);
+			zeros = if byte == 0 { zeros + 1 } else { 0 };
+		}
+		if zeros == 2 {
+			want.push(3);
+		}
+		let mut got = vec![9, 0, 0];
+		escape(&rbsp, &mut got);
+		assert_eq!(got, want, "{rbsp:?}");
 	}
 }
 

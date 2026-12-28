@@ -276,6 +276,34 @@ impl Kernels {
 		[upper[0], upper[1], sums[0] - upper[0], sums[1] - upper[1]]
 	}
 
+	/// The [`Taps`] of a row's half samples `b`, which `row` is from two samples before to three after.
+	pub fn across(self, row: &[u8], sums: &mut [Taps]) {
+		match self.0 {
+			Set::Portable => portable::across(row, sums),
+			// SAFETY: `all` offers the set only where the CPU has AVX2.
+			#[cfg(target_arch = "x86_64")]
+			Set::Avx2 => unsafe { avx2::across(row, sums) },
+			// SAFETY: the target has NEON, by the `cfg`.
+			#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+			Set::Neon => unsafe { neon::across(row, sums) },
+		}
+	}
+
+	/// The half samples right of a row's whole ones, below them, and between four: `b`, `h`, and `j`
+	/// (8.4.2.2.1). `rows` are the samples of the row, those of the two above it and the three below, and
+	/// `sums` what [`across`](Self::across) gives of each.
+	pub fn halves(self, rows: [&[u8]; 6], sums: [&[Taps]; 6], out: [&mut [u8]; 3]) {
+		match self.0 {
+			Set::Portable => portable::halves(rows, sums, out),
+			// SAFETY: `all` offers the set only where the CPU has AVX2.
+			#[cfg(target_arch = "x86_64")]
+			Set::Avx2 => unsafe { avx2::halves(rows, sums, out) },
+			// SAFETY: the target has NEON, by the `cfg`.
+			#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+			Set::Neon => unsafe { neon::halves(rows, sums, out) },
+		}
+	}
+
 	/// The core transform of `src` less `pred`, quantized.
 	pub fn quantize(self, src: &Strip, pred: &Strip, quant: &Quant) -> Levels {
 		match self.0 {
@@ -290,8 +318,104 @@ impl Kernels {
 	}
 }
 
+/// How many of a row's samples [`Kernels::halves`] works on at once.
+const RUN: usize = 32;
+
+/// The unrounded six-tap sums, `b1` (8-4), of a run of samples, in an order of each set's own.
+pub type Taps = [i16; RUN];
+
+/// How many runs cover a row of `len` samples, at least one run's.
+pub fn runs(len: usize) -> usize {
+	len.div_ceil(RUN)
+}
+
+/// Where run `n` of a row of `len` samples starts, the last overlapping the one before it.
+#[inline(always)]
+fn start(n: usize, len: usize) -> usize {
+	(RUN * n).min(len - RUN)
+}
+
+/// Run `n` of a row of `len` samples.
+#[inline(always)]
+fn run(row: &[u8], n: usize, len: usize) -> &[u8; RUN] {
+	row[start(n, len)..].first_chunk().expect("a run")
+}
+
+/// A set's [`Kernels::across`] and [`Kernels::halves`], from its own of a run: `taps` sums six rows of
+/// samples, `round` makes samples of sums, and `center` samples of six rows of sums.
+///
+/// They spell arrays out, as closures that use a feature aren't inlined into `map` and `from_fn`, which
+/// don't have it.
+macro_rules! halves {
+	($(#[$feature:meta])?) => {
+		$(#[$feature])?
+		pub fn across(row: &[u8], sums: &mut [Taps]) {
+			let len = row.len() - 5;
+			for (n, sums) in sums.iter_mut().enumerate() {
+				let row = &row[start(n, len)..][..RUN + 5];
+				*sums = taps([
+					run(row, 0, RUN),
+					run(&row[1..], 0, RUN),
+					run(&row[2..], 0, RUN),
+					run(&row[3..], 0, RUN),
+					run(&row[4..], 0, RUN),
+					run(&row[5..], 0, RUN),
+				]);
+			}
+		}
+
+		$(#[$feature])?
+		pub fn halves(rows: [&[u8]; 6], sums: [&[Taps]; 6], [b, h, j]: [&mut [u8]; 3]) {
+			let len = b.len();
+			let ([r0, r1, r2, r3, r4, r5], [s0, s1, s2, s3, s4, s5]) = (rows, sums);
+			for n in 0..runs(len) {
+				let to = start(n, len);
+				b[to..to + RUN].copy_from_slice(&round(s2[n]));
+				let sums = taps([
+					run(r0, n, len),
+					run(r1, n, len),
+					run(r2, n, len),
+					run(r3, n, len),
+					run(r4, n, len),
+					run(r5, n, len),
+				]);
+				h[to..to + RUN].copy_from_slice(&round(sums));
+				j[to..to + RUN].copy_from_slice(&center([&s0[n], &s1[n], &s2[n], &s3[n], &s4[n], &s5[n]]));
+			}
+		}
+	};
+}
+
 mod portable {
-	use super::{Block, Levels, Quant, Strip};
+	use super::{Block, Levels, Quant, RUN, Strip, Taps, run, runs, start};
+
+	halves!();
+
+	#[inline(always)]
+	fn taps(rows: [&[u8; RUN]; 6]) -> Taps {
+		std::array::from_fn(|x| {
+			let [a, b, c, d, e, f] = rows.map(|row| i16::from(row[x]));
+			(a + f) - 5 * (b + e) + 20 * (c + d)
+		})
+	}
+
+	#[inline(always)]
+	fn round(sums: Taps) -> [u8; RUN] {
+		sums.map(|v| ((v + 16) >> 5).clamp(0, 255) as u8)
+	}
+
+	#[inline(always)]
+	fn center(rows: [&Taps; 6]) -> [u8; RUN] {
+		std::array::from_fn(|x| {
+			let [a, b, c, d, e, f] = rows.map(|row| row[x]);
+			let (a, b, c) = (a + f, b + e, c + d);
+			// (a - 5b + 20c + 512) >> 10, shifting as soon as each term allows: flooring twice floors once.
+			// `a`, `b`, and `c` are within -5100..=21420, so only the saturating sum can pass 16 bits, and the
+			// sample then clips either way.
+			let v = ((((a - b) >> 2) - b).saturating_add(c) >> 2) + c;
+			((v + 32) >> 6).clamp(0, 255) as u8
+		})
+	}
 
 	type Rows = [[i16; 16]; 4];
 
@@ -386,8 +510,59 @@ mod portable {
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
 	use core::arch::x86_64::*;
+	use core::mem::transmute;
 
-	use super::{Block, Levels, Quant, Strip};
+	use super::{Block, Levels, Quant, RUN, Strip, Taps, run, runs, start};
+
+	halves!(#[target_feature(enable = "avx2")]);
+
+	/// The sums of the samples of each lane's lower half, then of each one's upper half.
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	fn taps([a, b, c, d, e, f]: [&[u8; RUN]; 6]) -> Taps {
+		let pair = |a: &[u8; RUN], b: &[u8; RUN], weight| {
+			// SAFETY: both are 32 bytes, of any bits.
+			let (a, b) = unsafe { (transmute::<[u8; RUN], __m256i>(*a), transmute::<[u8; RUN], __m256i>(*b)) };
+			let weight = _mm256_set1_epi8(weight);
+			(
+				_mm256_maddubs_epi16(_mm256_unpacklo_epi8(a, b), weight),
+				_mm256_maddubs_epi16(_mm256_unpackhi_epi8(a, b), weight),
+			)
+		};
+		let (a, b, c) = (pair(a, f, 1), pair(b, e, -5), pair(c, d, 20));
+		let sum = |a, b, c| _mm256_add_epi16(_mm256_add_epi16(a, b), c);
+		// SAFETY: both are 64 bytes, of any bits.
+		unsafe { transmute([sum(a.0, b.0, c.0), sum(a.1, b.1, c.1)]) }
+	}
+
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	fn round(sums: Taps) -> [u8; RUN] {
+		// SAFETY: both are 64 bytes, of any bits.
+		let [lower, upper]: [__m256i; 2] = unsafe { transmute(sums) };
+		let shift = |v| _mm256_srai_epi16::<5>(_mm256_add_epi16(v, _mm256_set1_epi16(16)));
+		// SAFETY: both are 32 bytes, of any bits.
+		unsafe { transmute(_mm256_packus_epi16(shift(lower), shift(upper))) }
+	}
+
+	/// The portable kernel's steps.
+	#[inline]
+	#[target_feature(enable = "avx2")]
+	fn center([a, b, c, d, e, f]: [&Taps; 6]) -> [u8; RUN] {
+		let pair = |a: &Taps, b: &Taps| {
+			// SAFETY: both are 64 bytes, of any bits.
+			let (a, b) = unsafe { (transmute::<Taps, [__m256i; 2]>(*a), transmute::<Taps, [__m256i; 2]>(*b)) };
+			[_mm256_add_epi16(a[0], b[0]), _mm256_add_epi16(a[1], b[1])]
+		};
+		let (a, b, c) = (pair(a, f), pair(b, e), pair(c, d));
+		let half = |a, b, c| {
+			let v = _mm256_sub_epi16(_mm256_srai_epi16::<2>(_mm256_sub_epi16(a, b)), b);
+			let v = _mm256_add_epi16(_mm256_srai_epi16::<2>(_mm256_adds_epi16(v, c)), c);
+			_mm256_srai_epi16::<6>(_mm256_add_epi16(v, _mm256_set1_epi16(32)))
+		};
+		// SAFETY: both are 32 bytes, of any bits.
+		unsafe { transmute(_mm256_packus_epi16(half(a[0], b[0], c[0]), half(a[1], b[1], c[1]))) }
+	}
 
 	#[inline]
 	#[target_feature(enable = "avx2")]
@@ -595,8 +770,67 @@ mod avx2 {
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon {
 	use core::arch::aarch64::*;
+	use core::mem::transmute;
 
-	use super::{Block, Levels, Quant, Strip};
+	use super::{Block, Levels, Quant, RUN, Strip, Taps, run, runs, start};
+
+	halves!(#[target_feature(enable = "neon")]);
+
+	#[inline]
+	#[target_feature(enable = "neon")]
+	fn taps([a, b, c, d, e, f]: [&[u8; RUN]; 6]) -> Taps {
+		let pair = |a: &[u8; RUN], b: &[u8; RUN]| {
+			type Run = [uint8x16_t; 2];
+			// SAFETY: both are 32 bytes, of any bits.
+			let (a, b) = unsafe { (transmute::<[u8; RUN], Run>(*a), transmute::<[u8; RUN], Run>(*b)) };
+			let lower = |a, b| vaddl_u8(vget_low_u8(a), vget_low_u8(b));
+			[
+				lower(a[0], b[0]),
+				vaddl_high_u8(a[0], b[0]),
+				lower(a[1], b[1]),
+				vaddl_high_u8(a[1], b[1]),
+			]
+		};
+		let (a, b, c) = (pair(a, f), pair(b, e), pair(c, d));
+		let sum = |i: usize| vmlsq_n_u16(vmlaq_n_u16(a[i], c[i], 20), b[i], 5);
+		// SAFETY: both are 64 bytes, of any bits.
+		unsafe { transmute([sum(0), sum(1), sum(2), sum(3)]) }
+	}
+
+	#[inline]
+	#[target_feature(enable = "neon")]
+	fn round(sums: Taps) -> [u8; RUN] {
+		// SAFETY: both are 64 bytes, of any bits.
+		let sums: [[int16x8_t; 2]; 2] = unsafe { transmute(sums) };
+		let half = |[lower, upper]: [int16x8_t; 2]| vqrshrun_high_n_s16::<5>(vqrshrun_n_s16::<5>(lower), upper);
+		// SAFETY: both are 32 bytes, of any bits.
+		unsafe { transmute([half(sums[0]), half(sums[1])]) }
+	}
+
+	/// The portable kernel's steps.
+	#[inline]
+	#[target_feature(enable = "neon")]
+	fn center([a, b, c, d, e, f]: [&Taps; 6]) -> [u8; RUN] {
+		let pair = |a: &Taps, b: &Taps| {
+			type Run = [int16x8_t; 4];
+			// SAFETY: both are 64 bytes, of any bits.
+			let (a, b) = unsafe { (transmute::<Taps, Run>(*a), transmute::<Taps, Run>(*b)) };
+			[
+				vaddq_s16(a[0], b[0]),
+				vaddq_s16(a[1], b[1]),
+				vaddq_s16(a[2], b[2]),
+				vaddq_s16(a[3], b[3]),
+			]
+		};
+		let (a, b, c) = (pair(a, f), pair(b, e), pair(c, d));
+		let sum = |i: usize| {
+			let v = vsubq_s16(vshrq_n_s16::<2>(vsubq_s16(a[i], b[i])), b[i]);
+			vsraq_n_s16::<2>(c[i], vqaddq_s16(v, c[i]))
+		};
+		let half = |i: usize| vqrshrun_high_n_s16::<6>(vqrshrun_n_s16::<6>(sum(i)), sum(i + 1));
+		// SAFETY: both are 32 bytes, of any bits.
+		unsafe { transmute([half(0), half(2)]) }
+	}
 
 	#[inline]
 	#[target_feature(enable = "neon")]

@@ -113,8 +113,9 @@ The lab's [Rust bindings](demo/wasm/src/lib.rs) live in a separate Cargo workspa
 ## Development
 
 For native timing, compression quality, and binary sizes including a decode-only WASM probe, see
-[`BENCHMARKS.md`](BENCHMARKS.md). The snapshot at `894d2e3f` predates H.264 screen-content search
-and Main profile encoding. Regenerate it on Linux with `nix develop --command just bench-report`.
+[`BENCHMARKS.md`](BENCHMARKS.md). The snapshot at `894d2e3f` predates H.264 screen-content search,
+Main profile encoding, and the encoder's half sample cache. Regenerate it on Linux with
+`nix develop --command just bench-report`.
 For [browser timings, pixel comparisons and the full WASM module size](demo/README.md#browser-measurements),
 run `nix develop .#demo --command just demo-test`.
 

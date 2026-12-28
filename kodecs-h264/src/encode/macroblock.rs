@@ -7,9 +7,10 @@ mod inter;
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
+use crate::PlaneRef;
 use crate::decode::intra::{self, Edges};
 use crate::decode::macroblock::{Context, Kind, Mb, raster};
-use crate::decode::mc::{self, PAD, Plane};
+use crate::decode::mc::{PAD, Plane};
 use crate::decode::picture::{Motion, Picture};
 use crate::decode::state::Mbs;
 use crate::decode::tables::chroma_qp;
@@ -18,6 +19,7 @@ use crate::syntax::Error;
 
 use super::bits::{Bits, SCALE};
 use super::cabac::Neighbour;
+use super::halves::Halves;
 use super::intra::Predictions;
 use super::kernels::{Block, Kernels, Levels, Quant};
 use super::rows::{self, Around};
@@ -25,40 +27,126 @@ use super::scroll::Scroll;
 use super::slice::Row;
 use super::transform::{quant_chroma_dc, quant_luma_dc};
 
-/// A frame's samples, padded to whole macroblocks by repeating the last column and row.
-#[derive(Debug, Default)]
-pub struct Source {
+/// A frame's samples, padded to whole macroblocks by repeating the last column and row. Only the
+/// macroblocks that reach past the frame are copied.
+#[derive(Debug)]
+pub struct Source<'a> {
 	/// Y, Cb, and Cr.
-	pub planes: [Vec<u8>; 3],
-	/// Each plane's row stride, its padded width.
-	pub strides: [usize; 3],
+	planes: [Padded<'a>; 3],
+	/// Whether the frame [looks](Self::looks_rendered) drawn by a computer.
+	pub rendered: bool,
+	/// The whole-sample vector [`complexity`] found each macroblock at, if it searched.
+	pub motion: Vec<[i32; 2]>,
 }
 
-/// One macroblock in how many [`Source::rendered`] counts, which divides no common picture's width in
+/// A plane of a [`Source`].
+#[derive(Debug)]
+struct Padded<'a> {
+	frame: Block<'a>,
+	/// The width and height of the macroblocks the frame has whole.
+	whole: (usize, usize),
+	/// Those right of them, each row a macroblock wide, then all below.
+	right: Vec<u8>,
+	below: Vec<u8>,
+	/// The padded width.
+	stride: usize,
+}
+
+impl<'a> Padded<'a> {
+	/// Pads `plane` to a multiple of `size` either way.
+	fn new(plane: &PlaneRef<'a>, size: usize) -> Self {
+		let whole = (plane.width / size * size, plane.height / size * size);
+		let stride = plane.width.next_multiple_of(size);
+		let copy = |out: &mut Vec<u8>, y: usize, from: usize| {
+			let row = &plane.data[y.min(plane.height - 1) * plane.stride..][..plane.width];
+			out.extend_from_slice(&row[from..]);
+			out.resize(out.len() + stride - plane.width, row[plane.width - 1]);
+		};
+		let (mut right, mut below) = (Vec::new(), Vec::new());
+		if stride > whole.0 {
+			right.reserve_exact(size * whole.1);
+			(0..whole.1).for_each(|y| copy(&mut right, y, whole.0));
+		}
+		if plane.height > whole.1 {
+			below.reserve_exact(stride * size);
+			(whole.1..whole.1 + size).for_each(|y| copy(&mut below, y, 0));
+		}
+		Self {
+			frame: Block {
+				data: plane.data,
+				stride: plane.stride,
+			},
+			whole,
+			right,
+			below,
+			stride,
+		}
+	}
+
+	/// The part of a macroblock from (`x`, `y`).
+	#[inline]
+	fn block(&self, x: usize, y: usize) -> Block<'_> {
+		let (data, x, y, stride) = if y >= self.whole.1 {
+			(&*self.below, x, y - self.whole.1, self.stride)
+		} else if x >= self.whole.0 {
+			(&*self.right, x - self.whole.0, y, self.stride - self.whole.0)
+		} else {
+			(self.frame.data, x, y, self.frame.stride)
+		};
+		Block {
+			data: &data[y * stride + x..],
+			stride,
+		}
+	}
+}
+
+/// One macroblock in how many [`Source::looks_rendered`] counts, which divides no common picture's width in
 /// macroblocks, so that every column counts.
 const SAMPLED: usize = 17;
 
-impl Source {
+impl<'a> Source<'a> {
+	/// The Y, Cb, and Cr planes of a frame of `width` by `height`, or `Range` where they aren't.
+	pub fn new(frame: &[PlaneRef<'a>; 3], (width, height): (usize, usize)) -> Result<Self, Error> {
+		for (index, plane) in frame.iter().enumerate() {
+			let shift = usize::from(index > 0);
+			let (width, height) = (width >> shift, height >> shift);
+			let span = (height - 1)
+				.checked_mul(plane.stride)
+				.and_then(|rows| rows.checked_add(width));
+			if (plane.width, plane.height) != (width, height)
+				|| plane.stride < width
+				|| span.is_none_or(|span| plane.data.len() < span)
+			{
+				return Err(Error::Range);
+			}
+		}
+		let [y, cb, cr] = frame;
+		let mut src = Self {
+			planes: [Padded::new(y, 16), Padded::new(cb, 8), Padded::new(cr, 8)],
+			rendered: false,
+			motion: Vec::new(),
+		};
+		src.rendered = src.looks_rendered((width.div_ceil(16), height.div_ceil(16)));
+		Ok(src)
+	}
+
 	/// Whether the frame looks drawn by a computer, as a screen capture does, rather than by a camera:
 	/// in most macroblocks, half the samples repeat the one to their left. A sensor's noise leaves few
 	/// repeats. On the raw sources, at least 84% of each captured frame's macroblocks have that many,
 	/// even scaled down, and at most 0.1% of each camera frame's.
 	///
-	/// Counts one macroblock in [`SAMPLED`].
-	pub fn rendered(&self) -> bool {
-		let (width, count) = (self.strides[0] / 16, self.planes[0].len() / 256);
-		let sampled = (0..count).step_by(SAMPLED);
+	/// Counts one macroblock in [`SAMPLED`] of `width` by `height`.
+	fn looks_rendered(&self, (width, height): (usize, usize)) -> bool {
+		let sampled = (0..width * height).step_by(SAMPLED);
 		let total = sampled.len();
 		let repeating = sampled.filter(|n| self.block(0, 16 * (n % width), 16 * (n / width)).repeats() >= 120);
 		2 * repeating.count() > total
 	}
 
-	/// The block at (`x`, `y`) of plane `index`.
+	/// The part of a macroblock from (`x`, `y`) of plane `index`.
+	#[inline]
 	fn block(&self, index: usize, x: usize, y: usize) -> Block<'_> {
-		Block {
-			data: &self.planes[index][y * self.strides[index] + x..],
-			stride: self.strides[index],
-		}
+		self.planes[index].block(x, y)
 	}
 }
 
@@ -75,23 +163,24 @@ fn block(plane: &Plane, x: usize, y: usize) -> Block<'_> {
 	}
 }
 
-/// A frame's luma complexity, the SATD rate control predicts its bits from. Each macroblock
-/// takes the least of its diagonal 4x4 blocks' SATD against their means, a cheap stand-in for
-/// intra prediction, and, with `reference`, its SATD against the reference at the best of a
-/// whole-sample search: zero motion and the left and upper macroblocks' vectors, refined a sample
-/// at a time while that helps, or with a [`Scroll`], one where it doesn't. The diagonal is a quarter of its blocks: rate control learns how
-/// this estimate scales to bits, so it needn't count every one.
+/// A frame's luma complexity, the SATD rate control predicts its bits from. Each macroblock takes the
+/// least of its diagonal 4x4 blocks' SATD against their means, a cheap stand-in for intra prediction,
+/// and, with `reference`, its SATD against the reference at the best of a whole-sample search: zero
+/// motion, the left and upper macroblocks' vectors, and the reference's own there, refined a sample at a
+/// time while that helps, or with a [`Scroll`], one where it doesn't. The diagonal is a quarter of its
+/// blocks: rate control learns how this estimate scales to bits, so it needn't count every one.
 ///
-/// Returns the sum so far after each row of macroblocks, the last the frame's, working on `threads`
-/// threads.
+/// Leaves the vectors in [`Source::motion`], and returns the sum so far after each row of macroblocks,
+/// the last the frame's, working on `threads` threads.
 pub fn complexity(
 	kernels: Kernels,
-	src: &Source,
+	src: &mut Source<'_>,
 	reference: Option<(&Picture, Option<&Scroll>)>,
 	(width_mbs, height_mbs): (usize, usize),
 	threads: usize,
 ) -> Vec<u64> {
 	let mut sums = Vec::with_capacity(height_mbs);
+	let mut motion = Vec::new();
 	let mut total = 0;
 	let ControlFlow::Continue(()) = rows::run(
 		&mut vec![(); threads],
@@ -108,37 +197,43 @@ pub fn complexity(
 			}
 			Some(sum)
 		},
-		|(), _, sum| {
+		|(), row, sum| {
 			total += sum;
 			sums.push(total);
+			if reference.is_some() {
+				motion.extend(row.done());
+			}
 			ControlFlow::<Infallible>::Continue(())
 		},
 	);
+	src.motion = motion;
 	sums
 }
 
-/// The [`complexity`] of the macroblock at (`x0`, `y0`), and the vector it is at, given the left
-/// and upper macroblocks'.
+/// The complexity of the macroblock at (`x0`, `y0`), and the vector it is at, given the left and upper
+/// macroblocks'.
 fn estimate(
 	kernels: Kernels,
-	src: &Source,
+	src: &Source<'_>,
 	reference: Option<(&Picture, Option<&Scroll>)>,
 	(x0, y0): (usize, usize),
 	[left, upper]: [[i32; 2]; 2],
 ) -> (u32, [i32; 2]) {
 	let samples = src.block(0, x0, y0).diagonal();
-	let mut flat = [0; 16];
-	for (b, flat) in flat.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-		let sum: u32 = samples
-			.iter()
-			.flat_map(|row| &row[4 * b..4 * b + 4])
-			.map(|&s| u32::from(s))
-			.sum();
-		*flat = [((sum + 8) / 16) as u8; 4];
-	}
-	let intra: u32 = kernels.satd(&samples, &[flat; 4]).iter().sum();
+	let intra = || {
+		let mut flat = [0; 16];
+		for (b, flat) in flat.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+			let sum: u32 = samples
+				.iter()
+				.flat_map(|row| &row[4 * b..4 * b + 4])
+				.map(|&s| u32::from(s))
+				.sum();
+			*flat = [((sum + 8) / 16) as u8; 4];
+		}
+		kernels.satd(&samples, &[flat; 4]).iter().sum::<u32>()
+	};
 	let Some((reference, scroll)) = reference else {
-		return (intra, [0, 0]);
+		return (intra(), [0, 0]);
 	};
 	let plane = &reference.planes[0];
 	// Within the padding motion compensation reads.
@@ -156,40 +251,60 @@ fn estimate(
 		kernels.satd(&samples, &block.diagonal()).iter().sum::<u32>()
 	};
 	let within = |mv: &[i32; 2]| range[0].contains(&mv[0]) && range[1].contains(&mv[1]);
-	let mut best = [[0, 0], left, upper]
-		.into_iter()
-		.filter(within)
-		.map(|mv| (cost(mv), mv))
-		.min()
-		.unwrap_or((u32::MAX, [0, 0]));
-	for _ in 0..SEARCH_STEPS {
-		let [x, y] = best.1;
-		let step = [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]]
-			.into_iter()
-			.filter(within)
-			.map(|mv| (cost(mv), mv))
-			.min()
-			.filter(|step| step.0 < best.0);
-		let Some(step) = step else { break };
-		best = step;
+	let mut best = (u32::MAX, [0, 0]);
+	let temporal = reference.motion.mv[y0 / 16 * (plane.width / 16) + x0 / 16][0][0].map(|v| (i32::from(v) + 2) >> 2);
+	let seeds = [[0, 0], left, upper, temporal];
+	for (i, mv) in seeds.iter().enumerate() {
+		if within(mv) && !seeds[..i].contains(mv) {
+			best = best.min((cost(*mv), *mv));
+		}
 	}
-	// Where local search fails, try the one scroll the block's sums match best.
+	let mut last = None;
+	for _ in 0..SEARCH_STEPS {
+		if best.0 <= MATCH {
+			break;
+		}
+		let from @ (_, [x, y]) = best;
+		for mv in [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]] {
+			// The vector it just left already lost to this one.
+			if within(&mv) && Some(mv) != last {
+				let step = (cost(mv), mv);
+				if step.0 < from.0 {
+					best = best.min(step);
+				}
+			}
+		}
+		if best == from {
+			break;
+		}
+		last = Some(from.1);
+	}
+	// An exact match, as most of a still screen is, needs no other estimate.
+	if best.0 == 0 {
+		return best;
+	}
+	let intra = intra();
+	// Where local search fails, try the one scroll the block's sums match best. As in the macroblock's own
+	// search, a slightly better match far off isn't its motion.
 	if let Some(scroll) = scroll
 		&& 2 * best.0 > intra
 		&& best.0.min(intra) > MATCH
 		&& let Some((_, mv)) = scroll.nearest(plane, src.block(0, x0, y0), (x0, y0))
 	{
-		best = best.min((cost(mv), mv));
+		let far = cost(mv);
+		if far < best.0 / 8 * 5 {
+			best = (far, mv);
+		}
 	}
 	(intra.min(best.0), best.1)
 }
 
-/// The SATD of a block's 64 samples two levels off, at which [`complexity`]'s search has a match. A still
-/// frame's error is less, and is what's left to code of it rather than motion.
+/// The SATD of a block's 64 samples two levels off, at which [`complexity`]'s search has a match and stops.
+/// A still frame's error is less, and is what's left to code of it rather than motion.
 const MATCH: u32 = 256;
 
 /// The most single-sample steps [`complexity`]'s search takes from its best candidate.
-const SEARCH_STEPS: usize = 4;
+const SEARCH_STEPS: usize = 2;
 
 /// Scales a 4x4 block's `levels`, from scan position 1 where the DC coefficient `dc` was coded
 /// apart, and adds their inverse transform to the prediction at (`x`, `y`) of `plane`.
@@ -244,6 +359,11 @@ pub struct Coded {
 }
 
 impl Coded {
+	/// Whether the macroblock isn't skipped and has a vector between whole samples.
+	pub fn fractional(&self) -> bool {
+		!self.syntax.skipped() && self.mv.is_some_and(|mv| mv.as_flattened().iter().any(|v| v % 4 != 0))
+	}
+
 	/// Records macroblock `addr` of the picture `tag` for the deblocking filter and the next
 	/// picture's motion search.
 	pub fn store(&self, addr: usize, tag: u64, motion: &mut Motion, mbs: &mut Mbs) {
@@ -266,9 +386,11 @@ impl Coded {
 /// What coding one row of a picture's macroblocks needs.
 pub struct Coder<'a> {
 	/// The frame being coded.
-	pub src: &'a Source,
+	pub src: &'a Source<'a>,
 	/// The picture a P picture predicts from.
 	pub reference: Option<&'a Picture>,
+	/// Its half samples.
+	pub halves: &'a Halves,
 	/// What finds macroblocks scrolled from `reference`, in a [rendered](Source::rendered) frame.
 	pub scroll: Option<&'a Scroll>,
 	/// The row's index.
@@ -291,8 +413,6 @@ pub struct Coder<'a> {
 	pub inter: Quant,
 	pub inter_chroma: Quant,
 	pub kernels: Kernels,
-	/// The decoder's interpolation kernels.
-	pub mc: &'a mc::Kernels,
 	/// Vertical motion limit in quarter samples.
 	pub max_vmv: i32,
 }
@@ -661,3 +781,6 @@ impl Coder<'_> {
 		}
 	}
 }
+
+#[cfg(test)]
+mod test;

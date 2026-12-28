@@ -10,7 +10,7 @@ encoder determinism, clean-room compliance, and offline crates.io `.rs`
 packaging intact.
 
 Non-goals are implementing half-pel encoder caching, complexity ME reuse, and a
-64-bit `BitWriter` ([encoder speed](/quest/m2/kodecs-h264-encoder-speed.md)),
+64-bit `BitWriter` (landed in [#733](https://github.com/moq-dev/kodecs/pull/733)),
 opt-in Main/CABAC encoding (landed in [#719](https://github.com/moq-dev/kodecs/pull/719)),
 or breaking public API redesign ([API spike](/quest/m2/kodecs-h264-api-spike.md))
 from scratch if they have not yet landed — however, if any of those unblocked

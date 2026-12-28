@@ -176,6 +176,11 @@ pub struct Neighbour {
 }
 
 impl Neighbour {
+	/// Whether the macroblock is skipped.
+	pub fn skipped(&self) -> bool {
+		!self.coded
+	}
+
 	/// The increments of the contexts of the first bin of `mvd`'s components, for the partition between
 	/// `left` and `above`, each with the `Abs(mvd)` there (9.3.3.1.1.7).
 	fn mvd_contexts(left: [u8; 2], above: [u8; 2]) -> [usize; 2] {

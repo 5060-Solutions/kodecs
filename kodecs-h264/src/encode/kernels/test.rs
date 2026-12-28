@@ -46,6 +46,18 @@ mod scalar {
 		std::array::from_fn(|at| (0..16).map(|i| CF[at / 4][i / 4] * r[i] * CF[at % 4][i % 4]).sum())
 	}
 
+	/// The half samples `b`, `h`, and `j` of the whole sample at (`x`, 2) of `rows` (8-4 to 8-9).
+	pub fn halves(rows: [&[u8]; 6], x: usize) -> [u8; 3] {
+		let tap = |s: [i32; 6]| s[0] - 5 * s[1] + 20 * s[2] + 20 * s[3] - 5 * s[4] + s[5];
+		let across = |y: usize| tap(std::array::from_fn(|k| rows[y][x + k - 2].into()));
+		let clip = |v: i32| v.clamp(0, 255) as u8;
+		[
+			clip((across(2) + 16) >> 5),
+			clip((tap(rows.map(|row| row[x].into())) + 16) >> 5),
+			clip((tap(std::array::from_fn(across)) + 512) >> 10),
+		]
+	}
+
 	pub fn quantize(src: &Strip, pred: &Strip, qp: i32, dc: bool, rounding: i64) -> Levels {
 		let mut levels = Levels {
 			rows: [[0; 16]; 4],
@@ -224,6 +236,66 @@ fn round_trips_through_the_decoder() {
 						"qp {qp}: error {err} over step {step}"
 					);
 				}
+			}
+		}
+	}
+}
+
+/// The `b`, `h`, and `j` of each whole sample of the third of `rows`, less two before them and three after.
+fn halves(kernels: Kernels, rows: [&[u8]; 6]) -> Vec<[u8; 3]> {
+	let len = rows[0].len() - 5;
+	let sums = rows.map(|row| {
+		let mut sums = vec![[0; RUN]; runs(len)];
+		kernels.across(row, &mut sums);
+		sums
+	});
+	let mut out = [0; 3].map(|_| vec![0; len]);
+	kernels.halves(
+		rows.map(|row| &row[2..][..len]),
+		sums.each_ref().map(|sums| sums.as_slice()),
+		out.each_mut().map(|out| out.as_mut_slice()),
+	);
+	(0..len).map(|x| std::array::from_fn(|kind| out[kind][x])).collect()
+}
+
+/// A row's half samples match the scalar twin's, of any samples and of the furthest ones apart, whose
+/// sums reach furthest.
+#[test]
+fn halves_match_the_scalar_twin() {
+	let mut rng = Rng::new(3);
+	for n in 0..600 {
+		let len = 32 + rng.below(100) as usize;
+		let rows: [Vec<u8>; 6] = std::array::from_fn(|_| {
+			(0..len + 5)
+				.map(|_| match n % 2 {
+					0 => rng.next() as u8,
+					_ => 255 * rng.below(2) as u8,
+				})
+				.collect()
+		});
+		let rows: [&[u8]; 6] = std::array::from_fn(|y| rows[y].as_slice());
+		for kernels in Kernels::all() {
+			for (x, got) in halves(kernels, rows).into_iter().enumerate() {
+				assert_eq!(got, scalar::halves(rows, x + 2), "{kernels:?} at {x} of {len}");
+			}
+		}
+	}
+}
+
+/// The column pattern whose center sample passes both ends of a word on the way.
+#[test]
+fn center_saturates_to_the_clip() {
+	for flip in [0, 255] {
+		// Rows and columns 1 and 4 against the rest.
+		let rows: [Vec<u8>; 6] = std::array::from_fn(|y| {
+			(0..64)
+				.map(|x| (255 * u8::from([1, 4].contains(&y) ^ [1, 4].contains(&(x % 6)))) ^ flip)
+				.collect()
+		});
+		let rows: [&[u8]; 6] = std::array::from_fn(|y| rows[y].as_slice());
+		for kernels in Kernels::all() {
+			for (x, got) in halves(kernels, rows).into_iter().enumerate() {
+				assert_eq!(got, scalar::halves(rows, x + 2), "{kernels:?} at {x}");
 			}
 		}
 	}

@@ -2,9 +2,9 @@
 //! macroblock. Two consecutive macroblocks have at most 8 vectors, under the least `MaxMvsPer2Mb`
 //! (Table A-1), which smaller partitions would have to count towards.
 
-use super::{Around, Coded, Coder, at, block, start};
+use super::{Around, Coded, Coder, at, start};
 use crate::decode::macroblock::{Kind, MVD_MAX, MVD_MIN, Mb};
-use crate::decode::mc::{self, PAD};
+use crate::decode::mc::PAD;
 use crate::decode::picture::Picture;
 use crate::decode::slice::inter::chroma_padded;
 use crate::decode::tables::chroma_qp;
@@ -231,24 +231,38 @@ impl<'a> Coder<'a> {
 			contexts,
 		}
 	}
+
+	/// The prediction of the `size` luma block at (`x`, `y`) of the row, in `scratch` unless the
+	/// reference's samples hold it.
+	fn luma<'b>(
+		&self,
+		(x, y): (usize, usize),
+		size: (usize, usize),
+		reference: &'b Picture,
+		mv: Mv,
+		scratch: &'b mut [u8; 256],
+	) -> Block<'b>
+	where
+		'a: 'b,
+	{
+		let at = (x, 16 * self.y + y);
+		self.halves.block(&reference.planes[0], at, size, mv, scratch)
+	}
 }
 
 impl Coder<'_> {
-	/// Predicts the `w` by `h` luma block at (`x`, `y`) of the row.
-	fn predict_luma(&mut self, (x, y): (usize, usize), (w, h): (usize, usize), reference: &Picture, mv: Mv) {
+	/// Predicts the `size` luma block at (`x`, `y`) of the row.
+	fn predict_luma(&mut self, (x, y): (usize, usize), size: (usize, usize), reference: &Picture, mv: Mv) {
 		let dst = &mut self.planes[0];
 		let start = at(dst, x, y);
-		mc::predict(
-			self.mc,
+		let place = (x, 16 * self.y + y);
+		self.halves.predict(
+			&reference.planes[0],
+			place,
+			size,
+			mv,
 			&mut dst.data[start..],
 			dst.stride,
-			&reference.planes[0],
-			x,
-			16 * self.y + y,
-			w,
-			h,
-			mv[0],
-			mv[1],
 		);
 	}
 
@@ -285,22 +299,19 @@ impl Coder<'_> {
 		})
 	}
 
-	/// The SATD of the luma prediction in the row of the 8x8 block at (`x`, `y`).
-	fn satd8(&self, x: usize, y: usize) -> u32 {
-		self.kernels.satd8(self.source(0, x, y), block(&self.planes[0], x, y))
-	}
-
 	/// Search in quarter-sample units, after [`probe_skip`](Self::probe_skip) of the predictors' skip
-	/// vector. The predictors, rounded to whole samples, lead a small diamond by SAD straight from the
-	/// reference, and where that finds no match in a rendered frame, a scan for a scroll. Then its best competes by SATD
-	/// with the unrounded predictor, before half and quarter-sample refinement.
-	pub(super) fn search<'a>(&mut self, x: usize, reference: &'a Picture, predictors: Predictors) -> Candidate<'a> {
+	/// vector. The predictors, rounded to whole samples, and the frame's estimated motion lead a small
+	/// diamond by SAD straight from the reference, and where that finds no match in a rendered frame, a
+	/// scan for a scroll. Then its best competes by SATD with the unrounded predictor, before half and
+	/// quarter-sample refinement.
+	pub(super) fn search<'a>(&self, x: usize, reference: &'a Picture, predictors: Predictors) -> Candidate<'a> {
 		// The skip vector's prediction is still in the row.
 		let skip = self.satd16(x, u32::MAX);
 		let y = 16 * self.y;
 		let Predictors { mvp, .. } = predictors;
 		let plane = &reference.planes[0];
-		let temporal = reference.motion.mv[y / 16 * (plane.width / 16) + x / 16][0][0].map(i32::from);
+		let addr = y / 16 * (plane.width / 16) + x / 16;
+		let temporal = reference.motion.mv[addr][0][0].map(i32::from);
 		let range = self.range(predictors.contexts);
 
 		let src = self.src.block(0, x, y);
@@ -332,7 +343,8 @@ impl Coder<'_> {
 		};
 		let mut best = (u32::MAX, [0, 0]);
 		let near = [predictors.left[0], predictors.above[0], predictors.corner[0]].map(Option::unwrap_or_default);
-		let seeds = [mvp, near[0], near[1], near[2], temporal, [0, 0]]
+		let estimate = self.src.motion.get(addr).map_or(mvp, |mv| mv.map(|v| 4 * v));
+		let seeds = [mvp, near[0], near[1], near[2], temporal, [0, 0], estimate]
 			.map(|v| std::array::from_fn(|i| ((v[i] + 2) & !3).min(range.max[i] - 4).clamp(padded[i].0, padded[i].1)));
 		for (i, &mv) in seeds.iter().enumerate() {
 			if !seeds[..i].contains(&mv) {
@@ -359,10 +371,11 @@ impl Coder<'_> {
 		}
 
 		let whole = best;
+		let mut scratch = [0; 256];
 		let mut satd = |mv: Mv, limit: u32| {
 			let bits = range.cost(mv, mvp)?;
-			self.predict_luma((x, 0), (16, 16), reference, mv);
-			Some(self.satd16(x, limit.saturating_sub(bits)) + bits)
+			let pred = self.luma((x, 0), (16, 16), reference, mv, &mut scratch);
+			Some(kernels.satd16(src, pred, limit.saturating_sub(bits)) + bits)
 		};
 		best = (u32::MAX, [0, 0]);
 		keep(&mut best, whole.1, satd(whole.1, u32::MAX));
@@ -394,7 +407,7 @@ impl Coder<'_> {
 
 	/// Splits `candidate` into partitions where that costs less. Each quadrant looks around the whole's
 	/// vector and the best the whole's search tried for it, then pairs of them share one's vector.
-	pub(super) fn split(&mut self, x: usize, candidate: &mut Candidate<'_>) {
+	pub(super) fn split(&self, x: usize, candidate: &mut Candidate<'_>) {
 		let split: u32 = candidate.quads.iter().map(|q| q.0).sum();
 		if split + SPLIT_BITS * self.lambda >= candidate.sad || candidate.cost <= SPLIT_FLOOR * self.lambda {
 			return;
@@ -406,10 +419,11 @@ impl Coder<'_> {
 		// Each quadrant's vector, and its SATD there.
 		let mut mvs = [[0; 2]; 4];
 		let mut costs = [0; 4];
+		let mut scratch = [0; 256];
 		let mut satd = |q: usize, mv: Mv| {
 			let (dx, dy) = corner(q);
-			self.predict_luma((x + dx, dy), (8, 8), reference, mv);
-			self.satd8(x + dx, dy)
+			let pred = self.luma((x + dx, dy), (8, 8), reference, mv, &mut scratch);
+			self.kernels.satd8(self.source(0, x + dx, dy), pred)
 		};
 		let mut total = range.lambda * (Shape::Quarters.bits() - Shape::Whole.bits());
 		for q in 0..4 {

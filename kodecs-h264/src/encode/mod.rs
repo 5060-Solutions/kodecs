@@ -4,6 +4,7 @@ mod bits;
 mod cabac;
 pub(crate) mod cavlc;
 mod colour;
+mod halves;
 mod intra;
 mod kernels;
 mod macroblock;
@@ -23,7 +24,7 @@ use std::sync::{Mutex, PoisonError};
 use crate::PlaneRef;
 use crate::decode::deblock;
 use crate::decode::macroblock::{Context, Mb};
-use crate::decode::mc::{self, PAD, Plane};
+use crate::decode::mc::{PAD, Plane};
 use crate::decode::picture::{Format, Picture};
 use crate::decode::state::{Mbs, SliceParams};
 use crate::decode::tables::chroma_qp;
@@ -35,6 +36,7 @@ use crate::syntax::{
 
 use bits::Bits;
 use cabac::Overflow;
+use halves::Halves;
 use kernels::{INTRA, Kernels, Quant};
 use macroblock::{Coder, Source};
 use rate::Control;
@@ -169,15 +171,16 @@ pub struct Encoder {
 	sps: Sps,
 	pps: Pps,
 	spend: Spend,
-	src: Source,
 	pic: Picture,
 	/// The last successfully coded picture, deblocked and extended for motion compensation.
 	reference: Picture,
+	/// The half samples of `reference`'s luma.
+	halves: Halves,
+	/// How many macroblocks of each row of `pic` are [`fractional`](macroblock::Coded::fractional).
+	fractional: Vec<usize>,
 	/// What finds macroblocks scrolled from `reference`, of a rendered P picture.
 	scroll: Scroll,
 	kernels: Kernels,
-	/// The decoder's interpolation kernels.
-	mc: mc::Kernels,
 	max_vmv: i32,
 	frame_num: u32,
 	idr_pic_id: u32,
@@ -276,6 +279,8 @@ impl Encoder {
 			.entropy_coding_mode(cabac)
 			.build()?;
 		let format = Format::new(&sps)?;
+		let reference = Picture::new(&format, 0);
+		let kernels = Kernels::detect();
 		let width = 16 * width_mbs as usize;
 		let threads = rows::most(width_mbs as usize, height_mbs as usize).min(config.threads.get());
 		let workers = std::iter::repeat_with(|| Worker {
@@ -289,10 +294,11 @@ impl Encoder {
 			config,
 			spend,
 			pic: Picture::new(&format, 0),
-			reference: Picture::new(&format, 0),
+			halves: Halves::new(&reference.planes[0], kernels),
+			reference,
+			fractional: vec![0; height_mbs as usize],
 			scroll: Scroll::default(),
-			kernels: Kernels::detect(),
-			mc: mc::Kernels::detect(),
+			kernels,
 			// MaxVmvR in quarter samples (Table A-1).
 			max_vmv: 4 * match level {
 				Level::L1 | Level::L1B => 64,
@@ -305,7 +311,6 @@ impl Encoder {
 			idr_pic_id: 0,
 			sps,
 			pps,
-			src: Source::default(),
 			mbs: Mbs::default(),
 			frames: 0,
 			workers,
@@ -356,20 +361,19 @@ impl Encoder {
 	/// Fails with `Range` when the planes are not the configured size.
 	pub fn encode(&mut self, frame: [PlaneRef<'_>; 3], key: bool, out: &mut Vec<u8>) -> Result<(), Error> {
 		let (width_mbs, height_mbs) = (self.sps.width_mbs as usize, self.sps.height_mbs as usize);
-		self.load(&frame, width_mbs, height_mbs)?;
+		let mut src = Source::new(&frame, (self.config.width as usize, self.config.height as usize))?;
 		let idr = self.frames == 0 || key;
 		let frame_num = if idr { 0 } else { self.frame_num };
-		let rendered = self.src.rendered();
-		if rendered && !idr {
+		if src.rendered && !idr {
 			self.scroll.reset();
 		}
 		let (mut qp, complexity) = match &self.spend {
 			Spend::Fixed(qp) => (*qp, Vec::new()),
 			Spend::Rate(control) => {
-				let reference = (!idr).then_some((&self.reference, rendered.then_some(&self.scroll)));
+				let reference = (!idr).then_some((&self.reference, src.rendered.then_some(&self.scroll)));
 				let complexity = macroblock::complexity(
 					self.kernels,
-					&self.src,
+					&mut src,
 					reference,
 					(width_mbs, height_mbs),
 					self.workers.len(),
@@ -391,7 +395,7 @@ impl Encoder {
 			let over = |rows: usize, bits: usize| {
 				bits as f64 > limit && 2 * complexity[rows - 1] >= complexity[complexity.len() - 1]
 			};
-			let rows = self.picture(idr, frame_num, qp, rendered, over, out)?;
+			let rows = self.picture(&src, idr, frame_num, qp, over, out)?;
 			let Spend::Rate(control) = &mut self.spend else {
 				break;
 			};
@@ -409,6 +413,7 @@ impl Encoder {
 		}
 		self.pic.extend();
 		std::mem::swap(&mut self.pic, &mut self.reference);
+		self.halves.reset(&self.fractional, width_mbs);
 		if idr {
 			self.idr_pic_id ^= 1;
 		}
@@ -417,19 +422,19 @@ impl Encoder {
 		Ok(())
 	}
 
-	/// Codes the loaded frame, `rendered` or not, at `qp` into the picture, appending its access unit to `out`. Stops
-	/// after the first row of macroblocks where `over`, given the rows coded and their bits, is true,
-	/// writing nothing and returning both.
+	/// Codes `src` at `qp` into the picture, appending its access unit to `out`. Stops after the first
+	/// row of macroblocks where `over`, given the rows coded and their bits, is true, writing nothing
+	/// and returning both.
 	fn picture(
 		&mut self,
+		src: &Source<'_>,
 		idr: bool,
 		frame_num: u32,
 		qp: u8,
-		rendered: bool,
 		over: impl Fn(usize, usize) -> bool + Sync,
 		out: &mut Vec<u8>,
 	) -> Result<Option<(usize, usize)>, Error> {
-		let mut attempt = |exact| self.attempt(idr, frame_num, qp, rendered, exact, &over, out);
+		let mut attempt = |exact| self.attempt(src, idr, frame_num, qp, exact, &over, out);
 		let coded = match attempt(false) {
 			// Rare: a macroblock near the most bits it may take, after rows that taught CABAC to expect another.
 			Err(Stop::Overflow) => attempt(true),
@@ -451,10 +456,10 @@ impl Encoder {
 	#[expect(clippy::too_many_arguments, reason = "a picture's parameters, and how to attempt it")]
 	fn attempt(
 		&mut self,
+		src: &Source<'_>,
 		idr: bool,
 		frame_num: u32,
 		qp: u8,
-		rendered: bool,
 		exact: bool,
 		over: &(impl Fn(usize, usize) -> bool + Sync),
 		out: &mut Vec<u8>,
@@ -493,7 +498,7 @@ impl Encoder {
 			left: [-1; 8],
 			top: [-1; 8],
 		};
-		let (lambda, rounding) = if rendered && qp > MIN_RENDERED_QP {
+		let (lambda, rounding) = if src.rendered && qp > MIN_RENDERED_QP {
 			RENDERED
 		} else {
 			(1.0, INTRA)
@@ -511,10 +516,15 @@ impl Encoder {
 			width_mbs,
 			height_mbs,
 			|worker, row| {
+				// One thread does better to interpolate each band just before it reads it.
+				if !idr && threads > 1 {
+					self.halves.fill(&self.reference.planes[0]);
+				}
 				let mut coder = Coder {
-					src: &self.src,
+					src,
 					reference: (!idr).then_some(&self.reference),
-					scroll: rendered.then_some(&self.scroll),
+					halves: &self.halves,
+					scroll: src.rendered.then_some(&self.scroll),
 					y: row.y,
 					planes: &mut worker.planes,
 					qp: qp.into(),
@@ -526,7 +536,6 @@ impl Encoder {
 					inter: Quant::new(qp.into(), true, rounding),
 					inter_chroma: Quant::new(chroma_qp(qp.into()), false, rounding),
 					kernels: self.kernels,
-					mc: &self.mc,
 					max_vmv: self.max_vmv,
 				};
 				worker
@@ -554,6 +563,7 @@ impl Encoder {
 				if over(rows, bits) {
 					return ControlFlow::Break(Stop::Over(rows, bits));
 				}
+				self.fractional[row.y] = row.done().filter(|coded| coded.fractional()).count();
 				for (addr, coded) in (row.y * width_mbs..).zip(row.done()) {
 					coded.store(addr, self.pic.tag, &mut self.pic.motion, &mut self.mbs);
 				}
@@ -576,36 +586,6 @@ impl Encoder {
 			self.pps.write(3, out)?;
 		}
 		nal(header, &slice.finish(width_mbs * height_mbs)?, out)?;
-		Ok(())
-	}
-
-	/// Copies `frame` into the source, padded to whole macroblocks.
-	fn load(&mut self, frame: &[PlaneRef<'_>; 3], width_mbs: usize, height_mbs: usize) -> Result<(), Error> {
-		for (index, plane) in frame.iter().enumerate() {
-			let shift = usize::from(index > 0);
-			let (width, height) = (
-				self.config.width as usize >> shift,
-				self.config.height as usize >> shift,
-			);
-			let span = (height - 1)
-				.checked_mul(plane.stride)
-				.and_then(|rows| rows.checked_add(width));
-			if (plane.width, plane.height) != (width, height)
-				|| plane.stride < width
-				|| span.is_none_or(|span| plane.data.len() < span)
-			{
-				return Err(Error::Range);
-			}
-			let (stride, rows) = ((16 * width_mbs) >> shift, (16 * height_mbs) >> shift);
-			let out = &mut self.src.planes[index];
-			out.clear();
-			for row in 0..rows {
-				let src = &plane.data[row.min(height - 1) * plane.stride..][..width];
-				out.extend_from_slice(src);
-				out.resize(out.len() + stride - width, src[width - 1]);
-			}
-			self.src.strides[index] = stride;
-		}
 		Ok(())
 	}
 

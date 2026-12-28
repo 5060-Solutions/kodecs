@@ -18,6 +18,8 @@ mod sps;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod write;
 
+#[cfg(feature = "decode")]
+pub(crate) use bits::next_zero;
 pub use bits::{BitReader, Error, escape, unescape, unescape_prefix};
 pub use nal::{Nalu, NaluHeader, NaluType, split_annex_b};
 pub use parser::{Parser, Unit};

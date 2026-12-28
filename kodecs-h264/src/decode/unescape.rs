@@ -1,6 +1,6 @@
 //! Emulation prevention removed as a NAL unit's bytes arrive (7.4.1).
 
-use crate::syntax::Error;
+use crate::syntax::{Error, next_zero};
 
 /// Turns a NAL unit's payload into its RBSP a piece at a time: the RBSP
 /// [`unescape`](crate::unescape) gives for the whole payload less its trailing zero bytes,
@@ -24,10 +24,7 @@ impl Unescaper {
 		while let Some((&byte, after)) = rest.split_first() {
 			if self.zeros == 0 && !self.three {
 				// Most bytes need no state: copy up to the next zero at once.
-				let words = rest.as_chunks::<16>().0.iter();
-				let skip = 16 * words.take_while(|word| !word.contains(&0)).count();
-				let run = rest[skip..].iter().position(|&b| b == 0);
-				let run = run.map_or(rest.len(), |run| skip + run);
+				let run = next_zero(rest, 0);
 				if run > 0 {
 					out.extend_from_slice(&rest[..run]);
 					rest = &rest[run..];

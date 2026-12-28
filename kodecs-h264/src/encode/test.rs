@@ -257,12 +257,14 @@ fn exact_pass_decodes() {
 		let mut rng = Rng::new(qp.into());
 		for n in 0..4 {
 			let frame = Frame::new(width, height, n, &mut rng);
-			encoder.load(&frame.planes(), width / 16, height / 16).unwrap();
+			let frame = frame.planes();
+			let src = Source::new(&frame, (width, height)).unwrap();
 			let mut au = Vec::new();
-			let coded = encoder.attempt(n == 0, n as u32, qp, false, true, &|_, _| false, &mut au);
+			let coded = encoder.attempt(&src, n == 0, n as u32, qp, true, &|_, _| false, &mut au);
 			assert!(coded.is_ok());
 			encoder.pic.extend();
 			std::mem::swap(&mut encoder.pic, &mut encoder.reference);
+			encoder.halves.reset(&encoder.fractional, width / 16);
 			encoder.frames += 1;
 			let mut rest = au.as_slice();
 			while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
@@ -1029,13 +1031,7 @@ fn splits_partitions() {
 #[test]
 fn tells_rendered_frames() {
 	let (width, height) = (320usize, 240usize);
-	let mut encoder = Encoder::new(Config::new(width as u32, height as u32, (30, 1))).unwrap();
-	let mut rendered = |frame: &Frame| {
-		encoder
-			.load(&frame.planes(), width.div_ceil(16), height.div_ceil(16))
-			.unwrap();
-		encoder.src.rendered()
-	};
+	let rendered = |frame: &Frame| Source::new(&frame.planes(), (width, height)).unwrap().rendered;
 	assert!(rendered(&text(width, height, |_, _| [0, 0])));
 	let mut rng = Rng::new(1);
 	for noise in [4, 16, 256] {
