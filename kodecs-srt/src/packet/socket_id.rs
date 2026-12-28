@@ -11,8 +11,9 @@ pub(crate) struct SocketId(pub(crate) u32);
 impl Distribution<SocketId> for StandardUniform {
 	fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> SocketId {
 		loop {
-			if let Some(id) = std::num::NonZeroU32::new(rng.next_u32()) {
-				return SocketId(id.get());
+			let id = rng.next_u32();
+			if crate::api::valid_socket(id) {
+				return SocketId(id);
 			}
 		}
 	}

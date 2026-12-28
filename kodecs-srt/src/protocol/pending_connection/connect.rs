@@ -1,6 +1,9 @@
 use std::net::{IpAddr, SocketAddr};
 
-use crate::Instant;
+use crate::{
+	Instant,
+	api::{self, Phase, Step},
+};
 
 use ConnectError::*;
 
@@ -16,7 +19,7 @@ use crate::{
 
 use super::{
 	ConnectError, HandshakeError,
-	hsv5::{MIN_PACKET_SIZE, StartedInitiator, segment_size, start_hsv5_initiation},
+	hsv5::{Reply, StartedInitiator, start_hsv5_initiation},
 };
 
 /// Initial state before the induction packet has been sent.
@@ -161,18 +164,15 @@ impl Connect<InductionWait> {
 
 	/// Take a packet from `from` while waiting for the listener's induction response.
 	pub(crate) fn handle_packet(mut self, packet: Packet, from: SocketAddr, now: Instant) -> InductionStep {
-		if packet.dest_sockid() != self.local_sockid {
+		if !api::addressed(self.local_sockid.0, packet.dest_sockid().0) {
 			return InductionStep::Pending(self);
 		}
-		let control = match packet {
-			Packet::Control(control) => control,
-			Packet::Data(data) => return InductionStep::NotHandled(self, ControlExpected(data)),
+		let info = match super::handshake(packet) {
+			Ok((_, shake)) => shake,
+			Err(e) => return InductionStep::NotHandled(self, e),
 		};
-		let ControlTypes::Handshake(info) = control.control_type else {
-			return InductionStep::NotHandled(self, HandshakeExpected);
-		};
-		match (info.shake_type, &info.info) {
-			(ShakeType::Induction, HandshakeVsInfo::V5 { .. }) if from == self.remote => {
+		match api::advance(Phase::Induction, (&info).into(), from == self.remote) {
+			Step::SendConclusion => {
 				let (hsv5, initiator) = start_hsv5_initiation(
 					self.init_settings.clone(),
 					self.streamid.as_deref().cloned(),
@@ -205,13 +205,11 @@ impl Connect<InductionWait> {
 				});
 				InductionStep::Concluding(next, Packet::Control(packet))
 			}
-			(ShakeType::Induction, HandshakeVsInfo::V5 { .. }) => {
+			Step::WrongHost => {
 				let expected = self.remote;
 				InductionStep::NotHandled(self, UnexpectedHost(expected, from))
 			}
-			(ShakeType::Induction, version) => {
-				InductionStep::NotHandled(self, UnsupportedProtocolVersion(version.version()))
-			}
+			Step::WrongVersion => InductionStep::NotHandled(self, UnsupportedProtocolVersion(info.info.version())),
 			_ => InductionStep::NotHandled(self, InductionExpected),
 		}
 	}
@@ -237,116 +235,40 @@ impl Connect<ConclusionWait> {
 		from: SocketAddr,
 		now: Instant,
 	) -> Result<ConclusionStep, HandshakeError> {
-		if packet.dest_sockid() != self.local_sockid {
+		if !api::addressed(self.local_sockid.0, packet.dest_sockid().0) {
 			return Ok(ConclusionStep::Pending(self));
 		}
-		Ok(match packet {
-			Packet::Control(control) => match control.control_type {
-				ControlTypes::Handshake(shake) => {
-					let ts = control.timestamp;
-					// libsrt can rebuild a reply to a retry with a zero cookie.
-					if (shake.syn_cookie != 0 && shake.syn_cookie != self.state.syn_cookie)
-						|| shake.init_seq_num != self.state.init_seq_num
-					{
-						return Ok(ConclusionStep::Pending(self));
-					}
-					match (shake.shake_type, shake.info.version(), from) {
-						(ShakeType::Conclusion, 5, from) if from == self.remote => {
-							if self.init_settings.max_flow_size.min(shake.max_flow_size).0 == 0 {
-								return Err(HandshakeError::FlowWindow);
-							}
-							// A listener that answers with what this crate can't speak never will.
-							match &shake.info {
-								// Discard a malformed response like any other parse error.
-								HandshakeVsInfo::V5(HsV5Info {
-									oversized_sid: true, ..
-								}) => {
-									return Ok(ConclusionStep::Pending(self));
-								}
-								HandshakeVsInfo::V5(HsV5Info {
-									unsupported: Some(unsupported),
-									..
-								}) => return Err(HandshakeError::Unsupported(*unsupported)),
-								_ if segment_size(&self.init_settings, shake.max_segment_size) < MIN_PACKET_SIZE => {
-									return Err(HandshakeError::PacketSize(shake.max_segment_size.0));
-								}
-								_ if !self.state.initiator.accepts_key_material(&shake.info) => {
-									return Err(HandshakeError::Encryption);
-								}
-								_ => {}
-							}
-
-							let Self {
-								remote,
-								local_addr,
-								init_settings,
-								streamid,
-								local_sockid,
-								starting_send_seqnum,
-								rng,
-								state:
-									ConclusionWait {
-										packet,
-										sent,
-										syn_cookie,
-										init_seq_num,
-										initiator,
-									},
-							} = self;
-							let (settings, cipher) =
-								match initiator.finish_hsv5_initiation(&shake, from, local_sockid, now, ts) {
-									Ok(s) => s,
-									Err((_, ConnectError::IncompatibleMediaDirection)) => {
-										return Err(HandshakeError::Direction);
-									}
-									Err((initiator, rr)) => {
-										return Ok(ConclusionStep::NotHandled(
-											Connect {
-												remote,
-												local_addr,
-												init_settings,
-												streamid,
-												local_sockid,
-												starting_send_seqnum,
-												rng,
-												state: ConclusionWait {
-													packet,
-													sent,
-													syn_cookie,
-													init_seq_num,
-													initiator,
-												},
-											},
-											rr,
-										));
-									}
-								};
-
-							ConclusionStep::Connected(Opened {
-								settings,
-								cipher,
-								handshake: Handshake::Connector,
-							})
-						}
-						(ShakeType::Conclusion, 5, from) => {
-							let expected = self.remote;
-							ConclusionStep::NotHandled(self, UnexpectedHost(expected, from))
-						}
-						(ShakeType::Conclusion, version, _) => {
-							ConclusionStep::NotHandled(self, UnsupportedProtocolVersion(version))
-						}
-						(ShakeType::Rejection(rej), _, from) if from == self.remote => ConclusionStep::Refused(rej),
-						(ShakeType::Rejection(_), _, from) => {
-							let expected = self.remote;
-							ConclusionStep::NotHandled(self, UnexpectedHost(expected, from))
-						}
-						(ShakeType::Induction, _, _) => ConclusionStep::Pending(self),
-						(_, _, _) => ConclusionStep::NotHandled(self, ConclusionExpected),
-					}
-				}
-				_ => ConclusionStep::NotHandled(self, HandshakeExpected),
+		let (timestamp, shake) = match super::handshake(packet) {
+			Ok(hs) => hs,
+			Err(e) => return Ok(ConclusionStep::NotHandled(self, e)),
+		};
+		let phase = Phase::Conclusion(self.state.syn_cookie, self.state.init_seq_num.as_raw());
+		let expected = self.remote;
+		Ok(match api::advance(phase, (&shake).into(), from == expected) {
+			Step::Ignore => ConclusionStep::Pending(self),
+			Step::WrongHost => ConclusionStep::NotHandled(self, UnexpectedHost(expected, from)),
+			Step::WrongVersion => ConclusionStep::NotHandled(self, UnsupportedProtocolVersion(shake.info.version())),
+			Step::Refused => match shake.shake_type {
+				ShakeType::Rejection(reason) => ConclusionStep::Refused(reason),
+				_ => ConclusionStep::NotHandled(self, ConclusionExpected),
 			},
-			Packet::Data(data) => ConclusionStep::NotHandled(self, ControlExpected(data)),
+			Step::CheckResponse => {
+				let agreed = match self.state.initiator.check(&shake)? {
+					Reply::Open(agreed) => agreed,
+					Reply::Ignore => return Ok(ConclusionStep::Pending(self)),
+					Reply::Unexpected(e) => return Ok(ConclusionStep::NotHandled(self, e)),
+				};
+				let (settings, cipher) =
+					self.state
+						.initiator
+						.finish(agreed, &shake, from, self.local_sockid, now, timestamp);
+				ConclusionStep::Connected(Opened {
+					settings,
+					cipher,
+					handshake: Handshake::Connector,
+				})
+			}
+			_ => ConclusionStep::NotHandled(self, ConclusionExpected),
 		})
 	}
 }

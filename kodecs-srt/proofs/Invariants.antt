@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kodecs_srt.crate.given use extension-extensions-given
+from RattleGenerated.Prelude use ⊤, length
+
+-- Even a zero-word extension consumes its four-byte header.
+abbrev pub extension-extensions {𝓁} : extension-extensions-given {𝓁, _}
+extension-extensions = record {
+  blocks = λ _. ⊤;
+  blocks-measure = λ now. length now.rest;
+}

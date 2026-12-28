@@ -1,0 +1,48 @@
+//! A NAK names a singleton or an inclusive range. Never enumerate its interior.
+use crate::numbers::{add, compare, subtract, truncate};
+
+const RANGE: u32 = 0x8000_0000;
+
+// One iteration consumes one or two words and yields just two endpoints.
+// A missing or backwards end denotes the start alone, including across wrap.
+pub fn loss_range(words: &[u32]) -> Option<(usize, u32, u32)>
+    ensures progress { (n first last : ℕ) → result ≡ Some (n, first, last) → (1 ≤ n) × (n ≤ 2) × (n ≤ length words.now) }
+{
+    let entry = *words.first()?;
+    let first = truncate(entry, false);
+    if entry >= RANGE && words.len() > 1 {
+        let last = truncate(words[1], false);
+        let end = if compare(last, first, false) > 0 { last } else { first };
+        Some((2, first, end))
+    } else {
+        Some((1, first, first))
+    }
+}
+
+pub fn encode_range(first: u32, end: u32) -> Option<(u32, Option<u32>)> {
+    if compare(first, end, false) >= 0 { return None; }
+    if add(first, 1, false) == end { return Some((first, None)); }
+    Some((first | RANGE, Some(subtract(end, 1, false))))
+}
+
+pub fn can_append(count: usize, extra: usize, capacity: usize, last: u32, next: u32) -> bool
+    ensures { result ≡ true → count + extra ≤ capacity }
+{
+    count <= capacity && extra <= capacity - count && compare(next, last, false) > 0
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum LossStep {
+    Unsorted,
+    Skip,
+    Emit(u32),
+    Start(u32),
+}
+
+// One lookahead keeps compression streaming even for a long run of losses.
+pub fn compress(current: u32, next: Option<u32>, in_range: bool) -> LossStep {
+    let Some(next) = next else { return LossStep::Emit(current) };
+    if compare(current, next, false) >= 0 { return LossStep::Unsorted; }
+    if add(current, 1, false) != next { return LossStep::Emit(current); }
+    if in_range { LossStep::Skip } else { LossStep::Start(current | RANGE) }
+}

@@ -1,7 +1,6 @@
 use std::{
 	cmp::Ordering,
 	fmt,
-	num::Wrapping,
 	ops::{Add, Div, Mul, Neg, Sub},
 	time::Duration,
 };
@@ -11,7 +10,7 @@ use crate::Instant;
 /// Timestamp in us after creation
 /// These wrap every 2^32 microseconds
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct TimeStamp(Wrapping<u32>);
+pub(crate) struct TimeStamp(u32);
 
 /// Signed duration in us, e.g. RTT
 #[derive(Copy, Clone, PartialEq, Eq, Ord, PartialOrd, Hash)]
@@ -72,17 +71,17 @@ impl TimeStamp {
 	pub(crate) const MIN: TimeStamp = TimeStamp::from_micros(u32::MIN);
 
 	pub(crate) const fn from_micros(us: u32) -> Self {
-		Self(Wrapping(us))
+		Self(us)
 	}
 
 	pub(crate) const fn as_micros(self) -> u32 {
-		(self.0).0
+		self.0
 	}
 }
 
 impl fmt::Debug for TimeStamp {
 	fn fmt(&self, f: &mut fmt::Formatter) -> Result<(), fmt::Error> {
-		let time = (self.0).0;
+		let time = self.0;
 		let mins = time / 1_000_000 / 60 % 60;
 		let secs = time / 1_000_000 % 60;
 		let micros = time % 1_000_000;
@@ -108,11 +107,7 @@ impl Add<TimeSpan> for TimeStamp {
 	type Output = TimeStamp;
 
 	fn add(self, rhs: TimeSpan) -> Self::Output {
-		if rhs < TimeSpan::ZERO {
-			TimeStamp(self.0 - Wrapping(rhs.0.unsigned_abs()))
-		} else {
-			TimeStamp(self.0 + Wrapping(rhs.0 as u32))
-		}
+		Self(crate::api::clock_add(self.0, rhs.0.cast_unsigned()))
 	}
 }
 
@@ -120,11 +115,7 @@ impl Sub<TimeSpan> for TimeStamp {
 	type Output = TimeStamp;
 
 	fn sub(self, rhs: TimeSpan) -> Self::Output {
-		if rhs < TimeSpan::ZERO {
-			TimeStamp(self.0 + Wrapping(rhs.0.unsigned_abs()))
-		} else {
-			TimeStamp(self.0 - Wrapping(rhs.0 as u32))
-		}
+		Self(crate::api::clock_sub(self.0, rhs.0.cast_unsigned()))
 	}
 }
 
@@ -133,7 +124,7 @@ impl Add<Duration> for TimeStamp {
 
 	fn add(self, rhs: Duration) -> Self::Output {
 		// The clock wraps every 2^32 microseconds, so only the low bits move it.
-		Self(self.0 + Wrapping(rhs.as_micros() as u32))
+		Self(crate::api::clock_add(self.0, rhs.as_micros() as u32))
 	}
 }
 
@@ -141,7 +132,7 @@ impl Sub<Duration> for TimeStamp {
 	type Output = TimeStamp;
 
 	fn sub(self, rhs: Duration) -> Self::Output {
-		Self(self.0 - Wrapping(rhs.as_micros() as u32))
+		Self(crate::api::clock_sub(self.0, rhs.as_micros() as u32))
 	}
 }
 
@@ -150,7 +141,7 @@ impl Sub<TimeStamp> for TimeStamp {
 
 	fn sub(self, rhs: TimeStamp) -> TimeSpan {
 		// This is also a "best effort" implementation, and cannot be precise
-		TimeSpan((self.0 - rhs.0).0 as i32)
+		TimeSpan(crate::api::timestamp_diff(self.0, rhs.0))
 	}
 }
 

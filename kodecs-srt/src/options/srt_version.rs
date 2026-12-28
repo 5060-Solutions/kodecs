@@ -21,13 +21,13 @@ impl SrtVersion {
 
 	/// Parse from an u32
 	pub(crate) fn parse(from: u32) -> SrtVersion {
-		let [_, major, minor, patch] = from.to_be_bytes();
+		let (major, minor, patch) = crate::api::version_bytes(from);
 		SrtVersion { major, minor, patch }
 	}
 
 	/// Convert to an u32
 	pub(crate) fn to_u32(self) -> u32 {
-		u32::from(self.major) * 0x10000 + u32::from(self.minor) * 0x100 + u32::from(self.patch)
+		crate::api::version(self.major, self.minor, self.patch)
 	}
 }
 
@@ -39,13 +39,7 @@ impl PartialOrd for SrtVersion {
 
 impl Ord for SrtVersion {
 	fn cmp(&self, other: &SrtVersion) -> Ordering {
-		match self.major.cmp(&other.major) {
-			Ordering::Equal => match self.minor.cmp(&other.minor) {
-				Ordering::Equal => self.patch.cmp(&other.patch),
-				o => o,
-			},
-			o => o,
-		}
+		self.to_u32().cmp(&other.to_u32())
 	}
 }
 

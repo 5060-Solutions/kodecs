@@ -14,18 +14,17 @@ pub(crate) enum Handshake {
 
 impl Handshake {
 	pub(crate) fn is_unsent(&self) -> bool {
-		matches!(self, Self::Listener { sent: false, .. })
+		matches!(self, Self::Listener { sent, .. } if crate::api::response(*sent, false).0)
 	}
 
 	/// The response still to send, once.
 	pub(crate) fn take_unsent(&mut self) -> Option<ControlTypes> {
-		match self {
-			Self::Listener { response, sent } if !*sent => {
-				*sent = true;
-				Some(response.as_ref().clone())
-			}
-			_ => None,
-		}
+		let Self::Listener { response, sent } = self else {
+			return None;
+		};
+		let (available, next) = crate::api::response(*sent, true);
+		*sent = next;
+		available.then(|| response.as_ref().clone())
 	}
 
 	/// A refusal to send instead of the response, if that has yet to leave.

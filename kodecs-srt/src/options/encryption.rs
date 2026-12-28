@@ -44,7 +44,7 @@ impl TryFrom<String> for Passphrase {
 	type Error = OptionsError;
 
 	fn try_from(value: String) -> Result<Self, Self::Error> {
-		if !(10..=79).contains(&value.len()) {
+		if !crate::api::passphrase_fits(value.len()) {
 			return Err(OptionsError::PassphraseLength(value.len()));
 		}
 		Ok(Passphrase(value))
@@ -120,12 +120,12 @@ impl TryFrom<u16> for KeySize {
 
 	fn try_from(value: u16) -> Result<Self, OptionsError> {
 		use KeySize::*;
-		match value {
-			0 => Ok(Unspecified),
-			16 => Ok(AES128),
-			24 => Ok(AES192),
-			32 => Ok(AES256),
-			value => Err(OptionsError::InvalidKeySize(value)),
+		match crate::api::key_size(value) {
+			Some(0) => Ok(Unspecified),
+			Some(16) => Ok(AES128),
+			Some(24) => Ok(AES192),
+			Some(32) => Ok(AES256),
+			_ => Err(OptionsError::InvalidKeySize(value)),
 		}
 	}
 }

@@ -4,13 +4,8 @@ use std::{
 };
 
 use bitflags::bitflags;
-use bytes::{Buf, BufMut};
-use tracing::debug;
 
-use crate::{
-	options::{SrtVersion, StreamId},
-	packet::PacketParseError,
-};
+use crate::{options::SrtVersion, packet::PacketParseError};
 
 /// The SRT-specific control packets this crate speaks, carried as `ControlTypes::Srt` or as
 /// handshake extensions.
@@ -130,33 +125,6 @@ pub(crate) enum Auth {
 	None = 0,
 }
 
-impl TryFrom<u8> for Auth {
-	type Error = PacketParseError;
-	fn try_from(value: u8) -> Result<Self, Self::Error> {
-		match value {
-			0 => Ok(Auth::None),
-			e => Err(PacketParseError::BadAuth(e)),
-		}
-	}
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StreamEncapsulation {
-	Udp = 1,
-	Srt = 2,
-}
-
-impl TryFrom<u8> for StreamEncapsulation {
-	type Error = PacketParseError;
-	fn try_from(value: u8) -> Result<Self, Self::Error> {
-		Ok(match value {
-			1 => StreamEncapsulation::Udp,
-			2 => StreamEncapsulation::Srt,
-			e => return Err(PacketParseError::BadStreamEncapsulation(e)),
-		})
-	}
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) enum PacketType {
 	/// Media Stream Message (MSmsg)
@@ -206,208 +174,100 @@ impl TryFrom<u8> for CipherType {
 }
 
 impl KeyingMaterialMessage {
-	/// "HAI" in hcrypt_msg.h's 5-bit letters.
-	const SIGN: u16 = ((b'H' - b'@') as u16) << 10 | ((b'A' - b'@') as u16) << 5 | (b'I' - b'@') as u16;
-
-	/// The salt length libsrt sends and expects.
-	pub(crate) const SALT_LEN: usize = 16;
-
-	/// The bytes of each key, from 16, 24, or 32.
 	pub(crate) fn key_len(&self) -> usize {
-		let keys = self.key_flags.bits().count_ones() as usize;
-		self.wrapped_keys.len().saturating_sub(8).checked_div(keys).unwrap_or(0)
+		crate::api::key_len(self.key_flags.bits(), self.wrapped_keys.len())
 	}
 
-	pub(crate) fn parse(buf: &mut impl Buf) -> Result<KeyingMaterialMessage, PacketParseError> {
-		// first 32-bit word:
-		//
-		//  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-		// +-+-+-+-+-+-+-+-|-+-+-+-+-+-+-+-|-+-+-+-+-+-+-+-|-+-+-+-+-+-+-+-+
-		// |0|Vers |   PT  |             Sign              |    resv   |KF |
-		let vers_pt = buf.try_get_u8()?;
+	#[cfg(test)]
+	pub(crate) fn parse(buf: &mut &[u8]) -> Result<Self, PacketParseError> {
+		crate::api::material(buf)?.try_into()
+	}
 
-		// The first bit is zero and the version is 1.
-		if vers_pt >> 4 != 1 {
-			return Err(PacketParseError::BadSrtExtensionMessage);
-		}
-		let pt = PacketType::try_from(vers_pt & 0b0000_1111)?;
+	fn size_words(&self) -> u16 {
+		4 + crate::api::words(self.salt.len()) + crate::api::words(self.wrapped_keys.len())
+	}
+}
 
-		let sign = buf.try_get_u16()?;
-		if sign != Self::SIGN {
-			return Err(PacketParseError::BadKeySign(sign));
-		}
+impl TryFrom<crate::api::Material> for KeyingMaterialMessage {
+	type Error = PacketParseError;
 
-		// six reserved bits, then the key flags
-		let key_flags = KeyFlags::from_bits_truncate(buf.try_get_u8()?);
-		if key_flags.is_empty() {
-			return Err(PacketParseError::BadSrtExtensionMessage);
-		}
-
-		let keki = buf.try_get_u32()?;
-
-		// third 32-bit word:
-		//
-		//  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-		// +-+-+-+-+-+-+-+-|-+-+-+-+-+-+-+-|-+-+-+-+-+-+-+-|-+-+-+-+-+-+-+-+
-		// |    Cipher     |      Auth     |      SE       |     Resv1     |
-		let cipher = CipherType::try_from(buf.try_get_u8()?)?;
-		let auth = Auth::try_from(buf.try_get_u8()?)?;
-		if StreamEncapsulation::try_from(buf.try_get_u8()?)? != StreamEncapsulation::Srt {
-			return Err(PacketParseError::StreamEncapsulationNotSrt);
-		}
-		let _resv1 = buf.try_get_u8()?;
-
-		// fourth 32-bit word:
-		//
-		//  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-		// +-+-+-+-+-+-+-+-|-+-+-+-+-+-+-+-|-+-+-+-+-+-+-+-|-+-+-+-+-+-+-+-+
-		// |             Resv2             |     Slen/4    |     Klen/4    |
-		let _resv2 = buf.try_get_u16()?;
-		let salt_len = usize::from(buf.try_get_u8()?) * 4;
-		let key_len = usize::from(buf.try_get_u8()?) * 4;
-
-		if salt_len != Self::SALT_LEN {
-			return Err(PacketParseError::BadSrtExtensionMessage);
-		}
-		if !matches!(key_len, 16 | 24 | 32) {
-			return Err(PacketParseError::BadCryptoLength(key_len as u32));
-		}
-
-		let mut salt = vec![0; salt_len];
-		buf.try_copy_to_slice(&mut salt)?;
-
-		// One key per flag, plus the 8-byte wrap integrity block.
-		let mut wrapped_keys = vec![0; key_len * key_flags.bits().count_ones() as usize + 8];
-		buf.try_copy_to_slice(&mut wrapped_keys)?;
-
-		Ok(KeyingMaterialMessage {
-			pt,
-			key_flags,
-			keki,
-			cipher,
-			auth,
-			salt,
-			wrapped_keys,
+	fn try_from(km: crate::api::Material) -> Result<Self, Self::Error> {
+		Ok(Self {
+			pt: km.packet.try_into()?,
+			key_flags: KeyFlags::from_bits(km.flags).ok_or(PacketParseError::BadSrtExtensionMessage)?,
+			keki: km.keki,
+			cipher: km.cipher.try_into()?,
+			auth: Auth::None,
+			salt: km.salt,
+			wrapped_keys: km.wrapped,
 		})
 	}
+}
 
-	fn serialize<T: BufMut>(&self, into: &mut T) {
-		into.put_u8(1 << 4 | self.pt as u8);
-		into.put_u16(Self::SIGN);
-		// rightmost bit of KF is even, other is odd
-		into.put_u8(self.key_flags.bits());
-		into.put_u32(self.keki);
-		into.put_u8(self.cipher as u8);
-		into.put_u8(self.auth as u8);
-		into.put_u8(StreamEncapsulation::Srt as u8);
-		into.put_u8(0); // resv1
-		into.put_u16(0); // resv2
-		into.put_u8((self.salt.len() / 4) as u8);
-		into.put_u8((self.key_len() / 4) as u8);
-		into.put(&self.salt[..]);
-		into.put(&self.wrapped_keys[..]);
-	}
+impl TryFrom<crate::api::Extension> for SrtControlPacket {
+	type Error = PacketParseError;
 
-	/// The serialized size in 32-bit words.
-	fn size_words(&self) -> u16 {
-		(4 + self.salt.len().div_ceil(4) + self.wrapped_keys.len().div_ceil(4)) as u16
+	fn try_from(ext: crate::api::Extension) -> Result<Self, Self::Error> {
+		use crate::api::Extension;
+		Ok(match ext {
+			Extension::Reject => Self::Reject,
+			Extension::Handshake(reply, version, flags, send, receive) => {
+				let hs = SrtHandshake {
+					version: SrtVersion::parse(version),
+					flags: SrtShakeFlags::from_bits_truncate(flags),
+					send_latency: Duration::from_millis(send.into()),
+					recv_latency: Duration::from_millis(receive.into()),
+				};
+				if reply {
+					Self::HandshakeResponse(hs)
+				} else {
+					Self::HandshakeRequest(hs)
+				}
+			}
+			Extension::Key(reply, material) => {
+				let km = Box::new(material.try_into()?);
+				if reply {
+					Self::KeyRefreshResponse(km)
+				} else {
+					Self::KeyRefreshRequest(km)
+				}
+			}
+			Extension::Sid(bytes) => {
+				Self::StreamId(String::from_utf8(bytes).map_err(|_| PacketParseError::StreamTypeNotUtf8)?)
+			}
+		})
 	}
 }
 
-fn le_bytes_to_string(le_bytes: &mut impl Buf) -> Result<String, PacketParseError> {
-	// An empty string still takes one padded word, so zero words is malformed.
-	if le_bytes.remaining() == 0 || !le_bytes.remaining().is_multiple_of(4) {
-		return Err(PacketParseError::NotEnoughData);
-	}
-	// SRT limits SRTO_STREAMID to 512 bytes. Check before reserving memory
-	// derived from an untrusted datagram.
-	if le_bytes.remaining() > StreamId::MAX_LEN {
-		return Err(PacketParseError::BadSrtExtensionMessage);
-	}
-
-	let mut str_bytes = Vec::with_capacity(le_bytes.remaining());
-
-	while le_bytes.remaining() > 4 {
-		str_bytes.extend(le_bytes.try_get_u32_le()?.to_be_bytes());
-	}
-
-	// make sure to skip padding bytes if any for the last word
-	match le_bytes.try_get_u32_le()?.to_be_bytes() {
-		[a, 0, 0, 0] => str_bytes.push(a),
-		[a, b, 0, 0] => str_bytes.extend([a, b]),
-		[a, b, c, 0] => str_bytes.extend([a, b, c]),
-		[a, b, c, d] => str_bytes.extend([a, b, c, d]),
-	}
-
-	String::from_utf8(str_bytes).map_err(|e| PacketParseError::StreamTypeNotUtf8(e.utf8_error()))
-}
-
-fn string_to_le_bytes(str: &str, into: &mut impl BufMut) {
-	let (words, remainder) = str.as_bytes().as_chunks::<4>();
-	for &[a, b, c, d] in words {
-		into.put(&[d, c, b, a][..]);
-	}
-
-	// add padding bytes for the final word if needed
-	match *remainder {
-		[a, b, c] => into.put(&[0, c, b, a][..]),
-		[a, b] => into.put(&[0, 0, b, a][..]),
-		[a] => into.put(&[0, 0, 0, a][..]),
-		[] => {} // exact multiple of 4
-		_ => unreachable!(),
+impl From<&SrtControlPacket> for crate::api::Extension {
+	fn from(ext: &SrtControlPacket) -> Self {
+		use SrtControlPacket::*;
+		match ext {
+			Reject => Self::Reject,
+			HandshakeRequest(hs) | HandshakeResponse(hs) => Self::Handshake(
+				matches!(ext, HandshakeResponse(_)),
+				hs.version.to_u32(),
+				hs.flags.bits(),
+				hs.send_latency.as_millis() as u16,
+				hs.recv_latency.as_millis() as u16,
+			),
+			KeyRefreshRequest(km) | KeyRefreshResponse(km) => Self::Key(
+				matches!(ext, KeyRefreshResponse(_)),
+				crate::api::Material {
+					packet: km.pt as u8,
+					flags: km.key_flags.bits(),
+					keki: km.keki,
+					cipher: km.cipher as u8,
+					salt: km.salt.clone(),
+					wrapped: km.wrapped_keys.clone(),
+				},
+			),
+			StreamId(sid) => Self::Sid(sid.as_bytes().to_vec()),
+		}
 	}
 }
 
 impl SrtControlPacket {
-	pub(crate) fn parse<T: Buf>(packet_type: u16, buf: &mut T) -> Result<SrtControlPacket, PacketParseError> {
-		use self::SrtControlPacket::*;
-
-		match packet_type {
-			0 => Ok(Reject),
-			1 => Ok(HandshakeRequest(SrtHandshake::parse(buf)?)),
-			2 => Ok(HandshakeResponse(SrtHandshake::parse(buf)?)),
-			3 => Ok(KeyRefreshRequest(Box::new(KeyingMaterialMessage::parse(buf)?))),
-			4 => Ok(KeyRefreshResponse(Box::new(KeyingMaterialMessage::parse(buf)?))),
-			5 => {
-				// the stream id string is stored as 32-bit little endian words
-				// https://tools.ietf.org/html/draft-sharabayko-mops-srt-01#section-3.2.1.3
-				le_bytes_to_string(buf).map(StreamId)
-			}
-			_ => Err(PacketParseError::UnsupportedSrtExtensionType(packet_type)),
-		}
-	}
-
-	/// Get the value to fill the reserved area with
-	pub(crate) fn type_id(&self) -> u16 {
-		use self::SrtControlPacket::*;
-
-		match self {
-			Reject => 0,
-			HandshakeRequest(_) => 1,
-			HandshakeResponse(_) => 2,
-			KeyRefreshRequest(_) => 3,
-			KeyRefreshResponse(_) => 4,
-			StreamId(_) => 5,
-		}
-	}
-
-	pub(crate) fn serialize<T: BufMut>(&self, into: &mut T) {
-		use self::SrtControlPacket::*;
-
-		match self {
-			HandshakeRequest(s) | HandshakeResponse(s) => {
-				s.serialize(into);
-			}
-			KeyRefreshRequest(k) | KeyRefreshResponse(k) => k.serialize(into),
-			Reject => {}
-			StreamId(str) => {
-				// the stream id string is stored as 32-bit little endian words
-				// https://tools.ietf.org/html/draft-sharabayko-mops-srt-01#section-3.2.1.3
-				string_to_le_bytes(str, into);
-			}
-		}
-	}
-
 	// size in 32-bit words
 	pub(crate) fn size_words(&self) -> u16 {
 		use self::SrtControlPacket::*;
@@ -419,46 +279,8 @@ impl SrtControlPacket {
 			KeyRefreshRequest(k) | KeyRefreshResponse(k) => k.size_words(),
 			// Round up to the nearest word. A stream id is at most 512 bytes (`StreamId`), so
 			// this fits.
-			StreamId(str) => str.len().div_ceil(4) as u16,
+			StreamId(str) => crate::api::words(str.len()),
 		}
-	}
-}
-
-impl SrtHandshake {
-	pub(crate) fn parse<T: Buf>(buf: &mut T) -> Result<SrtHandshake, PacketParseError> {
-		if buf.remaining() < 12 {
-			return Err(PacketParseError::NotEnoughData);
-		}
-
-		let version = SrtVersion::parse(buf.try_get_u32()?);
-
-		let shake_flags = buf.try_get_u32()?;
-		let flags = match SrtShakeFlags::from_bits(shake_flags) {
-			Some(i) => i,
-			None => {
-				debug!("Unrecognized SRT flags: 0b{:b}", shake_flags);
-				SrtShakeFlags::from_bits_truncate(shake_flags)
-			}
-		};
-		let peer_latency = buf.try_get_u16()?;
-		let latency = buf.try_get_u16()?;
-
-		Ok(SrtHandshake {
-			version,
-			flags,
-			send_latency: Duration::from_millis(u64::from(peer_latency)),
-			recv_latency: Duration::from_millis(u64::from(latency)),
-		})
-	}
-
-	pub(crate) fn serialize<T: BufMut>(&self, into: &mut T) {
-		into.put_u32(self.version.to_u32());
-		into.put_u32(self.flags.bits());
-		// upper 16 bits are peer latency
-		into.put_u16(self.send_latency.as_millis() as u16); // TODO: handle overflow
-
-		// lower 16 is latency
-		into.put_u16(self.recv_latency.as_millis() as u16); // TODO: handle overflow
 	}
 }
 

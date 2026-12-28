@@ -1,0 +1,202 @@
+//! SRT extension framing. Only wrapped key bytes cross this boundary.
+use crate::control::{PacketParseError, Reader, put};
+use crate::control::PacketParseError::*;
+use crate::options::{key_size, stream_id_fits};
+
+#[derive(Drop)]
+pub struct Material {
+    pub packet: u8,
+    pub flags: u8,
+    pub keki: u32,
+    pub cipher: u8,
+    pub salt: Vec<u8>,
+    pub wrapped: Vec<u8>,
+}
+
+// "HAI" in the key material header's five-bit alphabet.
+const SIGN: u16 = 0x2029;
+
+pub fn material(bytes: &[u8]) -> Result<Material, PacketParseError> {
+    let mut input = Reader { rest: bytes };
+    let [first] = input.array::<1>()?;
+    if first >> 4 != 1 { return Err(BadSrtExtensionMessage); }
+    let packet = first % 16;
+    if packet != 1 && packet != 2 { return Err(BadKeyPacketType(packet)); }
+    let sign = input.short()?;
+    if sign != SIGN { return Err(BadKeySign(sign)); }
+    let [flags] = input.array::<1>()?;
+    let flags = flags % 4;
+    if flags == 0 { return Err(BadSrtExtensionMessage); }
+    let keki = input.word()?;
+    let [cipher, auth, transport, _, _, _, salt, key] = input.array::<8>()?;
+    if cipher > 3 { return Err(BadCipherKind(cipher)); }
+    if auth != 0 { return Err(BadAuth(auth)); }
+    if transport == 1 { return Err(StreamEncapsulationNotSrt); }
+    if transport != 2 { return Err(BadStreamEncapsulation(transport)); }
+    if salt != 4 { return Err(BadSrtExtensionMessage); }
+    if key != 4 && key != 6 && key != 8 { return Err(BadCryptoLength(key as u32 * 4)); }
+    let salt = input.take(16)?;
+    let count = if flags == 3 { 2 } else { 1 };
+    let wrapped = input.take(key as usize * 4 * count + 8)?;
+    Ok(Material { packet, flags, keki, cipher, salt, wrapped })
+}
+
+pub fn key_len(flags: u8, wrapped: usize) -> usize {
+    let bytes = wrapped.saturating_sub(8);
+    match flags {
+        1 | 2 => bytes,
+        3 => bytes / 2,
+        _ => 0,
+    }
+}
+
+#[derive(Drop)]
+pub enum Extension {
+    Reject,
+    Handshake(bool, u32, u32, u16, u16),
+    Key(bool, Material),
+    Sid(Vec<u8>),
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Unsupported {
+    Congestion,
+    Filter,
+    Group,
+}
+
+#[derive(Drop)]
+pub struct Extensions {
+    pub key_size: u8,
+    pub hs: Option<Extension>,
+    pub km: Option<Extension>,
+    pub sid: Option<Extension>,
+    pub oversized: bool,
+    pub unsupported: Option<Unsupported>,
+}
+
+fn stream_id(bytes: &[u8]) -> Result<Vec<u8>, PacketParseError> {
+    if bytes.is_empty() || bytes.len() % 4 != 0 { return Err(NotEnoughData); }
+    if !stream_id_fits(bytes.len()) { return Err(BadSrtExtensionMessage); }
+    let mut text = Vec::new();
+    let (prefix, tail) = bytes.split_at(bytes.len() - 4);
+    'words: for word in prefix.as_chunks::<4>().0.iter() {
+        let [a,b,c,d] = *word;
+        text.extend_from_slice(&[d,c,b,a]);
+    }
+    let Some(([d,c,b,a], _)) = tail.split_first_chunk::<4>() else { return Err(NotEnoughData) };
+    text.push(*a);
+    if *b != 0 || *c != 0 || *d != 0 { text.push(*b); }
+    if *c != 0 || *d != 0 { text.push(*c); }
+    if *d != 0 { text.push(*d); }
+    if core::str::from_utf8(&text).is_err() { return Err(StreamTypeNotUtf8); }
+    Ok(text)
+}
+
+pub(crate) fn extension(kind: u16, bytes: &[u8]) -> Result<Extension, PacketParseError> {
+    let mut input = Reader { rest: bytes };
+    match kind {
+        0 => Ok(Extension::Reject),
+        1 | 2 => Ok(Extension::Handshake(kind == 2, input.word()?, input.word()?, input.short()?, input.short()?)),
+        3 | 4 => Ok(Extension::Key(kind == 4, material(bytes)?)),
+        5 => Ok(Extension::Sid(stream_id(bytes)?)),
+        _ => Err(UnsupportedSrtExtensionType(kind)),
+    }
+}
+
+pub(crate) fn extensions(size: u16, bytes: &[u8]) -> Result<Extensions, PacketParseError> {
+    let mut info = Extensions {
+        key_size: key_size(size).unwrap_or(0), hs: None, km: None, sid: None,
+        oversized: false, unsupported: None,
+    };
+    let mut rest = bytes;
+    // libsrt stops on a zero command or overrun, and skips unknown blocks.
+    // Duplicate known blocks use the last value. An oversized SID stays refused.
+    'blocks: while let Some((header, more)) = rest.split_first_chunk::<4>() {
+        let [a,b,c,d] = *header;
+        let kind = u16::from_be_bytes([a,b]);
+        let size = u16::from_be_bytes([c,d]) as usize * 4;
+        let Some((body, next)) = more.split_at_checked(size) else { break };
+        rest = next;
+        match kind {
+            0 => break,
+            1 | 2 => info.hs = Some(extension(kind, body)?),
+            3 | 4 => info.km = Some(extension(kind, body)?),
+            5 if !stream_id_fits(size) => info.oversized = true,
+            5 => info.sid = Some(extension(kind, body)?),
+            6 => {
+                // "live" in one little-endian word.
+                if body != b"evil" { info.unsupported = Some(Unsupported::Congestion); }
+            }
+            7 => info.unsupported = Some(Unsupported::Filter),
+            8 => info.unsupported = Some(Unsupported::Group),
+            _ => {}
+        }
+    }
+    Ok(info)
+}
+
+impl Extension {
+    pub fn kind(&self) -> u16 {
+        match self {
+            Extension::Reject => 0,
+            Extension::Handshake(reply, _, _, _, _) => if *reply { 2 } else { 1 },
+            Extension::Key(reply, _) => if *reply { 4 } else { 3 },
+            Extension::Sid(_) => 5,
+        }
+    }
+}
+
+pub fn words(len: usize) -> u16 {
+    u16::try_from(len.div_ceil(4)).unwrap_or(u16::MAX)
+}
+
+pub(crate) fn write_block(out: &mut Vec<u8>, ext: &Extension) {
+    let count = match ext {
+        Extension::Reject => 0,
+        Extension::Handshake(_, _, _, _, _) => 3,
+        Extension::Key(_, km) => 4_u16.saturating_add(words(km.salt.len())).saturating_add(words(km.wrapped.len())),
+        Extension::Sid(bytes) => words(bytes.len()),
+    };
+    out.extend_from_slice(&ext.kind().to_be_bytes());
+    out.extend_from_slice(&count.to_be_bytes());
+    write_extension(out, ext);
+}
+
+fn write_sid(out: &mut Vec<u8>, bytes: &[u8]) {
+    let (blocks, tail) = bytes.as_chunks::<4>();
+    'words: for word in blocks.iter() {
+        let [a,b,c,d] = *word;
+        out.extend_from_slice(&[d,c,b,a]);
+    }
+    if !tail.is_empty() {
+        let a = tail[0];
+        let b = tail.get(1).copied().unwrap_or(0);
+        let c = tail.get(2).copied().unwrap_or(0);
+        out.extend_from_slice(&[0,c,b,a]);
+    }
+}
+
+pub(crate) fn write_extension(out: &mut Vec<u8>, ext: &Extension) {
+    match ext {
+        Extension::Reject => {}
+        Extension::Handshake(_, version, flags, send, receive) => {
+            put(out, *version);
+            put(out, *flags);
+            out.extend_from_slice(&send.to_be_bytes());
+            out.extend_from_slice(&receive.to_be_bytes());
+        }
+        Extension::Key(_, km) => {
+            out.push(0x10 | km.packet);
+            out.extend_from_slice(&SIGN.to_be_bytes());
+            out.push(km.flags);
+            put(out, km.keki);
+            out.extend_from_slice(&[km.cipher,0,2,0,0,0]);
+            out.push(u8::try_from(km.salt.len() / 4).unwrap_or(u8::MAX));
+            out.push(u8::try_from(key_len(km.flags, km.wrapped.len()) / 4).unwrap_or(u8::MAX));
+            out.extend_from_slice(&km.salt);
+            out.extend_from_slice(&km.wrapped);
+        }
+        Extension::Sid(bytes) => write_sid(out, bytes),
+    }
+}

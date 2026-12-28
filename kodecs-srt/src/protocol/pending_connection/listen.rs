@@ -2,7 +2,8 @@ use std::net::SocketAddr;
 
 use crate::{
 	Instant,
-	access::{CoreRejectReason, RejectReason, ServerRejectReason},
+	access::{CoreRejectReason, RejectReason},
+	api::{self, Phase, Step},
 	connection::Opened,
 	options::{Encryption, KeySize, StreamId},
 	packet::*,
@@ -38,7 +39,6 @@ pub(crate) struct AccessControlWait {
 	conclusion: ConclusionWait,
 	timestamp: TimeStamp,
 	shake: HandshakeControlInfo,
-	info: HsV5Info,
 	arrived: Instant,
 }
 
@@ -66,7 +66,7 @@ pub(crate) fn induction_response(
 			syn_cookie: cookie,
 			socket_id: local_sockid,
 			max_segment_size: segment_size(settings, shake.max_segment_size),
-			max_flow_size: settings.max_flow_size.min(shake.max_flow_size),
+			max_flow_size: crate::options::PacketCount(api::limits(settings.max_flow_size.0, shake.max_flow_size.0)),
 			info: HandshakeVsInfo::V5(HsV5Info::default()),
 			..shake
 		}),
@@ -109,49 +109,28 @@ impl Listen<ConclusionWait> {
 	}
 
 	pub(crate) fn handle_packet(self, now: Instant, packet: Packet) -> ListenPacketOutcome {
-		match packet {
-			Packet::Control(control) => match control.control_type {
-				ControlTypes::Handshake(shake) => self.wait_for_conclusion(now, control.timestamp, shake),
-				_ => ListenPacketOutcome::NotHandled(ConnectError::HandshakeExpected),
-			},
-			Packet::Data(data) => ListenPacketOutcome::NotHandled(ConnectError::ControlExpected(data)),
-		}
-	}
-
-	fn wait_for_conclusion(
-		self,
-		now: Instant,
-		timestamp: TimeStamp,
-		shake: HandshakeControlInfo,
-	) -> ListenPacketOutcome {
-		// https://tools.ietf.org/html/draft-gg-udt-03#page-10
-		// The server, when receiving a handshake packet and the correct cookie,
-		// compares the packet size and maximum window size with its own values
-		// and set its own values as the smaller ones. The result values are
-		// also sent back to the client by a response handshake packet, together
-		// with the server's version and initial sequence number. The server is
-		// ready for sending/receiving data right after this step is finished.
-		// However, it must send back response packet as long as it receives any
-		// further handshakes from the same client.
-
-		const VERSION_5: u32 = 5;
-
-		match (shake.shake_type, shake.info.version(), shake.syn_cookie) {
-			(ShakeType::Conclusion, VERSION_5, syn_cookie) if syn_cookie == self.state.cookie => {
-				let local_sockid = self.local_sockid;
-				let refuse =
-					|shake, reason| ListenPacketOutcome::Reject(make_rejection(local_sockid, shake, timestamp, reason));
+		let (timestamp, shake) = match super::handshake(packet) {
+			Ok(hs) => hs,
+			Err(e) => return ListenPacketOutcome::NotHandled(e),
+		};
+		let local_sockid = self.local_sockid;
+		let refuse =
+			|shake, reason| ListenPacketOutcome::Reject(make_rejection(local_sockid, shake, timestamp, reason));
+		match api::advance(Phase::Listener(self.state.cookie), (&shake).into(), true) {
+			Step::WrongCookie => ListenPacketOutcome::NotHandled(ConnectError::InvalidHandshakeCookie(
+				self.state.cookie,
+				shake.syn_cookie,
+			)),
+			Step::WrongVersion => {
+				ListenPacketOutcome::NotHandled(ConnectError::UnsupportedProtocolVersion(shake.info.version()))
+			}
+			Step::Rogue => refuse(shake, CoreRejectReason::Rogue.into()),
+			Step::Unsupported(feature) => refuse(shake, Unsupported::from_core(feature).reject_reason()),
+			Step::RequestAccess => {
 				let HandshakeVsInfo::V5(info) = &shake.info else {
 					return refuse(shake, ServerRejectReason::Version.into());
 				};
-				let info = info.clone();
-				// Refuse what this crate can't serve before asking access control about it.
-				if info.oversized_sid {
-					return refuse(shake, CoreRejectReason::Rogue.into());
-				}
-				if let Some(unsupported) = info.unsupported {
-					return refuse(shake, unsupported.reject_reason());
-				}
+
 				let Ok(stream_id) = info.sid.clone().map(TryInto::try_into).transpose() else {
 					return refuse(shake, CoreRejectReason::Rogue.into());
 				};
@@ -163,20 +142,12 @@ impl Listen<ConclusionWait> {
 						conclusion: self.state,
 						timestamp,
 						shake,
-						info,
 						arrived: now,
 					},
 				};
 				ListenPacketOutcome::RequestAccess(Box::new(next), stream_id)
 			}
-			(ShakeType::Conclusion, VERSION_5, syn_cookie) => {
-				let expected = self.state.cookie;
-				ListenPacketOutcome::NotHandled(ConnectError::InvalidHandshakeCookie(expected, syn_cookie))
-			}
-			(ShakeType::Conclusion, version, _) => {
-				ListenPacketOutcome::NotHandled(ConnectError::UnsupportedProtocolVersion(version))
-			}
-			(_, _, _) => ListenPacketOutcome::NotHandled(ConnectError::ConclusionExpected),
+			_ => ListenPacketOutcome::NotHandled(ConnectError::ConclusionExpected),
 		}
 	}
 }
@@ -189,7 +160,10 @@ impl Listen<AccessControlWait> {
 
 	/// The size of the keys the caller sent, if it sent any.
 	pub(crate) fn key_size(&self) -> Option<KeySize> {
-		let Some(SrtControlPacket::KeyRefreshRequest(keys)) = &self.state.info.ext_km else {
+		let HandshakeVsInfo::V5(info) = &self.state.shake.info else {
+			return None;
+		};
+		let Some(SrtControlPacket::KeyRefreshRequest(keys)) = &info.ext_km else {
 			return None;
 		};
 		u16::try_from(keys.key_len())
@@ -214,7 +188,6 @@ impl Listen<AccessControlWait> {
 			conclusion,
 			timestamp,
 			shake,
-			info,
 			arrived,
 		} = self.state;
 		let response = gen_access_control_response(
@@ -224,8 +197,7 @@ impl Listen<AccessControlWait> {
 			self.local_sockid,
 			&mut self.rng,
 			conclusion.from,
-			shake.clone(),
-			info,
+			&shake,
 			encryption,
 		);
 		let (hsv5, settings, cipher) = match response {

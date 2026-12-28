@@ -33,5 +33,4 @@ isolated generated runtime, and offline plain `.rs` package verification.
 
 ## Related
 
-- [wire and handshake](/quest/m2/rattle-port/kodecs-srt/wire-and-handshake.md)
 - [ARQ, TSBPD, and engine](/quest/m2/rattle-port/kodecs-srt/arq-tsbpd-and-engine.md)

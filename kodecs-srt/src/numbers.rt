@@ -1,0 +1,54 @@
+//! 31-bit sequence numbers, 26-bit message numbers and wrapping microsecond clocks.
+//! Reduce only after the 32-bit operation. Both moduli divide 2^32.
+
+pub fn truncate(value: u32, message: bool) -> u32
+    ensures { result ≡ value % (cond message (2 ^ 26) (2 ^ 31)) }
+{
+    if message { value % 0x400_0000 } else { value % 0x8000_0000 }
+}
+
+pub fn clock_add(value: u32, offset: u32) -> u32
+    ensures { result ≡ (value + offset) % (2 ^ 32) }
+{
+    value.wrapping_add(offset)
+}
+
+pub fn clock_sub(value: u32, offset: u32) -> u32
+    ensures { result ≡ (value + 2 ^ 32 - offset) % (2 ^ 32) }
+{
+    value.wrapping_sub(offset)
+}
+
+/// Signed shortest-path timestamp difference, in microseconds.
+pub fn timestamp_diff(left: u32, right: u32) -> i32 {
+    clock_sub(left, right).cast_signed()
+}
+
+pub fn add(value: u32, offset: u32, message: bool) -> u32
+    ensures { result ≡ ((value + offset) % (2 ^ 32)) % (cond message (2 ^ 26) (2 ^ 31)) }
+{
+    truncate(clock_add(value, offset), message)
+}
+
+pub fn subtract(value: u32, offset: u32, message: bool) -> u32
+    ensures { result ≡ ((value + 2 ^ 32 - offset) % (2 ^ 32)) % (cond message (2 ^ 26) (2 ^ 31)) }
+{
+    truncate(clock_sub(value, offset), message)
+}
+
+// At exactly half the number space SRT treats either operand as older.
+pub fn compare(left: u32, right: u32, message: bool) -> i8 {
+    let diff = subtract(left, right, message);
+    let half = if message { 0x200_0000 } else { 0x4000_0000 };
+    if diff == 0 { 0 } else if diff < half { 1 } else { -1 }
+}
+
+// Full ACK numbers wrap past zero, which identifies a small ACK.
+pub fn ack_add(value: u32, offset: u32) -> u32 {
+    let index = value.saturating_sub(1) as u64 + offset as u64;
+    (index % 0xffff_ffff) as u32 + 1
+}
+
+pub fn ack_distance(left: u32, right: u32) -> u32 {
+    if left >= right { left - right } else { u32::MAX - (right - left) }
+}

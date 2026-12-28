@@ -12,12 +12,10 @@ use std::{
 	ops::{Add, Range, RangeInclusive, Sub},
 };
 
-use bitflags::bitflags;
 use bytes::{Buf, BufMut};
-use tracing::debug;
 
 use crate::{
-	options::{KeySize, PacketCount, PacketSize, StreamId},
+	options::{KeySize, PacketCount, PacketSize},
 	protocol::time::Rtt,
 };
 
@@ -55,6 +53,165 @@ pub(crate) struct ControlPacket {
 
 	/// The extra data
 	pub(crate) control_type: ControlTypes,
+}
+
+fn control_from_api(packet: crate::api::Control, is_ipv6: bool) -> Result<ControlPacket, PacketParseError> {
+	use crate::api::Body as B;
+	let body = match packet.body {
+		B::Handshake(shake) => ControlTypes::Handshake(handshake_from_api(shake, is_ipv6)?),
+		B::KeepAlive => ControlTypes::KeepAlive,
+		B::Ack(seq, stats, full) => {
+			let seq = SeqNumber::new_truncate(seq);
+			let ack = match stats {
+				None => Acknowledgement::Lite(seq),
+				Some(stats) => {
+					let rtt = Rtt::new(TimeSpan::from_micros(stats.mean), TimeSpan::from_micros(stats.variance))
+						.ok_or(PacketParseError::NegativeRtt {
+							mean: stats.mean,
+							variance: stats.variance,
+						})?;
+					let a = AckStatistics {
+						rtt,
+						buffer_available: stats.buffer,
+						packet_receive_rate: stats.packets,
+						estimated_link_capacity: stats.capacity,
+						data_receive_rate: stats.rate,
+					};
+					match FullAckSeqNumber::new(full) {
+						Some(full) => Acknowledgement::Full(seq, a, full),
+						None => Acknowledgement::Small(seq, a),
+					}
+				}
+			};
+			ControlTypes::Ack(ack)
+		}
+		B::Nak(words) => ControlTypes::Nak(CompressedLossList(words)),
+		B::CongestionWarning => ControlTypes::CongestionWarning,
+		B::Shutdown => ControlTypes::Shutdown,
+		B::Ack2(seq) => ControlTypes::Ack2(FullAckSeqNumber::new(seq).ok_or(PacketParseError::ZeroAckSequenceNumber)?),
+		B::DropRequest(msg, start, end) => ControlTypes::DropRequest {
+			msg_to_drop: MsgNumber::new_truncate(msg),
+			range: RangeInclusive::new(SeqNumber::new_truncate(start), SeqNumber::new_truncate(end)),
+		},
+		B::PeerError(code) => ControlTypes::PeerError(code),
+		B::Srt(ext) => ControlTypes::Srt(ext.try_into()?),
+	};
+	Ok(ControlPacket {
+		timestamp: TimeStamp::from_micros(packet.timestamp),
+		dest_sockid: SocketId(packet.socket),
+		control_type: body,
+	})
+}
+
+fn handshake_from_api(shake: crate::api::Shake, is_ipv6: bool) -> Result<HandshakeControlInfo, PacketParseError> {
+	let peer_addr = if is_ipv6 {
+		IpAddr::V6(Ipv6Addr::from(shake.address))
+	} else {
+		// SRT puts an IPv4 address in the first little-endian word.
+		let [a, b, c, d, ..] = shake.address;
+		IpAddr::V4(Ipv4Addr::from(u32::from_le_bytes([a, b, c, d])))
+	};
+	let info = match shake.version {
+		crate::api::Version::V4(socket) => {
+			HandshakeVsInfo::V4(SocketType::from_u16(socket).map_err(PacketParseError::BadSocketType)?)
+		}
+		crate::api::Version::V5(info) => HandshakeVsInfo::V5(HsV5Info {
+			key_size: KeySize::try_from(u16::from(info.key_size)).unwrap_or(KeySize::Unspecified),
+			ext_hs: info.hs.map(TryInto::try_into).transpose()?,
+			ext_km: info.km.map(TryInto::try_into).transpose()?,
+			sid: match info.sid {
+				Some(crate::api::Extension::Sid(bytes)) => {
+					Some(String::from_utf8(bytes).map_err(|_| PacketParseError::StreamTypeNotUtf8)?)
+				}
+				Some(_) => return Err(PacketParseError::BadSrtExtensionMessage),
+				None => None,
+			},
+			oversized_sid: info.oversized,
+			unsupported: info.unsupported.map(Unsupported::from_core),
+		}),
+	};
+	Ok(HandshakeControlInfo {
+		init_seq_num: SeqNumber::new_truncate(shake.sequence),
+		max_segment_size: PacketSize(u64::from(shake.segment)),
+		max_flow_size: PacketCount(u64::from(shake.flow)),
+		shake_type: ShakeType::try_from(shake.kind).map_err(PacketParseError::BadConnectionType)?,
+		socket_id: SocketId(shake.socket),
+		syn_cookie: shake.cookie,
+		peer_addr,
+		info,
+	})
+}
+
+fn handshake_to_api(shake: &HandshakeControlInfo) -> crate::api::Shake {
+	let address = match shake.peer_addr {
+		IpAddr::V4(ip) => {
+			let mut a = [0u8; 16];
+			a[..4].copy_from_slice(&u32::from(ip).to_le_bytes());
+			a
+		}
+		IpAddr::V6(ip) => ip.octets(),
+	};
+	let version = match &shake.info {
+		HandshakeVsInfo::V4(socket) => crate::api::Version::V4(*socket as u16),
+		HandshakeVsInfo::V5(info) => crate::api::Version::V5(crate::api::Extensions {
+			key_size: info.key_size.as_raw(),
+			hs: info.ext_hs.as_ref().map(Into::into),
+			km: info.ext_km.as_ref().map(Into::into),
+			sid: info
+				.sid
+				.as_ref()
+				.map(|s| crate::api::Extension::Sid(s.as_bytes().to_vec())),
+			oversized: false,
+			unsupported: None,
+		}),
+	};
+	crate::api::Shake {
+		sequence: shake.init_seq_num.as_raw(),
+		segment: shake.max_segment_size.0 as u32,
+		flow: shake.max_flow_size.0 as u32,
+		kind: shake.shake_type.into(),
+		socket: shake.socket_id.0,
+		cookie: shake.syn_cookie,
+		address,
+		version,
+	}
+}
+
+fn control_to_api(packet: &ControlPacket) -> crate::api::Control {
+	use crate::api::Body as B;
+	let body = match &packet.control_type {
+		ControlTypes::Handshake(shake) => B::Handshake(handshake_to_api(shake)),
+		ControlTypes::KeepAlive => B::KeepAlive,
+		ControlTypes::Ack(ack) => {
+			let stats = ack.statistics().map(|s| crate::api::Stats {
+				mean: s.rtt.mean().as_micros(),
+				variance: s.rtt.variance().as_micros(),
+				buffer: s.buffer_available,
+				packets: s.packet_receive_rate,
+				capacity: s.estimated_link_capacity,
+				rate: s.data_receive_rate,
+			});
+			B::Ack(
+				ack.ack_number().as_raw(),
+				stats,
+				ack.full_ack_seq_number().map(u32::from).unwrap_or(0),
+			)
+		}
+		ControlTypes::Nak(list) => B::Nak(list.0.clone()),
+		ControlTypes::CongestionWarning => B::CongestionWarning,
+		ControlTypes::Shutdown => B::Shutdown,
+		ControlTypes::Ack2(seq) => B::Ack2((*seq).into()),
+		ControlTypes::DropRequest { msg_to_drop, range } => {
+			B::DropRequest(msg_to_drop.as_raw(), range.start().as_raw(), range.end().as_raw())
+		}
+		ControlTypes::PeerError(code) => B::PeerError(*code),
+		ControlTypes::Srt(ext) => B::Srt(ext.into()),
+	};
+	crate::api::Control {
+		timestamp: packet.timestamp.as_micros(),
+		socket: packet.dest_sockid.0,
+		body,
+	}
 }
 
 impl ControlPacket {
@@ -108,18 +265,6 @@ pub(crate) enum ControlTypes {
 	Srt(SrtControlPacket),
 }
 
-bitflags! {
-	/// Used to describe the extension types in the packet
-	struct ExtFlags: u16 {
-		/// The packet has a handshake extension
-		const HS = 0b1;
-		/// The packet has a kmreq extension
-		const KM = 0b10;
-		/// The packet has a config extension (SID or smoother or filter or group)
-		const CONFIG = 0b100;
-	}
-}
-
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(crate) struct HsV5Info {
 	/// The advertised key size (`SRTO_PBKEYLEN`), `Unspecified` without one. The key material
@@ -155,6 +300,22 @@ pub enum Unsupported {
 }
 
 impl Unsupported {
+	pub(crate) fn from_core(feature: crate::api::Unsupported) -> Self {
+		match feature {
+			crate::api::Unsupported::Congestion => Self::Congestion,
+			crate::api::Unsupported::Filter => Self::Filter,
+			crate::api::Unsupported::Group => Self::Group,
+		}
+	}
+
+	pub(crate) fn into_core(self) -> crate::api::Unsupported {
+		match self {
+			Unsupported::Congestion => crate::api::Unsupported::Congestion,
+			Unsupported::Filter => crate::api::Unsupported::Filter,
+			Unsupported::Group => crate::api::Unsupported::Group,
+		}
+	}
+
 	/// The reason to refuse it with, matching libsrt's.
 	pub(crate) fn reject_reason(self) -> RejectReason {
 		match self {
@@ -399,35 +560,6 @@ pub enum RejectReason {
 }
 
 impl HandshakeVsInfo {
-	/// Get the type (V4) or ext flags (V5)
-	/// the shake_type is required to decide to encode the magic code
-	fn type_flags(&self, shake_type: ShakeType) -> u32 {
-		match self {
-			HandshakeVsInfo::V4(ty) => *ty as u32,
-			HandshakeVsInfo::V5(hs) => {
-				// Induction carries the magic code instead of extension flags, and
-				// serialize writes no extensions for it.
-				if shake_type == ShakeType::Induction {
-					return u32::from(SRT_MAGIC_CODE);
-				}
-
-				let mut flags = ExtFlags::empty();
-
-				if hs.ext_hs.is_some() {
-					flags |= ExtFlags::HS;
-				}
-				if hs.ext_km.is_some() {
-					flags |= ExtFlags::KM;
-				}
-				if hs.sid.is_some() {
-					flags |= ExtFlags::CONFIG;
-				}
-				// The upper 16 bits are the key size in bytes, shifted right by three.
-				(u32::from(hs.key_size.as_raw()) >> 3 << 16) | u32::from(flags.bits())
-			}
-		}
-	}
-
 	/// Get the UDT version
 	pub(crate) fn version(&self) -> u32 {
 		match self {
@@ -450,40 +582,20 @@ impl SocketType {
 
 impl ControlPacket {
 	pub(crate) fn parse(buf: &mut impl Buf, is_ipv6: bool) -> Result<ControlPacket, PacketParseError> {
-		let control_type = buf.try_get_u16()? << 1 >> 1; // clear first bit
-
-		// get reserved data, which is the last two bytes of the first four bytes
-		let reserved = buf.try_get_u16()?;
-		let add_info = buf.try_get_u32()?;
-		let timestamp = TimeStamp::from_micros(buf.try_get_u32()?);
-		let dest_sockid = buf.try_get_u32()?;
-
-		Ok(ControlPacket {
-			timestamp,
-			dest_sockid: SocketId(dest_sockid),
-			// just match against the second byte, as everything is in that
-			control_type: ControlTypes::deserialize(control_type, reserved, add_info, buf, is_ipv6)?,
-		})
+		let len = buf.remaining();
+		let parsed = if buf.chunk().len() == len {
+			let parsed = crate::api::parse_control(buf.chunk())?;
+			buf.advance(len);
+			parsed
+		} else {
+			crate::api::parse_control(&buf.copy_to_bytes(len))?
+		};
+		control_from_api(parsed, is_ipv6)
 	}
 
 	pub(crate) fn serialize<T: BufMut>(&self, into: &mut T) {
-		// first half of first row, the control type and the 1st bit which is a one
-		into.put_u16(self.control_type.id_byte() | (0b1 << 15));
-
-		// finish that row, which is reserved
-		into.put_u16(self.control_type.reserved());
-
-		// the additonal info line
-		into.put_u32(self.control_type.additional_info());
-
-		// timestamp
-		into.put_u32(self.timestamp.as_micros());
-
-		// dest sock id
-		into.put_u32(self.dest_sockid.0);
-
-		// the rest of the info
-		self.control_type.serialize(into);
+		let bytes = crate::api::encode_control(control_to_api(self));
+		into.put_slice(&bytes);
 	}
 
 	pub(crate) fn wire_size(&self) -> usize {
@@ -514,11 +626,6 @@ impl Debug for ControlPacket {
 	}
 }
 
-// I definitely don't totally understand this yet.
-// Points of interest: handshake.h:wrapFlags
-// core.cpp:8176 (processConnectionRequest -> if INDUCTION)
-const SRT_MAGIC_CODE: u16 = 0x4A17;
-
 impl ControlTypes {
 	pub(crate) fn new_drop_request(msg_to_drop: MsgNumber, drop_range: Range<SeqNumber>) -> Self {
 		assert!(!drop_range.is_empty());
@@ -526,382 +633,6 @@ impl ControlTypes {
 			msg_to_drop,
 			range: RangeInclusive::new(drop_range.start, drop_range.end - 1),
 		}
-	}
-
-	/// Deserialize a control info
-	/// * `packet_type` - The packet ID byte, the second byte in the first row
-	/// * `reserved` - the second 16 bytes of the first row, reserved for custom packets
-	fn deserialize<T: Buf>(
-		packet_type: u16,
-		reserved: u16,
-		extra_info: u32,
-		mut buf: T,
-		is_ipv6: bool,
-	) -> Result<ControlTypes, PacketParseError> {
-		match packet_type {
-			0x0 => {
-				// Handshake
-				// make sure the packet is large enough -- 8 32-bit words, 1 128 (ip)
-				if buf.remaining() < 8 * 4 + 16 {
-					return Err(PacketParseError::NotEnoughData);
-				}
-
-				let udt_version = buf.try_get_i32()?;
-				if udt_version != 4 && udt_version != 5 {
-					return Err(PacketParseError::BadUdtVersion(udt_version));
-				}
-
-				// the second 32 bit word is always socket type under UDT4
-				// under SRT HSv5, it is a bit more complex:
-				//
-				// byte 1-2: the crypto key size, rightshifted by three. For example 0b11 would translate to a crypto size of 24
-				//           source: https://github.com/Haivision/srt/blob/4f7f2beb2e1e306111b9b11402049a90cb6d3787/srtcore/handshake.h#L123-L125
-				let crypto_size = buf.try_get_u16()? << 3;
-				// byte 3-4: the SRT_MAGIC_CODE, to make sure a client is HSv5 or the ExtFlags if this is an induction response
-				//           else, this is the extension flags
-				//
-				// it's ok to only have the lower 16 bits here for the socket type because socket types always have a zero upper 16 bits
-				let type_ext_socket_type = buf.try_get_u16()?;
-
-				let init_seq_num = SeqNumber::new_truncate(buf.try_get_u32()?);
-				let max_segment_size = PacketSize(buf.try_get_u32()? as u64);
-				let max_flow_size = PacketCount(buf.try_get_u32()? as u64);
-				let shake_type = match ShakeType::try_from(buf.try_get_i32()?) {
-					Ok(ct) => ct,
-					Err(err_ct) => return Err(PacketParseError::BadConnectionType(err_ct)),
-				};
-				let socket_id = SocketId(buf.try_get_u32()?);
-				let syn_cookie = buf.try_get_i32()?;
-
-				let peer_addr = if !is_ipv6 {
-					let ip = buf.try_get_u32_le()?;
-					buf.try_get_u32()?;
-					buf.try_get_u32()?;
-					buf.try_get_u32()?;
-					IpAddr::from(Ipv4Addr::from(ip))
-				} else {
-					let mut ip_buf = [0u8; 16];
-					buf.try_copy_to_slice(&mut ip_buf)?;
-					IpAddr::from(Ipv6Addr::from(ip_buf))
-				};
-
-				let info = match udt_version {
-					4 => HandshakeVsInfo::V4(match SocketType::from_u16(type_ext_socket_type) {
-						Ok(t) => t,
-						Err(e) => return Err(PacketParseError::BadSocketType(e)),
-					}),
-					5 => {
-						if shake_type == ShakeType::Induction {
-							if type_ext_socket_type != SRT_MAGIC_CODE {
-								debug!("HSv5 induction response did not have SRT_MAGIC_CODE, which is suspicious")
-							}
-
-							HandshakeVsInfo::V5(HsV5Info::default())
-						} else {
-							// if this is not induction, this is the extension flags
-							let extensions = match ExtFlags::from_bits(type_ext_socket_type) {
-								Some(i) => i,
-								None => {
-									debug!("Unnecessary bits in extensions flags: {:b}", type_ext_socket_type);
-
-									ExtFlags::from_bits_truncate(type_ext_socket_type)
-								}
-							};
-
-							// An unknown size advertises none; the key material says what it is.
-							let key_size = KeySize::try_from(crypto_size).unwrap_or_else(|_| {
-								debug!("Unrecognized crypto key length: {crypto_size}");
-								KeySize::Unspecified
-							});
-							let mut unsupported = None;
-							let mut sid = None;
-							let mut oversized_sid = false;
-							let mut ext_hs = None;
-							let mut ext_km = None;
-
-							while buf.remaining() >= 4 {
-								let pack_type = buf.try_get_u16()?;
-
-								let pack_size_words = buf.try_get_u16()?;
-								let pack_size = usize::from(pack_size_words) * 4;
-
-								// As libsrt, a zero command or a block that overruns the packet ends
-								// the extensions.
-								if pack_type == 0 || buf.remaining() < pack_size {
-									break;
-								}
-
-								let mut buffer = buf.take(pack_size);
-								match pack_type {
-									1 | 2 => {
-										if !extensions.contains(ExtFlags::HS) {
-											debug!(
-												"Handshake contains handshake extension type {} without HSREQ flag!",
-												pack_type
-											);
-										}
-										if ext_hs.is_some() {
-											debug!(
-												"Handshake contains multiple handshake extensions, only the last will be applied!"
-											);
-										}
-										ext_hs = Some(SrtControlPacket::parse(pack_type, &mut buffer)?);
-									}
-									// KMREQ and KMRSP
-									3 | 4 => {
-										if ext_km.is_some() {
-											debug!(
-												"Handshake contains multiple key material extensions, only the last will be applied!"
-											);
-										}
-										ext_km = Some(SrtControlPacket::parse(pack_type, &mut buffer)?);
-									}
-									// Keep the refusal reason without allocating the oversized ID.
-									5 if pack_size > StreamId::MAX_LEN => oversized_sid = true,
-									5 => {
-										if !extensions.contains(ExtFlags::CONFIG) {
-											debug!(
-												"Handshake contains config extension type {} without CONFIG flag!",
-												pack_type
-											);
-										}
-										if let SrtControlPacket::StreamId(stream_id) =
-											SrtControlPacket::parse(pack_type, &mut buffer)?
-										{
-											sid = Some(stream_id);
-										}
-									}
-									// Congestion: `live`, the only controller here, is the
-									// default a peer may still name.
-									6 => {
-										let mut name = [0u8; 4];
-										if buffer.remaining() != 4 {
-											unsupported = Some(Unsupported::Congestion);
-										} else {
-											buffer.try_copy_to_slice(&mut name)?;
-											// `live` as one little-endian word.
-											if name != *b"evil" {
-												unsupported = Some(Unsupported::Congestion);
-											}
-										}
-									}
-									7 => unsupported = Some(Unsupported::Filter),
-									8 => unsupported = Some(Unsupported::Group),
-									// libsrt skips the blocks it doesn't know.
-									_ => debug!("Skipping unknown handshake extension type {pack_type}"),
-								}
-								// Skip whatever of the extension went unread.
-								buffer.advance(buffer.remaining());
-								buf = buffer.into_inner();
-							}
-
-							if buf.remaining() != 0 {
-								debug!("Handshake has data left, but not enough for an extension!");
-							}
-							if ext_hs.is_none() && extensions.contains(ExtFlags::HS) {
-								debug!("Handshake has HSREQ flag, but contains no handshake extensions!");
-							}
-
-							HandshakeVsInfo::V5(HsV5Info {
-								key_size,
-								ext_hs,
-								ext_km,
-								sid,
-								oversized_sid,
-								unsupported,
-							})
-						}
-					}
-					_ => unreachable!(), // this is already checked for above
-				};
-
-				Ok(ControlTypes::Handshake(HandshakeControlInfo {
-					init_seq_num,
-					max_segment_size,
-					max_flow_size,
-					shake_type,
-					socket_id,
-					syn_cookie,
-					peer_addr,
-					info,
-				}))
-			}
-			0x1 => {
-				// discard the "unused" packet field, if it exists
-				if buf.remaining() >= 4 {
-					buf.try_get_u32()?;
-				}
-				Ok(ControlTypes::KeepAlive)
-			}
-			0x2 => {
-				// ACK
-
-				// make sure there are enough bytes -- only one required field
-				if buf.remaining() < 4 {
-					return Err(PacketParseError::NotEnoughData);
-				}
-
-				// read control info
-				let ack_number = SeqNumber::new_truncate(buf.try_get_u32()?);
-				let full_ack_seq_number = FullAckSeqNumber::new(extra_info);
-
-				let ack = if buf.remaining() < 3 * size_of::<u32>() {
-					Acknowledgement::Lite(ack_number)
-				} else {
-					// short/full
-					let (mean, variance) = (buf.try_get_i32()?, buf.try_get_i32()?);
-					let rtt = Rtt::new(TimeSpan::from_micros(mean), TimeSpan::from_micros(variance))
-						.ok_or(PacketParseError::NegativeRtt { mean, variance })?;
-					let buffer_available = buf.try_get_u32()?;
-
-					let packet_receive_rate = (buf.remaining() >= size_of::<u32>()).then(|| buf.get_u32());
-					let estimated_link_capacity = (buf.remaining() >= size_of::<u32>()).then(|| buf.get_u32());
-					let data_receive_rate = (buf.remaining() >= size_of::<u32>()).then(|| buf.get_u32());
-
-					let stats = AckStatistics {
-						rtt,
-						buffer_available,
-						packet_receive_rate,
-						estimated_link_capacity,
-						data_receive_rate,
-					};
-
-					match full_ack_seq_number {
-						None => Acknowledgement::Small(ack_number, stats),
-						Some(full_ack) => Acknowledgement::Full(ack_number, stats, full_ack),
-					}
-				};
-				Ok(ControlTypes::Ack(ack))
-			}
-			0x3 => {
-				// NAK
-
-				let mut loss_info = Vec::new();
-				while buf.remaining() >= 4 {
-					loss_info.push(buf.try_get_u32()?);
-				}
-
-				Ok(ControlTypes::Nak(CompressedLossList(loss_info)))
-			}
-			0x4 => {
-				if buf.remaining() >= 4 {
-					buf.try_get_u32()?; // discard "unused" packet field
-				}
-				Ok(ControlTypes::CongestionWarning)
-			}
-			0x5 => {
-				if buf.remaining() >= 4 {
-					buf.try_get_u32()?; // discard "unused" packet field
-				}
-				Ok(ControlTypes::Shutdown)
-			}
-			0x6 => {
-				// ACK2
-				if buf.remaining() >= 4 {
-					buf.try_get_u32()?; // discard "unused" packet field
-				}
-				if let Some(ack_seq_no) = FullAckSeqNumber::new(extra_info) {
-					Ok(ControlTypes::Ack2(ack_seq_no))
-				} else {
-					Err(PacketParseError::ZeroAckSequenceNumber)
-				}
-			}
-			0x7 => {
-				// Drop request
-				if buf.remaining() < 2 * 4 {
-					return Err(PacketParseError::NotEnoughData);
-				}
-
-				let start = SeqNumber::new_truncate(buf.try_get_u32()?);
-				let end = SeqNumber::new_truncate(buf.try_get_u32()?);
-
-				Ok(ControlTypes::DropRequest {
-					msg_to_drop: MsgNumber::new_truncate(extra_info), // cast is safe, just reinterpret
-					range: RangeInclusive::new(start, end),
-				})
-			}
-			0x8 => {
-				// Peer error
-				if buf.remaining() >= 4 {
-					buf.try_get_u32()?; // discard "unused" packet field
-				}
-				Ok(ControlTypes::PeerError(extra_info))
-			}
-			0x7FFF => {
-				// Srt
-				Ok(ControlTypes::Srt(SrtControlPacket::parse(reserved, &mut buf)?))
-			}
-			x => Err(PacketParseError::BadControlType(x)),
-		}
-	}
-
-	fn id_byte(&self) -> u16 {
-		match *self {
-			ControlTypes::Handshake(_) => 0x0,
-			ControlTypes::KeepAlive => 0x1,
-			ControlTypes::Ack { .. } => 0x2,
-			ControlTypes::Nak(_) => 0x3,
-			ControlTypes::CongestionWarning => 0x4,
-			ControlTypes::Shutdown => 0x5,
-			ControlTypes::Ack2(_) => 0x6,
-			ControlTypes::DropRequest { .. } => 0x7,
-			ControlTypes::PeerError(_) => 0x8,
-			ControlTypes::Srt(_) => 0x7FFF,
-		}
-	}
-
-	fn additional_info(&self) -> u32 {
-		match self {
-			// These types have additional info
-			ControlTypes::DropRequest { msg_to_drop, .. } => msg_to_drop.as_raw(),
-			ControlTypes::Ack2(a) | ControlTypes::Ack(Acknowledgement::Full(_, _, a)) => (*a).into(),
-			ControlTypes::PeerError(err) => *err,
-			// These do not, just use zero
-			ControlTypes::Ack(_)
-			| ControlTypes::Handshake(_)
-			| ControlTypes::KeepAlive
-			| ControlTypes::Nak(_)
-			| ControlTypes::CongestionWarning
-			| ControlTypes::Shutdown
-			| ControlTypes::Srt(_) => 0,
-		}
-	}
-
-	fn reserved(&self) -> u16 {
-		match self {
-			ControlTypes::Srt(srt) => srt.type_id(),
-			_ => 0,
-		}
-	}
-
-	fn serialize<T: BufMut>(&self, into: &mut T) {
-		match self {
-			ControlTypes::Handshake(c) => c.serialize(into),
-			ControlTypes::Ack(ack) => ack.serialize(into),
-			ControlTypes::Nak(n) => {
-				for loss in n.iter_compressed() {
-					into.put_u32(loss);
-				}
-			}
-			ControlTypes::DropRequest { msg_to_drop: _, range } => {
-				into.put_u32(range.start().as_raw());
-				into.put_u32(range.end().as_raw());
-			}
-			ControlTypes::CongestionWarning
-			| ControlTypes::Ack2(_)
-			| ControlTypes::Shutdown
-			| ControlTypes::KeepAlive
-			| ControlTypes::PeerError(_) => {
-				// The reference implementation appends one (4 byte) word at the end of these packets, which wireshark labels as 'Unused'
-				// I have no idea why, but wireshark reports it as a "malformed packet" without it. For the record,
-				// this is NOT in the UDT specification. I wonder if this was carried over from the original UDT implementation.
-				// https://github.com/Haivision/srt/blob/86013826b5e0c4d8e531cf18a30c6ad4b16c1b3b/srtcore/packet.cpp#L309
-				into.put_u32(0x0);
-			}
-			ControlTypes::Srt(srt) => {
-				srt.serialize(into);
-			}
-		};
 	}
 }
 
@@ -930,11 +661,9 @@ impl CompressedLossList {
 	/// Join outgoing loss reports that are already in sequence order
 	/// and fit in one negotiated segment. Never expand a loss range.
 	pub(crate) fn append(&mut self, next: &Self, capacity: usize) -> bool {
-		if self.0.len() + next.0.len() > capacity {
-			return false;
-		}
-		let last = SeqNumber::new_truncate(*self.0.last().expect("nonempty loss list"));
-		if SeqNumber::new_truncate(next.0[0]) <= last {
+		let Some(&last) = self.0.last() else { return false };
+		let Some(&first) = next.0.first() else { return false };
+		if !crate::api::can_append(self.0.len(), next.0.len(), capacity, last, first) {
 			return false;
 		}
 		self.0.extend_from_slice(&next.0);
@@ -951,16 +680,10 @@ impl CompressedLossList {
 	}
 
 	pub(crate) fn try_from_range(r: Range<SeqNumber>) -> Option<CompressedLossList> {
-		if r.is_empty() {
-			None
-		} else if r.start + 1 == r.end {
-			Some(CompressedLossList(vec![r.start.as_raw()]))
-		} else {
-			Some(CompressedLossList(vec![
-				(1 << 31) | r.start.as_raw(),
-				(r.end - 1).as_raw(),
-			]))
-		}
+		let (first, last) = crate::api::encode_range(r.start.as_raw(), r.end.as_raw())?;
+		Some(CompressedLossList(
+			last.map_or_else(|| vec![first], |last| vec![first, last]),
+		))
 	}
 
 	/// The loss list of consecutive `ranges`, each an entry or a two-entry range.
@@ -982,15 +705,11 @@ impl CompressedLossList {
 	/// A range whose last number is not after its first, or whose end is missing, counts
 	/// as its first number alone.
 	pub(crate) fn iter_ranges(&self) -> impl Iterator<Item = (SeqNumber, SeqNumber)> + '_ {
-		let mut entries = self.0.iter().copied();
+		let mut entries = self.0.as_slice();
 		std::iter::from_fn(move || {
-			let entry = entries.next()?;
-			let first = SeqNumber::new_truncate(entry & !(1 << 31));
-			if entry & (1 << 31) == 0 {
-				return Some((first, first));
-			}
-			let last = entries.next().map(SeqNumber::new_truncate).filter(|last| *last > first);
-			Some((first, last.unwrap_or(first)))
+			let (used, first, last) = crate::api::loss_range(entries)?;
+			entries = &entries[used..];
+			Some((SeqNumber::new_truncate(first), SeqNumber::new_truncate(last)))
 		})
 	}
 }
@@ -1045,8 +764,7 @@ impl Add<u32> for FullAckSeqNumber {
 
 	fn add(self, rhs: u32) -> Self::Output {
 		// Full ACK sequence numbers use 1..=u32::MAX; zero denotes a light ACK.
-		let index = u64::from(self.0 - 1) + u64::from(rhs);
-		FullAckSeqNumber((index % u64::from(u32::MAX)) as u32 + 1)
+		Self(crate::api::ack_add(self.0, rhs))
 	}
 }
 
@@ -1054,11 +772,7 @@ impl Sub<FullAckSeqNumber> for FullAckSeqNumber {
 	type Output = usize;
 
 	fn sub(self, rhs: FullAckSeqNumber) -> Self::Output {
-		if self.0 >= rhs.0 {
-			(self.0 - rhs.0) as usize
-		} else {
-			(u32::MAX - (rhs.0 - self.0)) as usize
-		}
+		crate::api::ack_distance(self.0, rhs.0) as usize
 	}
 }
 
@@ -1089,27 +803,6 @@ impl Acknowledgement {
 		match self {
 			Acknowledgement::Small(_, stats) | Acknowledgement::Full(_, stats, _) => Some(stats),
 			Acknowledgement::Lite(_) => None,
-		}
-	}
-
-	pub(crate) fn serialize(&self, into: &mut impl BufMut) {
-		into.put_u32(self.ack_number().as_raw());
-		if let Some(stats) = self.statistics() {
-			into.put_i32(stats.rtt.mean().as_micros());
-			into.put_i32(stats.rtt.variance().as_micros());
-			into.put_u32(stats.buffer_available);
-
-			// Make sure fields are always in the right order
-			// Would rather not transmit than transmit incorrectly
-			if let Some(prr) = stats.packet_receive_rate {
-				into.put_u32(prr);
-				if let Some(elc) = stats.estimated_link_capacity {
-					into.put_u32(elc);
-					if let Some(drr) = stats.data_receive_rate {
-						into.put_u32(drr);
-					}
-				}
-			}
 		}
 	}
 
@@ -1435,47 +1128,6 @@ impl HandshakeControlInfo {
 			}
 		};
 		FIXED + extensions
-	}
-
-	fn serialize(&self, into: &mut impl BufMut) {
-		into.put_u32(self.info.version());
-		into.put_u32(self.info.type_flags(self.shake_type));
-		into.put_u32(self.init_seq_num.as_raw());
-		into.put_u32(self.max_segment_size.0 as u32);
-		into.put_u32(self.max_flow_size.0 as u32);
-		into.put_i32(self.shake_type.into());
-		into.put_u32(self.socket_id.0);
-		into.put_i32(self.syn_cookie);
-
-		match self.peer_addr {
-			IpAddr::V4(four) => {
-				let v = u32::from(four);
-				into.put_u32_le(v);
-
-				// the data structure reuiqres enough space for an ipv6, so pad the end with 16 - 4 = 12 bytes
-				into.put(&[0; 12][..]);
-			}
-			IpAddr::V6(six) => {
-				let v = u128::from(six);
-
-				into.put_u128(v);
-			}
-		}
-
-		// Serialize extensions, which an induction never carries (see `type_flags`).
-		if let HandshakeVsInfo::V5(hs) = &self.info
-			&& self.shake_type != ShakeType::Induction
-		{
-			for ext in [&hs.ext_hs, &hs.ext_km, &hs.sid.clone().map(SrtControlPacket::StreamId)]
-				.into_iter()
-				.filter_map(|s| s.as_ref())
-			{
-				into.put_u16(ext.type_id());
-				// put the size in 32-bit integers
-				into.put_u16(ext.size_words());
-				ext.serialize(into);
-			}
-		}
 	}
 }
 

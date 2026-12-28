@@ -9,9 +9,6 @@ use crate::packet::*;
 /// Why a packet could not advance the handshake, which waits on for a valid one.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ConnectError {
-	/// The peer cannot support the configured encrypted media direction.
-	#[error("peer cannot carry the configured encrypted media direction")]
-	IncompatibleMediaDirection,
 	/// Data arrived while waiting for handshake control traffic.
 	#[error("Expected Control packet, found {0:?}")]
 	ControlExpected(DataPacket),
@@ -61,4 +58,34 @@ pub enum HandshakeError {
 	/// It cannot carry encrypted media in the direction asked for.
 	#[error("listener cannot carry the encrypted media direction asked for")]
 	Direction,
+}
+
+// Strip the Rust-owned packet and address before advancing the protocol.
+fn handshake(packet: Packet) -> Result<(TimeStamp, HandshakeControlInfo), ConnectError> {
+	match packet {
+		Packet::Control(ControlPacket {
+			timestamp,
+			control_type: ControlTypes::Handshake(shake),
+			..
+		}) => Ok((timestamp, shake)),
+		Packet::Control(_) => Err(ConnectError::HandshakeExpected),
+		Packet::Data(data) => Err(ConnectError::ControlExpected(data)),
+	}
+}
+
+impl From<&HandshakeControlInfo> for crate::api::Greeting {
+	fn from(shake: &HandshakeControlInfo) -> Self {
+		let (oversized, unsupported) = match &shake.info {
+			HandshakeVsInfo::V4(_) => (false, None),
+			HandshakeVsInfo::V5(info) => (info.oversized_sid, info.unsupported.map(Unsupported::into_core)),
+		};
+		Self {
+			kind: shake.shake_type.into(),
+			version: shake.info.version(),
+			cookie: shake.syn_cookie,
+			sequence: shake.init_seq_num.as_raw(),
+			oversized,
+			unsupported,
+		}
+	}
 }

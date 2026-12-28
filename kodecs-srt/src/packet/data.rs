@@ -86,56 +86,34 @@ pub(crate) enum DataEncryption {
 
 impl DataPacket {
 	pub(crate) fn parse(buf: &mut impl Buf) -> Result<DataPacket, PacketParseError> {
-		// get the sequence number, which is the last 31 bits of the header
-		let seq_number = SeqNumber::new_truncate(buf.try_get_u32()?);
-
-		let second_word_first_byte = buf.try_get_u32()?;
-		let [swb1, _, _, _] = second_word_first_byte.to_be_bytes();
-
-		// the first two bits of the second line (second_line >> 24) is the location
-		let message_loc = PacketLocation::from_bits_truncate(swb1);
-		let encryption = DataEncryption::try_from(swb1)?;
-		let retransmitted = (swb1 >> 2) & 1 == 1;
-
-		// in order delivery is the third bit
-		let in_order_delivery = (swb1 & 0b0010_0000) != 0;
-
-		let message_number = MsgNumber::new_truncate(second_word_first_byte);
-		let timestamp = TimeStamp::from_micros(buf.try_get_u32()?);
-		let dest_sockid = SocketId(buf.try_get_u32()?);
-
-		Ok(DataPacket {
-			seq_number,
-			message_loc,
-			in_order_delivery,
-			encryption,
-			retransmitted,
-			message_number,
-			timestamp,
-			dest_sockid,
-			payload: Buf::copy_to_bytes(buf, buf.remaining()),
+		let mut bytes = [0; 16];
+		buf.try_copy_to_slice(&mut bytes)?;
+		let h = crate::api::data_header(bytes);
+		Ok(Self {
+			seq_number: SeqNumber(h.sequence),
+			message_loc: PacketLocation::from_bits_truncate(h.location),
+			in_order_delivery: h.ordered,
+			encryption: DataEncryption::try_from(h.encryption)?,
+			retransmitted: h.retransmit,
+			message_number: MsgNumber(h.message),
+			timestamp: TimeStamp::from_micros(h.timestamp),
+			dest_sockid: SocketId(h.socket),
+			payload: buf.copy_to_bytes(buf.remaining()),
 		})
 	}
 
 	pub(crate) fn serialize(&self, into: &mut impl BufMut) {
-		assert!(self.seq_number.as_raw() & (1 << 31) == 0);
-
-		into.put_u32(self.seq_number.as_raw());
-
-		// the format is first two bits are the message location, third is in order delivery, and the rest is message number
-		// message number is guaranteed to have it's first three bits as zero
-		into.put_u32(
-			self.message_number.as_raw()
-				| ((u32::from(
-					self.message_loc.bits() // first 2 bits
-                        | (self.in_order_delivery as u8) << 5 // 3rd bit
-                        | self.encryption as u8 // 4th-5th bits
-                        | (self.retransmitted as u8) << 2, // 6th bit
-				)) << 24),
-		);
-		into.put_u32(self.timestamp.as_micros());
-		into.put_u32(self.dest_sockid.0);
-		into.put(&self.payload[..]);
+		into.put_slice(&crate::api::encode_data(crate::api::Header {
+			sequence: self.seq_number.as_raw(),
+			message: self.message_number.as_raw(),
+			location: self.message_loc.bits(),
+			ordered: self.in_order_delivery,
+			encryption: self.encryption as u8,
+			retransmit: self.retransmitted,
+			timestamp: self.timestamp.as_micros(),
+			socket: self.dest_sockid.0,
+		}));
+		into.put_slice(&self.payload);
 	}
 
 	/// Return the IPv4 UDP datagram size of this packet.

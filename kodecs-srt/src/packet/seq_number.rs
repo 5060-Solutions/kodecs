@@ -5,6 +5,8 @@ modular_num! {
 }
 
 impl SeqNumber {
+	pub(crate) const MAX_DIFF: u32 = Self::MAX / 2;
+
 	#[must_use]
 	pub(crate) fn increment(&mut self) -> Self {
 		let next = *self;

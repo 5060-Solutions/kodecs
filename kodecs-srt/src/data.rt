@@ -1,0 +1,37 @@
+use crate::numbers::truncate;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Header {
+    pub sequence: u32,
+    pub location: u8,
+    pub ordered: bool,
+    pub encryption: u8,
+    pub retransmit: bool,
+    pub message: u32,
+    pub timestamp: u32,
+    pub socket: u32,
+}
+
+pub fn is_control(first: u8) -> bool {
+    first >= 128
+}
+
+pub fn data_header(bytes: [u8; 16]) -> Header {
+    let [a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p] = bytes;
+    Header {
+        sequence: truncate(u32::from_be_bytes([a,b,c,d]), false),
+        location: e & 0xc0, ordered: e & 32 != 0, encryption: e & 24, retransmit: e & 4 != 0,
+        message: truncate(u32::from_be_bytes([e,f,g,h]), true),
+        timestamp: u32::from_be_bytes([i,j,k,l]), socket: u32::from_be_bytes([m,n,o,p]),
+    }
+}
+
+pub fn encode_data(header: Header) -> [u8; 16] {
+    let [a,b,c,d] = truncate(header.sequence, false).to_be_bytes();
+    let [e,f,g,h] = truncate(header.message, true).to_be_bytes();
+    let [i,j,k,l] = header.timestamp.to_be_bytes();
+    let [m,n,o,p] = header.socket.to_be_bytes();
+    let flags = header.location | header.encryption | if header.ordered { 32 } else { 0 };
+    let flags = if header.retransmit { flags | 4 } else { flags };
+    [a,b,c,d,e | flags,f,g,h,i,j,k,l,m,n,o,p]
+}

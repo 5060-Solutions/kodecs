@@ -37,7 +37,3 @@ paged ring and fused TX encryption cleanly rather than regressing them.
 ## Hosts
 
 - linux - run ARQ, TSBPD, engine, interop, models, and Rattle proof checks here.
-
-## Required
-
-- [wire and handshake](/quest/m2/rattle-port/kodecs-srt/wire-and-handshake.md)

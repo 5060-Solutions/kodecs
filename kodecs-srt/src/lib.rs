@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Sans-io [SRT](https://github.com/Haivision/srt) in live mode: the HSv5 caller and
 //! listener handshakes, stream IDs and their access-control syntax, negotiated TSBPD
 //! latency, AES-CTR encryption under a passphrase, ACK/NAK retransmission, too-late packet
@@ -47,20 +45,33 @@
 //!   unsolicited packets at debug and counted in [`statistics::SocketStatistics`].
 
 #![warn(missing_docs)]
+#![deny(unsafe_code)]
 // Time and randomness come only from the driver. See clippy.toml.
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 // The public API is what a driver names; everything else stays crate-private.
 #![warn(unreachable_pub, unnameable_types)]
 
+// mir2rs expects these private modules at the crate root. Only the generated
+// translation and runtime can use unsafe. Its safe API stays crate-private.
+include!(concat!(env!("OUT_DIR"), "/modules.rs"));
+
+#[forbid(unsafe_code)]
 mod instant;
 pub use instant::Instant;
 
+#[forbid(unsafe_code)]
 mod connection;
+#[forbid(unsafe_code)]
 mod listener;
+#[forbid(unsafe_code)]
 mod options;
+#[forbid(unsafe_code)]
 mod packet;
+#[forbid(unsafe_code)]
 mod protocol;
+#[forbid(unsafe_code)]
 mod rng;
+#[forbid(unsafe_code)]
 mod settings;
 
 pub use connection::{Config, ConfigError, Connection, Dial, Event, Negotiated, Reason, Received, SendError, Transmit};
@@ -70,14 +81,18 @@ pub use packet::control::Unsupported;
 pub use protocol::pending_connection::HandshakeError;
 
 /// Stream id access-control syntax and the reasons a handshake is refused.
+#[forbid(unsafe_code)]
 pub mod access;
 #[cfg(any(test, feature = "fuzz"))]
 #[doc(hidden)]
+#[forbid(unsafe_code)]
 pub mod fuzz;
 /// Connection and listener statistics.
+#[forbid(unsafe_code)]
 pub mod statistics;
 
 #[cfg(test)]
+#[forbid(unsafe_code)]
 fn decode_hex(input: impl AsRef<[u8]>) -> Result<Vec<u8>, &'static str> {
 	let input = input.as_ref();
 	if !input.len().is_multiple_of(2) {
@@ -91,6 +106,7 @@ fn decode_hex(input: impl AsRef<[u8]>) -> Result<Vec<u8>, &'static str> {
 }
 
 #[cfg(test)]
+#[forbid(unsafe_code)]
 const fn digit(value: u8) -> Option<u8> {
 	match value {
 		b'0'..=b'9' => Some(value - b'0'),
@@ -113,4 +129,5 @@ macro_rules! assert_matches {
 }
 
 #[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests;

@@ -1,5 +1,6 @@
 use super::*;
 
+use bytes::{Buf, Bytes};
 use std::{convert::TryInto, io::Cursor, time::Duration};
 
 use crate::options::*;
@@ -541,4 +542,20 @@ fn stream_id_wire_limit_includes_padding() {
 		ControlPacket::parse(&mut &bytes[..], false),
 		Err(PacketParseError::BadSrtExtensionMessage)
 	);
+}
+
+#[test]
+fn split_control_buffer_is_consumed_and_decoded() {
+	let packet = ControlPacket {
+		timestamp: TimeStamp::from_micros(7),
+		dest_sockid: SocketId(9),
+		control_type: ControlTypes::KeepAlive,
+	};
+	let mut bytes = Vec::new();
+	packet.serialize(&mut bytes);
+	let first = bytes[..5].to_vec();
+	let second = Bytes::copy_from_slice(&bytes[5..]);
+	let mut chained = Bytes::copy_from_slice(&first).chain(second);
+	assert_eq!(ControlPacket::parse(&mut chained, false).unwrap(), packet);
+	assert_eq!(chained.remaining(), 0);
 }

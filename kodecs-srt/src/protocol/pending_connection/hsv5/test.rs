@@ -21,13 +21,21 @@ fn an_empty_stream_id_sends_no_extension() {
 #[test]
 fn the_payload_fits_the_smaller_mss() {
 	let settings = ConnInitSettings::default();
+	let payload_size = |s: &ConnInitSettings, peer: PacketSize| {
+		let local = local_offer(s);
+		let offer = Offer {
+			segment: peer.0,
+			..local
+		};
+		PacketSize(api::negotiate(local, offer, s.max_payload_size.0).payload)
+	};
 	assert_eq!(settings.max_segment_size, PacketSize(1500));
 	assert_eq!(payload_size(&settings, PacketSize(1500)), PacketSize(1316));
 	assert_eq!(payload_size(&settings, PacketSize(9000)), PacketSize(1316));
 	assert_eq!(segment_size(&settings, PacketSize(9000)), PacketSize(1500));
 	// What libsrt sends a caller that advertised its payload size as the MSS.
 	assert_eq!(payload_size(&settings, PacketSize(1316)), PacketSize(1272));
-	assert_eq!(payload_size(&settings, MIN_PACKET_SIZE), PacketSize(32));
+	assert_eq!(payload_size(&settings, PacketSize(76)), PacketSize(32));
 	let uncapped = ConnInitSettings {
 		max_payload_size: PacketSize(0),
 		..settings

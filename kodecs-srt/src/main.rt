@@ -1,0 +1,15 @@
+//! SRT protocol core, derived from srt-protocol 0.4.4 (Apache-2.0).
+#![total]
+#![never_panics]
+
+pub mod numbers;
+pub mod loss;
+pub mod options;
+pub mod data;
+pub mod control;
+pub mod extension;
+pub mod handshake;
+
+fn main() -> u8 {
+    if numbers::subtract(0, 1, false) == 0x7fff_ffff { 0 } else { 1 }
+}

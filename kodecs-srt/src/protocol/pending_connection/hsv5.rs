@@ -1,75 +1,108 @@
-//! Defines the HSV5 "state machine"
-
-use std::{
-	cmp::{max, min},
-	net::SocketAddr,
-	time::Duration,
-};
-
-use crate::Instant;
-
+//! Rust resources held across HSv5 transitions. Negotiation is in handshake.rt.
+use super::{ConnectError, HandshakeError};
 use crate::{
-	access::RejectReason, connection::ConnectionSettings, options::*, packet::*, protocol::time::TimeBase, rng::Rng,
+	Instant,
+	api::{self, Access, Agreement, Answer, Block, Direction, Offer, Transmission},
+	connection::ConnectionSettings,
+	options::*,
+	packet::*,
+	protocol::time::TimeBase,
+	rng::Rng,
 	settings::*,
 };
+use std::{net::SocketAddr, time::Duration};
 
-use super::ConnectError;
-
-/// The smallest packet size a peer may negotiate, libsrt's smallest `SRTO_MSS`. Below it a
-/// message would split into a packet per byte, or never finish splitting at zero.
-pub(crate) const MIN_PACKET_SIZE: PacketSize = PacketSize(76);
-
-/// The IPv4, UDP, and SRT header bytes libsrt takes out of the MSS to size a payload.
-const PACKET_OVERHEAD: u64 = 20 + 8 + 16;
-
-/// The MSS both sides can send: the smaller of `settings`' and the peer's `mss`.
-pub(crate) fn segment_size(settings: &ConnInitSettings, mss: PacketSize) -> PacketSize {
-	min(settings.max_segment_size, mss)
-}
-
-/// The largest payload the segment both sides can send leaves room for.
-fn segment_payload_size(settings: &ConnInitSettings, mss: PacketSize) -> PacketSize {
-	PacketSize(segment_size(settings, mss).0.saturating_sub(PACKET_OVERHEAD))
-}
-
-/// The largest payload this side sends to a peer advertising `mss`: what our own setting
-/// allows, within the segment both sides can send.
-fn payload_size(settings: &ConnInitSettings, mss: PacketSize) -> PacketSize {
-	let available = segment_payload_size(settings, mss);
-	match settings.max_payload_size {
-		PacketSize(0) => available,
-		limit => min(limit, available),
+fn direction(settings: &ConnInitSettings) -> Direction {
+	match settings.encryption.as_ref().map(|k| k.direction) {
+		None => Direction::Plain,
+		Some(MediaDirection::Send) => Direction::Send,
+		Some(MediaDirection::Receive) => Direction::Receive,
 	}
-}
-
-/// A latency as the handshake carries it, in whole milliseconds, so both sides run with the
-/// latency the wire says.
-fn wire_latency(latency: Duration) -> Duration {
-	Duration::from_millis(latency.as_millis() as u64)
 }
 
 fn handshake_flags(settings: &ConnInitSettings) -> SrtShakeFlags {
-	let mut flags = SrtShakeFlags::SUPPORTED;
-	if let Some(keys) = &settings.encryption {
-		flags.remove(match keys.direction {
-			MediaDirection::Send => SrtShakeFlags::TSBPDRCV,
-			MediaDirection::Receive => SrtShakeFlags::TSBPDSND,
-		});
+	SrtShakeFlags::from_bits_retain(api::advertise(direction(settings)))
+}
+
+fn wire_latency(latency: Duration) -> Duration {
+	Duration::from_millis(api::wire_millis(latency.as_micros() as u64))
+}
+
+pub(super) fn segment_size(settings: &ConnInitSettings, mss: PacketSize) -> PacketSize {
+	PacketSize(api::limits(settings.max_segment_size.0, mss.0))
+}
+
+fn local_offer(settings: &ConnInitSettings) -> Offer {
+	Offer {
+		segment: settings.max_segment_size.0,
+		flow: settings.max_flow_size.0,
+		send_ms: api::wire_millis(settings.send_latency.as_micros() as u64),
+		receive_ms: api::wire_millis(settings.recv_latency.as_micros() as u64),
+		flags: api::advertise(direction(settings)),
 	}
-	// Only a side that receives drops too-late packets.
-	flags.set(SrtShakeFlags::TLPKTDROP, flags.contains(SrtShakeFlags::TSBPDRCV));
-	flags
 }
 
-/// A duplex-capable libsrt peer can serve either application-agreed live direction.
-fn supports_direction(settings: &Encryption, peer: SrtShakeFlags) -> bool {
-	peer.contains(match settings.direction {
-		MediaDirection::Send => SrtShakeFlags::TSBPDRCV,
-		MediaDirection::Receive => SrtShakeFlags::TSBPDSND,
-	})
+fn negotiate(settings: &ConnInitSettings, peer: &HandshakeControlInfo, info: &HsV5Info) -> (Agreement, Transmission) {
+	use SrtControlPacket::*;
+	let (hs, block) = match info.ext_hs {
+		Some(HandshakeRequest(hs)) => (Some(hs), Block::Request),
+		Some(HandshakeResponse(hs)) => (Some(hs), Block::Response),
+		_ => (None, Block::Missing),
+	};
+	let keys = match info.ext_km {
+		Some(KeyRefreshRequest(_)) => Block::Request,
+		Some(_) => Block::Response,
+		None => Block::Missing,
+	};
+	let flags = hs.map_or(0, |h| h.flags.bits());
+	let offer = Offer {
+		segment: peer.max_segment_size.0,
+		flow: peer.max_flow_size.0,
+		send_ms: hs.map_or(0, |h| h.send_latency.as_millis() as u64),
+		receive_ms: hs.map_or(0, |h| h.recv_latency.as_millis() as u64),
+		flags,
+	};
+	(
+		api::negotiate(local_offer(settings), offer, settings.max_payload_size.0),
+		Transmission { hs: block, keys, flags },
+	)
 }
 
-/// What the listener answers an accepted caller with, and the connection it opens.
+struct Opening<'a> {
+	peer: &'a HandshakeControlInfo,
+	remote: SocketAddr,
+	local_sockid: SocketId,
+	now: Instant,
+	timestamp: TimeStamp,
+	start: Instant,
+	rtt: Duration,
+}
+
+impl Opening<'_> {
+	fn settings(self, settings: &ConnInitSettings, agreed: Agreement) -> ConnectionSettings {
+		ConnectionSettings {
+			remote: self.remote,
+			rtt: self.rtt,
+			socket_start_time: self.start,
+			peer_clock: TimeBase::at(self.now, self.timestamp),
+			remote_sockid: self.peer.socket_id,
+			init_seq_num: self.peer.init_seq_num,
+			max_flow_size: PacketCount(agreed.flow),
+			max_payload_size: PacketSize(agreed.payload),
+			max_recv_payload_size: PacketSize(agreed.receive_payload),
+			send_tsbpd_latency: Duration::from_millis(agreed.send_ms),
+			recv_tsbpd_latency: Duration::from_millis(agreed.receive_ms),
+			local_sockid: self.local_sockid,
+			recv_buffer_size: settings.recv_buffer_size,
+			send_buffer_size: settings.send_buffer_size,
+			peer_idle_timeout: settings.peer_idle_timeout,
+			too_late_packet_drop: agreed.drop_late,
+			peer_too_late_packet_drop: agreed.peer_drops_late,
+			peer_last_seen: self.now,
+		}
+	}
+}
+
 type Accepted = (HandshakeVsInfo, ConnectionSettings, Option<CipherSettings>);
 
 #[expect(clippy::too_many_arguments, reason = "the handshake's parts, once per connection")]
@@ -80,58 +113,44 @@ pub(super) fn gen_access_control_response(
 	local_sockid: SocketId,
 	rng: &mut Rng,
 	from: SocketAddr,
-	with_hsv5: HandshakeControlInfo,
-	incoming: HsV5Info,
+	peer: &HandshakeControlInfo,
 	encryption: Option<Encryption>,
 ) -> Result<Accepted, RejectReason> {
 	settings.encryption = encryption;
-
-	if segment_size(settings, with_hsv5.max_segment_size) < MIN_PACKET_SIZE
-		|| settings.max_flow_size.min(with_hsv5.max_flow_size).0 == 0
-	{
-		return Err(CoreRejectReason::Rogue.into());
-	}
-
-	// An answer, however late, ends the handshake one way or the other, so a caller that left
-	// out its request is refused as libsrt refuses it.
-	let Some(SrtControlPacket::HandshakeRequest(hs)) = incoming.ext_hs else {
-		return Err(CoreRejectReason::Rogue.into());
+	let HandshakeVsInfo::V5(info) = &peer.info else {
+		return Err(ServerRejectReason::Version.into());
 	};
-
-	// The listener checks its minimum against the keys in the request. The advertised
-	// size in the handshake header need not match them.
-	let (cipher, ext_km) = match (&settings.encryption, &incoming.ext_km) {
-		(None, None) => (None, None),
-		(Some(ks), Some(SrtControlPacket::KeyRefreshRequest(km))) => {
-			if !supports_direction(ks, hs.flags) {
-				return Err(ServerRejectReason::BadMode.into());
-			}
-			match CipherSettings::new(ks, &settings.key_refresh, km, rng) {
-				// libsrt's response echoes the request.
-				Ok(cipher) => (Some(cipher), Some(SrtControlPacket::KeyRefreshResponse(km.clone()))),
-				Err(KeyMaterialError::KeyTooShort) => {
-					return Err(CoreRejectReason::Unsecure.into());
-				}
-				Err(_) => {
-					return Err(CoreRejectReason::BadSecret.into());
-				}
-			}
+	let (agreed, request) = negotiate(settings, peer, info);
+	let (cipher, ext_km) = match api::access(agreed, direction(settings), request) {
+		Access::Plain => (None, None),
+		Access::Rogue => return Err(CoreRejectReason::Rogue.into()),
+		Access::Unsecure => return Err(CoreRejectReason::Unsecure.into()),
+		Access::BadMode => return Err(ServerRejectReason::BadMode.into()),
+		Access::Unwrap => {
+			let (Some(ks), Some(SrtControlPacket::KeyRefreshRequest(km))) = (&settings.encryption, &info.ext_km) else {
+				return Err(CoreRejectReason::Unsecure.into());
+			};
+			// Check the actual key length against the listener minimum, independently
+			// of the key size advertised in the header. Echo only after unwrapping.
+			let cipher = CipherSettings::new(ks, &settings.key_refresh, km, rng).map_err(|error| match error {
+				KeyMaterialError::KeyTooShort => CoreRejectReason::Unsecure,
+				_ => CoreRejectReason::BadSecret,
+			})?;
+			(Some(cipher), Some(SrtControlPacket::KeyRefreshResponse(km.clone())))
 		}
-		// No keys for a passphrase, keys without one, or a response in place of a request.
-		_ => return Err(CoreRejectReason::Unsecure.into()),
 	};
-
-	let sid = if let HandshakeVsInfo::V5(info) = &with_hsv5.info {
-		info.sid.clone()
-	} else {
-		None
-	};
-
 	// Stateless inductions yield no RTT sample. Use libsrt's initial estimate.
 	const INITIAL_RTT: Duration = Duration::from_millis(100);
-	let send_latency = max(wire_latency(settings.send_latency), hs.recv_latency);
-	let recv_latency = max(wire_latency(settings.recv_latency), hs.send_latency);
-
+	let opened = Opening {
+		peer,
+		remote: from,
+		local_sockid,
+		now,
+		timestamp,
+		start: now.saturating_sub(INITIAL_RTT / 2),
+		rtt: INITIAL_RTT,
+	}
+	.settings(settings, agreed);
 	Ok((
 		HandshakeVsInfo::V5(HsV5Info {
 			key_size: cipher
@@ -140,34 +159,14 @@ pub(super) fn gen_access_control_response(
 			ext_hs: Some(SrtControlPacket::HandshakeResponse(SrtHandshake {
 				version: SrtVersion::CURRENT,
 				flags: handshake_flags(settings),
-				send_latency,
-				recv_latency,
+				send_latency: opened.send_tsbpd_latency,
+				recv_latency: opened.recv_tsbpd_latency,
 			})),
 			ext_km,
-			sid,
-			unsupported: None,
-			oversized_sid: false,
+			sid: info.sid.clone(),
+			..Default::default()
 		}),
-		ConnectionSettings {
-			remote: from,
-			rtt: INITIAL_RTT,
-			socket_start_time: now.saturating_sub(INITIAL_RTT / 2), // initiate happened 0.5RTT ago
-			peer_clock: TimeBase::at(now, timestamp),
-			remote_sockid: with_hsv5.socket_id,
-			init_seq_num: with_hsv5.init_seq_num,
-			max_flow_size: min(settings.max_flow_size, with_hsv5.max_flow_size),
-			max_payload_size: payload_size(settings, with_hsv5.max_segment_size),
-			max_recv_payload_size: segment_payload_size(settings, with_hsv5.max_segment_size),
-			send_tsbpd_latency: send_latency,
-			recv_tsbpd_latency: recv_latency,
-			local_sockid,
-			recv_buffer_size: settings.recv_buffer_size,
-			send_buffer_size: settings.send_buffer_size,
-			peer_idle_timeout: settings.peer_idle_timeout,
-			too_late_packet_drop: hs.flags.contains(SrtShakeFlags::TSBPDSND),
-			peer_too_late_packet_drop: hs.flags.contains(SrtShakeFlags::TSBPDRCV | SrtShakeFlags::TLPKTDROP),
-			peer_last_seen: now,
-		},
+		opened,
 		cipher,
 	))
 }
@@ -218,71 +217,63 @@ pub(super) fn start_hsv5_initiation(
 	)
 }
 
+pub(super) enum Reply {
+	Open(Agreement),
+	Ignore,
+	Unexpected(ConnectError),
+}
+
 impl StartedInitiator {
-	/// Whether the listener's response keys the connection as this side asked: it echoes the
-	/// key material sent, or carries none when none was.
-	pub(super) fn accepts_key_material(&self, response: &HandshakeVsInfo) -> bool {
-		let ext_km = match response {
-			HandshakeVsInfo::V5(hs) => hs.ext_km.as_ref(),
-			HandshakeVsInfo::V4(_) => None,
+	pub(super) fn check(&self, peer: &HandshakeControlInfo) -> Result<Reply, HandshakeError> {
+		let HandshakeVsInfo::V5(info) = &peer.info else {
+			return Ok(Reply::Unexpected(ConnectError::UnsupportedProtocolVersion(
+				peer.info.version(),
+			)));
 		};
-		match (&self.sent_keys, ext_km) {
-			(None, None) => true,
-			(Some(sent), Some(SrtControlPacket::KeyRefreshResponse(reply))) => sent == reply.as_ref(),
-			_ => false,
+		let (agreed, reply) = negotiate(&self.settings, peer, info);
+		// Compare the wrapped bytes in the shell. Never expose the keys to the core.
+		let echoed = matches!((&self.sent_keys, &info.ext_km),
+            (Some(sent), Some(SrtControlPacket::KeyRefreshResponse(keys))) if sent == keys.as_ref());
+		match api::answer(
+			peer.into(),
+			agreed,
+			direction(&self.settings),
+			reply,
+			self.sent_keys.is_some(),
+			echoed,
+		) {
+			Answer::Open => Ok(Reply::Open(agreed)),
+			Answer::Ignore => Ok(Reply::Ignore),
+			Answer::FlowWindow => Err(HandshakeError::FlowWindow),
+			Answer::Unsupported(feature) => Err(HandshakeError::Unsupported(Unsupported::from_core(feature))),
+			Answer::PacketSize => Err(HandshakeError::PacketSize(peer.max_segment_size.0)),
+			Answer::Encryption => Err(HandshakeError::Encryption),
+			Answer::MissingHandshake => Ok(Reply::Unexpected(ConnectError::ExpectedExtFlags)),
+			Answer::ExpectedResponse => Ok(Reply::Unexpected(ConnectError::ExpectedHsResp)),
+			Answer::Direction => Err(HandshakeError::Direction),
 		}
 	}
 
-	#[expect(clippy::result_large_err, reason = "once per handshake")]
-	pub(super) fn finish_hsv5_initiation(
+	pub(super) fn finish(
 		self,
-		response: &HandshakeControlInfo,
-		from: SocketAddr,
+		agreed: Agreement,
+		peer: &HandshakeControlInfo,
+		remote: SocketAddr,
 		local_sockid: SocketId,
 		now: Instant,
 		timestamp: TimeStamp,
-	) -> Result<(ConnectionSettings, Option<CipherSettings>), (Self, ConnectError)> {
-		let incoming = match &response.info {
-			HandshakeVsInfo::V5(hs) => hs,
-			i => return Err((self, ConnectError::UnsupportedProtocolVersion(i.version()))),
-		};
-
-		let hs = match incoming.ext_hs {
-			Some(SrtControlPacket::HandshakeResponse(hs)) => hs,
-			Some(_) => return Err((self, ConnectError::ExpectedHsResp)),
-			None => return Err((self, ConnectError::ExpectedExtFlags)),
-		};
-
-		// validate response
-		if self
-			.settings
-			.encryption
-			.as_ref()
-			.is_some_and(|keys| !supports_direction(keys, hs.flags))
-		{
-			return Err((self, ConnectError::IncompatibleMediaDirection));
-		}
-		let settings = ConnectionSettings {
-			remote: from,
-			rtt: now - self.initiate_time,
-			socket_start_time: self.initiate_time,
-			peer_clock: TimeBase::at(now, timestamp),
-			init_seq_num: response.init_seq_num,
-			remote_sockid: response.socket_id,
-			max_flow_size: min(self.settings.max_flow_size, response.max_flow_size),
-			max_payload_size: payload_size(&self.settings, response.max_segment_size),
-			max_recv_payload_size: segment_payload_size(&self.settings, response.max_segment_size),
-			send_tsbpd_latency: max(wire_latency(self.settings.send_latency), hs.recv_latency),
-			recv_tsbpd_latency: max(wire_latency(self.settings.recv_latency), hs.send_latency),
+	) -> (ConnectionSettings, Option<CipherSettings>) {
+		let opened = Opening {
+			peer,
+			remote,
 			local_sockid,
-			recv_buffer_size: self.settings.recv_buffer_size,
-			send_buffer_size: self.settings.send_buffer_size,
-			peer_idle_timeout: self.settings.peer_idle_timeout,
-			too_late_packet_drop: hs.flags.contains(SrtShakeFlags::TSBPDSND),
-			peer_too_late_packet_drop: hs.flags.contains(SrtShakeFlags::TSBPDRCV | SrtShakeFlags::TLPKTDROP),
-			peer_last_seen: now,
-		};
-		Ok((settings, self.cipher))
+			now,
+			timestamp,
+			start: self.initiate_time,
+			rtt: now - self.initiate_time,
+		}
+		.settings(&self.settings, agreed);
+		(opened, self.cipher)
 	}
 }
 

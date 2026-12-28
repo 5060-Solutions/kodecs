@@ -6,11 +6,25 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 license = "Apache-2.0"
 repository.workspace = true
 readme = "README.md"
-exclude = ["clippy.toml", "proptest-regressions"]
 
 version = "0.8.1"
 edition.workspace = true
 rust-version.workspace = true
+include = [
+    "/build.rs",
+    "/benches/**",
+    "/examples/**",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/mir/rpkg.sha256",
+    "/mir/sources.sha256",
+    "/proofs/**",
+    "/README.md",
+    "/MIGRATE.md",
+    "/snek.toml",
+    "/src/**",
+    "/tests/**",
+]
 
 keywords = ["srt", "streaming", "live", "udp", "mpeg-ts"]
 categories = ["multimedia", "network-programming"]

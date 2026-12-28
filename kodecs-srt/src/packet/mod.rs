@@ -74,13 +74,7 @@ impl Packet {
 			return Err(PacketParseError::NotEnoughData);
 		}
 
-		// peek at the first byte to check if it's data or control
-		let first = buf.chunk()[0];
-
-		// Check if the first bit is one or zero;
-		// if it's one it's a cotnrol packet,
-		// if zero it's a data packet
-		Ok(if (first & 0x80) == 0 {
+		Ok(if !crate::api::is_control(buf.chunk()[0]) {
 			Packet::Data(DataPacket::parse(buf)?)
 		} else {
 			Packet::Control(ControlPacket::parse(buf, is_ipv6)?)

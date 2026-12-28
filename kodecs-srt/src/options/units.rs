@@ -57,7 +57,7 @@ impl Div<PacketRate> for DataRate {
 
 	/// The mean packet size, zero at no packet rate.
 	fn div(self, rhs: PacketRate) -> Self::Output {
-		PacketSize(self.0.checked_div(rhs.0).unwrap_or(0))
+		PacketSize(crate::api::mean_size(self.0, rhs.0))
 	}
 }
 
@@ -65,9 +65,7 @@ impl DataRate {
 	/// The time between packets of `size` at this rate in whole microseconds, or `None` for zero
 	/// throughput or less than one microsecond.
 	pub(crate) fn period(self, size: PacketSize) -> Option<Duration> {
-		// Scale the size up to a rate in microseconds.
-		let period = size.0.saturating_mul(1_000_000).checked_div(self.0)?;
-		(period > 0).then(|| Duration::from_micros(period))
+		crate::api::period(self.0, size.0).map(Duration::from_micros)
 	}
 }
 

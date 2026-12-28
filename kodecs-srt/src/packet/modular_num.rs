@@ -28,10 +28,10 @@ macro_rules! modular_num_impls {
 
         impl $x {
             pub(crate) const MAX: $type = 1 << $num;
-            pub(crate) const MAX_DIFF: $type = 1 << ($num - 1);
+            const MESSAGE: bool = $num == 26;
 
             pub(crate) fn new_truncate(from: $type) -> $x {
-                $x(from % $x::MAX)
+                $x($crate::api::truncate(from, $x::MESSAGE))
             }
             pub(crate) fn new(from: $type) -> Result<$x, $crate::packet::modular_num::OutOfRangeError> {
                 if from >= $x::MAX {
@@ -60,14 +60,11 @@ macro_rules! modular_num_impls {
             }
         }
 
-        #[expect(clippy::suspicious_arithmetic_impl, reason = "addition modulo MAX")]
         impl ::std::ops::Add<$type> for $x {
             type Output = Self;
 
             fn add(self, other: $type) -> Self {
-                let added = $type::wrapping_add(self.0, other);
-
-                $x(added % $x::MAX)
+                $x($crate::api::add(self.0, other, $x::MESSAGE))
             }
         }
 
@@ -78,14 +75,7 @@ macro_rules! modular_num_impls {
             type Output = Self;
 
             fn sub(self, other: $type) -> Self {
-                // Only the offset modulo MAX moves the number, however large it is.
-                let other = other % $x::MAX;
-                if self.0 < other {
-                    // wrap
-                    $x($x::MAX - (other - self.0))
-                } else {
-                    $x(self.0 - other)
-                }
+                $x($crate::api::subtract(self.0, other, $x::MESSAGE))
             }
         }
 
@@ -97,12 +87,7 @@ macro_rules! modular_num_impls {
             type Output = $type;
 
             fn sub(self, other: Self) -> Self::Output {
-                if self.0 >= other.0 {
-                    // no wrap required
-                    self.0 - other.0
-                } else {
-                    $x::MAX - (other.0 - self.0)
-                }
+                $crate::api::subtract(self.0, other.0, $x::MESSAGE)
             }
         }
 
@@ -111,19 +96,7 @@ macro_rules! modular_num_impls {
         /// MAX_DIFF, then wrapping is assumed
         impl ::std::cmp::Ord for $x {
             fn cmp(&self, other: &Self) -> ::std::cmp::Ordering {
-                let diff = *self - *other;
-
-                if diff == 0 {
-                    return ::std::cmp::Ordering::Equal;
-                }
-
-                if diff < $x::MAX_DIFF {
-                    // this means self was bigger than other
-                    ::std::cmp::Ordering::Greater
-                } else {
-                    // this means other was greater
-                    ::std::cmp::Ordering::Less
-                }
+                $crate::api::compare(self.0, other.0, $x::MESSAGE).cmp(&0)
             }
         }
 
@@ -175,7 +148,7 @@ mod tests {
 	#[test]
 	fn max() {
 		assert_eq!(SeqNumber::MAX, 1 << 31);
-		assert_eq!(SeqNumber::MAX_DIFF, 1 << 30);
+		assert_eq!(crate::packet::SeqNumber::MAX_DIFF, 1 << 30);
 	}
 
 	#[test]
@@ -200,6 +173,17 @@ mod tests {
 		assert_eq!(SeqNumber(3) - (SeqNumber::MAX + 5), SeqNumber(SeqNumber::MAX - 2));
 		assert_eq!(SeqNumber(3) - u32::MAX, SeqNumber(4));
 		assert_eq!(SeqNumber(3) + u32::MAX, SeqNumber(2));
+	}
+
+	#[test]
+	fn wrap_and_half_range_are_stable() {
+		assert_eq!(SeqNumber::new_truncate(SeqNumber::MAX - 1) + 2, SeqNumber(1));
+		assert_eq!(SeqNumber(0).cmp(&SeqNumber(SeqNumber::MAX / 2)), Ordering::Less);
+		assert_eq!(SeqNumber(SeqNumber::MAX / 2).cmp(&SeqNumber(0)), Ordering::Less);
+		assert_eq!(
+			crate::packet::MsgNumber::new_truncate(crate::packet::MsgNumber::MAX - 1) + 2,
+			crate::packet::MsgNumber(1)
+		);
 	}
 
 	#[test]

@@ -1,0 +1,44 @@
+pub fn stream_id_fits(len: usize) -> bool
+    ensures { result ≡ true → len ≤ 512 }
+    ensures fits { len ≤ 512 → result ≡ true }
+{
+    len <= 512
+}
+
+pub fn passphrase_fits(len: usize) -> bool
+    ensures { result ≡ true → (10 ≤ len) × (len ≤ 79) }
+{
+    len >= 10 && len <= 79
+}
+
+pub fn key_size(bytes: u16) -> Option<u8> {
+    match bytes {
+        0 => Some(0),
+        16 => Some(16),
+        24 => Some(24),
+        32 => Some(32),
+        _ => None,
+    }
+}
+
+pub fn version(major: u8, minor: u8, patch: u8) -> u32 {
+    u32::from_be_bytes([0, major, minor, patch])
+}
+
+pub fn version_bytes(word: u32) -> (u8, u8, u8) {
+    let [_, major, minor, patch] = word.to_be_bytes();
+    (major, minor, patch)
+}
+
+pub fn mean_size(rate: u64, packets: u64) -> u64 {
+    if packets == 0 { 0 } else { rate / packets }
+}
+
+pub fn period(rate: u64, size: u64) -> Option<u64> {
+    let us = mean_size(size.saturating_mul(1000000), rate);
+    if us == 0 { None } else { Some(us) }
+}
+
+pub fn valid_socket(id: u32) -> bool {
+    id != 0
+}
