@@ -1,5 +1,7 @@
-//! Constrained Baseline at a fixed QP or a target bitrate, with one reference picture and CAVLC.
+//! Constrained Baseline or Main at a fixed QP or a target bitrate, with one reference picture.
 
+mod bits;
+mod cabac;
 pub(crate) mod cavlc;
 mod colour;
 mod intra;
@@ -16,6 +18,7 @@ pub use rate::Rate;
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::ControlFlow;
+use std::sync::{Mutex, PoisonError};
 
 use crate::PlaneRef;
 use crate::decode::deblock;
@@ -24,17 +27,19 @@ use crate::decode::mc::{self, PAD, Plane};
 use crate::decode::picture::{Format, Picture};
 use crate::decode::state::{Mbs, SliceParams};
 use crate::decode::tables::chroma_qp;
-use crate::syntax::write::{BitWriter, nal, slice_bits};
+use crate::syntax::write::{nal, slice_bits};
 use crate::syntax::{
-	Error, Level, Limits, NaluHeader, NaluType, PicOrderCnt, Pps, PpsBuilder, Profile, Restriction, SliceHeaderBuilder,
+	self, Error, Level, Limits, NaluHeader, NaluType, PicOrderCnt, Pps, PpsBuilder, Restriction, SliceHeaderBuilder,
 	SliceType, Sps, SpsBuilder, Timing, Vui,
 };
 
+use bits::Bits;
+use cabac::Overflow;
 use kernels::{INTRA, Kernels, Quant};
 use macroblock::{Coder, Source};
 use rate::Control;
 use scroll::Scroll;
-use slice::RowBits;
+use slice::{Row, Slice};
 
 /// The most bits a macroblock's `macroblock_layer()` may take in 8-bit 4:2:0, `128 + RawMbBits`
 /// (A.3.1); one that would take more is coded as `I_PCM`, which takes fewer.
@@ -55,6 +60,17 @@ const RENDERED: (f64, u32) = (0.7, 12);
 /// only the rounding would differ, and live bitrates reach these QPs once a slide has settled. There
 /// the wider rounding lost slides-1080p over 1 dB at both of its live bitrates.
 const MIN_RENDERED_QP: u8 = 12;
+
+/// The profile an [`Encoder`]'s stream conforms to, which decides the tools it codes with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Profile {
+	/// Constrained Baseline, which every H.264 decoder takes, coding with CAVLC.
+	#[default]
+	ConstrainedBaseline,
+	/// Main, coding with CABAC, which takes fewer bits for the same quality and more time to decode.
+	Main,
+}
 
 /// How an [`Encoder`] codes its frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,10 +101,18 @@ pub struct Config {
 	/// More than a picture's rows of macroblocks, or half its columns, find no work and aren't
 	/// started, so [`available_parallelism`](std::thread::available_parallelism) is safe to pass.
 	pub threads: NonZeroUsize,
+	/// The profile the stream conforms to, Constrained Baseline by default.
+	///
+	/// ```
+	/// use kodecs_h264::encode::{Config, Profile};
+	/// let mut config = Config::new(640, 360, (30, 1));
+	/// config.profile = Profile::Main;
+	/// ```
+	pub profile: Profile,
 }
 
 impl Config {
-	/// Frames of `width` by `height` at `fps`, at QP 26.
+	/// Constrained Baseline frames of `width` by `height` at `fps`, at QP 26.
 	pub fn new(width: u32, height: u32, fps: (u32, u32)) -> Self {
 		Self {
 			width,
@@ -97,6 +121,7 @@ impl Config {
 			rate: Rate::default(),
 			video_signal: None,
 			threads: NonZeroUsize::MIN,
+			profile: Profile::default(),
 		}
 	}
 
@@ -133,7 +158,7 @@ enum Spend {
 	Rate(Control),
 }
 
-/// An H.264 encoder writing Constrained Baseline streams at a fixed QP or a target bitrate.
+/// An H.264 encoder writing Constrained Baseline or Main streams at a fixed QP or a target bitrate.
 ///
 /// Feed it 8-bit 4:2:0 frames with [`encode`](Self::encode). The first frame and each requested
 /// key frame start a new sequence with the SPS, PPS and an IDR picture. Each other frame is a P
@@ -162,14 +187,28 @@ pub struct Encoder {
 	workers: Vec<Worker>,
 }
 
+/// Why a picture stopped.
+enum Stop {
+	/// This many rows of macroblocks took this many bits, over the most they may.
+	Over(usize, usize),
+	/// A macroblock took more than [`MAX_MB_BITS`].
+	Overflow,
+	Failed(Error),
+}
+
+impl From<Error> for Stop {
+	fn from(err: Error) -> Self {
+		Self::Failed(err)
+	}
+}
+
 /// What a thread codes a row of macroblocks into.
 struct Worker {
 	/// The row's Y, Cb, and Cr, before the deblocking filter.
 	planes: [Plane; 3],
-	bits: RowBits,
-	/// The macroblock being written, and its bits until they are known to fit.
+	row: Row,
+	/// The macroblock being written.
 	mb: Mb,
-	scratch: BitWriter,
 }
 
 impl Encoder {
@@ -189,9 +228,15 @@ impl Encoder {
 			Rate::Variable { bitrate } => control(bitrate, false),
 			Rate::Constant { bitrate } => control(bitrate, true),
 		};
-		let sps = SpsBuilder::new(Profile::Baseline, level)
+		let (profile, constraints) = match config.profile {
 			// constraint_set0_flag and constraint_set1_flag: Constrained Baseline.
-			.constraint_flags(0xc0)
+			Profile::ConstrainedBaseline => (syntax::Profile::Baseline, 0xc0),
+			// constraint_set1_flag.
+			Profile::Main => (syntax::Profile::Main, 0x40),
+		};
+		let cabac = config.profile == Profile::Main;
+		let sps = SpsBuilder::new(profile, level)
+			.constraint_flags(constraints)
 			.resolution(config.width, config.height)
 			.log2_max_frame_num(LOG2_MAX_FRAME_NUM)
 			.pic_order_cnt(PicOrderCnt::Decode)
@@ -226,15 +271,17 @@ impl Encoder {
 			Spend::Fixed(qp) => qp,
 			Spend::Rate(_) => 26,
 		};
-		let pps = PpsBuilder::new(&sps).pic_init_qp(init_qp.into()).build()?;
+		let pps = PpsBuilder::new(&sps)
+			.pic_init_qp(init_qp.into())
+			.entropy_coding_mode(cabac)
+			.build()?;
 		let format = Format::new(&sps)?;
 		let width = 16 * width_mbs as usize;
 		let threads = rows::most(width_mbs as usize, height_mbs as usize).min(config.threads.get());
 		let workers = std::iter::repeat_with(|| Worker {
 			planes: [(width, 16), (width / 2, 8), (width / 2, 8)].map(|(width, height)| Plane::new(width, height)),
-			bits: RowBits::default(),
+			row: Row::new(cabac),
 			mb: Mb::new(),
-			scratch: BitWriter::default(),
 		})
 		.take(threads)
 		.collect();
@@ -382,6 +429,36 @@ impl Encoder {
 		over: impl Fn(usize, usize) -> bool + Sync,
 		out: &mut Vec<u8>,
 	) -> Result<Option<(usize, usize)>, Error> {
+		let mut attempt = |exact| self.attempt(idr, frame_num, qp, rendered, exact, &over, out);
+		let coded = match attempt(false) {
+			// Rare: a macroblock near the most bits it may take, after rows that taught CABAC to expect another.
+			Err(Stop::Overflow) => attempt(true),
+			coded => coded,
+		};
+		match coded {
+			Ok(()) => Ok(None),
+			Err(Stop::Over(rows, bits)) => Ok(Some((rows, bits))),
+			Err(Stop::Failed(err)) => Err(err),
+			Err(Stop::Overflow) => unreachable!("exact states count a macroblock's bits exactly"),
+		}
+	}
+
+	/// [`picture`](Self::picture), stopping too at a macroblock CABAC takes too many bits for, unless `exact`.
+	///
+	/// Rows analysed at once can't know the states CABAC reaches at the end of the one above, so they
+	/// judge which macroblocks to code as `I_PCM` by the slice's first states. With `exact`, one thread
+	/// analyses each row once the rows above are written, from the states they left.
+	#[expect(clippy::too_many_arguments, reason = "a picture's parameters, and how to attempt it")]
+	fn attempt(
+		&mut self,
+		idr: bool,
+		frame_num: u32,
+		qp: u8,
+		rendered: bool,
+		exact: bool,
+		over: &(impl Fn(usize, usize) -> bool + Sync),
+		out: &mut Vec<u8>,
+	) -> Result<(), Stop> {
 		let (width_mbs, height_mbs) = (self.sps.width_mbs as usize, self.sps.height_mbs as usize);
 		let header = NaluHeader {
 			ref_idc: 3,
@@ -395,7 +472,7 @@ impl Encoder {
 			slice = slice.idr_pic_id(self.idr_pic_id);
 		}
 		let slice = slice.build(header)?;
-		let mut w = slice_bits(&slice, header, &self.sps, &self.pps)?;
+		let slice_header = slice_bits(&slice, header, &self.sps, &self.pps)?;
 
 		self.mbs.reset(width_mbs, height_mbs);
 		self.pic.tag = self.frames;
@@ -423,9 +500,14 @@ impl Encoder {
 		};
 		// Bits against SATD, rather than the squared error `2^((QP - 12) / 3)` weighs.
 		let lambda = (lambda * ((f64::from(qp) - 12.0) / 6.0).exp2()).round().max(1.0) as u32;
-		let mut skipped = 0;
+		let mut slice = Slice::new(self.pps.entropy_coding_mode, slice_header, &ctx, qp.into());
+		let bits = slice
+			.states()
+			.map_or_else(Bits::cavlc, |states| Bits::cabac(ctx.p, &states));
+		let states = Mutex::new(slice.states());
+		let threads = if exact { 1 } else { self.workers.len() };
 		let stopped = rows::run(
-			&mut self.workers,
+			&mut self.workers[..threads],
 			width_mbs,
 			height_mbs,
 			|worker, row| {
@@ -437,6 +519,7 @@ impl Encoder {
 					planes: &mut worker.planes,
 					qp: qp.into(),
 					lambda,
+					bits: &bits,
 					luma: Quant::new(qp.into(), true, INTRA),
 					luma_ac: Quant::new(qp.into(), false, INTRA),
 					chroma_ac: Quant::new(chroma_qp(qp.into()), false, INTRA),
@@ -446,17 +529,12 @@ impl Encoder {
 					mc: &self.mc,
 					max_vmv: self.max_vmv,
 				};
-				worker.bits.clear();
+				worker
+					.row
+					.clear(states.lock().unwrap_or_else(PoisonError::into_inner).as_ref());
 				for mx in 0..width_mbs {
 					let around = row.around()?;
-					let coded = coder.write(
-						mx,
-						&around,
-						&ctx,
-						(&mut worker.mb, &mut worker.scratch),
-						&mut worker.bits,
-					);
-					match coded {
+					match coder.write(mx, &around, &ctx, &mut worker.mb, &mut worker.row) {
 						Ok(coded) => row.push(coded),
 						Err(err) => return Some(Err(err)),
 					}
@@ -464,12 +542,17 @@ impl Encoder {
 				Some(Ok(()))
 			},
 			|worker, row, coded| {
-				if let Err(err) = coded.and_then(|()| worker.bits.append(&ctx, &mut skipped, &mut w)) {
-					return ControlFlow::Break(Err(err));
+				match coded.and_then(|()| slice.append(&ctx, &worker.row)) {
+					Ok(Ok(())) => {}
+					Ok(Err(Overflow)) => return ControlFlow::Break(Stop::Overflow),
+					Err(err) => return ControlFlow::Break(Stop::Failed(err)),
 				}
-				let rows = row.y + 1;
-				if over(rows, w.len()) {
-					return ControlFlow::Break(Ok((rows, w.len())));
+				if exact {
+					*states.lock().unwrap_or_else(PoisonError::into_inner) = slice.states();
+				}
+				let (rows, bits) = (row.y + 1, slice.bits());
+				if over(rows, bits) {
+					return ControlFlow::Break(Stop::Over(rows, bits));
 				}
 				for (addr, coded) in (row.y * width_mbs..).zip(row.done()) {
 					coded.store(addr, self.pic.tag, &mut self.pic.motion, &mut self.mbs);
@@ -485,18 +568,15 @@ impl Encoder {
 			},
 		);
 		if let ControlFlow::Break(stopped) = stopped {
-			return stopped.map(Some);
-		}
-		if skipped > 0 {
-			w.ue(skipped)?;
+			return Err(stopped);
 		}
 
 		if idr {
 			self.sps.write(3, out)?;
 			self.pps.write(3, out)?;
 		}
-		nal(header, &w.trailing(), out)?;
-		Ok(None)
+		nal(header, &slice.finish(width_mbs * height_mbs)?, out)?;
+		Ok(())
 	}
 
 	/// Copies `frame` into the source, padded to whole macroblocks.
@@ -582,7 +662,8 @@ fn level(width_mbs: u32, height_mbs: u32, fps: (u32, u32), bitrate: Option<NonZe
 	let bytes = frame as usize * MAX_MB_BITS / 8 * 3 / 2 + 1024;
 	let bits = bitrate.map_or(0, |bitrate| u64::from(bitrate.get()));
 	for (level, max_mbps, max_fps, max_br, _) in LEVELS {
-		let limits = Limits::new(Profile::Baseline, false, level)?;
+		// Main's limits are Baseline's.
+		let limits = Limits::new(syntax::Profile::Baseline, false, level)?;
 		// MaxCPB, at cpbBrNalFactor's 1200 bits, is at least MaxBR at every level.
 		debug_assert!(8 * limits.max_nal_bytes as u64 >= 1200 * max_br);
 		let max_fs = u64::from(limits.max_fs);

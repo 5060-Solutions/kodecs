@@ -3,6 +3,7 @@
 
 use std::num::NonZeroUsize;
 
+use kodecs_h264::encode::Profile;
 use kodecs_h264::{PlaneRef, split_annex_b};
 
 use crate::encode::{Chunk, Rate, Settings};
@@ -185,8 +186,13 @@ pub struct Encoder {
 }
 
 impl Encoder {
-	/// Opens an encoder for `settings`, which must ask for a fixed QP.
+	/// Opens a Constrained Baseline encoder for `settings`, which must ask for a fixed QP.
 	pub fn new(settings: &Settings) -> Result<Self> {
+		Self::with_profile(settings, Profile::ConstrainedBaseline)
+	}
+
+	/// Opens an encoder of `profile` for `settings`, which must ask for a fixed QP.
+	pub fn with_profile(settings: &Settings, profile: Profile) -> Result<Self> {
 		let Rate::Qp(qp) = settings.rate else {
 			return Err(Error::Unsupported(
 				"a bitrate with a one-frame buffer, where kodecs-h264's is a second long".into(),
@@ -198,6 +204,7 @@ impl Encoder {
 		let mut config = kodecs_h264::encode::Config::new(size(settings.width)?, size(settings.height)?, settings.fps);
 		config.rate = kodecs_h264::encode::Rate::Quantizer(qp);
 		config.threads = threads;
+		config.profile = profile;
 		Ok(Self {
 			intra: settings.intra,
 			..Self::with_config(config)?

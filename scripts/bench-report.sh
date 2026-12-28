@@ -97,14 +97,14 @@ MD
 	cat <<'MD'
 ## H.264 speed
 
-`kodecs-h264` encode timing at four thread counts. Each stream hash covers all frames.
+`kodecs-h264` encode timing in each profile at four thread counts. Each stream hash covers all frames.
 
-| source/bitrate | threads | P mean ms | P mid ms | P max ms | IDR ms | kbit/s | PSNR | stream |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
+| encoder | source/bitrate | threads | P mean ms | P mid ms | P max ms | IDR ms | kbit/s | PSNR | stream |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
 MD
-	rows h264-speed.json '.source,.threads,.mean_ms,.median_ms,.max_ms,.idr_ms,.bitrate_kbit,.psnr,.stream_hash' | while IFS=$'\t' read -r source threads mean median max idr bitrate psnr hash; do
-		printf '| %s | %s | %.1f | %.1f | %.1f | %.1f | %.0f | %.2f | %s |\n' \
-			"$source" "$threads" "$mean" "$median" "$max" "$idr" "$bitrate" "$psnr" "$hash"
+	rows h264-speed.json '.codec,.source,.threads,.mean_ms,.median_ms,.max_ms,.idr_ms,.bitrate_kbit,.psnr,.stream_hash' | while IFS=$'\t' read -r codec source threads mean median max idr bitrate psnr hash; do
+		printf '| %s | %s | %s | %.1f | %.1f | %.1f | %.1f | %.0f | %.2f | %s |\n' \
+			"$codec" "$source" "$threads" "$mean" "$median" "$max" "$idr" "$bitrate" "$psnr" "$hash"
 	done
 } >"$report_dir/h264-speed.md"
 

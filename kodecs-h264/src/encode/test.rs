@@ -4,6 +4,8 @@ use super::*;
 use crate::Decoder;
 use crate::rng::Rng;
 
+const PROFILES: [Profile; 2] = [Profile::ConstrainedBaseline, Profile::Main];
+
 /// An I420 frame of `width` by `height`.
 struct Frame {
 	width: usize,
@@ -133,9 +135,10 @@ fn psnr(want: &[u8], got: &[u8]) -> f64 {
 /// Encodes `frames` frames of `width` by `height` at `qp`, decodes them with the crate's own
 /// decoder, and checks every picture against the encoder's reconstruction, bit for bit,
 /// returning the stream and the least PSNR against the source.
-fn round_trip(width: usize, height: usize, qp: u8, frames: usize) -> (Vec<u8>, f64) {
+fn round_trip(profile: Profile, width: usize, height: usize, qp: u8, frames: usize) -> (Vec<u8>, f64) {
 	let mut config = Config::new(width as u32, height as u32, (30, 1));
 	config.rate = Rate::Quantizer(qp);
+	config.profile = profile;
 	let mut encoder = Encoders::new(config).unwrap();
 	let mut rng = Rng::new(width as u64 * 1000 + height as u64 + u64::from(qp));
 	let mut stream = Vec::new();
@@ -180,95 +183,176 @@ fn round_trip(width: usize, height: usize, qp: u8, frames: usize) -> (Vec<u8>, f
 /// quality falls as QP rises.
 #[test]
 fn decodes_to_the_reconstruction() {
-	let mut last = f64::INFINITY;
-	let mut last_len = usize::MAX;
-	for qp in [0, 8, 16, 24, 32, 40, 51] {
-		let (stream, quality) = round_trip(64, 48, qp, 3);
-		assert!(quality <= last + 0.01, "QP {qp}: {quality:.2} dB after {last:.2}");
-		assert!(
-			stream.len() <= last_len,
-			"QP {qp}: {} bytes after {last_len}",
-			stream.len()
-		);
-		last = quality;
-		last_len = stream.len();
-		if qp <= 24 {
-			assert!(quality > 35.0, "QP {qp}: {quality:.2} dB");
+	for profile in PROFILES {
+		let mut last = f64::INFINITY;
+		let mut last_len = usize::MAX;
+		for qp in [0, 8, 16, 24, 32, 40, 51] {
+			let (stream, quality) = round_trip(profile, 64, 48, qp, 3);
+			assert!(quality <= last + 0.01, "QP {qp}: {quality:.2} dB after {last:.2}");
+			assert!(
+				stream.len() <= last_len,
+				"QP {qp}: {} bytes after {last_len}",
+				stream.len()
+			);
+			last = quality;
+			last_len = stream.len();
+			if qp <= 24 {
+				assert!(quality > 35.0, "QP {qp}: {quality:.2} dB");
+			}
 		}
-	}
-	for (width, height) in [
-		(16, 16),
-		(2, 2),
-		(18, 34),
-		(100, 66),
-		(176, 144),
-		(256, 16),
-		(32, 160),
-		(256, 144),
-	] {
-		round_trip(width, height, 28, 2);
+		for (width, height) in [
+			(16, 16),
+			(2, 2),
+			(18, 34),
+			(100, 66),
+			(176, 144),
+			(256, 16),
+			(32, 160),
+			(256, 144),
+		] {
+			round_trip(profile, width, height, 28, 2);
+		}
 	}
 }
 
 /// At QP 0, noise needs more bits than a macroblock may take, so `I_PCM` codes it, losslessly.
 #[test]
 fn pcm_codes_what_overflows() {
-	let mut config = Config::new(32, 32, (30, 1));
-	config.rate = Rate::Quantizer(0);
-	let mut encoder = Encoders::new(config).unwrap();
-	let mut rng = Rng::new(9);
-	let planes: [Vec<u8>; 3] = std::array::from_fn(|i| {
-		(0..if i == 0 { 1024 } else { 256 })
-			.map(|_| rng.below(256) as u8)
-			.collect()
+	for profile in PROFILES {
+		let mut config = Config::new(32, 32, (30, 1));
+		config.rate = Rate::Quantizer(0);
+		config.profile = profile;
+		let mut encoder = Encoders::new(config).unwrap();
+		let mut rng = Rng::new(9);
+		let planes: [Vec<u8>; 3] = std::array::from_fn(|i| {
+			(0..if i == 0 { 1024 } else { 256 })
+				.map(|_| rng.below(256) as u8)
+				.collect()
+		});
+		let frame: [PlaneRef<'_>; 3] = std::array::from_fn(|i| PlaneRef {
+			data: &planes[i],
+			stride: if i == 0 { 32 } else { 16 },
+			width: if i == 0 { 32 } else { 16 },
+			height: if i == 0 { 32 } else { 16 },
+		});
+		let mut out = Vec::new();
+		encoder.encode(frame, false, &mut out).unwrap();
+		let recon = encoder.reconstruction();
+		assert_eq!(samples(std::array::from_fn(|i| recon.plane(i))), samples(frame));
+	}
+}
+
+/// The pass that codes a picture again, should a row misjudge a macroblock's bits, decodes to its reconstruction,
+/// with `I_PCM` macroblocks among others in both picture types.
+#[test]
+fn exact_pass_decodes() {
+	let (width, height) = (128, 96);
+	for qp in [0, 6, 12, 28] {
+		let mut config = Config::new(width as u32, height as u32, (30, 1));
+		config.rate = Rate::Quantizer(qp);
+		config.profile = Profile::Main;
+		config.threads = NonZeroUsize::new(4).unwrap();
+		let mut encoder = Encoder::new(config).unwrap();
+		let mut decoder = Decoder::new();
+		let mut rng = Rng::new(qp.into());
+		for n in 0..4 {
+			let frame = Frame::new(width, height, n, &mut rng);
+			encoder.load(&frame.planes(), width / 16, height / 16).unwrap();
+			let mut au = Vec::new();
+			let coded = encoder.attempt(n == 0, n as u32, qp, false, true, &|_, _| false, &mut au);
+			assert!(coded.is_ok());
+			encoder.pic.extend();
+			std::mem::swap(&mut encoder.pic, &mut encoder.reference);
+			encoder.frames += 1;
+			let mut rest = au.as_slice();
+			while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
+				decoder.unit(n as u64).finish_with(nal).unwrap();
+			}
+			let got = decoder.next_picture().unwrap();
+			let want = encoder.reconstruction();
+			assert!(
+				samples(std::array::from_fn(|i| got.plane(i))) == samples(std::array::from_fn(|i| want.plane(i))),
+				"QP {qp}, frame {n}"
+			);
+		}
+	}
+}
+
+/// The parameter sets signal each profile's tools, Constrained Baseline unless asked, and Main's save bits.
+#[test]
+fn signals_the_profile() {
+	use crate::{Parser, Unit};
+	assert_eq!(Config::new(64, 64, (30, 1)).profile, Profile::ConstrainedBaseline);
+	let clip = clip("pan", 160, 96, 4);
+	let sizes = PROFILES.map(|profile| {
+		let mut config = Config::new(160, 96, (30, 1));
+		config.profile = profile;
+		let level = config.level().unwrap();
+		let mut encoder = Encoder::new(config).unwrap();
+		let mut stream = Vec::new();
+		for frame in &clip {
+			encoder.encode(frame.planes(), false, &mut stream).unwrap();
+		}
+		let mut parser = Parser::new(usize::MAX);
+		let mut rest = stream.as_slice();
+		let Some(Unit::Sps(sps)) = parser.next(&mut rest).unwrap() else {
+			panic!("missing SPS");
+		};
+		let Some(Unit::Pps(pps)) = parser.next(&mut rest).unwrap() else {
+			panic!("missing PPS");
+		};
+		let main = profile == Profile::Main;
+		let want = if main {
+			(syntax::Profile::Main, 0x40)
+		} else {
+			(syntax::Profile::Baseline, 0xc0)
+		};
+		assert_eq!((sps.profile, sps.constraint_flags), want);
+		assert_eq!(sps.level, level);
+		assert_eq!(pps.entropy_coding_mode, main);
+		stream.len()
 	});
-	let frame: [PlaneRef<'_>; 3] = std::array::from_fn(|i| PlaneRef {
-		data: &planes[i],
-		stride: if i == 0 { 32 } else { 16 },
-		width: if i == 0 { 32 } else { 16 },
-		height: if i == 0 { 32 } else { 16 },
-	});
-	let mut out = Vec::new();
-	encoder.encode(frame, false, &mut out).unwrap();
-	let recon = encoder.reconstruction();
-	assert_eq!(samples(std::array::from_fn(|i| recon.plane(i))), samples(frame));
+	assert!(sizes[1] < sizes[0], "{sizes:?}");
 }
 
 /// Noise among still macroblocks at QP 0: `I_PCM` in P pictures, after skip runs that cross rows,
 /// decodes to the reconstruction.
 #[test]
 fn pcm_after_skips() {
-	let (width, height) = (144, 128);
-	let mut config = Config::new(width as u32, height as u32, (30, 1));
-	config.rate = Rate::Quantizer(0);
-	let mut encoder = Encoders::new(config).unwrap();
-	let mut decoder = Decoder::new();
-	let mut rng = Rng::new(3);
-	let mut frame = Frame::new(width, height, 0, &mut rng);
-	for plane in &mut frame.planes {
-		plane.fill(128);
-	}
-	for n in 0..24 {
-		// The first frame, all still, starts the sequence.
-		let noisy: Vec<_> = (0..n.min(4)).map(|_| rng.below(9 * 8) as usize).collect();
-		for (i, plane) in frame.planes.iter_mut().enumerate() {
-			let size = if i == 0 { 16 } else { 8 };
-			for &mb in &noisy {
-				for row in 0..size {
-					let start = (mb / 9 * size + row) * 9 * size + mb % 9 * size;
-					plane[start..start + size].fill_with(|| rng.next() as u8);
+	for profile in PROFILES {
+		let (width, height) = (144, 128);
+		let mut config = Config::new(width as u32, height as u32, (30, 1));
+		config.rate = Rate::Quantizer(0);
+		config.profile = profile;
+		let mut encoder = Encoders::new(config).unwrap();
+		let mut decoder = Decoder::new();
+		let mut rng = Rng::new(3);
+		let mut frame = Frame::new(width, height, 0, &mut rng);
+		for plane in &mut frame.planes {
+			plane.fill(128);
+		}
+		for n in 0..24 {
+			// The first frame, all still, starts the sequence.
+			let noisy: Vec<_> = (0..n.min(4)).map(|_| rng.below(9 * 8) as usize).collect();
+			for (i, plane) in frame.planes.iter_mut().enumerate() {
+				let size = if i == 0 { 16 } else { 8 };
+				for &mb in &noisy {
+					for row in 0..size {
+						let start = (mb / 9 * size + row) * 9 * size + mb % 9 * size;
+						plane[start..start + size].fill_with(|| rng.next() as u8);
+					}
 				}
 			}
+			let mut au = Vec::new();
+			encoder.encode(frame.planes(), false, &mut au).unwrap();
+			let mut rest = au.as_slice();
+			while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
+				decoder.unit(n).finish_with(nal).unwrap();
+			}
+			let got = decoder.next_picture().unwrap();
+			let got = samples(std::array::from_fn(|i| got.plane(i)));
+			assert!(got == samples(frame.planes()), "frame {n} is not lossless");
 		}
-		let mut au = Vec::new();
-		encoder.encode(frame.planes(), false, &mut au).unwrap();
-		let mut rest = au.as_slice();
-		while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
-			decoder.unit(n).finish_with(nal).unwrap();
-		}
-		let got = decoder.next_picture().unwrap();
-		let got = samples(std::array::from_fn(|i| got.plane(i)));
-		assert!(got == samples(frame.planes()), "frame {n} is not lossless");
 	}
 }
 
@@ -422,84 +506,87 @@ fn picks_levels() {
 /// run crosses frame_num wrap before two adjacent IDRs reset it.
 #[test]
 fn requested_keys_and_predictions() {
-	use crate::{Marking, Parser, Unit};
-	for seed in 0..24 {
-		let mut rng = Rng::new(seed);
-		let (width, height) = (2 + 2 * rng.below(32) as usize, 2 + 2 * rng.below(24) as usize);
-		let mut config = Config::new(width as u32, height as u32, (30, 1));
-		config.rate = Rate::Quantizer(rng.below(52) as u8);
-		let mut encoder = Encoders::new(config).unwrap();
-		let mut parser = Parser::new(usize::MAX);
-		let mut decoder = Decoder::new();
-		let mut frame = Frame::new(width, height, 0, &mut rng);
-		let mut last_key = 0;
-		let mut id = 0;
-		for n in 0..32 {
-			let key = match n {
-				1..=17 => false,
-				18 | 19 => true,
-				_ => rng.below(4) == 0,
-			};
-			match rng.below(3) {
-				0 => {}
-				1 => {
-					for (i, plane) in frame.planes.iter_mut().enumerate() {
-						let shift = usize::from(i > 0);
-						for row in plane.chunks_exact_mut(width >> shift) {
-							row.rotate_left(2 >> shift);
+	for profile in PROFILES {
+		use crate::{Marking, Parser, Unit};
+		for seed in 0..24 {
+			let mut rng = Rng::new(seed);
+			let (width, height) = (2 + 2 * rng.below(32) as usize, 2 + 2 * rng.below(24) as usize);
+			let mut config = Config::new(width as u32, height as u32, (30, 1));
+			config.rate = Rate::Quantizer(rng.below(52) as u8);
+			config.profile = profile;
+			let mut encoder = Encoders::new(config).unwrap();
+			let mut parser = Parser::new(usize::MAX);
+			let mut decoder = Decoder::new();
+			let mut frame = Frame::new(width, height, 0, &mut rng);
+			let mut last_key = 0;
+			let mut id = 0;
+			for n in 0..32 {
+				let key = match n {
+					1..=17 => false,
+					18 | 19 => true,
+					_ => rng.below(4) == 0,
+				};
+				match rng.below(3) {
+					0 => {}
+					1 => {
+						for (i, plane) in frame.planes.iter_mut().enumerate() {
+							let shift = usize::from(i > 0);
+							for row in plane.chunks_exact_mut(width >> shift) {
+								row.rotate_left(2 >> shift);
+							}
+						}
+					}
+					_ => {
+						for plane in &mut frame.planes {
+							for pixel in plane {
+								*pixel = rng.next() as u8;
+							}
 						}
 					}
 				}
-				_ => {
-					for plane in &mut frame.planes {
-						for pixel in plane {
-							*pixel = rng.next() as u8;
-						}
-					}
+				let mut au = Vec::new();
+				encoder.encode(frame.planes(), key, &mut au).unwrap();
+				let idr = n == 0 || key;
+				let mut rest = au.as_slice();
+				if idr {
+					last_key = n;
+					assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Sps(_))));
+					assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Pps(_))));
 				}
+				let Some(Unit::Slice { nal, header, sps, .. }) = parser.next(&mut rest).unwrap() else {
+					panic!("missing slice");
+				};
+				assert!(rest.is_empty());
+				assert_eq!(sps.max_num_ref_frames, 1);
+				let restriction = sps.vui.as_ref().unwrap().restriction.unwrap();
+				assert_eq!(restriction.max_dec_frame_buffering, 1);
+				assert_ne!(nal.ref_idc, 0);
+				assert_eq!(header.frame_num, (n - last_key) % 16);
+				if idr {
+					assert_eq!(nal.type_, NaluType::SliceIdr);
+					assert_eq!(header.slice_type, SliceType::I);
+					assert_eq!(header.idr_pic_id, Some(id));
+					id ^= 1;
+				} else {
+					assert_eq!(nal.type_, NaluType::Slice);
+					assert_eq!(header.slice_type, SliceType::P);
+					assert_eq!(header.marking, Some(Marking::Sliding));
+					assert_eq!(header.num_ref_idx_l0_active, 1);
+				}
+				let mut rest = au.as_slice();
+				while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
+					decoder.unit(n.into()).finish_with(nal).unwrap();
+				}
+				let got = decoder.next_picture().unwrap();
+				let want = encoder.reconstruction();
+				assert_eq!(want.tag(), u64::from(n));
+				assert_eq!(
+					samples(std::array::from_fn(|i| got.plane(i))),
+					samples(std::array::from_fn(|i| want.plane(i))),
+					"seed {seed}, frame {n}"
+				);
+				assert!(decoder.next_picture().is_none());
 			}
-			let mut au = Vec::new();
-			encoder.encode(frame.planes(), key, &mut au).unwrap();
-			let idr = n == 0 || key;
-			let mut rest = au.as_slice();
-			if idr {
-				last_key = n;
-				assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Sps(_))));
-				assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Pps(_))));
-			}
-			let Some(Unit::Slice { nal, header, sps, .. }) = parser.next(&mut rest).unwrap() else {
-				panic!("missing slice");
-			};
-			assert!(rest.is_empty());
-			assert_eq!(sps.max_num_ref_frames, 1);
-			let restriction = sps.vui.as_ref().unwrap().restriction.unwrap();
-			assert_eq!(restriction.max_dec_frame_buffering, 1);
-			assert_ne!(nal.ref_idc, 0);
-			assert_eq!(header.frame_num, (n - last_key) % 16);
-			if idr {
-				assert_eq!(nal.type_, NaluType::SliceIdr);
-				assert_eq!(header.slice_type, SliceType::I);
-				assert_eq!(header.idr_pic_id, Some(id));
-				id ^= 1;
-			} else {
-				assert_eq!(nal.type_, NaluType::Slice);
-				assert_eq!(header.slice_type, SliceType::P);
-				assert_eq!(header.marking, Some(Marking::Sliding));
-				assert_eq!(header.num_ref_idx_l0_active, 1);
-			}
-			let mut rest = au.as_slice();
-			while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
-				decoder.unit(n.into()).finish_with(nal).unwrap();
-			}
-			let got = decoder.next_picture().unwrap();
-			let want = encoder.reconstruction();
-			assert_eq!(want.tag(), u64::from(n));
-			assert_eq!(
-				samples(std::array::from_fn(|i| got.plane(i))),
-				samples(std::array::from_fn(|i| want.plane(i))),
-				"seed {seed}, frame {n}"
-			);
-			assert!(decoder.next_picture().is_none());
 		}
 	}
 }
@@ -592,6 +679,12 @@ fn clip(kind: &str, width: usize, height: usize, frames: usize) -> Vec<Frame> {
 /// constant mode's one-second buffer, replayed here from the stream alone, overflows only at
 /// QP 51.
 fn rate_control(kind: &str) {
+	for profile in PROFILES {
+		rate_control_of(kind, profile);
+	}
+}
+
+fn rate_control_of(kind: &str, profile: Profile) {
 	use crate::{Parser, Unit};
 	let (width, height, frames) = (160, 96, 60);
 	let clip = clip(kind, width, height, frames);
@@ -607,6 +700,7 @@ fn rate_control(kind: &str) {
 			} else {
 				Rate::Variable { bitrate }
 			};
+			config.profile = profile;
 			let mut encoder = if kind == "cut" && constant && fps == 1 && bitrate.get() == 100_000 {
 				RateEncoder::Many(Box::new(Encoders::new(config).unwrap()))
 			} else {
@@ -711,71 +805,76 @@ fn rate_control_cut() {
 /// Each phase has one second to settle and one second to measure on the same noise sequence.
 #[test]
 fn retunes_in_place() {
-	use crate::{Parser, Unit};
-	let frames = clip("noise", 64, 64, 60);
-	let high = NonZeroU32::new(600_000).unwrap();
-	let low = NonZeroU32::new(300_000).unwrap();
-	let variable = |bitrate| Rate::Variable { bitrate };
-	let constant = |bitrate| Rate::Constant { bitrate };
-	let mut config = Config::new(64, 64, (30, 1));
-	config.rate = variable(high);
-	let mut encoder = Encoders::new(config).unwrap();
-	let mut decoder = Decoder::new();
-	let mut parser = Parser::new(usize::MAX);
-	let mut n = 0u32;
-	for rate in [
-		variable(high),
-		variable(low),
-		variable(high),
-		constant(high),
-		constant(low),
-		constant(high),
-		Rate::Quantizer(0),
-		Rate::Quantizer(51),
-		variable(high),
-	] {
-		encoder.set_rate(rate).unwrap();
-		assert_eq!(encoder.config().rate, rate);
-		let mut bits = 0usize;
-		for (i, frame) in frames.iter().enumerate() {
-			let mut au = Vec::new();
-			encoder.encode(frame.planes(), false, &mut au).unwrap();
-			if i >= 30 {
-				bits += 8 * au.len();
+	for profile in PROFILES {
+		use crate::{Parser, Unit};
+		let frames = clip("noise", 64, 64, 60);
+		let high = NonZeroU32::new(600_000).unwrap();
+		let low = NonZeroU32::new(300_000).unwrap();
+		let variable = |bitrate| Rate::Variable { bitrate };
+		let constant = |bitrate| Rate::Constant { bitrate };
+		let mut config = Config::new(64, 64, (30, 1));
+		config.rate = variable(high);
+		config.profile = profile;
+		let mut encoder = Encoders::new(config).unwrap();
+		let mut decoder = Decoder::new();
+		let mut parser = Parser::new(usize::MAX);
+		let mut n = 0u32;
+		for rate in [
+			variable(high),
+			variable(low),
+			variable(high),
+			constant(high),
+			constant(low),
+			constant(high),
+			Rate::Quantizer(0),
+			Rate::Quantizer(51),
+			variable(high),
+		] {
+			encoder.set_rate(rate).unwrap();
+			assert_eq!(encoder.config().rate, rate);
+			let mut bits = 0usize;
+			for (i, frame) in frames.iter().enumerate() {
+				let mut au = Vec::new();
+				encoder.encode(frame.planes(), false, &mut au).unwrap();
+				if i >= 30 {
+					bits += 8 * au.len();
+				}
+				let mut rest = au.as_slice();
+				if n == 0 {
+					assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Sps(_))));
+					assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Pps(_))));
+				}
+				let Some(Unit::Slice { nal, header, .. }) = parser.next(&mut rest).unwrap() else {
+					panic!("expected a slice");
+				};
+				assert!(rest.is_empty());
+				assert_eq!(header.frame_num, n % 16);
+				if n > 0 {
+					assert_eq!(nal.type_, NaluType::Slice);
+					assert_eq!(header.slice_type, SliceType::P);
+				}
+				if let Rate::Quantizer(qp) = rate {
+					assert_eq!(header.slice_qp, i32::from(qp));
+				}
+				let mut rest = au.as_slice();
+				while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
+					decoder.unit(n.into()).finish_with(nal).unwrap();
+				}
+				let got = decoder.next_picture().unwrap();
+				let want = encoder.reconstruction();
+				assert!(
+					samples(std::array::from_fn(|i| got.plane(i))) == samples(std::array::from_fn(|i| want.plane(i)))
+				);
+				n += 1;
 			}
-			let mut rest = au.as_slice();
-			if n == 0 {
-				assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Sps(_))));
-				assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Pps(_))));
+			if let Rate::Variable { bitrate } | Rate::Constant { bitrate } = rate {
+				// One QP step changes the model's predicted rate by about 6%.
+				let target = bitrate.get() as usize;
+				assert!(
+					bits.abs_diff(target) <= target * 10 / 100,
+					"{rate:?} produced {bits} bits/s"
+				);
 			}
-			let Some(Unit::Slice { nal, header, .. }) = parser.next(&mut rest).unwrap() else {
-				panic!("expected a slice");
-			};
-			assert!(rest.is_empty());
-			assert_eq!(header.frame_num, n % 16);
-			if n > 0 {
-				assert_eq!(nal.type_, NaluType::Slice);
-				assert_eq!(header.slice_type, SliceType::P);
-			}
-			if let Rate::Quantizer(qp) = rate {
-				assert_eq!(header.slice_qp, i32::from(qp));
-			}
-			let mut rest = au.as_slice();
-			while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
-				decoder.unit(n.into()).finish_with(nal).unwrap();
-			}
-			let got = decoder.next_picture().unwrap();
-			let want = encoder.reconstruction();
-			assert!(samples(std::array::from_fn(|i| got.plane(i))) == samples(std::array::from_fn(|i| want.plane(i))));
-			n += 1;
-		}
-		if let Rate::Variable { bitrate } | Rate::Constant { bitrate } = rate {
-			// One QP step changes the model's predicted rate by about 6%.
-			let target = bitrate.get() as usize;
-			assert!(
-				bits.abs_diff(target) <= target * 10 / 100,
-				"{rate:?} produced {bits} bits/s"
-			);
 		}
 	}
 }
@@ -847,9 +946,10 @@ type Vectors = Option<[[i16; 2]; 4]>;
 
 /// Encodes `frames` at `qp` on every count of threads, checks that each decodes to the reconstruction, and
 /// returns each access unit's size and each macroblock's vectors in the last picture, by quadrant.
-fn motion(frames: &[Frame], qp: u8) -> (Vec<usize>, Vec<Vectors>) {
+fn motion(profile: Profile, frames: &[Frame], qp: u8) -> (Vec<usize>, Vec<Vectors>) {
 	let mut config = Config::new(frames[0].width as u32, frames[0].height as u32, (30, 1));
 	config.rate = Rate::Quantizer(qp);
+	config.profile = profile;
 	let mut encoder = Encoders::new(config).unwrap();
 	let mut decoder = Decoder::new();
 	let mut sizes = Vec::new();
@@ -878,26 +978,28 @@ fn motion(frames: &[Frame], qp: u8) -> (Vec<usize>, Vec<Vectors>) {
 /// its vectors.
 #[test]
 fn finds_scrolls() {
-	let (width, height) = (320, 256);
-	for (from, to, mv) in [
-		([128, 128], [128, 150], [0, 88]),
-		([128, 128], [128, 101], [0, -108]),
-		([128, 128], [165, 128], [148, 0]),
-		([128, 128], [90, 128], [-152, 0]),
-		([128, 128], [128, 247], [0, 476]),
-	] {
-		let frames = [from, to].map(|at| text(width, height, |_, _| at));
-		let (sizes, vectors) = motion(&frames, 28);
-		// The macroblocks scrolled in from outside the picture have nothing to match.
-		let found = vectors.iter().filter(|v| **v == Some([mv; 4])).count();
-		let edge = [width.div_ceil(16), height.div_ceil(16)];
-		let shown = (edge[0] - (mv[0].unsigned_abs() as usize).div_ceil(64))
-			* (edge[1] - (mv[1].unsigned_abs() as usize).div_ceil(64));
-		assert!(10 * found >= 9 * shown, "{mv:?}: {found} of {shown} macroblocks");
-		assert!(
-			sizes[1] * edge[0] * edge[1] < sizes[0] * (edge[0] * edge[1] - shown + shown / 8),
-			"{mv:?}: {sizes:?}"
-		);
+	for profile in PROFILES {
+		let (width, height) = (320, 256);
+		for (from, to, mv) in [
+			([128, 128], [128, 150], [0, 88]),
+			([128, 128], [128, 101], [0, -108]),
+			([128, 128], [165, 128], [148, 0]),
+			([128, 128], [90, 128], [-152, 0]),
+			([128, 128], [128, 247], [0, 476]),
+		] {
+			let frames = [from, to].map(|at| text(width, height, |_, _| at));
+			let (sizes, vectors) = motion(profile, &frames, 28);
+			// The macroblocks scrolled in from outside the picture have nothing to match.
+			let found = vectors.iter().filter(|v| **v == Some([mv; 4])).count();
+			let edge = [width.div_ceil(16), height.div_ceil(16)];
+			let shown = (edge[0] - (mv[0].unsigned_abs() as usize).div_ceil(64))
+				* (edge[1] - (mv[1].unsigned_abs() as usize).div_ceil(64));
+			assert!(10 * found >= 9 * shown, "{mv:?}: {found} of {shown} macroblocks");
+			assert!(
+				sizes[1] * edge[0] * edge[1] < sizes[0] * (edge[0] * edge[1] - shown + shown / 8),
+				"{mv:?}: {sizes:?}"
+			);
+		}
 	}
 }
 
@@ -905,19 +1007,21 @@ fn finds_scrolls() {
 /// partitions.
 #[test]
 fn splits_partitions() {
-	let (width, height) = (192, 192);
-	// Each window's size, repeating every 32 samples, and the quadrants it covers.
-	for ([w, h], covered) in [([32, 8], &[0, 1][..]), ([8, 32], &[0, 2]), ([8, 8], &[0])] {
-		let still = text(width, height, |_, _| [64, 64]);
-		let moved = text(width, height, |x, y| {
-			if x % 32 < w && y % 32 < h { [64, 64] } else { [64, 63] }
-		});
-		let (_, vectors) = motion(&[still, moved], 24);
-		let want = std::array::from_fn(|q| if covered.contains(&q) { [0, 0] } else { [0, -4] });
-		// A window's corner is in one macroblock of four, its edge in one of two. Some are blank there.
-		let found = vectors.iter().filter(|v| **v == Some(want)).count();
-		let crossed = 12 * 12 / if covered.len() == 1 { 4 } else { 2 };
-		assert!(3 * found > crossed, "{w}x{h} windows: {found} of {crossed} macroblocks");
+	for profile in PROFILES {
+		let (width, height) = (192, 192);
+		// Each window's size, repeating every 32 samples, and the quadrants it covers.
+		for ([w, h], covered) in [([32, 8], &[0, 1][..]), ([8, 32], &[0, 2]), ([8, 8], &[0])] {
+			let still = text(width, height, |_, _| [64, 64]);
+			let moved = text(width, height, |x, y| {
+				if x % 32 < w && y % 32 < h { [64, 64] } else { [64, 63] }
+			});
+			let (_, vectors) = motion(profile, &[still, moved], 24);
+			let want = std::array::from_fn(|q| if covered.contains(&q) { [0, 0] } else { [0, -4] });
+			// A window's corner is in one macroblock of four, its edge in one of two. Some are blank there.
+			let found = vectors.iter().filter(|v| **v == Some(want)).count();
+			let crossed = 12 * 12 / if covered.len() == 1 { 4 } else { 2 };
+			assert!(3 * found > crossed, "{w}x{h} windows: {found} of {crossed} macroblocks");
+		}
 	}
 }
 
@@ -947,9 +1051,11 @@ fn tells_rendered_frames() {
 /// Above [`MIN_RENDERED_QP`], a still rendered frame soon matches its prediction, so every macroblock skips.
 #[test]
 fn still_frames_settle() {
-	for qp in [MIN_RENDERED_QP + 1, 16, 20, 28] {
-		let still: [Frame; 12] = std::array::from_fn(|_| text(192, 192, |x, _| [x / 3, 0]));
-		let (sizes, _) = motion(&still, qp);
-		assert!(sizes[11] <= 16, "QP {qp}: {sizes:?}");
+	for profile in PROFILES {
+		for qp in [MIN_RENDERED_QP + 1, 16, 20, 28] {
+			let still: [Frame; 12] = std::array::from_fn(|_| text(192, 192, |x, _| [x / 3, 0]));
+			let (sizes, _) = motion(profile, &still, qp);
+			assert!(sizes[11] <= 16, "QP {qp}: {sizes:?}");
+		}
 	}
 }

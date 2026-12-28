@@ -2,12 +2,14 @@
 //! macroblock. Two consecutive macroblocks have at most 8 vectors, under the least `MaxMvsPer2Mb`
 //! (Table A-1), which smaller partitions would have to count towards.
 
-use super::{Around, Coded, Coder, at, block, start, ue_bits};
+use super::{Around, Coded, Coder, at, block, start};
 use crate::decode::macroblock::{Kind, MVD_MAX, MVD_MIN, Mb};
 use crate::decode::mc::{self, PAD};
 use crate::decode::picture::Picture;
 use crate::decode::slice::inter::chroma_padded;
 use crate::decode::tables::chroma_qp;
+use crate::encode::bits::{Bits, SCALE, ue};
+use crate::encode::cabac::Neighbour;
 use crate::encode::kernels::Block;
 use crate::encode::transform::quant_chroma_dc;
 use crate::syntax::Error;
@@ -64,10 +66,10 @@ impl Shape {
 	/// The bits of `mb_type`, and of each `sub_mb_type`.
 	fn bits(self) -> u32 {
 		match self {
-			Self::Whole => ue_bits(0),
-			Self::Wide => ue_bits(1),
-			Self::Tall => ue_bits(2),
-			Self::Quarters => ue_bits(3) + 4 * ue_bits(0),
+			Self::Whole => ue(0),
+			Self::Wide => ue(1),
+			Self::Tall => ue(2),
+			Self::Quarters => ue(3) + 4 * ue(0),
 		}
 	}
 
@@ -90,6 +92,8 @@ fn corner(q: usize) -> (usize, usize) {
 /// intra predicted or unavailable, which predict alike with a single reference.
 pub(super) struct Predictors {
 	pub skip: Mv,
+	/// The contexts of the first partition's `mvd`.
+	contexts: [usize; 2],
 	mvp: Mv,
 	/// The blocks left of the macroblock's upper and lower halves.
 	left: [Option<Mv>; 2],
@@ -125,6 +129,7 @@ impl Predictors {
 		// stationary inter neighbour. An intra neighbour does not count as still.
 		let still = around.a.is_none() || around.b.is_none() || [left[0], above[0]].contains(&Some([0, 0]));
 		Self {
+			contexts: Neighbour::first_mvd([around.a, around.b].map(|n| n.map(|n| &n.syntax))),
 			skip: if still { [0, 0] } else { mvp },
 			mvp,
 			left,
@@ -197,31 +202,38 @@ fn descend(best: &mut (u32, Mv), step: i32, steps: usize, mut cost: impl FnMut(M
 
 /// The vectors a stream can code.
 #[derive(Clone, Copy)]
-struct Range {
+struct Range<'a> {
 	/// The level's limit on each component.
 	max: Mv,
 	/// The weight of a bit.
 	lambda: u32,
+	bits: &'a Bits,
+	/// The contexts of `mvd`'s first bins, which the macroblock's first partition's stand in for.
+	contexts: [usize; 2],
 }
 
-impl Range {
+impl Range<'_> {
 	/// The cost of `mv`'s bits predicted from `mvp`, or `None` where the level or `mvd` can't code it.
 	fn cost(self, mv: Mv, mvp: Mv) -> Option<u32> {
 		let coded = (0..2)
 			.all(|i| (-self.max[i]..self.max[i]).contains(&mv[i]) && (MVD_MIN..=MVD_MAX).contains(&(mv[i] - mvp[i])));
-		// se(v) has the same length for either sign.
-		coded.then(|| self.lambda * (ue_bits(2 * mv[0].abs_diff(mvp[0])) + ue_bits(2 * mv[1].abs_diff(mvp[1]))))
+		let bits = |i: usize| self.bits.mvd(i, self.contexts[i], mv[i].abs_diff(mvp[i]));
+		coded.then(|| self.lambda * (bits(0) + bits(1)) / SCALE)
+	}
+}
+
+impl<'a> Coder<'a> {
+	fn range(&self, contexts: [usize; 2]) -> Range<'a> {
+		Range {
+			max: [MAX_MV, self.max_vmv],
+			lambda: self.lambda,
+			bits: self.bits,
+			contexts,
+		}
 	}
 }
 
 impl Coder<'_> {
-	fn range(&self) -> Range {
-		Range {
-			max: [MAX_MV, self.max_vmv],
-			lambda: self.lambda,
-		}
-	}
-
 	/// Predicts the `w` by `h` luma block at (`x`, `y`) of the row.
 	fn predict_luma(&mut self, (x, y): (usize, usize), (w, h): (usize, usize), reference: &Picture, mv: Mv) {
 		let dst = &mut self.planes[0];
@@ -289,7 +301,7 @@ impl Coder<'_> {
 		let Predictors { mvp, .. } = predictors;
 		let plane = &reference.planes[0];
 		let temporal = reference.motion.mv[y / 16 * (plane.width / 16) + x / 16][0][0].map(i32::from);
-		let range = self.range();
+		let range = self.range(predictors.contexts);
 
 		let src = self.src.block(0, x, y);
 		let kernels = self.kernels;
@@ -388,7 +400,7 @@ impl Coder<'_> {
 			return;
 		}
 		let starts = candidate.quads.map(|q| q.1);
-		let range = self.range();
+		let range = self.range(candidate.predictors.contexts);
 		let reference = candidate.reference;
 		let whole = candidate.mvs[0];
 		// Each quadrant's vector, and its SATD there.

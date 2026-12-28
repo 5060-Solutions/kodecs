@@ -5,6 +5,7 @@
 
 use std::sync::OnceLock;
 
+use kodecs_h264::encode::Profile;
 use kodecs_h264::{NaluType, Parser, SliceType, Unit};
 use kodecs_h264_harness::encode::{self, Encoded, Rate, Settings};
 use kodecs_h264_harness::kodecs::{self, Kodecs};
@@ -201,14 +202,25 @@ fn reference_intra() {
 	}
 }
 
-/// kodecs-h264's encoder at the ends of the QP curves, with P pictures and every picture intra,
-/// and at QP 0, its highest rate, on a few frames.
+/// kodecs-h264's Constrained Baseline encoder at the ends of the QP curves, with P pictures and every
+/// picture intra, and at QP 0, its highest rate, on a few frames.
 #[test]
 fn kodecs() {
+	check_profile(Profile::ConstrainedBaseline);
+}
+
+/// The same in Main, whose CABAC at QP 0 also pads the screens' pictures with `cabac_zero_word`s.
+#[test]
+fn kodecs_main() {
+	check_profile(Profile::Main);
+}
+
+fn check_profile(profile: Profile) {
+	let open = |settings: &Settings| kodecs::Encoder::with_profile(settings, profile).unwrap();
 	for source in sources() {
 		for qp in [QPS[0], QPS[3]] {
-			check_intra_stream(source, &mut kodecs::Encoder::new(&intra(source, qp)).unwrap(), qp);
-			let mut encoder = kodecs::Encoder::new(&live_qp(source, qp)).unwrap();
+			check_intra_stream(source, &mut open(&intra(source, qp)), qp);
+			let mut encoder = open(&live_qp(source, qp));
 			let encoded = check_keys(&source.frames, &mut encoder, qp);
 			check_encoded(source, &encoded).unwrap();
 		}
@@ -216,8 +228,8 @@ fn kodecs() {
 			frames: source.frames[..3].to_vec(),
 			..source.clone()
 		};
-		check(&few, kodecs::Encoder::new(&intra(source, 0)).unwrap()).unwrap();
-		check(&few, kodecs::Encoder::new(&live_qp(source, 0)).unwrap()).unwrap();
+		check(&few, open(&intra(source, 0))).unwrap();
+		check(&few, open(&live_qp(source, 0))).unwrap();
 	}
 }
 
@@ -262,7 +274,7 @@ fn check_keys(frames: &[source::Frame], encoder: &mut dyn Encoder, qp: u8) -> En
 	encoded
 }
 
-/// kodecs-h264's bitrate modes on the camera and screen sources at the live bitrate
+/// kodecs-h264's bitrate modes, in both profiles, on the camera and screen sources at the live bitrate
 /// [`settings`] picks, on four threads, with a key frame requested halfway: each stream, its slices' QPs varying,
 /// decodes in all three decoders to the reconstruction. Prints each mode's achieved bitrate
 /// against its target, and its PSNR, with `--nocapture`, for a reader to judge, since no
@@ -282,12 +294,17 @@ fn kodecs_rate() {
 		};
 		let bitrate = NonZeroU32::new(target).unwrap();
 		let (width, height) = (source.frames[0].width, source.frames[0].height);
-		for (mode, rate) in [
-			("variable", KodecsRate::Variable { bitrate }),
-			("constant", KodecsRate::Constant { bitrate }),
+		let variable = KodecsRate::Variable { bitrate };
+		let constant = KodecsRate::Constant { bitrate };
+		for (mode, profile, rate) in [
+			("variable", Profile::ConstrainedBaseline, variable),
+			("constant", Profile::ConstrainedBaseline, constant),
+			("Main variable", Profile::Main, variable),
+			("Main constant", Profile::Main, constant),
 		] {
 			let mut config = Config::new(width as u32, height as u32, source.fps);
 			config.rate = rate;
+			config.profile = profile;
 			config.threads = NonZeroUsize::new(4).unwrap();
 			let mut encoder = kodecs::Encoder::with_config(config).unwrap();
 			let key = source.frames.len() / 2;

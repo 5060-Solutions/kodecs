@@ -31,7 +31,7 @@ lints it in the `.#reference-build` shell, which leaves out OpenH264. Nightly ru
   input byte: `just bench -- -p kodecs-h264-reference`.
 - `tests/encode.rs` encodes every raw source with x264 (each preset, Constrained Baseline and its
   own High tools, threads by frame and sliced), OpenH264 (one thread, and a slice each on four),
-  both with every picture intra at a fixed QP, and kodecs-h264 (intra and P, at the ends of the QP
+  both with every picture intra at a fixed QP, and kodecs-h264 in both profiles (intra and P, at the ends of the QP
   ladder, and at QP 0, where `I_PCM` codes what overflows; and `kodecs_rate`, both bitrate modes on
   the camera and screen sources, printing each one's achieved bitrate and PSNR with
   `--nocapture`). Every encode must be in kodecs-h264's
@@ -41,7 +41,7 @@ lints it in the `.#reference-build` shell, which leaves out OpenH264. Nightly ru
   (`lineup::Mode::Live`), x264 at `ultrafast`, `veryfast`, and `medium`, tuned `zerolatency`, and
   OpenH264 at a bitrate ladder per source. Both P pictures (`Mode::LiveQp`) and all-intra
   (`Mode::Intra`) compare those encoders plus Constrained Baseline x264 `medium` and
-  kodecs-h264 on one thread at QPs 22, 27, 32, and 37. Both x264 and OpenH264 disable
+  kodecs-h264 in both profiles on one thread at QPs 22, 27, 32, and 37. Both x264 and OpenH264 disable
   automatic scene cuts so each P curve uses one initial IDR, even across slide changes.
 - `benches/encode.rs` times each on the 1080p sources, live on one thread and on every core, and
   both fixed-QP modes on one thread, recording each frame's latency to its first and last encoded byte:
@@ -53,5 +53,5 @@ lints it in the `.#reference-build` shell, which leaves out OpenH264. Nightly ru
   VMAF, on every source in all three modes. `just compression live-qp camera` selects the
   fixed-QP P curves for the camera sources. It is deterministic per build, and
   swole would redo its encodes in every pass, so it stays out of the benches.
-  `just compression speed` instead prints kodecs-h264's own time a picture, bitrate, and PSNR at
-  live bitrates.
+  `just compression speed` instead prints kodecs-h264's own time a picture, bitrate, and PSNR in
+  each profile at live bitrates.

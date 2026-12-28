@@ -1,10 +1,15 @@
 //! The fuzz targets' bodies: `stream` and `split`, which the tests also run over the fixtures,
-//! and `kernels`.
+//! `encode`, and `kernels`.
 
 pub use crate::decode::{Memory, kernels};
 use crate::{
 	Decoder, Nalu, NaluHeader, NaluType, Parser, Picture, Pps, SliceHeader, Sps, SpsMetadata, Unit, escape,
 	split_annex_b, unescape,
+};
+#[cfg(feature = "encode")]
+use crate::{
+	Encoder, Error, PlaneRef,
+	encode::{Config, Profile, Rate},
 };
 
 /// The raw NAL budget: larger than any level's, so the levels bound what parses.
@@ -135,6 +140,100 @@ fn output(index: usize, picture: &Picture) -> Output {
 	(index, picture.tag(), picture.width(), picture.height(), planes)
 }
 
+/// Encodes up to four small pictures drawn from the input, on one thread and on several, checking
+/// that both write the same bytes, that every header round trips, and that the stream decodes to
+/// the encoder's reconstruction. The first bytes pick the profile, size, threads and rate, and
+/// each picture's first bytes whether it is a key frame, how it samples the rest, and a new rate.
+#[cfg(feature = "encode")]
+pub fn encode(data: &[u8]) {
+	let Some((&[setup, size, qp, bitrate], data)) = data.split_first_chunk() else {
+		return;
+	};
+	// A QP, or a bitrate from starving a picture to letting it spend all it can.
+	let rate = |kind: u8, qp: u8, bitrate: u8| {
+		let bitrate = std::num::NonZeroU32::new(1000 << (bitrate % 12)).expect("a bitrate");
+		match kind % 3 {
+			0 => Rate::Quantizer(qp % 52),
+			1 => Rate::Variable { bitrate },
+			_ => Rate::Constant { bitrate },
+		}
+	};
+	let (width, height) = (2 + usize::from(size & 15) * 4, 2 + usize::from(size >> 4) * 4);
+	let mut config = Config::new(width as u32, height as u32, (30, 1));
+	config.profile = [Profile::ConstrainedBaseline, Profile::Main][usize::from(setup & 1)];
+	config.rate = rate(setup >> 1, qp, bitrate);
+	let mut one = Encoder::new(config).expect("a small picture encodes");
+	config.threads = (2 + usize::from(setup >> 6)).try_into().expect("a thread");
+	let mut many = Encoder::new(config).expect("a small picture encodes");
+
+	let mut decoder = Decoder::new();
+	let mut whole = Vec::new();
+	for (n, picture) in data.chunks((data.len() / 4).max(5)).take(4).enumerate() {
+		let Some((&[flags, scale, moved, spend], texels)) = picture.split_first_chunk() else {
+			break;
+		};
+		if flags & 2 != 0 {
+			let rate = rate(flags >> 2, spend, spend);
+			let retuned = one.set_rate(rate);
+			assert!(
+				matches!(retuned, Ok(()) | Err(Error::Level)),
+				"a valid rate fails only on its level: {retuned:?}"
+			);
+			assert_eq!(many.set_rate(rate), retuned, "the rate retunes the same on threads");
+		}
+		// Blocks of 1 to 8 samples a side, each a byte of the input, panned by `moved`.
+		let shift = usize::from(scale & 3);
+		let sample = |plane: usize, x: usize, y: usize| {
+			let at = ((x + usize::from(moved & 15)) >> shift) + ((y + usize::from(moved >> 4)) >> shift) * 29;
+			texels
+				.get((at + plane * 7) % texels.len().max(1))
+				.copied()
+				.unwrap_or(128)
+		};
+		let planes: [Vec<u8>; 3] = std::array::from_fn(|i| {
+			let (width, height) = if i == 0 {
+				(width, height)
+			} else {
+				(width / 2, height / 2)
+			};
+			(0..width * height)
+				.map(|at| sample(i, at % width, at / width))
+				.collect()
+		});
+		let frame = std::array::from_fn(|i| {
+			let (width, height) = if i == 0 {
+				(width, height)
+			} else {
+				(width / 2, height / 2)
+			};
+			PlaneRef {
+				data: &planes[i],
+				stride: width,
+				width,
+				height,
+			}
+		});
+		let (mut out, mut threaded) = (Vec::new(), Vec::new());
+		one.encode(frame, flags & 1 != 0, &mut out).expect("a picture encodes");
+		many.encode(frame, flags & 1 != 0, &mut threaded)
+			.expect("a picture encodes on threads");
+		assert_eq!(out, threaded, "picture {n} is the same on every number of threads");
+
+		let mut rest = &out[..];
+		while let Some(nal) = split_annex_b(&mut rest, MAX_BYTES).expect("the encoder frames its NAL units") {
+			decoder.unit(0).finish_with(nal).expect("the encoder's stream decodes");
+		}
+		let picture = decoder
+			.next_picture()
+			.expect("a picture without reordering is ready at once");
+		let (_, _, _, _, got) = output(n, picture);
+		let (_, _, _, _, want) = output(n, one.reconstruction());
+		assert!(got == want, "picture {n} decodes to its reconstruction");
+		whole.append(&mut out);
+	}
+	stream(&whole);
+}
+
 fn sps(sps: &Sps) {
 	let mut out = Vec::new();
 	sps.write(3, &mut out).expect("a parsed SPS writes");
@@ -223,12 +322,33 @@ mod tests {
 		}
 	}
 
-	/// Replays the inputs committed under `fuzz/regressions/stream/` and `split/`, so a crash
-	/// the fuzzer found stays fixed on the stable toolchain.
+	/// Random inputs of every length encode, on both profiles and at every kind of rate.
+	#[cfg(feature = "encode")]
+	#[test]
+	fn random_encodes() {
+		let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+		for n in 0..600 {
+			let mut data: Vec<u8> = (0..4 + n * 2)
+				.map(|_| {
+					seed ^= seed << 13;
+					seed ^= seed >> 7;
+					seed ^= seed << 17;
+					(seed >> 32) as u8
+				})
+				.collect();
+			data[0] = data[0] & !7 | (n % 6) as u8;
+			super::encode(&data);
+		}
+	}
+
+	/// Replays the inputs committed under `fuzz/regressions/stream/`, `split/` and `encode/`,
+	/// so a crash the fuzzer found stays fixed on the stable toolchain.
 	#[test]
 	fn regressions() {
 		replay("stream", super::stream);
 		replay("split", super::split);
+		#[cfg(feature = "encode")]
+		replay("encode", super::encode);
 	}
 
 	fn replay(target: &str, run: fn(&[u8])) {

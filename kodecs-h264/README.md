@@ -100,8 +100,12 @@ is progressive 8-bit 4:2:0 within its level.
   motion compensation of 16x16 to 8x8 blocks to quarter-pixel precision, and
   16x16 and 4x4 intra prediction. In frames that look drawn, such as screen
   captures, it also looks for text that scrolled by up to 128 pixels, and leaves
-  small residuals uncoded. It writes CAVLC, using `I_PCM` for macroblocks that
-  overflow.
+  small residuals uncoded. Macroblocks that overflow are coded as `I_PCM`.
+  `Config::profile` picks the profile: Constrained Baseline by default, which
+  codes with CAVLC, or `Profile::Main`, which codes with CABAC. On this
+  repository's camera, screen and slide sources at QPs 22 to 37, Main took 13 to
+  30% fewer bits than Constrained Baseline at the same PSNR, and at live bitrates
+  0.9 to 1.1 times as long a P picture.
   `reconstruction()` returns the deblocked picture. Tests compare it bit for
   bit with this decoder, FFmpeg, and OpenH264. `Config::threads`, 1 by default,
   codes rows of macroblocks at once on that many threads, started by each call

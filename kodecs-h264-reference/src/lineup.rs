@@ -5,6 +5,7 @@
 use std::fmt;
 use std::thread::available_parallelism;
 
+use kodecs_h264::encode::Profile;
 use kodecs_h264_harness::encode::{Rate, Settings};
 use kodecs_h264_harness::source::Source;
 use kodecs_h264_harness::{Encoder, Result, kodecs};
@@ -21,14 +22,14 @@ pub enum Codec {
 		preset: x264::Preset,
 		/// Whether threads slice each frame rather than coding successive frames.
 		sliced: bool,
-		/// Constrained Baseline, kodecs-h264's tools, rather than the preset's.
+		/// Constrained Baseline, kodecs-h264's tools by default, rather than the preset's.
 		baseline: bool,
 	},
 	/// OpenH264's real-time camera mode.
 	OpenH264,
-	/// kodecs-h264, whose rate buffer is a second long rather than [`Mode::Live`]'s one frame,
+	/// kodecs-h264 in a profile, whose rate buffer is a second long rather than [`Mode::Live`]'s one frame,
 	/// so only at fixed QPs: [`Mode::LiveQp`] and [`Mode::Intra`].
-	Kodecs,
+	Kodecs(Profile),
 }
 
 /// What a comparison holds every encoder to.
@@ -75,7 +76,7 @@ impl Mode {
 			Self::LiveQp | Self::Intra => {
 				codecs.push((x264(x264::Preset::Medium, false, true), Threads::One));
 				codecs.push((Codec::OpenH264, Threads::One));
-				codecs.push((Codec::Kodecs, Threads::One));
+				codecs.extend(PROFILES.map(|profile| (Codec::Kodecs(profile), Threads::One)));
 			}
 		}
 		codecs
@@ -94,6 +95,9 @@ impl fmt::Display for Mode {
 
 /// x264's presets, fastest first.
 pub const PRESETS: [x264::Preset; 3] = [x264::Preset::Ultrafast, x264::Preset::Veryfast, x264::Preset::Medium];
+
+/// The profiles kodecs-h264 encodes.
+pub const PROFILES: [Profile; 2] = [Profile::ConstrainedBaseline, Profile::Main];
 
 /// What every compression row is measured against, in every mode: x264 `medium` with its own
 /// tools on one thread.
@@ -121,7 +125,8 @@ impl fmt::Display for Codec {
 				Ok(())
 			}
 			Self::OpenH264 => write!(f, "openh264"),
-			Self::Kodecs => write!(f, "kodecs-h264"),
+			Self::Kodecs(Profile::Main) => write!(f, "kodecs-h264-main"),
+			Self::Kodecs(_) => write!(f, "kodecs-h264"),
 		}
 	}
 }
@@ -144,7 +149,7 @@ impl Codec {
 				},
 			)?),
 			Self::OpenH264 => Box::new(openh264::Encoder::new(settings)?),
-			Self::Kodecs => Box::new(kodecs::Encoder::new(settings)?),
+			Self::Kodecs(profile) => Box::new(kodecs::Encoder::with_profile(settings, profile)?),
 		})
 	}
 }

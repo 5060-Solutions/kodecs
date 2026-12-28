@@ -15,15 +15,14 @@ use crate::decode::state::Mbs;
 use crate::decode::tables::chroma_qp;
 use crate::decode::transform::{self, FLAT_4X4};
 use crate::syntax::Error;
-use crate::syntax::write::BitWriter;
 
-use super::MAX_MB_BITS;
-use super::cavlc;
+use super::bits::{Bits, SCALE};
+use super::cabac::Neighbour;
 use super::intra::Predictions;
 use super::kernels::{Block, Kernels, Levels, Quant};
 use super::rows::{self, Around};
 use super::scroll::Scroll;
-use super::slice::RowBits;
+use super::slice::Row;
 use super::transform::{quant_chroma_dc, quant_luma_dc};
 
 /// A frame's samples, padded to whole macroblocks by repeating the last column and row.
@@ -209,11 +208,6 @@ fn start(mb: &mut Mb, kind: Kind) {
 	mb.cbp = 0;
 }
 
-/// `ue(v)`'s length for `value`.
-fn ue_bits(value: u32) -> u32 {
-	2 * (32 - (value + 1).leading_zeros()) - 1
-}
-
 /// How a macroblock is predicted, which its [`Mb`] codes relative to its neighbours.
 #[derive(Debug, Clone, Copy)]
 enum Prediction {
@@ -245,6 +239,8 @@ pub struct Coded {
 	/// [`Mbs::qp`] and [`Mbs::coded`].
 	qp: i8,
 	coded: u16,
+	/// What the CABAC syntax of later macroblocks reads of its own.
+	syntax: Neighbour,
 }
 
 impl Coded {
@@ -284,6 +280,8 @@ pub struct Coder<'a> {
 	pub qp: i32,
 	/// The weight of a bit against a unit of SATD.
 	pub lambda: u32,
+	/// What the prediction syntax takes.
+	pub bits: &'a Bits,
 	/// `QPY`'s quantization of whole luma blocks, and of Intra 16x16's, whose DC is coded apart.
 	pub luma: Quant,
 	pub luma_ac: Quant,
@@ -300,22 +298,26 @@ pub struct Coder<'a> {
 }
 
 impl Coder<'_> {
+	/// The cost of `bits`, as [`Bits`] counts them.
+	fn weigh(&self, bits: u32) -> u32 {
+		self.lambda * bits / SCALE
+	}
+
 	/// The source block at (`x`, `y`) of the row's part of plane `index`.
 	fn source(&self, index: usize, x: usize, y: usize) -> Block<'_> {
 		let height = if index == 0 { 16 } else { 8 };
 		self.src.block(index, x, height * self.y + y)
 	}
 
-	/// Codes macroblock `mx` onto the end of the row's `bits`, returning what it leaves. `ctx` is any
-	/// of the slice's, `mb` holds the macroblock's syntax, and `scratch` its bits until they are known
-	/// to fit.
+	/// Codes macroblock `mx` onto the end of the `row`, returning what it leaves. `ctx` is any
+	/// of the slice's, and `mb` holds the macroblock's syntax.
 	pub fn write(
 		&mut self,
 		mx: usize,
 		around: &Around<'_, Coded>,
 		ctx: &Context,
-		(mb, scratch): (&mut Mb, &mut BitWriter),
-		bits: &mut RowBits,
+		mb: &mut Mb,
+		row: &mut Row,
 	) -> Result<Coded, Error> {
 		self.above(mx, around);
 		let ctx = Context {
@@ -323,24 +325,19 @@ impl Coder<'_> {
 			top: around.b.map_or([-1; 8], |b| b.bottom),
 			..*ctx
 		};
-		scratch.clear();
+		let near = [around.a, around.b].map(|n| n.map(|n| &n.syntax));
 		let coded = self.code(mx, around, mb).and_then(|prediction| {
-			if mb.kind != Kind::Skip {
-				cavlc::write(scratch, &ctx, mb)?;
-				if scratch.len() > MAX_MB_BITS {
-					return Err(Error::Range);
-				}
-			}
+			row.push(&ctx, near, mb)?;
 			Ok(prediction)
 		});
 		let prediction = match coded {
 			Err(Error::Range) => {
 				self.pcm(mx, mb);
+				row.push(&ctx, near, mb)?;
 				Prediction::DC
 			}
 			coded => coded?,
 		};
-		bits.push(&ctx, mb, scratch)?;
 		Ok(self.leave(mx, mb, prediction))
 	}
 
@@ -405,6 +402,7 @@ impl Coder<'_> {
 				best16 = best16.min((cost, mode));
 			}
 		}
+		best16.0 += self.weigh(self.bits.intra);
 		// A block that intra predicts nearly as well is new, and the smaller its partitions, the more of
 		// them something unrelated matches, whose vectors and lost intra modes cost its neighbours.
 		if let Some(candidate) = &mut inter
@@ -452,7 +450,7 @@ impl Coder<'_> {
 	) -> Result<Option<[u8; 16]>, Error> {
 		start(mb, Kind::INxN);
 		// x264's estimate of what coding sixteen modes and their residuals costs over one.
-		let mut cost = 24 * self.lambda;
+		let mut cost = 24 * self.lambda + self.weigh(self.bits.intra);
 		let mut modes = [2u8; 16];
 		let neighbours = [around.a, around.b, around.c, around.d].map(|n| n.is_some());
 		for blk in 0..16 {
@@ -553,7 +551,7 @@ impl Coder<'_> {
 	fn chroma(&mut self, x0: usize, edges: Edges, mb: &mut Mb) -> Result<(), Error> {
 		let mut best = (u32::MAX, 0);
 		for mode in 0..4 {
-			let mut cost = ue_bits(mode.into()) * self.lambda;
+			let mut cost = self.weigh(self.bits.chroma_modes[usize::from(mode)]);
 			for c in 1..3 {
 				if intra::pred_chroma(&mut self.planes[c], x0, 0, mode, edges).is_err() {
 					cost = u32::MAX;
@@ -659,6 +657,7 @@ impl Coder<'_> {
 			chroma: [cb, cr].map(|plane| plane.data[at(plane, 8 * mx, 7)..][..8].try_into().expect("a row")),
 			qp: if mb.kind == Kind::Pcm { 0 } else { self.qp as i8 },
 			coded: (0..16).fold(0, |coded, blk| coded | u16::from(mb.total[blk] > 0) << blk),
+			syntax: Neighbour::new(mb),
 		}
 	}
 }

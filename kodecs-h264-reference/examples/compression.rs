@@ -21,11 +21,11 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::{Duration, Instant};
 
-use kodecs_h264::encode::{Config, Rate};
+use kodecs_h264::encode::{Config, Profile, Rate};
 use kodecs_h264_harness::metrics::{self, Point};
 use kodecs_h264_harness::source::{self, Frame, Source};
 use kodecs_h264_harness::{Encoder, encode, kodecs};
-use kodecs_h264_reference::lineup::{self, ANCHOR, Codec, Mode, Threads};
+use kodecs_h264_reference::lineup::{self, ANCHOR, Codec, Mode, PROFILES, Threads};
 use kodecs_h264_reference::{ffmpeg::Ffmpeg, vmaf};
 
 /// A curve's points by PSNR, SSIM in dB, and VMAF.
@@ -51,6 +51,7 @@ struct RateRow {
 
 #[derive(Debug)]
 struct SpeedRow {
+	codec: String,
 	source: String,
 	threads: usize,
 	mean_ms: f64,
@@ -119,15 +120,16 @@ fn curve(codec: Codec, mode: Mode, source: &Source, threads: Threads) -> Curve {
 /// each time, so whatever a slower pass adds is the host's.
 const PASSES: usize = 3;
 
-/// Measures kodecs-h264's time a picture on `source` at a variable bitrate and on `threads` threads,
+/// Measures kodecs-h264's time a picture on `source` in `profile` at a variable bitrate and on `threads` threads,
 /// with a second IDR picture halfway, and the bitrate and PSNR it reaches.
-fn speed(source: &Source, bitrate: u32, threads: NonZeroUsize) -> SpeedRow {
+fn speed(source: &Source, profile: Profile, bitrate: u32, threads: NonZeroUsize) -> SpeedRow {
 	let frame = &source.frames[0];
 	let mut config = Config::new(frame.width as u32, frame.height as u32, source.fps);
 	config.rate = Rate::Variable {
 		bitrate: NonZeroU32::new(bitrate).expect("a positive bitrate"),
 	};
 	config.threads = threads;
+	config.profile = profile;
 	let key = source.frames.len() / 2;
 	let mut fastest = vec![Duration::MAX; source.frames.len()];
 	let mut stream = Vec::new();
@@ -158,6 +160,7 @@ fn speed(source: &Source, bitrate: u32, threads: NonZeroUsize) -> SpeedRow {
 	let mut hash = DefaultHasher::new();
 	stream.hash(&mut hash);
 	SpeedRow {
+		codec: Codec::Kodecs(profile).to_string(),
 		source: format!("{}/{}k", source.name, bitrate / 1000),
 		threads: threads.get(),
 		mean_ms: p.iter().sum::<f64>() / p.len() as f64,
@@ -170,8 +173,8 @@ fn speed(source: &Source, bitrate: u32, threads: NonZeroUsize) -> SpeedRow {
 	}
 }
 
-/// Hands `emit` each [`speed`] row as it finishes, for every one of `sources`, at two bitrates a
-/// live call or stream picks for its size.
+/// Hands `emit` each [`speed`] row as it finishes, for every one of `sources` in each profile, at two
+/// bitrates a live call or stream picks for its size.
 fn speeds(sources: &[String], threads: &[NonZeroUsize], mut emit: impl FnMut(SpeedRow)) {
 	for name in sources {
 		let source = Source::open(name).unwrap_or_else(|err| panic!("reading {name}: {err}"));
@@ -181,8 +184,10 @@ fn speeds(sources: &[String], threads: &[NonZeroUsize], mut emit: impl FnMut(Spe
 			[1_500_000, 3_000_000]
 		};
 		for bitrate in bitrates {
-			for &threads in threads {
-				emit(speed(&source, bitrate, threads));
+			for profile in PROFILES {
+				for &threads in threads {
+					emit(speed(&source, profile, bitrate, threads));
+				}
 			}
 		}
 	}
@@ -330,15 +335,15 @@ fn format_rate(rate: Option<f64>) -> String {
 fn print_speed_header() {
 	println!("speed: kodecs-h264's ms a picture at a variable bitrate, each picture's fastest of {PASSES} passes\n");
 	println!(
-		"{:<20} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8}   stream",
-		"source/bitrate", "threads", "P mean", "P mid", "P max", "IDR", "kbit/s", "PSNR"
+		"{:<40} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8}   stream",
+		"encoder/source/bitrate", "threads", "P mean", "P mid", "P max", "IDR", "kbit/s", "PSNR"
 	);
 }
 
 fn print_speed_row(row: &SpeedRow) {
 	println!(
-		"{:<20} {:>7} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>8.0} {:>8.2}   {:016x}",
-		row.source,
+		"{:<40} {:>7} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>8.0} {:>8.2}   {:016x}",
+		format!("{}/{}", row.codec, row.source),
 		row.threads,
 		row.mean_ms,
 		row.median_ms,
@@ -375,11 +380,12 @@ fn format_rate_markdown_row(row: &RateRow) -> String {
 
 fn print_speed_markdown(rows: &[SpeedRow]) {
 	println!(
-		"## H.264 speed\n\n| source/bitrate | threads | P mean ms | P mid ms | P max ms | IDR ms | kbit/s | PSNR | stream |\n|---|---:|---:|---:|---:|---:|---:|---:|---|"
+		"## H.264 speed\n\n| encoder | source/bitrate | threads | P mean ms | P mid ms | P max ms | IDR ms | kbit/s | PSNR | stream |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---|"
 	);
 	for row in rows {
 		println!(
-			"| {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.0} | {:.2} | {:016x} |",
+			"| {} | {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.0} | {:.2} | {:016x} |",
+			row.codec,
 			row.source,
 			row.threads,
 			row.mean_ms,
@@ -461,7 +467,8 @@ fn print_speed_json(rows: &[SpeedRow]) {
 			print!(",");
 		}
 		print!(
-			"{{\"source\":\"{}\",\"threads\":{},\"mean_ms\":{:.6},\"median_ms\":{:.6},\"max_ms\":{:.6},\"idr_ms\":{:.6},\"bitrate_kbit\":{:.6},\"psnr\":{:.6},\"stream_hash\":\"{:016x}\"}}",
+			"{{\"codec\":\"{}\",\"source\":\"{}\",\"threads\":{},\"mean_ms\":{:.6},\"median_ms\":{:.6},\"max_ms\":{:.6},\"idr_ms\":{:.6},\"bitrate_kbit\":{:.6},\"psnr\":{:.6},\"stream_hash\":\"{:016x}\"}}",
+			row.codec,
 			row.source,
 			row.threads,
 			row.mean_ms,

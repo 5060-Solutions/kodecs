@@ -120,6 +120,13 @@ impl BitWriter {
 		self.used = 0;
 	}
 
+	/// The whole bytes written, once [`byte_aligned`](Self::byte_aligned).
+	#[cfg(feature = "encode")]
+	pub(crate) fn into_bytes(self) -> Vec<u8> {
+		debug_assert!(self.byte_aligned());
+		self.bytes
+	}
+
 	/// Writes `rbsp_trailing_bits()` (7.3.2.11).
 	pub(crate) fn trailing(mut self) -> Vec<u8> {
 		self.bit(true);
