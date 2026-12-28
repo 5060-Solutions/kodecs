@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-mpegts-v0.3.1...kodecs-mpegts-v0.4.0) - 2026-12-28
+
+### Added
+
+- *(h264)* [**breaking**] decode whole access units, name planes, borrow parser units, and report keyframes ([#729](https://github.com/moq-dev/kodecs/pull/729))
+
+### Fixed
+
+- *(mpegts)* sync moq's MPEG-TS robustness fixes ([#723](https://github.com/moq-dev/kodecs/pull/723))
+
+### Other
+
+- Port kodecs-mpegts framing, clocks, and T-STD scheduling ([#693](https://github.com/moq-dev/kodecs/pull/693))
+- Unify H.264/H.265 POC derivation and access-unit boundary framing in kodecs-h264 and kodecs-h265 ([#736](https://github.com/moq-dev/kodecs/pull/736))
+- Fix audit P2 hygiene in kodecs-rtmp, kodecs-v4l, kodecs-mpegts, and benchmark/CI scripts ([#722](https://github.com/moq-dev/kodecs/pull/722))
+
 ## [0.3.1](https://github.com/moq-dev/kodecs/compare/kodecs-mpegts-v0.3.0...kodecs-mpegts-v0.3.1) - 2026-12-27
 
 ### Fixed

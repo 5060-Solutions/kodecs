@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2](https://github.com/moq-dev/kodecs/compare/kodecs-pipewire-v0.3.1...kodecs-pipewire-v0.3.2) - 2026-12-28
+
+### Other
+
+- upgrade klaw dev-dependency to 0.8 ([#726](https://github.com/moq-dev/kodecs/pull/726))
+
 ## [0.3.1](https://github.com/moq-dev/kodecs/compare/kodecs-pipewire-v0.3.0...kodecs-pipewire-v0.3.1) - 2026-12-27
 
 ### Fixed

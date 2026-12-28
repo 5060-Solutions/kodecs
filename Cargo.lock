@@ -238,9 +238,9 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flate2"
-version = "1.1.11"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+checksum = "975a0ab832310b6b56696e262b2e54af2f39ef6bdf51a5b82a2f559d5e3986c7"
 dependencies = [
  "zlib-rs",
 ]
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "klaw",
 ]
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h265"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "kodecs-h264",
 ]
@@ -379,7 +379,7 @@ version = "0.1.0"
 
 [[package]]
 name = "kodecs-mpegts"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "kodecs-h264",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-nvenc"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "cudarc",
  "kodecs-h264-harness",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-opus"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "kodecs-opus",
  "swole",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-pipewire"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bitflags",
  "klaw",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bytes",
  "klaw",
@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-srt"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aes",
  "aes-kw",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-v4l"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "bitflags",
  "libc",
@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-vaapi"
-version = "0.8.2"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -589,9 +589,9 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.112"
+version = "1.0.113"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
+checksum = "00f528c9ee4b908f08eb962dc889d0131b4f10de6eecd9e83c18fbaee1bef229"
 dependencies = [
  "unicode-ident",
 ]
@@ -751,9 +751,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.11"
+version = "3.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a94fe7f87ab77057b1672484e386eb8645b0b9b59db4ee8caca9ee41997aef2"
+checksum = "b72eeaa69e2cd64084ba427a92c2838858189ee7942021345e2e5cedf20f3ae5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -762,22 +762,23 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.24"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.24"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+ "unicode-ident",
 ]
 
 [[package]]

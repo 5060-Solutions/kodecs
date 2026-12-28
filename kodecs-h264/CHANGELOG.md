@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.6.2...kodecs-h264-v0.7.0) - 2026-12-28
+
+### Added
+
+- *(h264)* [**breaking**] decode whole access units, name planes, borrow parser units, and report keyframes ([#729](https://github.com/moq-dev/kodecs/pull/729))
+- *(h264)* share one Rattle-proven DPB between kodecs-h264 and kodecs-vaapi ([#730](https://github.com/moq-dev/kodecs/pull/730))
+- *(h264)* encode Main profile with CABAC ([#719](https://github.com/moq-dev/kodecs/pull/719))
+- *(h264)* find scrolls and split partitions when encoding screen content ([#712](https://github.com/moq-dev/kodecs/pull/712))
+
+### Other
+
+- *(kodecs-h264)* encode P pictures in 7 to 16% less time with a half sample cache and shared motion vectors ([#733](https://github.com/moq-dev/kodecs/pull/733))
+- Unify H.264/H.265 POC derivation and access-unit boundary framing in kodecs-h264 and kodecs-h265 ([#736](https://github.com/moq-dev/kodecs/pull/736))
+- *(h264)* parse slice headers without unescaping the slice data ([#731](https://github.com/moq-dev/kodecs/pull/731))
+- Report WASM decode timings and connect the codec quick starts, benchmarks and browser lab ([#734](https://github.com/moq-dev/kodecs/pull/734))
+- Build static browser/WASM interactive demo suite for H.264, H.265, and Opus ([#715](https://github.com/moq-dev/kodecs/pull/715))
+
 ## [0.6.2](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.6.1...kodecs-h264-v0.6.2) - 2026-12-27
 
 ### Fixed

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.8.1...kodecs-srt-v0.8.2) - 2026-12-28
+
+### Other
+
+- Port kodecs-srt wire framing and HSv5 handshake ([#689](https://github.com/moq-dev/kodecs/pull/689))
+- upgrade klaw dev-dependency to 0.8 ([#726](https://github.com/moq-dev/kodecs/pull/726))
+- Replace kodecs-srt receive VecDeque with an O(1) ring and fuse TX encryption ([#714](https://github.com/moq-dev/kodecs/pull/714))
+
 ## [0.8.1](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.8.0...kodecs-srt-v0.8.1) - 2026-12-27
 
 ### Other

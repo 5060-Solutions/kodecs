@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.7.0...kodecs-rtmp-v0.8.0) - 2026-12-28
+
+### Other
+
+- Graduate the kodecs-rtmp wire layer ([#691](https://github.com/moq-dev/kodecs/pull/691))
+- *(rtmp)* [**breaking**] decode chunk runs and share media through vectored writes ([#732](https://github.com/moq-dev/kodecs/pull/732))
+- Fix audit P2 hygiene in kodecs-rtmp, kodecs-v4l, kodecs-mpegts, and benchmark/CI scripts ([#722](https://github.com/moq-dev/kodecs/pull/722))
+- upgrade klaw dev-dependency to 0.8 ([#726](https://github.com/moq-dev/kodecs/pull/726))
+
 ## [0.7.0](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.6.0...kodecs-rtmp-v0.7.0) - 2026-12-27
 
 ### Added

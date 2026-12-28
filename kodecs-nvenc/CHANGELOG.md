@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.7.1...kodecs-nvenc-v0.8.0) - 2026-12-28
+
+### Added
+
+- *(nvenc)* [**breaking**] remove undocumented polling and Encoder::try_receive ([#708](https://github.com/moq-dev/kodecs/pull/708))
+
 ### Removed
 
 - **Breaking** — `Encoder::try_receive` relied on undocumented driver behavior. Use

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.8.2...kodecs-vaapi-v0.9.0) - 2026-12-28
+
+### Added
+
+- *(h264)* [**breaking**] decode whole access units, name planes, borrow parser units, and report keyframes ([#729](https://github.com/moq-dev/kodecs/pull/729))
+- *(h264)* share one Rattle-proven DPB between kodecs-h264 and kodecs-vaapi ([#730](https://github.com/moq-dev/kodecs/pull/730))
+
+### Fixed
+
+- *(kodecs-vaapi)* require kodecs-h265 0.4.4 so release-plz raises the floor ([#739](https://github.com/moq-dev/kodecs/pull/739))
+
+### Other
+
+- Unify H.264/H.265 POC derivation and access-unit boundary framing in kodecs-h264 and kodecs-h265 ([#736](https://github.com/moq-dev/kodecs/pull/736))
+- *(h264)* parse slice headers without unescaping the slice data ([#731](https://github.com/moq-dev/kodecs/pull/731))
+- upgrade klaw dev-dependency to 0.8 ([#726](https://github.com/moq-dev/kodecs/pull/726))
+
 ## [0.8.2](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.8.1...kodecs-vaapi-v0.8.2) - 2026-12-27
 
 ### Other

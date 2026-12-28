@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.5](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.4.4...kodecs-h265-v0.4.5) - 2026-12-28
+
+### Other
+
+- Unify H.264/H.265 POC derivation and access-unit boundary framing in kodecs-h264 and kodecs-h265 ([#736](https://github.com/moq-dev/kodecs/pull/736))
+
 ## [0.4.4](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.4.3...kodecs-h265-v0.4.4) - 2026-12-27
 
 ### Fixed
