@@ -6,7 +6,7 @@ Rust codecs, media protocols and Linux device APIs. Each crate works independent
 - **Opus** — a Rust port of scalar libopus 1.6.1. Only the [private Rattle translation](kodecs-opus/README.md#verification-and-scope) uses `unsafe`. The decoder matches it bit for bit on [12/12 RFC 8251 vectors](kodecs-opus-harness/tests/vectors.rs).
 - **Linux hardware** — build without system development headers. ALSA, PipeWire, VA-API and NVIDIA libraries load at runtime with `dlopen`. V4L2 uses kernel ioctls directly.
 
-There is no software decoder here for AV1 (including dav1d), H.265, VP9 or AAC.
+There is no software decoder here for AV1 (including dav1d), H.265 or VP9.
 See [llms.txt](llms.txt) for API conventions and tested entry points.
 
 ## Try the codecs
@@ -80,6 +80,7 @@ The table describes the workspace. Releases on crates.io are versioned independe
 
 | Crate | Capability | Platform | Safety and verification | License |
 | --- | --- | --- | --- | --- |
+| [kodecs-aac](kodecs-aac) (unreleased) | Decode AAC-LC, raw and ADTS, mono to 7.1 | Rust and WebAssembly | Rattle MIR proofs, reference and conformance tests | MIT and BSD-3-Clause |
 | [kodecs-h264](kodecs-h264) [↗](https://crates.io/crates/kodecs-h264 "crates.io") | Parse and write AVC, decode progressive 8-bit 4:2:0 through High, encode Constrained Baseline and Main | Rust | Rattle, Verus, conformance, SIMD vs scalar tests | MIT or Apache-2.0 |
 | [kodecs-h265](kodecs-h265) [↗](https://crates.io/crates/kodecs-h265 "crates.io") | Parse HEVC parameter sets and slice headers | Rust | Forbids unsafe, differential fuzzing | BSD-3-Clause |
 | [kodecs-opus](kodecs-opus) [↗](https://crates.io/crates/kodecs-opus "crates.io") | Encode mono/stereo, decode multistream, inspect packets | Rust | Handwritten modules forbid unsafe, libopus comparisons | BSD-3-Clause |
@@ -118,7 +119,9 @@ Main profile encoding, and the encoder's half sample cache. Regenerate it on Lin
 For [browser timings, pixel comparisons and the full WASM module size](demo/README.md#browser-measurements),
 run `nix develop .#demo --command just demo-test`.
 
-Three workspace members are for testing and benchmarking only. [`kodecs-h264-harness`](kodecs-h264-harness) checks H.264 conformance and encoder reconstructions, and benchmarks kodecs-h264's decoder kernels.
+Four workspace members are for testing and benchmarking only.
+[`kodecs-aac-harness`](kodecs-aac-harness) checks AAC-LC against reference PCM, direct `f64` transforms and FFmpeg.
+[`kodecs-h264-harness`](kodecs-h264-harness) checks H.264 conformance and encoder reconstructions, and benchmarks kodecs-h264's decoder kernels.
 [`kodecs-h264-reference`](kodecs-h264-reference) compares H.264 codecs with OpenH264, FFmpeg and x264, scores video quality with libvmaf, and checks H.265 parsing against FFmpeg.
 [`kodecs-opus-harness`](kodecs-opus-harness) checks the Rust port against C libopus.
 

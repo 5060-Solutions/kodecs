@@ -31,12 +31,16 @@ zero-alloc per-frame encoding.
      low-pass cutoff / coded bandwidth cleanly mid-stream without reallocating
      or resetting stream framing.
 2. **Native Rattle AAC-LC encoding pipeline**:
-   - Build on `aac-lc-decoder.md`'s graduated forward 1024- and 128-point MDCT
+   - Build on the decoder's graduated forward 1024- and 128-point MDCT
      and KBD/sine windowing (`aac_dsp_spike`), adding transient/block-switching
      detection (long / start / eight-short / stop windows), M/S stereo decision,
      psychoacoustic masking thresholds and scalefactor-band bit allocation,
      quantization + rate-distortion loop, canonical Huffman codebook selection
      and bitpacking, and bit reservoir management.
+   - Never emit `ms_mask_present == 2` with intensity bands: decoders disagree
+     on whether the all-band mask inverts their polarity (`kodecs-aac`,
+     `libxaac`, and FFmpeg do, §4.6.8.2.3's literal formula does not). Send the
+     per-band mask (mode 1), which every decoder reads alike.
    - Enforce ISO/IEC 14496-3's hard `6144 bits/ch` (excluding LFE) per
      1024-sample AU cap by construction (never emitting an oversized AU).
    - Keep per-frame encoding zero-alloc on caller-owned output buffers (planar
@@ -58,11 +62,7 @@ zero-alloc per-frame encoding.
 
 - linux - `just ci`, `kodecs-aac-harness`, and Rattle proof checks run on Linux
 
-## Required
-
-- [Scaffold kodecs-aac, graduate rattle2 AAC kernels, and implement AAC-LC decoder](/quest/m2/kodecs-aac/aac-lc-decoder.md) - provides the crate scaffold, `AudioSpecificConfig` types, Huffman tables, and graduated forward MDCT
-
 ## Related
 
 - [#556](https://github.com/moq-dev/kodecs/issues/556) - part 3 of 4 (closes in `eval.md`)
-- [Add HE-AAC v1 (SBR) and HE-AAC v2 (PS) decoding to kodecs-aac](/quest/m2/kodecs-aac/he-aac-sbr-ps.md) - parallel sibling quest building on `aac-lc-decoder.md`
+- [Add HE-AAC v1 (SBR) and HE-AAC v2 (PS) decoding to kodecs-aac](/quest/m2/kodecs-aac/he-aac-sbr-ps.md) - parallel sibling quest building on the AAC-LC decoder

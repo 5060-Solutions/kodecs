@@ -1,9 +1,10 @@
 # kodecs
 
-> Independent Rust media crates. See the [workspace matrix](README.md) for platforms, verification and licenses. No software AV1/dav1d, H.265, VP9 or AAC decoder.
+> Independent Rust media crates. See the [workspace matrix](README.md) for platforms, verification and licenses. No software AV1/dav1d, H.265 or VP9 decoder.
 
 ## Software codecs
 
+- [kodecs-aac](kodecs-aac/README.md) (unreleased) — AAC-LC. Use `Decoder::new(asc)` for raw access units or `Decoder::from_adts(first_frame)` for ADTS. Pass the first frame to decode too. Both output methods return samples per channel in MPEG channel order.
 - [kodecs-h264](kodecs-h264/README.md) — AVC syntax, decode through High, encode Constrained Baseline (default) or Main (`encode::Profile::Main`). [Streaming I420 example](kodecs-h264/examples/roundtrip.rs).
   - Disable default features for syntax only. Add `decode` for decoding. The default `encode` feature includes `decode`.
   - `Encoder::encode` appends Annex B. Clear the buffer per frame. Use `split_annex_b` on complete input, then give `Decoder::unit` one raw NAL without its start code. Push pieces through the handle and finish it.

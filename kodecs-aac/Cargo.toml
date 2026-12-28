@@ -1,0 +1,33 @@
+[package]
+name = "kodecs-aac"
+description = "AAC-LC audio decoder with a verified Rattle core"
+# src/bits.rt derives from ChromiumOS code (LICENSE-rbsp). The rest is MIT (LICENSE).
+license = "MIT AND BSD-3-Clause"
+repository.workspace = true
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+include = [
+    "/build.rs",
+    "/examples/**",
+    "/LICENSE*",
+    "/mir/**",
+    "/proofs/**",
+    "/README.md",
+    "/snek.toml",
+    "/specs/**",
+    "/src/**",
+    "/tests/**",
+    "/*.py",
+]
+
+[features]
+internals = []
+fuzz = []
+
+[lints]
+workspace = true
+
+[[example]]
+name = "fuzz-seeds"
+required-features = ["fuzz"]

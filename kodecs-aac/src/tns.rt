@@ -1,0 +1,112 @@
+//! Temporal noise shaping (ISO/IEC 14496-3, 4.6.9).
+use crate::bands::{offsets, real, sample};
+use crate::bits::BitReader;
+use crate::error::Error;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Filter {
+    start: u16,
+    end: u16,
+    reverse: bool,
+    order: u8,
+    lpc: [f32; 12],
+}
+
+pub const EMPTY: Filter = Filter { start: 0, end: 0, reverse: false, order: 0, lpc: [0.0; 12] };
+
+/// ISO/IEC 14496-3:2009, table 4.157, LC.
+fn limit(rate: u32, short: bool) -> usize {
+    if short {
+        if rate >= 75132 { 9 } else if rate >= 55426 { 10 } else { 14 }
+    } else if rate >= 75132 { 31 }
+    else if rate >= 55426 { 34 }
+    else if rate >= 46009 { 40 }
+    else if rate >= 37566 { 42 }
+    else if rate >= 27713 { 51 }
+    else if rate >= 18783 { 46 }
+    else if rate >= 9391 { 42 }
+    else { 39 }
+}
+
+/// sin(pi * signed_index / (2^resolution - sign)), sign-extended
+/// from the compressed width before looking up the reflection coefficient.
+fn coefficient(bits: &mut BitReader<'_>, high: bool, compressed: bool) -> Result<f32, Error> {
+    let c3 = [
+        0.0, 0.4338837391, 0.7818314825, 0.9749279122,
+        -0.984807753, -0.8660254038, -0.6427876097, -0.3420201433,
+    ];
+    let c4 = [
+        0.0, 0.2079116908, 0.4067366431, 0.5877852523,
+        0.7431448255, 0.8660254038, 0.9510565163, 0.9945218954,
+        -0.9957341763, -0.9618256432, -0.8951632914, -0.7980172273,
+        -0.6736956436, -0.5264321629, -0.3612416662, -0.1837495178,
+    ];
+    Ok(if high {
+        if compressed {
+            let value = bits.bits(3)? as usize;
+            c4[if value < 4 { value } else { value + 8 }]
+        } else { c4[bits.bits(4)? as usize] }
+    } else if compressed {
+        let value = bits.bits(2)? as usize;
+        c3[if value < 2 { value } else { value + 4 }]
+    } else { c3[bits.bits(3)? as usize] })
+}
+
+/// Up to three filters on a long window or one on each short window.
+pub fn read(bits: &mut BitReader<'_>, rate: u32, short: bool, max: u8, filters: &mut [Filter; 8]) -> Result<(), Error> {
+    let swb = offsets(rate, short);
+    if swb.is_empty() { return Err(Error::Invalid); }
+    let cap = limit(rate, short).min(max as usize).min(swb.len() - 1);
+    let windows = if short { 8usize } else { 1 };
+    for w in 0..windows {
+        let count = if short { bits.bits(1)? } else { bits.bits(2)? };
+        if count == 0 { continue; }
+        let high = bits.flag()?;
+        // 4.6.9.3 subtracts each length from num_swb before
+        // clamping the two endpoints to max_sfb and TNS_MAX_BANDS.
+        let mut top = swb.len() - 1;
+        for f in 0..count {
+            let length = if short { bits.bits(4)? } else { bits.bits(6)? };
+            let order = if short { bits.bits8(3)? } else { bits.bits8(5)? };
+            if order > 12 { return Err(Error::Invalid); }
+            let bottom = top.saturating_sub(length as usize);
+            let from = swb[bottom.min(cap)] as usize + 128 * w;
+            let to = swb[top.min(cap)] as usize + 128 * w;
+            top = bottom;
+            if order == 0 { continue; }
+            if from > to || to > 1024 || w + f as usize >= 8 { return Err(Error::Invalid); }
+            let reverse = bits.flag()?;
+            let compressed = bits.flag()?;
+            let mut lpc = [0.0f32; 12];
+            for m in 0..order as usize {
+                let k = coefficient(bits, high, compressed)?;
+                let old = lpc;
+                for i in 0..m {
+                    lpc[i] = sample(real(old[i]) + real(k) * real(old[m - 1 - i]));
+                }
+                lpc[m] = k;
+            }
+            filters[w + f as usize] = Filter { start: from as u16, end: to as u16, reverse, order, lpc };
+        }
+    }
+    Ok(())
+}
+
+pub fn apply(filters: &[Filter; 8], spectrum: &mut [f32; 1024]) -> Result<(), Error> {
+    for filter in filters {
+        let from = filter.start as usize;
+        let to = filter.end as usize;
+        let order = filter.order as usize;
+        if from > to || to > 1024 || order > 12 { return Err(Error::Invalid); }
+        for n in 0..to - from {
+            let pos = if filter.reverse { to - 1 - n } else { from + n };
+            let mut y = real(spectrum[pos]);
+            for k in 0..order.min(n) {
+                let prev = if filter.reverse { pos + 1 + k } else { pos - 1 - k };
+                y -= real(filter.lpc[k]) * real(spectrum[prev]);
+            }
+            spectrum[pos] = sample(y);
+        }
+    }
+    Ok(())
+}

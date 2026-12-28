@@ -1,0 +1,75 @@
+//! Replay exactly what the Rattle interpreter ran, including on bare wasm32.
+#![forbid(unsafe_code)]
+
+use kodecs_aac::internals::allow_avx2;
+
+mod adts {
+	pub use kodecs_aac::parse_adts;
+}
+mod config {
+	pub use kodecs_aac::{Config, Signal, parse_config};
+}
+mod error {
+	pub use kodecs_aac::Error;
+}
+mod huffman {
+	pub use kodecs_aac::internals::spectral;
+}
+mod frame {
+	pub use kodecs_aac::internals::packet;
+}
+mod filterbank {
+	pub use kodecs_aac::internals::{Scratch, Sequence, Shape, analyze, render, synthesize};
+}
+mod planes {
+	pub use kodecs_aac::internals::interleave;
+}
+mod qmf {
+	pub use kodecs_aac::internals::{QmfScratch, join, split};
+}
+
+#[path = "../../kodecs-aac/src/bit_cases.rt"]
+#[rustfmt::skip]
+mod bit_cases;
+#[path = "../../kodecs-aac/src/cases.rt"]
+#[rustfmt::skip]
+mod cases;
+
+fn replay() {
+	let mut seen = [false; 6];
+	for line in include_str!("../../kodecs-aac/mir/cases.txt").lines() {
+		let mut parts = line.split(' ');
+		let name = parts.next().unwrap();
+		let hex = parts.next().unwrap();
+		let bytes: Vec<_> = (0..hex.len())
+			.step_by(2)
+			.map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+			.collect();
+		let expected: u64 = parts.next().unwrap().parse().unwrap();
+		let (index, actual) = match name {
+			"config_cases" => (0, bit_cases::config_cases(&bytes)),
+			"adts_cases" => (1, bit_cases::adts_cases(&bytes)),
+			"spectral_cases" => (2, bit_cases::spectral_cases(&bytes)),
+			"filterbank_cases" => (3, cases::filterbank_cases(&bytes)),
+			"qmf_cases" => (4, cases::qmf_cases(&bytes)),
+			"block_cases" => (5, bit_cases::block_cases(&bytes)),
+			_ => panic!("unknown parity case {name}"),
+		};
+		assert_eq!(actual, expected, "{name} {hex}");
+		seen[index] = true;
+	}
+	assert!(seen.into_iter().all(|v| v));
+}
+
+fn main() {
+	allow_avx2(false);
+	replay();
+	if allow_avx2(true) {
+		replay();
+	}
+}
+
+#[test]
+fn interpreter() {
+	main();
+}

@@ -1,0 +1,516 @@
+#![forbid(unsafe_code)]
+use kodecs_aac::{Decoder, Error, Signal, parse_adts, parse_config};
+
+// Two independent tones at 723 and 1904 Hz, 44.1 kHz stereo, encoded
+// by FFmpeg 9.0 with PNS off. Recipe in the harness README.
+const TONES: &[u8] = include_bytes!("data/tones.aac");
+const MONO: &[u8] = &[0x12, 0x08];
+const STEREO: &[u8] = &[0x12, 0x10];
+
+fn frames() -> Vec<&'static [u8]> {
+	let mut stream = TONES;
+	let mut packets = Vec::new();
+	while !stream.is_empty() {
+		let header = parse_adts(stream).unwrap();
+		let (packet, rest) = stream.split_at(usize::from(header.frame_bytes));
+		packets.push(packet);
+		stream = rest;
+	}
+	packets
+}
+
+#[test]
+fn framing_and_planes_match_across_window_changes() {
+	let mut raw = Decoder::new(STEREO).unwrap();
+	let mut adts = Decoder::from_adts(TONES).unwrap();
+	let mut pcm = [0.0; 2049];
+	pcm[2048] = f32::NAN;
+	let (mut l, mut r) = ([0.0; 1024], [0.0; 1024]);
+	let mut signal = false;
+	for packet in frames() {
+		assert_eq!(adts.decode_interleaved(packet, &mut pcm), Ok(1024));
+		assert_eq!(raw.decode_planar(&packet[7..], &mut [&mut l, &mut r]), Ok(1024));
+		for i in 0..1024 {
+			assert_eq!([pcm[2 * i], pcm[2 * i + 1]], [l[i], r[i]]);
+			signal |= l[i] != r[i];
+		}
+		assert!(pcm[2048].is_nan());
+	}
+	assert!(signal);
+}
+
+fn grouped(frames: &[&[u8]], crc: bool) -> Vec<u8> {
+	let mut bytes = frames[0][..7].to_vec();
+	if crc {
+		bytes[1] &= !1;
+		let mut offset = 0u16;
+		for frame in &frames[..frames.len() - 1] {
+			offset += (frame.len() - 7 + 2) as u16;
+			bytes.extend(offset.to_be_bytes());
+		}
+		bytes.extend([0, 0]);
+	}
+	for frame in frames {
+		bytes.extend(&frame[7..]);
+		if crc && frames.len() > 1 {
+			bytes.extend([0, 0]);
+		}
+	}
+	let n = bytes.len();
+	bytes[3] = (bytes[3] & !3) | (n >> 11) as u8;
+	bytes[4] = (n >> 3) as u8;
+	bytes[5] = (bytes[5] & 0x1f) | (n << 5) as u8;
+	bytes[6] = (bytes[6] & !3) | (frames.len() - 1) as u8;
+	bytes
+}
+
+#[test]
+fn adts_one_through_four_blocks() {
+	let frames = frames();
+	let mut single = Decoder::from_adts(TONES).unwrap();
+	let mut expected = [0.0; 8192];
+	for n in 1..=4 {
+		single
+			.decode_interleaved(frames[n - 1], &mut expected[(n - 1) * 2048..])
+			.unwrap();
+		for crc in [true, false] {
+			let packet = grouped(&frames[..n], crc);
+			let mut decoder = Decoder::from_adts(&packet).unwrap();
+			let mut out = [0.0; 8192];
+			assert_eq!(decoder.packet_len(&packet), Ok(n * 1024));
+			assert_eq!(decoder.decode_interleaved(&packet, &mut out), Ok(n * 1024));
+			assert_eq!(out, expected);
+		}
+	}
+}
+
+#[test]
+fn errors_leave_history_and_output_untouched() {
+	let mut a = Decoder::from_adts(TONES).unwrap();
+	let mut b = Decoder::from_adts(TONES).unwrap();
+	let frames = frames();
+	let (mut out, mut expected) = ([0.0; 4096], [0.0; 4096]);
+	a.decode_interleaved(frames[0], &mut out).unwrap();
+	b.decode_interleaved(frames[0], &mut expected).unwrap();
+	let mut changed = frames[1].to_vec();
+	changed[2] ^= 4;
+	assert_eq!(a.decode_interleaved(&changed, &mut out), Err(Error::Changed));
+	assert!(a.decode_interleaved(frames[1], &mut out[..2047]).is_err());
+	let mut broken = grouped(&frames[1..3], false);
+	// Replace the second CPE with a coupling-channel element.
+	broken[frames[1].len()] = 2 << 5;
+	assert_eq!(a.decode_interleaved(&broken, &mut out), Err(Error::Unsupported));
+	assert_eq!(out, expected);
+	for frame in &frames[1..] {
+		a.decode_interleaved(frame, &mut out).unwrap();
+		b.decode_interleaved(frame, &mut expected).unwrap();
+		assert_eq!(out, expected);
+	}
+}
+
+#[test]
+fn signalling_is_fixed_before_audio() {
+	for s in ["mp4a.40.02", "mp4a.40.2", "mp4a.67"] {
+		assert!(Decoder::supports(s));
+	}
+	assert!(!Decoder::supports("mp4a.40.5"));
+	for invalid in [&[0x12, 0x14], &[0x0a, 0x10], &[0x12, 0x68]] {
+		assert_eq!(parse_config(invalid), Err(Error::Unsupported));
+	}
+	// GPAC's last PS flag is missing. The sync word still signals PS.
+	for asc in [&[0x13, 0x88, 0x56, 0xe5, 0xa5, 0x48][..], &[0xeb, 0x8a, 0x08]] {
+		let mut decoder = Decoder::new(asc).unwrap();
+		let c = decoder.config();
+		assert_eq!((c.rate, c.channels, c.ps), (44100, 2, Signal::Present));
+		assert_eq!(
+			decoder.decode_interleaved(&[], &mut [0.0; 4096]),
+			Err(Error::Unsupported)
+		);
+	}
+	let mut implicit = Decoder::new(&[0x13, 0x88]).unwrap();
+	assert_eq!(implicit.frame_len(), 2048);
+	assert_eq!(implicit.config().channels, 2);
+	let mut out = [1.0; 4096];
+	implicit.decode_interleaved(&[0, 0, 0, 7], &mut out).unwrap();
+	assert_eq!(out, [0.0; 4096]);
+	let mut mono = Decoder::new(MONO).unwrap();
+	assert_eq!(mono.decode_interleaved(&[0x40], &mut out), Err(Error::Unsupported));
+	assert_eq!(mono.decode_interleaved(&[0, 0, 0, 7, 0], &mut out), Err(Error::Invalid));
+}
+
+/// Pack the fields of small synthetic elements MSB first.
+fn packed(fields: &[(usize, usize)]) -> Vec<u8> {
+	let mut out = vec![];
+	let mut len = 0;
+	for &(value, width) in fields {
+		assert!(value < 1 << width);
+		for i in (0..width).rev() {
+			if len % 8 == 0 {
+				out.push(0);
+			}
+			out[len / 8] |= (((value >> i) & 1) << (7 - len % 8)) as u8;
+			len += 1;
+		}
+	}
+	out
+}
+
+#[test]
+fn program_tags_route_independent_of_element_order() {
+	// Two front SCEs in declaration order 3, 7.
+	let mut pce = vec![
+		(0, 4),
+		(1, 2),
+		(4, 4),
+		(2, 4),
+		(0, 4),
+		(0, 4),
+		(0, 2),
+		(0, 3),
+		(0, 4),
+		(0, 3),
+		(3, 5),
+		(7, 5),
+	];
+	let mut asc = vec![0x12, 0x00];
+	asc.extend(packed(&pce));
+	asc.push(0);
+	let mut decoder = Decoder::new(&asc).unwrap();
+	let mut pcm = [0.0; 2048];
+	// Tag 7 has noise in the lowest band. Tag 3 is silent.
+	let frame = packed(&[
+		(7, 7),
+		(110, 8),
+		(2, 11),
+		(13, 4),
+		(1, 5),
+		(256, 9),
+		(0, 3),
+		(3, 7),
+		(0, 22),
+		(7, 3),
+	]);
+	decoder.decode_interleaved(&frame, &mut pcm).unwrap();
+	assert!(pcm.as_chunks::<2>().0.iter().all(|s| s[0] == 0.0));
+	assert!(pcm.as_chunks::<2>().0.iter().any(|s| s[1] != 0.0));
+	pce.insert(0, (5, 3));
+	*pce.last_mut().unwrap() = (6, 5);
+	let mut changed = packed(&pce);
+	changed.push(0);
+	changed.extend_from_slice(&frame);
+	assert_eq!(decoder.decode_interleaved(&changed, &mut pcm), Err(Error::Changed));
+}
+
+#[test]
+fn dse_fill_and_pulse() {
+	let mut decoder = Decoder::new(MONO).unwrap();
+	// Unaligned DSE, one fill byte, SCE with one pulse in an otherwise
+	// zero codebook-1 quad. The pulse changes the quantized zero to -4.
+	let frame = packed(&[
+		(4, 3),
+		(0, 5),
+		(1, 8),
+		(0xff, 8),
+		(6, 3),
+		(1, 4),
+		(0, 8),
+		(0, 7),
+		(150, 8),
+		(2, 11),
+		(1, 4),
+		(1, 5),
+		(0, 1),
+		(1, 1),
+		(0, 2),
+		(0, 6),
+		(0, 5),
+		(4, 4),
+		(0, 2),
+		(0, 1),
+		(7, 3),
+	]);
+	let mut pcm = [0.0; 1024];
+	decoder.decode_interleaved(&frame, &mut pcm).unwrap();
+	assert!(pcm.iter().any(|&x| x != 0.0));
+}
+
+#[test]
+fn joint_stereo_reconstructs_the_right_channel() {
+	// A common long window, one band. The left channel carries one pulse.
+	// Two identical mid and side spectra cancel in the right channel.
+	for (book, mask, sign) in [
+		(1, 2, 0.0),
+		(14, 0, -1.0),
+		(15, 0, 1.0),
+		(15, 1, -1.0),
+		(15, 2, -1.0),
+		(14, 2, 1.0),
+	] {
+		let mut fields = vec![(1, 3), (0, 4), (1, 1), (2, 11), (mask, 2)];
+		if mask == 1 {
+			fields.push((1, 1));
+		}
+		for codebook in [1, book] {
+			fields.extend([(150, 8), (codebook, 4), (1, 5), (0, 1)]);
+			if codebook == 1 {
+				// Pulse at coefficient 0, no TNS or gain control, zero quad.
+				fields.extend([(1, 1), (0, 13), (4, 4), (0, 3)]);
+			} else {
+				fields.push((0, 3));
+			}
+		}
+		fields.push((7, 3));
+		let mut decoder = Decoder::new(STEREO).unwrap();
+		let (mut l, mut r) = ([0.0; 1024], [0.0; 1024]);
+		decoder.decode_planar(&packed(&fields), &mut [&mut l, &mut r]).unwrap();
+		assert!(l.iter().any(|&x| x != 0.0));
+		assert_eq!(r, l.map(|x| x * sign));
+	}
+}
+
+#[test]
+fn tns_filters_the_pulse_in_the_signalled_direction() {
+	// A pulse at line 0 feeds a first-order filter across the first band.
+	// Reversing its direction leaves all four coefficients unchanged.
+	let decode = |length, reverse| {
+		let tns = usize::from(length != 0);
+		let mut fields = vec![
+			(0, 7),
+			(160, 8),
+			(2, 11),
+			(1, 4),
+			(1, 5),
+			(0, 1),
+			(1, 1),
+			(0, 13),
+			(1, 4),
+			(tns, 1),
+		];
+		if tns != 0 {
+			fields.extend([(1, 2), (0, 1), (length, 6), (1, 5), (reverse, 1), (0, 1), (1, 3)]);
+		}
+		fields.extend([(0, 2), (7, 3)]);
+		let mut pcm = [0.0; 1024];
+		Decoder::new(MONO)
+			.unwrap()
+			.decode_interleaved(&packed(&fields), &mut pcm)
+			.unwrap();
+		pcm
+	};
+	let plain = decode(0, 0);
+	// At 44.1 kHz, the first 48 bands counted down from num_swb
+	// are all above the one coded band. Only length 49 reaches it.
+	assert_eq!(decode(48, 0), plain);
+	assert_eq!(decode(49, 1), plain);
+	assert_ne!(decode(49, 0), plain);
+}
+
+#[test]
+fn numbered_layout_accepts_redundant_program_metadata() {
+	// PCE with one front CPE and matrix_mixdown_idx_present.
+	let program = |rate, element| {
+		let mut bytes = packed(&[
+			(5, 3),
+			(0, 4),
+			(1, 2),
+			(rate, 4),
+			(1, 4),
+			(0, 17),
+			(0, 2),
+			(1, 1),
+			(0, 3),
+			(element, 5),
+		]);
+		bytes.push(0); // comment length
+		bytes.extend(&frames()[0][7..]);
+		bytes
+	};
+	let mut decoder = Decoder::new(STEREO).unwrap();
+	let (mut out, mut expected) = ([0.0; 2048], [0.0; 2048]);
+	Decoder::new(STEREO)
+		.unwrap()
+		.decode_interleaved(&frames()[0][7..], &mut expected)
+		.unwrap();
+	assert_eq!(
+		decoder.decode_interleaved(&program(3, 16), &mut out),
+		Err(Error::Changed)
+	);
+	assert_eq!(
+		decoder.decode_interleaved(&program(4, 0), &mut out),
+		Err(Error::Changed)
+	);
+	decoder.decode_interleaved(&program(4, 16), &mut out).unwrap();
+	assert_eq!(out, expected);
+}
+
+#[test]
+fn configuration_eleven_places_the_rear_center_after_the_surround_pair() {
+	// SCE (C), CPE (L/R), CPE (Ls/Rs), SCE (Cs), LFE. Only Cs carries
+	// a pulse. FFmpeg 9.0 also accepts this order for ASC 12 58.
+	let mut fields = vec![(0, 7), (0, 22)];
+	for tag in 0..2 {
+		fields.extend([(1, 3), (tag, 4), (0, 1), (0, 22), (0, 22)]);
+	}
+	fields.extend([
+		(1, 7),
+		(150, 8),
+		(2, 11),
+		(1, 4),
+		(1, 5),
+		(0, 1),
+		(1, 1),
+		(0, 13),
+		(4, 4),
+		(0, 3),
+		(3, 3),
+		(0, 4),
+		(0, 22),
+		(7, 3),
+	]);
+	let mut pcm = [0.0; 7 * 1024];
+	let mut decoder = Decoder::new(&[0x12, 0x58]).unwrap();
+	decoder.decode_interleaved(&packed(&fields), &mut pcm).unwrap();
+	for ch in 0..7 {
+		assert_eq!(pcm[ch..].iter().step_by(7).any(|&x| x != 0.0), ch == 5);
+	}
+}
+
+/// Scalefactor codewords for a step of 60 either way.
+const DOWN: (usize, usize) = (0x3ffe8, 18);
+const UP: (usize, usize) = (0x7fff3, 19);
+
+/// Noise in every band of a long window. The first is at
+/// `global + first - 346`, and each step moves the next band.
+fn noise(global: usize, first: usize, steps: &[(usize, usize)]) -> Vec<(usize, usize)> {
+	let mut fields = vec![(global, 8), (13, 4), (steps.len() + 1, 5), (first, 9)];
+	fields.extend(steps);
+	fields.push((0, 3));
+	fields
+}
+
+fn mono_noise(global: usize, first: usize, steps: &[(usize, usize)]) -> Vec<u8> {
+	let mut fields = vec![(0, 7)];
+	fields.extend(noise(global, first, steps));
+	fields.insert(2, (2 * (steps.len() + 1), 11));
+	fields.push((7, 3));
+	packed(&fields)
+}
+
+#[test]
+fn noise_energy_has_no_limit_of_its_own() {
+	let decode = |packet: &[u8]| {
+		let mut pcm = [0.0; 1024];
+		let result = Decoder::new(MONO).unwrap().decode_interleaved(packet, &mut pcm);
+		assert!(pcm.iter().all(|x| x.is_finite()));
+		result.map(|_| pcm)
+	};
+	// Energy -246, then bands so quiet that they come to nothing.
+	let quiet = decode(&mono_noise(100, 0, &[])).unwrap();
+	assert!(quiet.iter().any(|&x| x != 0.0));
+	assert!(quiet.iter().all(|&x| x.abs() < 1e-20));
+	// The first of them is already 2^-15 of the band before it.
+	let one = decode(&mono_noise(255, 256, &[])).unwrap();
+	let ten = decode(&mono_noise(255, 256, &[DOWN; 9])).unwrap();
+	let peak = one.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+	assert!(peak > 1.0 && one.iter().zip(ten).all(|(a, b)| (a - b).abs() < peak / 4096.0));
+	// 2^90 still leaves room for the transform. Two bands on, it is 2^120.
+	assert!(
+		decode(&mono_noise(255, 511, &[]))
+			.unwrap()
+			.iter()
+			.any(|x| x.abs() > 1e20)
+	);
+	assert_eq!(decode(&mono_noise(255, 511, &[UP; 2])), Err(Error::Invalid));
+	assert_eq!(decode(&mono_noise(255, 511, &[UP; 29])), Err(Error::Invalid));
+}
+
+#[test]
+fn the_furthest_noise_energy_that_can_be_coded() {
+	// Eight groups of 15 short bands at 16 kHz, all 60 below the last.
+	let packet = |global, first, step| {
+		let mut fields = vec![(0, 7), (global, 8), (2, 3), (0, 1), (15, 4), (0, 7)];
+		// The section length escapes at seven.
+		fields.extend([(13, 4), (7, 3), (7, 3), (1, 3)].repeat(8));
+		fields.push((first, 9));
+		fields.extend([step; 119]);
+		fields.extend([(0, 3), (7, 3)]);
+		packed(&fields)
+	};
+	let mut decoder = Decoder::new(&[0x14, 0x08]).unwrap();
+	let mut pcm = [0.0; 4096];
+	decoder.decode_interleaved(&packet(0, 0, DOWN), &mut pcm).unwrap();
+	assert!(pcm.iter().all(|x| x.abs() < 1e-20));
+	assert_eq!(
+		decoder.decode_interleaved(&packet(255, 511, UP), &mut pcm),
+		Err(Error::Invalid)
+	);
+}
+
+#[test]
+fn correlated_noise_survives_a_silent_channel() {
+	// Noise in the third band. The quiet channel gets there in two steps
+	// down, at energies from -466, where the gain is zero, to -211.
+	let loud = [(200, 8), (0, 4), (2, 5), (13, 4), (1, 5), (256, 9), (0, 3)];
+	let peak = |pcm: &[f32]| pcm.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+	let decode = |mask, left: &[(usize, usize)], right: &[(usize, usize)]| {
+		let mut fields = vec![(1, 3), (0, 4), (1, 1), (6, 11), (mask, 2)];
+		fields.extend(left);
+		fields.extend(right);
+		fields.push((7, 3));
+		let (mut l, mut r) = ([0.0; 1024], [0.0; 1024]);
+		let mut decoder = Decoder::new(STEREO).unwrap();
+		decoder.decode_planar(&packed(&fields), &mut [&mut l, &mut r]).unwrap();
+		(l, r)
+	};
+	let (l, r) = decode(0, &loud, &loud);
+	assert_ne!(l, r);
+	let expected = peak(&l);
+	let (l, r) = decode(2, &loud, &loud);
+	assert_eq!(l, r);
+	for global in 0..=255 {
+		let quiet = noise(global, 0, &[DOWN; 2]);
+		let (l, r) = decode(2, &quiet, &loud);
+		assert!(peak(&l) < 1e-10 && peak(&r) > expected / 4.0 && peak(&r) < expected * 4.0);
+		let (l, r) = decode(2, &loud, &quiet);
+		assert!(peak(&r) < 1e-10 && peak(&l) > expected / 4.0 && peak(&l) < expected * 4.0);
+		// Both come to nothing.
+		if global < 22 {
+			let (l, r) = decode(2, &quiet, &quiet);
+			assert!(l.iter().chain(&r).all(|x| x.abs() < 1e-20));
+		}
+	}
+}
+
+#[test]
+fn intensity_position_has_no_limit_of_its_own() {
+	// A pulse in the last of `bands` bands, each 60 further than the last.
+	let decode = |bands: usize, step, pulse: usize| {
+		let mut fields = vec![(1, 3), (0, 4), (1, 1), (2 * bands, 11), (0, 2)];
+		fields.extend([(150, 8), (1, 4), (bands, 5), (0, bands)]);
+		fields.push((pulse, 1));
+		if pulse == 1 {
+			fields.extend([(0, 2), (bands - 1, 6), (0, 5), (4, 4)]);
+		}
+		fields.extend([(0, 2), (0, bands)]);
+		fields.extend([(150, 8), (15, 4), (bands, 5)]);
+		fields.extend(vec![step; bands]);
+		fields.extend([(0, 3), (7, 3)]);
+		let (mut l, mut r) = ([0.0; 1024], [0.0; 1024]);
+		let mut decoder = Decoder::new(STEREO).unwrap();
+		decoder.decode_planar(&packed(&fields), &mut [&mut l, &mut r])?;
+		assert_eq!(l.iter().any(|&x| x != 0.0), pulse == 1);
+		Ok((l, r))
+	};
+	for bands in 1..=5 {
+		let scale = 2.0f32.powi(15 * bands as i32);
+		let (l, r) = decode(bands, UP, 1).unwrap();
+		assert_eq!(r, l.map(|x| x / scale));
+		let (l, r) = decode(bands, DOWN, 1).unwrap();
+		assert_eq!(r, l.map(|x| x * scale));
+	}
+	// 2^-135 is zero, and 2^135 more than a sample can hold.
+	assert_eq!(decode(9, UP, 1).unwrap().1, [0.0; 1024]);
+	assert_eq!(decode(9, DOWN, 1), Err(Error::Invalid));
+	// Unless there is nothing to scale.
+	assert_eq!(decode(9, DOWN, 0).unwrap().1, [0.0; 1024]);
+}

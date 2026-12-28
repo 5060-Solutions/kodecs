@@ -1,0 +1,110 @@
+//! Fixed-width fields from the Rattle rbsp bit reader (see LICENSE-rbsp).
+
+use crate::error::Error;
+
+/// We read no longer unit, so that the position of a bit always fits in 32 bits.
+pub const MAX_BYTES: usize = 0x1000_0000;
+
+/// A read that fails leaves the position as it was.
+#[derive(Clone, Copy, Drop)]
+pub struct BitReader<'a> {
+    data: &'a [u8],
+    /// In bits.
+    position: u32,
+    /// Where the bits end that can be read.
+    end: u32,
+    ghost short: { length data.now ≤ 0x10000000 },
+    ghost inside: { (position ≤ end) × (end ≤ 8 * length data.now) },
+}
+
+impl<'a> BitReader<'a> {
+    /// All bits of `data`.
+    pub fn new(data: &'a [u8]) -> Result<BitReader<'a>, Error> {
+        if data.len() > MAX_BYTES {
+            return Err(Error::TooLong);
+        }
+        Ok(BitReader { data, position: 0, end: 8 * data.len() as u32 })
+    }
+
+    /// How many bits were read.
+    #[inline]
+    pub fn position(&self) -> u32
+        ensures { (result ≡ self.now.position) × (result ≤ 0x80000000) }
+    {
+        self.position
+    }
+
+    #[inline]
+    fn left(&self) -> u32
+        ensures { result + self.now.position ≡ self.now.end }
+    {
+        self.end - self.position
+    }
+
+    /// Whether there is a bit left.
+    #[inline]
+    pub fn has_bits(&self) -> bool {
+        self.position < self.end
+    }
+
+    #[inline]
+    pub fn skip(&mut self, count: u32) -> Result<(), Error> {
+        if count > self.left() {
+            return Err(Error::Truncated);
+        }
+        self.position += count;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn flag(&mut self) -> Result<bool, Error>
+        ensures same { (self.new.data ≡ self.old.data) × (self.new.end ≡ self.old.end) }
+        ensures read { (it : _) → result ≡ Ok it → self.old.position < self.new.position }
+    {
+        if self.left() == 0 {
+            return Err(Error::Truncated);
+        }
+        let byte = self.data[(self.position / 8) as usize];
+        let shift = 7 - self.position % 8;
+        self.position += 1;
+        Ok(byte >> shift & 1 == 1)
+    }
+
+    /// The bits from the next one on, highest first. At least 57 are there, and zeros stand for those after the last byte.
+    #[inline]
+    fn ahead(&self) -> u64 {
+        crate::huffman::ahead(self.data, self.position)
+    }
+
+    /// A number of `count` bits.
+    #[inline]
+    pub fn bits(&mut self, count: u32) -> Result<u32, Error>
+        requires { count ≤ 32 }
+        ensures small { (value : _) → result ≡ Ok value → value < 2 ^ count }
+    {
+        if count > self.left() {
+            return Err(Error::Truncated);
+        }
+        let ahead = self.ahead();
+        self.position += count;
+        // In two steps, as `count` may be 0.
+        Ok((ahead / 2 >> (63 - count)) as u32)
+    }
+
+    #[inline]
+    pub fn bits8(&mut self, count: u32) -> Result<u8, Error>
+        requires { count ≤ 8 }
+        ensures small { (value : _) → result ≡ Ok value → value < 2 ^ count }
+    {
+        Ok(self.bits(count)? as u8)
+    }
+
+    #[inline]
+    pub fn bits16(&mut self, count: u32) -> Result<u16, Error>
+        requires { count ≤ 16 }
+        ensures small { (value : _) → result ≡ Ok value → value < 2 ^ count }
+    {
+        Ok(self.bits(count)? as u16)
+    }
+
+}

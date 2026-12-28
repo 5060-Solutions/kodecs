@@ -1,0 +1,33 @@
+//! ISO/IEC 14496-3 AAC. Numerical accuracy is tested separately from the safety proof.
+#![never_panics]
+#![total]
+
+pub mod adts;
+mod bands;
+mod bit_cases;
+mod bits;
+mod books;
+mod cases;
+pub mod config;
+mod dct;
+pub mod error;
+mod fft;
+pub mod frame;
+pub mod filterbank;
+pub mod huffman;
+mod ics;
+mod lanes;
+pub mod planes;
+pub mod qmf;
+mod tables;
+mod stereo;
+mod tns;
+
+fn main() -> u8 {
+    let _up = qmf::upsample(&mut [0.0; 2048], &mut [0.0; 288], &mut [0.0; 1152], &mut qmf::QmfScratch::new());
+    let _header = adts::adts_config(&[0xff, 0xf1]);
+    let _block = bit_cases::block_cases(&[0x12, 0x08, 0, 0, 0, 7]);
+    let bits = bit_cases::config_cases(&[0x12, 0x10]) != 0 && bit_cases::adts_cases(&[0xff, 0xf1]) != 0
+        && bit_cases::spectral_cases(&[1, 4, 0]) != 0;
+    if bits && cases::filterbank_cases(&[1, 2, 3, 4]) != 0 && cases::qmf_cases(&[1, 2, 3, 4]) != 0 { 0 } else { 1 }
+}

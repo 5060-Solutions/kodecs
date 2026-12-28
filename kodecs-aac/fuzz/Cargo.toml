@@ -1,0 +1,37 @@
+[package]
+name = "kodecs-aac-fuzz"
+version = "0.0.0"
+license = "MIT"
+publish = false
+edition = "2024"
+autobins = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+kodecs-aac = { path = "..", features = ["fuzz"] }
+libfuzzer-sys = "0.4"
+
+[workspace]
+
+[[bin]]
+name = "aac_asc"
+path = "fuzz_targets/aac_asc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aac_adts"
+path = "fuzz_targets/aac_adts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aac_decode"
+path = "fuzz_targets/aac_decode.rs"
+test = false
+doc = false
+bench = false

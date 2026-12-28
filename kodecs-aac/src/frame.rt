@@ -1,0 +1,186 @@
+//! One raw_data_block. Nothing reaches the overlap buffers until all
+//! elements, including any program change and the end marker, have passed.
+use crate::bits::BitReader;
+use crate::config::{Config, Layout, Signal, program};
+use crate::error::Error;
+use crate::ics::{self, Channel};
+use crate::{stereo, tns};
+
+fn align(bits: &mut BitReader<'_>) -> Result<(), Error> {
+    let used = bits.position() % 8;
+    if used != 0 { bits.skip(8 - used)?; }
+    Ok(())
+}
+
+fn data_element(bits: &mut BitReader<'_>) -> Result<(), Error> {
+    bits.skip(4)?;
+    let aligned = bits.flag()?;
+    let mut count = bits.bits(8)?;
+    if count == 255 { count += bits.bits(8)?; }
+    if aligned { align(bits)?; }
+    bits.skip(8 * count)
+}
+
+fn fill(bits: &mut BitReader<'_>) -> Result<(), Error> {
+    let mut count = bits.bits(4)?;
+    if count == 15 { count = 14 + bits.bits(8)?; }
+    if count == 0 { return Ok(()); }
+    let extension = bits.bits(4)?;
+    if extension == 13 || extension == 14 { return Err(Error::Unsupported); } // SBR
+    bits.skip(8 * count - 4)
+}
+
+/// For numbered configurations, ISO/IEC 14496-3 table 1.19 assigns
+/// elements to channels in order. A PCE assigns them by type and tag.
+fn channel(layout: Layout, index: usize, kind: u8, tag: u8, count: usize) -> Result<usize, Error> {
+    if count > 8 || index >= count { return Err(Error::Changed); }
+    if layout.number == 0 {
+        for i in 0..count {
+            if (layout.tags >> (8 * i)) & 255 == ((kind << 4) | tag) as u64 { return Ok(i); }
+        }
+        return Err(Error::Changed);
+    }
+    let single = (index == 0 && layout.number != 2)
+        || (layout.number == 4 && index == 3)
+        || (layout.number == 11 && index == 5);
+    let expected = if single { 0 } else if layout.lfe == 1 && index + 1 == count { 3 } else { 1 };
+    if kind != expected { return Err(Error::Changed); }
+    Ok(index)
+}
+
+/// 2^100, far above any full-scale line. It leaves 2^28 for the sums of the
+/// transform, the overlap and the QMF banks, so the PCM is always finite.
+const LOUDEST: f32 = f32::from_bits((100 + 127) << 23);
+
+fn store(ch: &mut Channel, index: usize, windows: &mut [u8], spectra: &mut [f32]) -> Result<(), Error>
+    ensures { (length spectra.new ≡ length spectra.old) × (length windows.new ≡ length windows.old) }
+{
+    if index >= 8 || index >= windows.len() || (index + 1) * 1024 > spectra.len() { return Err(Error::Changed); }
+    if windows[index] != 255 { return Err(Error::Invalid); }
+    tns::apply(&ch.filters, &mut ch.spectrum)?;
+    for line in &ch.spectrum {
+        // Also refuses infinity and NaN.
+        if !(line.abs() <= LOUDEST) { return Err(Error::Invalid); }
+    }
+    windows[index] = ch.info.window;
+    spectra[index * 1024..(index + 1) * 1024].copy_from_slice(&ch.spectrum);
+    Ok(())
+}
+
+fn pair(bits: &mut BitReader<'_>, data: &[u8], rate: u32, seed: &mut u32, l: &mut Channel, r: &mut Channel) -> Result<(), Error> {
+    if bits.flag()? {
+        let info = ics::info(bits, rate)?;
+        let mask = stereo::read(bits, info)?;
+        ics::read(bits, data, rate, Some(info), false, seed, l)?;
+        ics::read(bits, data, rate, Some(info), true, seed, r)?;
+        stereo::apply(rate, &mask, l, r)
+    } else {
+        ics::read(bits, data, rate, None, false, seed, l)?;
+        ics::read(bits, data, rate, None, false, seed, r)
+    }
+}
+
+/// Decode through ID_END and its padding, leaving subsequent ADTS blocks alone.
+fn block(data: &[u8], config: Config, seed: u32, windows: &mut [u8], spectra: &mut [f32]) -> Result<(u32, usize), Error>
+    ensures { (length spectra.new ≡ length spectra.old) × (length windows.new ≡ length windows.old) }
+{
+    if let Signal::Present = config.sbr { return Err(Error::Unsupported); }
+    let layout = config.layout;
+    let count = layout.front as usize + layout.side as usize + layout.back as usize + layout.lfe as usize;
+    if count == 0 || count > 8 || windows.len() != count || spectra.len() != count * 1024 { return Err(Error::Invalid); }
+    if data.len() > 8191 { return Err(Error::TooLong); }
+    windows.fill(255);
+    let mut bits = BitReader::new(data)?;
+    let mut seed = seed;
+    let mut decoded = 0usize;
+    let mut seen = 0u64;
+    let mut has_program = false;
+    // Each element, including ID_END, takes at least three bits.
+    for _i in 0..data.len() * 8 / 3 {
+        let kind = bits.bits8(3)?;
+        match kind {
+            0 | 1 | 3 => {
+                let tag = bits.bits8(4)?;
+                let key = 1u64 << (kind * 16 + tag);
+                if seen & key != 0 { return Err(Error::Invalid); }
+                seen |= key;
+                let index = channel(layout, decoded, kind, tag, count)?;
+                if kind == 1 {
+                    let (mut l, mut r) = (ics::EMPTY, ics::EMPTY);
+                    pair(&mut bits, data, config.core_rate, &mut seed, &mut l, &mut r)?;
+                    store(&mut l, index, windows, spectra)?;
+                    store(&mut r, index.saturating_add(1), windows, spectra)?;
+                    decoded = decoded.saturating_add(2);
+                } else {
+                    let mut ch = ics::EMPTY;
+                    ics::read(&mut bits, data, config.core_rate, None, false, &mut seed, &mut ch)?;
+                    store(&mut ch, index, windows, spectra)?;
+                    decoded = decoded.saturating_add(1);
+                }
+            }
+            2 => return Err(Error::Unsupported),
+            4 => data_element(&mut bits)?,
+            5 => {
+                if has_program { return Err(Error::Invalid); }
+                has_program = true;
+                let pce = program(&mut bits, config.core_rate)?;
+                // A numbered configuration can repeat its layout with
+                // mixdown metadata. Only an explicit PCE routes by tag.
+                if pce.front != layout.front || pce.side != layout.side || pce.back != layout.back
+                    || pce.lfe != layout.lfe || (layout.number == 0 && pce.tags != layout.tags) {
+                    return Err(Error::Changed);
+                }
+            }
+            6 => fill(&mut bits)?,
+            _ => {
+                align(&mut bits)?;
+                if decoded != count { return Err(Error::Changed); }
+                let bytes = (bits.position() / 8) as usize;
+                // AAC-LC has at most 6144 bits per channel per block.
+                if bytes > count * 768 { return Err(Error::TooLong); }
+                return Ok((seed, bytes));
+            }
+        }
+    }
+    Err(Error::Truncated)
+}
+
+/// Parse an entire packet before a caller commits any overlap or PNS history.
+/// Each block occupies one run of windows and spectra in MPEG channel order.
+pub fn packet(data: &[u8], adts: bool, config: Config, seed: u32, windows: &mut [u8], spectra: &mut [f32]) -> Result<u32, Error>
+    ensures { (length spectra.new ≡ length spectra.old) × (length windows.new ≡ length windows.old) }
+{
+    let (start, blocks, checksums) = if adts {
+        let h = crate::adts::parse_adts(data)?;
+        if h.core_rate != config.core_rate || h.channels != config.layout.number { return Err(Error::Changed); }
+        if h.frame_bytes as usize > data.len() { return Err(Error::Truncated); }
+        if h.frame_bytes as usize != data.len() { return Err(Error::Invalid); }
+        (h.header_bytes as usize, h.blocks as usize, h.blocks > 1 && h.header_bytes > 7)
+    } else { (0, 1, false) };
+    let l = config.layout;
+    let n = l.front as usize + l.side as usize + l.back as usize + l.lfe as usize;
+    if n == 0 || n > 8 || windows.len() != blocks * n || spectra.len() != blocks * n * 1024 {
+        return Err(Error::Invalid);
+    }
+    let mut seed = seed;
+    let mut pos = start;
+    for i in 0..blocks {
+        if pos > data.len() { return Err(Error::Truncated); }
+        let from = i * n;
+        let to = from + n;
+        let (next, used) = block(&data[pos..], config, seed, &mut windows[from..to], &mut spectra[1024 * from..1024 * to])?;
+        seed = next;
+        pos = pos.saturating_add(used);
+        if checksums {
+            pos = pos.saturating_add(2);
+            if i + 1 < blocks {
+                let at = 7 + 2 * i;
+                if at + 1 >= data.len() { return Err(Error::Truncated); }
+                let offset = u16::from_be_bytes([data[at], data[at + 1]]);
+                if pos != start + offset as usize { return Err(Error::Invalid); }
+            }
+        }
+    }
+    if pos != data.len() { return Err(Error::Invalid); }
+    Ok(seed)
+}

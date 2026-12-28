@@ -1,0 +1,58 @@
+//! Git builds translate the proven MIR. Archives already contain that translation.
+#![forbid(unsafe_code)]
+
+use std::{env, fs, path::PathBuf, process::Command};
+
+fn main() {
+	println!("cargo::rustc-check-cfg=cfg(mir2rs_scalar)");
+	println!("cargo::rerun-if-changed=mir/rpkg.sha256");
+	println!("cargo::rerun-if-changed=snek.toml");
+	println!("cargo::rerun-if-changed=src");
+	let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+	let generated = PathBuf::from("src/generated");
+	if generated.exists() {
+		let root = fs::read_to_string(generated.join("lib.rs")).unwrap();
+		let hashes = fs::read_to_string("mir/rpkg.sha256").unwrap();
+		let digest = hashes
+			.lines()
+			.find_map(|line| line.strip_suffix("  rpkg.json"))
+			.unwrap();
+		assert!(
+			root.lines()
+				.any(|line| line.strip_prefix("// snek-rpkg-sha256: ") == Some(digest)),
+			"stale generated Rust"
+		);
+		assert_eq!(
+			fs::read("snek.toml").unwrap(),
+			fs::read(generated.join("snek.toml")).unwrap()
+		);
+		for file in ["api.rs", "mir.rs", "rt.rs", "simd.rs"] {
+			fs::copy(generated.join(file), out.join(file)).unwrap();
+		}
+	} else {
+		println!("cargo::rerun-if-changed=../snek.toml");
+		println!("cargo::rerun-if-changed=../just/rattle.py");
+		println!("cargo::rerun-if-changed=mir/sources.sha256");
+		let status = Command::new("python")
+			.current_dir("..")
+			.args(["just/rattle.py", "emit", "kodecs_aac"])
+			.arg(&out)
+			.status()
+			.expect("a Git checkout needs Python and snek");
+		assert!(status.success(), "failed to translate kodecs-aac MIR");
+	}
+	// mir2rs uses crate-relative paths. Keep the generated API private and
+	// re-export only the stable surface from the Rust shell.
+	fs::write(
+		out.join("modules.rs"),
+		r#"
+pub(crate) mod api;
+pub(crate) mod mir;
+#[allow(dead_code, improper_ctypes_definitions, unused_imports, unused_macros, reason = "shared mir2rs runtime")]
+pub(crate) mod rt;
+#[allow(dead_code, unexpected_cfgs, unused_unsafe, reason = "shared mir2rs SIMD dispatch")]
+pub(crate) mod simd;
+"#,
+	)
+	.unwrap();
+}

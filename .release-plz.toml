@@ -22,6 +22,10 @@ git_tag_name = "{{ package }}-v{{ version }}"
 # moq-dev/kodecs, workflow release.yml, environment publish), then deletes its entry.
 
 [[package]]
+name = "kodecs-aac"
+release = false
+
+[[package]]
 name = "kodecs-mp4"
 release = false
 

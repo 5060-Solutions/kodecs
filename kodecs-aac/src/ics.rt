@@ -1,0 +1,241 @@
+//! Individual channel streams (ISO/IEC 14496-3, 4.4.2).
+use crate::bands::{delta, gain, inverse, noise, offsets, real, sample};
+use crate::bits::BitReader;
+use crate::error::Error;
+use crate::huffman::spectral;
+use crate::tns::{self, Filter};
+
+#[derive(Clone, Copy, Drop)]
+pub struct Info {
+    pub window: u8,
+    pub max: u8,
+    // Indexed by first window. Other entries are zero.
+    pub ends: [u8; 8],
+}
+
+impl Info {
+    pub fn short(self) -> bool { self.window >> 1 == 2 }
+}
+
+pub fn info(bits: &mut BitReader<'_>, rate: u32) -> Result<Info, Error> {
+    if bits.flag()? { return Err(Error::Invalid); }
+    let window = bits.bits8(3)?;
+    let short = window >> 1 == 2;
+    let mut ends = [0u8; 8];
+    let max = if short {
+        let max = bits.bits8(4)?;
+        let mut start = 0usize;
+        for w in 1..8usize {
+            if !bits.flag()? { start = w; }
+            if start >= 8 { return Err(Error::Invalid); }
+            ends[start] = (w + 1) as u8;
+        }
+        // A first group of just one has no continuation bit.
+        if ends[0] == 0 { ends[0] = 1; }
+        max
+    } else {
+        ends[0] = 1;
+        let max = bits.bits8(6)?;
+        if bits.flag()? { return Err(Error::Unsupported); } // predictor_data_present
+        max
+    };
+    if max as usize >= offsets(rate, short).len() { return Err(Error::Invalid); }
+    Ok(Info { window, max, ends })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Band {
+    pub book: u8,
+    pub scale: f32,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Channel {
+    pub info: Info,
+    pub bands: [[Band; 64]; 8],
+    pub filters: [Filter; 8],
+    pub spectrum: [f32; 1024],
+}
+
+/// A section spans at most max_sfb bands. Every continuation consumes
+/// seven or thirty-one of them, including when the final increment is zero.
+fn section_length(bits: &mut BitReader<'_>, short: bool, left: usize) -> Result<usize, Error> {
+    let escape = if short { 7 } else { 31 };
+    let mut length = 0usize;
+    for _i in 0..64usize {
+        let part = if short { bits.bits(3)? } else { bits.bits(5)? };
+        length = length.saturating_add(part as usize);
+        if length > left { return Err(Error::Invalid); }
+        if part != escape {
+            return if length == 0 { Err(Error::Invalid) } else { Ok(length) };
+        }
+    }
+    Err(Error::Invalid)
+}
+
+fn sections(bits: &mut BitReader<'_>, ch: &mut Channel, right: bool) -> Result<(), Error> {
+    let info = ch.info;
+    let max = info.max as usize;
+    if max > 64 { return Err(Error::Invalid); }
+    for g in 0..8usize {
+        if info.ends[g] == 0 { continue; }
+        let mut end = 0usize;
+        let mut book = 0u8;
+        for b in 0..max {
+            if b == end {
+                book = bits.bits8(4)?;
+                if book == 12 || (!right && book >= 14) { return Err(Error::Invalid); }
+                end = b.saturating_add(section_length(bits, info.short(), max - b)?);
+            }
+            ch.bands[g][b].book = book;
+        }
+    }
+    Ok(())
+}
+
+/// Scale deltas are at most 60 either way. Eight groups of 15 short bands
+/// make 120 at most, more than the 51 of a long window.
+const REACH: i32 = 120 * 60;
+
+/// 4.6.2 limits scalefactors to eight bits. Noise energy (4.6.13.3) and
+/// intensity position (4.6.8.2.3) have no limit beyond what can be coded.
+fn scales(bits: &mut BitReader<'_>, ch: &mut Channel, global: u8) -> Result<(), Error> {
+    let mut sf = global as i32;
+    let mut energy = sf - 90;
+    let mut first = true;
+    let mut position = 0i32;
+    let info = ch.info;
+    if info.max > 64 { return Err(Error::Invalid); }
+    for g in 0..8usize {
+        if info.ends[g] == 0 { continue; }
+        for b in 0..info.max as usize {
+            let book = ch.bands[g][b].book;
+            let scale = match book {
+                0 => 0.0,
+                13 => {
+                    let d = if first { bits.bits(9)? as i32 - 256 } else { delta(bits)? };
+                    first = false;
+                    energy = energy.saturating_add(d);
+                    // It starts at global_gain - 90, then moves by -256..=255.
+                    if energy < -90 - 256 - REACH || energy > 255 - 90 + 255 + REACH { return Err(Error::Invalid); }
+                    gain(energy - 60)
+                }
+                14 | 15 => {
+                    position = position.saturating_add(delta(bits)?);
+                    if position < -REACH || position > REACH { return Err(Error::Invalid); }
+                    gain(-position)
+                }
+                _ => {
+                    sf = sf.saturating_add(delta(bits)?);
+                    if sf < 0 || sf > 255 { return Err(Error::Invalid); }
+                    // Include 1/32768 to put the PCM full scale at 1.
+                    gain(sf - 160)
+                }
+            };
+            ch.bands[g][b].scale = scale;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Pulse {
+    pos: usize,
+    amp: i16,
+}
+
+fn pulses(bits: &mut BitReader<'_>, swb: &[u16], out: &mut [Pulse; 4]) -> Result<(), Error> {
+    let count = bits.bits(2)? as usize + 1;
+    let start = bits.bits(6)? as usize;
+    if start + 1 >= swb.len() { return Err(Error::Invalid); }
+    let mut pos = swb[start] as usize;
+    for i in 0..count {
+        pos = pos.saturating_add(bits.bits(5)? as usize);
+        if pos >= 1024 { return Err(Error::Invalid); }
+        out[i] = Pulse { pos, amp: bits.bits(4)? as i16 };
+    }
+    Ok(())
+}
+
+/// Short codewords are grouped by band, then by window. Write them
+/// directly to their positions in the eight separate transforms.
+fn unpack(bits: &mut BitReader<'_>, data: &[u8], ch: &Channel, swb: &[u16], q: &mut [i16; 1024]) -> Result<(), Error> {
+    let info = ch.info;
+    let max = info.max as usize;
+    if max > 64 || max >= swb.len() { return Err(Error::Invalid); }
+    let start = bits.position();
+    let mut pos = start;
+    for g in 0..8usize {
+        let end = info.ends[g] as usize;
+        if end == 0 { continue; }
+        for b in 0..max {
+            let book = ch.bands[g][b].book;
+            if book == 0 || book > 11 { continue; }
+            for w in g..end {
+                let from = w * 128 + swb[b] as usize;
+                let to = w * 128 + swb[b + 1] as usize;
+                if from > to || to > 1024 { return Err(Error::Invalid); }
+                pos = spectral(data, pos, book, &mut q[from..to])?;
+            }
+        }
+    }
+    if pos < start { return Err(Error::Invalid); }
+    bits.skip(pos - start)
+}
+
+fn reconstruct(ch: &mut Channel, swb: &[u16], q: &[i16; 1024], seed: &mut u32) -> Result<(), Error> {
+    let info = ch.info;
+    let max = info.max as usize;
+    if max > 64 || max >= swb.len() { return Err(Error::Invalid); }
+    for g in 0..8usize {
+        let end = info.ends[g] as usize;
+        if end == 0 { continue; }
+        for w in g..end {
+            for b in 0..max {
+                let band = ch.bands[g][b];
+                let from = w * 128 + swb[b] as usize;
+                let to = w * 128 + swb[b + 1] as usize;
+                if from > to || to > 1024 { return Err(Error::Invalid); }
+                if band.book == 13 {
+                    noise(seed, &mut ch.spectrum[from..to], band.scale);
+                } else if band.book != 0 && band.book <= 11 {
+                    for i in from..to {
+                        ch.spectrum[i] = sample(inverse(q[i]) * real(band.scale));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub const EMPTY: Channel = Channel {
+    info: Info { window: 0, max: 0, ends: [0; 8] },
+    bands: [[Band { book: 0, scale: 0.0 }; 64]; 8],
+    filters: [tns::EMPTY; 8],
+    spectrum: [0.0; 1024],
+};
+
+pub fn read(bits: &mut BitReader<'_>, data: &[u8], rate: u32, common: Option<Info>, right: bool, seed: &mut u32, ch: &mut Channel) -> Result<(), Error> {
+    let global = bits.bits8(8)?;
+    let info = match common { Some(it) => it, None => info(bits, rate)? };
+    ch.info = info;
+    sections(bits, ch, right)?;
+    scales(bits, ch, global)?;
+    let swb = offsets(rate, info.short());
+    let mut pulse = [Pulse { pos: 0, amp: 0 }; 4];
+    if bits.flag()? {
+        if info.short() { return Err(Error::Invalid); }
+        pulses(bits, swb, &mut pulse)?;
+    }
+    if bits.flag()? { tns::read(bits, rate, info.short(), info.max, &mut ch.filters)?; }
+    if bits.flag()? { return Err(Error::Unsupported); } // gain_control_data
+    let mut q = [0i16; 1024];
+    unpack(bits, data, ch, swb, &mut q)?;
+    for p in pulse {
+        if p.pos >= 1024 { return Err(Error::Invalid); }
+        let v = q[p.pos];
+        q[p.pos] = if v > 0 { v.saturating_add(p.amp) } else { v.saturating_sub(p.amp) };
+    }
+    reconstruct(ch, swb, &q, seed)
+}

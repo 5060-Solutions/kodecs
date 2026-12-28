@@ -1,0 +1,193 @@
+//! ISO/IEC 14496-26 LC streams and FFmpeg 9.0 differential tests.
+#![forbid(unsafe_code)]
+
+use kodecs_aac::internals::{Scratch, Shape, analyze, packet as spectra};
+use kodecs_aac::{Decoder, Error, parse_adts};
+use kodecs_aac_harness::{Cosines, SEQUENCES, synthesis, windows};
+use std::{fs, path::Path};
+
+#[derive(Default)]
+struct Errors {
+	sum: f64,
+	largest: f64,
+	count: usize,
+}
+
+impl Errors {
+	fn add(&mut self, ours: f32, exact: f64) {
+		let err = (f64::from(ours) - exact).abs();
+		self.sum += err * err;
+		self.largest = self.largest.max(err);
+		self.count += 1;
+	}
+
+	fn check(&self, name: &str, reference: &str) {
+		// ISO/IEC 14496-26 full accuracy, normalized to full scale 1.
+		let rms = (self.sum / self.count as f64).sqrt();
+		println!("{name} against {reference}, RMS {rms:.3e}, peak {:.3e}", self.largest);
+		assert!(
+			rms < 1.0 / 32768.0 / 12.0_f64.sqrt() && self.largest < 1.0 / 16384.0,
+			"{name} {reference}"
+		);
+	}
+}
+
+/// The low bit of a window code.
+fn shape(code: u8) -> Shape {
+	if code & 1 == 0 { Shape::Sine } else { Shape::Kaiser }
+}
+
+/// Scalefactor bands at 44.1 kHz (ISO/IEC 14496-3:2009, 4.5.4), which al18_44 uses.
+const LONG: [usize; 50] = [
+	0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 88, 96, 108, 120, 132, 144, 160, 176, 196, 216, 240,
+	264, 292, 320, 352, 384, 416, 448, 480, 512, 544, 576, 608, 640, 672, 704, 736, 768, 800, 832, 864, 896, 928, 1024,
+];
+const SHORT: [usize; 15] = [0, 4, 8, 12, 16, 20, 28, 36, 44, 56, 68, 80, 96, 112, 128];
+
+/// The window codes and the lines of each frame.
+type Frame = (Vec<u8>, Vec<f32>);
+
+/// The standard leaves the noise sequence open, so noise cannot be compared
+/// by sample, only by the energy of each band. The filterbank is orthogonal,
+/// so its forward transform gives back the lines that a reference came from.
+fn compare_bands(frames: &[Frame], reference: &[f32], map: &[usize]) -> Errors {
+	let mut errors = Errors::default();
+	let (mut scratch, mut lines) = (Scratch::new(), [0.0; 1024]);
+	for (ch, &index) in map.iter().enumerate() {
+		let pcm: Vec<_> = reference[index..].iter().step_by(map.len()).copied().collect();
+		let mut before = Shape::Sine;
+		// The last frame has no next one to give back its second half.
+		for (t, pcm) in pcm.as_chunks::<1024>().0.windows(2).enumerate() {
+			let (codes, ours) = &frames[t];
+			let sequence = SEQUENCES[usize::from(codes[ch] >> 1)];
+			let bands = if codes[ch] >> 1 == 2 { &SHORT[..] } else { &LONG };
+			analyze(
+				&pcm[0],
+				&pcm[1],
+				sequence,
+				before,
+				shape(codes[ch]),
+				&mut lines,
+				&mut scratch,
+			)
+			.unwrap();
+			before = shape(codes[ch]);
+			let ours = ours[ch * 1024..][..1024].chunks_exact(bands[bands.len() - 1]);
+			for (ours, theirs) in ours.zip(lines.chunks_exact(bands[bands.len() - 1])) {
+				for band in bands.windows(2) {
+					// The RMS of the PCM that the band alone would make.
+					let level = |lines: &[f32]| {
+						let lines = &lines[band[0]..band[1]];
+						let sum: f64 = lines.iter().map(|&x| f64::from(x).powi(2)).sum();
+						(sum / lines.len() as f64 / 2048.0).sqrt()
+					};
+					errors.add(level(ours) as f32, level(theirs));
+				}
+			}
+		}
+	}
+	errors
+}
+
+fn compare(dir: &Path, name: &str) {
+	let stream = fs::read(dir.join(format!("{name}.aac"))).unwrap();
+	let reference: Vec<_> = fs::read(dir.join(format!("{name}.f32")))
+		.unwrap()
+		.as_chunks()
+		.0
+		.iter()
+		.map(|&it| f32::from_le_bytes(it))
+		.collect();
+	let mut decoder = Decoder::from_adts(&stream).unwrap();
+	// Map MPEG element order to FFmpeg's native speaker order.
+	let map: &[usize] = match decoder.config().channels {
+		1 => &[0],
+		2 => &[0, 1],
+		3 => &[2, 0, 1],
+		6 => &[2, 0, 1, 4, 5, 3],
+		8 => &[2, 0, 1, 6, 7, 4, 5, 3],
+		_ => panic!("unexpected layout"),
+	};
+	let s16: Option<Vec<_>> = name.starts_with("al").then(|| {
+		let suffix = if name == "al06_44" { "_reorder" } else { "" };
+		let bytes = fs::read(dir.join(format!("{name}{suffix}.s16"))).unwrap();
+		let samples = bytes.as_chunks().0.iter();
+		samples.map(|&it| f32::from(i16::from_le_bytes(it)) / 32768.0).collect()
+	});
+	let mut pcm = vec![0.0; 1024 * map.len()];
+	let mut overlap = vec![Vec::new(); map.len()];
+	let mut previous = vec![Shape::Sine; map.len()];
+	let mut spectrum = vec![0.0; pcm.len()];
+	let mut codes = vec![0u8; map.len()];
+	let mut seed = 0x5a3c9e17; // The same as `Decoder::open`.
+	// Noise makes up every line of this one, and none of the others has any.
+	let noise = name == "al18_44";
+	let mut frames = Vec::new();
+	let mut other = spectrum.clone();
+	let (mut pos, mut offset) = (0, 0);
+	let (mut ffmpeg, mut exact, mut rounded) = (Errors::default(), Errors::default(), Errors::default());
+	while pos < stream.len() {
+		let h = parse_adts(&stream[pos..]).unwrap();
+		let end = pos + usize::from(h.frame_bytes);
+		let packet = &stream[pos..end];
+		decoder
+			.decode_interleaved(packet, &mut pcm)
+			.unwrap_or_else(|e| panic!("{name} at byte {pos}, {e}"));
+		spectra(packet, true, decoder.config(), !seed, &mut codes, &mut other).unwrap();
+		seed = spectra(packet, true, decoder.config(), seed, &mut codes, &mut spectrum).unwrap();
+		let same = spectrum.iter().zip(&other).filter(|(a, b)| a == b).count();
+		assert_eq!(same, if noise { 0 } else { spectrum.len() }, "{name} at byte {pos}");
+		if noise {
+			frames.push((codes.clone(), spectrum.clone()));
+		}
+		for (ch, &code) in codes.iter().enumerate() {
+			let shape = shape(code);
+			let window = windows(SEQUENCES[usize::from(code >> 1)], previous[ch], shape);
+			let cosines = Cosines::new(window[0].1.len());
+			let direct = synthesis(&spectrum[ch * 1024..][..1024], &window, &cosines, &mut overlap[ch]);
+			previous[ch] = shape;
+			for (&sample, other) in pcm[ch..].iter().step_by(map.len()).zip(direct) {
+				exact.add(sample, other);
+			}
+		}
+		for samples in pcm.chunks_exact(map.len()) {
+			for (&sample, &ch) in samples.iter().zip(map) {
+				let index = offset + ch;
+				ffmpeg.add(sample, f64::from(reference[index]));
+				if let Some(s16) = &s16 {
+					rounded.add(sample, f64::from(s16[index]));
+				}
+			}
+			offset += map.len();
+		}
+		pos = end;
+	}
+	assert_eq!(offset, reference.len(), "{name}");
+	if noise {
+		ffmpeg = compare_bands(&frames, &reference, map);
+	}
+	ffmpeg.check(name, "FFmpeg");
+	exact.check(name, "direct f64 IMDCT");
+	// Quantization of the 16-bit reference itself contributes RMS error.
+	// Use the full-precision oracles above for RMS, also check the peak here.
+	if let Some(s16) = s16 {
+		assert_eq!(offset, s16.len());
+		if noise {
+			rounded = compare_bands(&frames, &s16, map);
+		}
+		println!("{name} against the 16-bit reference, peak {:.3e}", rounded.largest);
+		assert!(rounded.largest < 1.0 / 16384.0, "{name} s16");
+	}
+}
+
+#[test]
+#[ignore = "requires the conformance inputs and FFmpeg 9.0, run vectors.sh"]
+fn conformance() {
+	let dir = std::env::var_os("AAC_VECTORS").expect("run vectors.sh");
+	let dir = Path::new(&dir);
+	let coupled = fs::read(dir.join("al07_96.aac")).unwrap();
+	assert!(matches!(Decoder::from_adts(&coupled), Err(Error::Unsupported)));
+	for name in ["al04_44", "al05_44", "al06_44", "al17_44", "al18_44", "5.1", "7.1"] {
+		compare(dir, name);
+	}
+}

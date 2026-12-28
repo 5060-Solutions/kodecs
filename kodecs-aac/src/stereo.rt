@@ -1,0 +1,75 @@
+//! Joint stereo acts on dequantized bands before TNS.
+use crate::bands::{offsets, real, sample};
+use crate::bits::BitReader;
+use crate::error::Error;
+use crate::ics::{Channel, Info};
+
+#[derive(Clone, Copy, Drop)]
+pub struct Mask {
+    used: [[bool; 64]; 8],
+}
+
+pub fn read(bits: &mut BitReader<'_>, info: Info) -> Result<Mask, Error> {
+    let mode = bits.bits(2)?;
+    if mode == 3 || info.max > 64 { return Err(Error::Invalid); }
+    let mut used = [[mode == 2; 64]; 8];
+    if mode == 1 {
+        for g in 0..8usize {
+            if info.ends[g] != 0 {
+                for b in 0..info.max as usize { used[g][b] = bits.flag()?; }
+            }
+        }
+    }
+    Ok(Mask { used })
+}
+
+pub fn apply(rate: u32, mask: &Mask, left: &mut Channel, right: &mut Channel) -> Result<(), Error> {
+    let info = left.info;
+    let max = info.max as usize;
+    let swb = offsets(rate, info.short());
+    if max > 64 || max >= swb.len() { return Err(Error::Invalid); }
+    for g in 0..8usize {
+        let end = info.ends[g] as usize;
+        if end == 0 { continue; }
+        for b in 0..max {
+            let l = left.bands[g][b];
+            let r = right.bands[g][b];
+            let ms = mask.used[g][b];
+            let intensity = r.book >= 14;
+            let correlated = l.book == 13 && r.book == 13 && ms;
+            if !intensity && !correlated && (!ms || l.book == 13 || r.book == 13) { continue; }
+            // Correlated channels share the noise vector of the louder one.
+            // The quieter one may have a gain of zero, or lines that
+            // underflowed, which nothing can scale back up.
+            let backward = correlated && l.scale < r.scale;
+            let (loud, quiet) = if backward { (r.scale, l.scale) } else { (l.scale, r.scale) };
+            if correlated && loud == 0.0 { continue; }
+            // An intentional departure from ISO/IEC 14496-3:2009, 4.6.8.2.3,
+            // whose formula inverts the polarity only if ms_mask_present
+            // is 1. The mask of all bands (2) inverts it here too, as in
+            // libxaac (ixheaacd_stereo.c, Apache-2.0) and the output of FFmpeg 9.0.
+            let factor = if correlated { real(quiet) / real(loud) }
+                else if (r.book == 14) != ms { -real(r.scale) }
+                else { real(r.scale) };
+            for w in g..end {
+                let from = w * 128 + swb[b] as usize;
+                let to = w * 128 + swb[b + 1] as usize;
+                if from > to || to > 1024 { return Err(Error::Invalid); }
+                for i in from..to {
+                    let mid = real(left.spectrum[i]);
+                    if backward {
+                        left.spectrum[i] = sample(real(right.spectrum[i]) * factor);
+                    } else if intensity || correlated {
+                        // Silence stays silent under an infinite gain.
+                        right.spectrum[i] = if left.spectrum[i] == 0.0 { 0.0 } else { sample(mid * factor) };
+                    } else {
+                        let side = real(right.spectrum[i]);
+                        left.spectrum[i] = sample(mid + side);
+                        right.spectrum[i] = sample(mid - side);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

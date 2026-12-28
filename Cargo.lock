@@ -316,6 +316,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodecs-aac"
+version = "0.1.0"
+
+[[package]]
+name = "kodecs-aac-harness"
+version = "0.0.0"
+dependencies = [
+ "kodecs-aac",
+ "swole",
+]
+
+[[package]]
 name = "kodecs-alsa"
 version = "0.3.0"
 dependencies = [

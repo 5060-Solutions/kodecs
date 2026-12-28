@@ -26,6 +26,10 @@ maintainer keep verdict.
      encoder priming delay, clean-room notices, and `wasm32 +simd128` usage.
    - Add a self-contained runnable example under `kodecs-aac/examples/`
      exercising encode -> decode round-trip and `AudioSpecificConfig` handling.
+   - Wrap the public `Layout` in a Rust shell type before the evaluation, with
+     an accessor for each channel's position (front, side, back, or LFE) and
+     whether its element is a single or a pair. Keep `number` and `tags`
+     private, since they are the generated core's encoding.
    - Complete `kodecs-aac/Cargo.toml` crates.io metadata (`readme`, `keywords`,
      `categories`, `authors`, `exclude`), verify `kodecs-aac`'s SPDX `license`
      field and `LICENSE` file match every derived upstream notice (`Apache-2.0`
@@ -51,7 +55,8 @@ maintainer keep verdict.
    - Land with `release = false` still set in `.release-plz.toml`, then follow
      `.release-plz.toml`'s first-release procedure (manual first publish,
      `kodecs-aac-v<version>` tag, Trusted Publishing setup, then remove
-     `release = false` and add `kodecs-aac` to root `README.md` and `llms.txt`).
+     `release = false` and the "(unreleased)" marks in root `README.md` and
+     `llms.txt`).
    - File a follow-up retirement issue in `kixel-ai/rattle2` to retire
      `rattle/aac_bits_spike`, `rattle/aac_dsp_spike`, and `parity/aac/` now
      that their vectors live permanently in `kodecs-aac-harness`.

@@ -264,8 +264,12 @@ clippy *crates:
 		cargo clippy -p kodecs-h264 --all-targets --no-default-features --features decode --locked -- -D warnings
 	fi
 	# kodecs-srt and kodecs-rtmp can join once /quest/m2/dep-trim/srt-and-rtmp-deps.md drops
-	# getrandom, and kodecs-aac (#556) once it is added.
+	# getrandom.
 	if ! command -v cygpath > /dev/null; then
+		if selected kodecs-aac; then
+			RUSTFLAGS="-D warnings" cargo check -p kodecs-aac --target wasm32-unknown-unknown --locked
+			RUSTFLAGS="-D warnings -C target-feature=+simd128" cargo check -p kodecs-aac --target wasm32-unknown-unknown --locked
+		fi
 		if selected kodecs-h264; then
 			RUSTFLAGS="-D warnings" cargo check -p kodecs-h264 --target wasm32-unknown-unknown --no-default-features --locked
 			RUSTFLAGS="-D warnings" cargo check -p kodecs-h264 --target wasm32-unknown-unknown --no-default-features --features decode --locked

@@ -26,7 +26,7 @@ Symphonia source), Rattle MIR proof boundaries, and zero-alloc decode.
    - Implement master/derived frequency tables, HF generation (LPC patching and
      chirp filtering), HF adjustment (envelope gain, noise/sinusoidal addition,
      limiting), and connect them to the graduated 32-band analysis and 64-band
-     synthesis QMF filterbanks from `aac-lc-decoder.md`.
+     synthesis QMF filterbanks from the AAC-LC decoder.
    - Support both explicit (`mp4a.40.5`, `.05`) and implicit SBR signaling
      (<= 24 kHz core fixed at 2x output rate at `Decoder::new`, matching
      `aac_bits_spike`'s fixed-output contract without synthetic silent AU
@@ -58,11 +58,7 @@ Symphonia source), Rattle MIR proof boundaries, and zero-alloc decode.
 
 - linux - `just ci`, `kodecs-aac-harness`, and Rattle proof checks run on Linux
 
-## Required
-
-- [Scaffold kodecs-aac, graduate rattle2 AAC kernels, and implement AAC-LC decoder](/quest/m2/kodecs-aac/aac-lc-decoder.md) - provides the crate scaffold, AAC-LC core decoder, and graduated QMF filterbanks
-
 ## Related
 
 - [#556](https://github.com/moq-dev/kodecs/issues/556) - part 2 of 4 (closes in `eval.md`)
-- [Implement AAC-LC encoder in kodecs-aac](/quest/m2/kodecs-aac/aac-lc-encoder.md) - parallel sibling quest building on `aac-lc-decoder.md`
+- [Implement AAC-LC encoder in kodecs-aac](/quest/m2/kodecs-aac/aac-lc-encoder.md) - parallel sibling quest building on the AAC-LC decoder
