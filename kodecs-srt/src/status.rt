@@ -1,0 +1,297 @@
+//! How a connection closes: each direction on its own, and then the link.
+
+use crate::clock::{later, soonest};
+
+/// What started closing the connection.
+#[derive(Clone, Copy, Drop)]
+pub enum Cause { Shutdown, PeerIdle, Local, Aborted, Socket, Protocol }
+
+#[derive(Clone, Copy, Drop)]
+pub enum Link {
+    Open,
+    /// The network is gone. What already arrived may be read until then.
+    Drain(u128),
+    Closed,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Sending {
+    /// How long a close may take to flush.
+    Open(u128),
+    /// Flushing until then, before our SHUTDOWN.
+    Shutdown(u128),
+    /// Our SHUTDOWN is queued.
+    Drain(u128),
+    Closed,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Receiving {
+    /// How long a close may take to be read.
+    Open(u128),
+    Drain(u128),
+    Closed,
+}
+
+#[derive(Drop)]
+pub struct Status {
+    /// The first event that started closing. Later ones never replace it.
+    cause: Option<Cause>,
+    link: Link,
+    sender: Sending,
+    receiver: Receiving,
+}
+
+/// What each direction still waits for.
+#[derive(Clone, Copy, Drop)]
+pub struct Waits {
+    /// When the peer has played all that it acknowledged.
+    pub playout: Option<u128>,
+    /// Nothing is left to send, in either queue.
+    pub flushed: bool,
+    pub drained: bool,
+    /// The control queue is empty.
+    pub quiet: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Drained {
+    Waiting,
+    /// The application read everything.
+    Empty,
+    /// It is out of time, and loses the rest.
+    Late(u128),
+}
+
+impl Status {
+    pub fn new(flush: u128, receive: u128) -> Status {
+        Status { cause: None, link: Link::Open, sender: Sending::Open(flush), receiver: Receiving::Open(receive) }
+    }
+
+    pub fn copy(&self) -> Status
+        ensures { result ≡ self.now }
+    {
+        Status { cause: self.cause, link: self.link, sender: self.sender, receiver: self.receiver }
+    }
+
+    pub fn cause(&self) -> Option<Cause> {
+        self.cause
+    }
+
+    pub fn link(&self) -> Link {
+        self.link
+    }
+
+    pub fn sender(&self) -> Sending {
+        self.sender
+    }
+
+    pub fn receiver(&self) -> Receiving {
+        self.receiver
+    }
+
+    pub fn is_closed(&self) -> bool
+        ensures { result ≡ specs.is_closed self.now }
+    {
+        match self.link {
+            Link::Closed => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the network and the application still reach the connection: it is neither closed, nor
+    /// only draining what it holds.
+    pub fn hears(&self) -> bool
+        ensures { result ≡ specs.hears self.now }
+    {
+        match self.link {
+            Link::Open => true,
+            _ => false,
+        }
+    }
+
+    /// Whether neither direction began to close.
+    pub fn opened(&self) -> bool
+        ensures { result ≡ true → specs.Opened self.now }
+    {
+        match (self.sender, self.receiver) {
+            (Sending::Open(_), Receiving::Open(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether media may still leave.
+    pub fn sends(&self) -> bool
+        ensures { result ≡ true → specs.is_closed self.now ≡ false }
+    {
+        if self.is_closed() {
+            return false;
+        }
+        match self.sender {
+            Sending::Open(_) | Sending::Shutdown(_) => true,
+            _ => false,
+        }
+    }
+
+    /// When what the sender holds has to be flushed by, once its stream ended.
+    pub fn flush_by(&self) -> Option<u128> {
+        match self.sender {
+            Sending::Shutdown(at) | Sending::Drain(at) => Some(at),
+            _ => None,
+        }
+    }
+
+    pub fn drain_by(&self) -> Option<u128>
+        ensures { specs.hears self.now ≡ true → result ≡ None }
+    {
+        match self.link {
+            Link::Drain(at) => Some(at),
+            _ => None,
+        }
+    }
+
+    fn first(&mut self, cause: Cause)
+        ensures cause { self.new.cause ≡ specs.first self.old.cause cause }
+        ensures rest { self.new ≡ record self.old { cause = self.new.cause } }
+    {
+        if self.cause.is_none() {
+            self.cause = Some(cause);
+        }
+    }
+
+    /// The application ends its stream.
+    pub fn finish(&mut self, now: u128)
+        ensures { specs.Keeps self.old self.new }
+    {
+        if let Sending::Open(timeout) = self.sender {
+            self.first(Cause::Local);
+            self.sender = Sending::Shutdown(later(now, timeout));
+        }
+    }
+
+    /// Whether it starts to drain now.
+    fn drain(&mut self, now: u128, cause: Cause) -> bool
+        ensures keeps { specs.Keeps self.old self.new }
+        ensures link { self.new.link ≡ self.old.link }
+        ensures sender { self.new.sender ≡ self.old.sender }
+        ensures drains { (timeout : ℕ) → self.new.receiver ≢ types.status-Receiving.Open timeout }
+    {
+        match self.receiver {
+            Receiving::Open(timeout) => {
+                self.first(cause);
+                self.receiver = Receiving::Drain(later(now, timeout));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The peer's SHUTDOWN arrives. Gives whether it is the first.
+    pub fn shut(&mut self, now: u128) -> bool
+        ensures { specs.Keeps self.old self.new }
+    {
+        self.drain(now, Cause::Shutdown)
+    }
+
+    /// The network is gone, while the application may still read what arrived.
+    pub fn cut(&mut self, now: u128, cause: Cause)
+        ensures keeps { specs.is_closed self.old ≡ false → specs.Keeps self.old self.new }
+        ensures sender { self.new.sender ≡ types.status-Sending.Closed }
+        ensures link { specs.hears self.new ≡ false }
+    {
+        self.drain(now, cause);
+        self.sender = Sending::Closed;
+        self.link = match self.receiver {
+            Receiving::Drain(at) => Link::Drain(at),
+            Receiving::Open(_) => Link::Open,
+            Receiving::Closed => Link::Closed,
+        };
+    }
+
+    pub fn close(&mut self, cause: Cause)
+        ensures closed { specs.is_closed self.new ≡ true }
+        ensures keeps { specs.Keeps self.old self.new }
+    {
+        self.first(cause);
+        self.link = Link::Closed;
+        self.sender = Sending::Closed;
+        self.receiver = Receiving::Closed;
+    }
+
+    /// Only a graceful local close waits for the peer to play what it has. The timeout stays absolute.
+    fn shutdown_at(&self, now: u128, timeout: u128, waits: Waits) -> u128
+        ensures late { result ≤ max now timeout }
+    {
+        if !waits.flushed {
+            return timeout;
+        }
+        match (self.receiver, waits.playout) {
+            (Receiving::Open(_), Some(playout)) => {
+                let at = if playout < timeout { playout } else { timeout };
+                if at < now { now } else { at }
+            }
+            _ => now,
+        }
+    }
+
+    /// When [`flushed`](Self::flushed) or [`drained`](Self::drained) next changes anything.
+    pub fn next(&self, now: u128, waits: Waits) -> Option<u128>
+        ensures { specs.Opened self.now → result ≡ None }
+    {
+        let sender = match self.sender {
+            Sending::Shutdown(timeout) => Some(self.shutdown_at(now, timeout, waits)),
+            Sending::Drain(at) => Some(if waits.flushed { now } else { at }),
+            Sending::Closed => match self.link {
+                Link::Open => if waits.drained && waits.quiet { Some(now) } else { None },
+                _ => None,
+            },
+            Sending::Open(_) => None,
+        };
+        let receiver = match self.receiver {
+            Receiving::Drain(at) => Some(if waits.drained { now } else { at }),
+            _ => None,
+        };
+        soonest(sender, receiver)
+    }
+
+    /// Moves the sender on, and closes the link once it is closed and the receiver released what it
+    /// holds. A peer stops on our SHUTDOWN, so no ACK2 is awaited. Gives whether to send one.
+    pub fn flushed(&mut self, now: u128, waits: Waits) -> bool
+        ensures keeps { specs.Keeps self.old self.new }
+        ensures once { result ≡ true → (at : ℕ) × self.new.sender ≡ types.status-Sending.Drain at }
+    {
+        let mut shutdown = false;
+        match self.sender {
+            Sending::Shutdown(timeout) => if now >= self.shutdown_at(now, timeout, waits) {
+                self.sender = Sending::Drain(timeout);
+                shutdown = true;
+            },
+            Sending::Drain(at) => if waits.flushed || now >= at {
+                self.sender = Sending::Closed;
+                // The peer may miss our SHUTDOWN and send on, so the receiver has a deadline too.
+                self.drain(now, Cause::Local);
+            },
+            _ => {}
+        }
+        if let Sending::Closed = self.sender {
+            if waits.drained && waits.quiet {
+                self.link = Link::Closed;
+            }
+        }
+        shutdown
+    }
+
+    /// Closes a draining receiver once the application read what it holds, or at its deadline.
+    pub fn drained(&mut self, now: u128, empty: bool) -> Drained
+        ensures keeps { specs.Keeps self.old self.new }
+        ensures closes { result ≢ types.status-Drained.Waiting → specs.is_closed self.new ≡ true }
+    {
+        let Receiving::Drain(at) = self.receiver else { return Drained::Waiting };
+        if !empty && now < at {
+            return Drained::Waiting;
+        }
+        self.receiver = Receiving::Closed;
+        self.link = Link::Closed;
+        if empty { Drained::Empty } else { Drained::Late(now.saturating_sub(at)) }
+    }
+}

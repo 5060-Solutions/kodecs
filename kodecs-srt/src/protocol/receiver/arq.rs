@@ -1,193 +1,28 @@
-use std::{ops::Range, time::Duration};
-
-use crate::Instant;
+use std::{
+	fmt,
+	hash::{Hash, Hasher},
+	ops::Range,
+	time::Duration,
+};
 
 use bytes::Bytes;
 
 use crate::{
+	Instant, api,
 	options::PacketCount,
 	packet::*,
 	protocol::{
 		receiver::{
 			DataPacketAction, DataPacketError,
 			buffer::{MessageError, ReceiveBuffer},
-			history::AckHistoryWindow,
-			time::ClockAdjustment,
 		},
 		time::{Rtt, RttEstimate, TimeBase},
 	},
 };
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-struct Ring16<T: Copy + Default> {
-	values: [T; 16],
-	start: usize,
-	len: usize,
-}
-
-impl<T: Copy + Default> Ring16<T> {
-	fn new() -> Self {
-		Self {
-			values: [T::default(); 16],
-			start: 0,
-			len: 0,
-		}
-	}
-
-	fn push_back(&mut self, value: T) {
-		let index = (self.start + self.len) % 16;
-		self.values[index] = value;
-		if self.len == 16 {
-			self.start = (self.start + 1) % 16;
-		} else {
-			self.len += 1;
-		}
-	}
-
-	fn is_full(&self) -> bool {
-		self.len == 16
-	}
-
-	fn iter(&self) -> impl Iterator<Item = &T> {
-		(0..self.len).map(move |offset| &self.values[(self.start + offset) % 16])
-	}
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(super) struct ArrivalSpeed {
-	/// https://tools.ietf.org/html/draft-gg-udt-03#page-12
-	/// PKT History Window: A circular array that records the arrival time
-	/// of each data packet.
-	///
-	/// Instead of arrival time we store packet arrival intervals and data size
-	/// in the PKT History Window.
-	packet_history_window: Ring16<(TimeSpan, u64)>,
-	last_arrival_time: Option<Instant>,
-}
-
-impl ArrivalSpeed {
-	pub(super) fn new() -> Self {
-		Self {
-			packet_history_window: Ring16::new(),
-			last_arrival_time: None,
-		}
-	}
-
-	pub(super) fn record_data_packet(&mut self, now: Instant, size: usize) {
-		// Calculate the median value of the last 16 packet arrival
-		// intervals (AI) using the values stored in PKT History Window.
-		if let Some(last) = self.last_arrival_time {
-			let interval = TimeSpan::from_interval(last, now);
-			self.packet_history_window.push_back((interval, size as u64));
-		}
-		self.last_arrival_time = Some(now);
-	}
-
-	pub(super) fn calculate(&self) -> Option<(u32, u32)> {
-		// 4) Calculate the packet arrival speed according to the following
-		// algorithm:
-
-		if !self.packet_history_window.is_full() {
-			return None;
-		}
-
-		let mut window = [(TimeSpan::ZERO, 0_u64); 16];
-		for (slot, value) in window.iter_mut().zip(self.packet_history_window.iter()) {
-			*slot = *value;
-		}
-
-		// the median AI
-		let ai = window
-			.select_nth_unstable_by_key(16 / 2, |k| k.0)
-			.1 // get median
-			.0; // get interval
-
-		// In these 16 values, remove those either greater than AI*8 or
-		// less than AI/8.
-		let (filtered_len, sum_us, sum_bytes) = window
-			.iter()
-			.filter(|(interval, _)| *interval / 8 < ai && *interval > ai / 8)
-			.fold((0_u64, 0_i64, 0_u64), |(len, us, bytes), (interval, size)| {
-				(len + 1, us + i64::from(interval.as_micros()), bytes + size)
-			});
-
-		if filtered_len <= 8 {
-			return None;
-		}
-
-		// If more than 8 values are left, calculate the
-		// average of the left values AI', and the packet arrival speed is
-		// 1/AI' (number of packets per second). Otherwise, return 0.
-
-		// A driver's clock can stand still or step back, leaving no positive interval to divide.
-		let sum_us = u64::try_from(sum_us).ok().filter(|sum| *sum > 0)?;
-
-		// 1e6 / (sum / len) = len * 1e6 / sum
-		let rr_packets = (1_000_000 * filtered_len) / sum_us;
-
-		// 1e6 / (sum / bytes) = bytes * 1e6 / sum
-		let rr_bytes = sum_bytes.saturating_mul(1_000_000) / sum_us;
-
-		let saturate = |rate: u64| u32::try_from(rate).unwrap_or(u32::MAX);
-		Some((saturate(rr_packets), saturate(rr_bytes)))
-	}
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(super) struct LinkCapacityEstimate {
-	/// https://tools.ietf.org/html/draft-gg-udt-03#page-12
-	/// Packet Pair Window: A circular array that records the time
-	/// interval between each probing packet pair.
-	packet_pair_window: Ring16<TimeSpan>,
-	/// The timestamp of the probe time
-	/// Used to calculate duration between packets
-	probe_time: Option<Instant>,
-}
-
-impl LinkCapacityEstimate {
-	pub(super) fn new() -> Self {
-		Self {
-			probe_time: None,
-			packet_pair_window: Ring16::new(),
-		}
-	}
-
-	pub(super) fn calculate(&self) -> Option<u32> {
-		if !self.packet_pair_window.is_full() {
-			return None;
-		}
-
-		// 5) Calculate the estimated link capacity according to the following algorithm:
-		//  Calculate the median value of the last 16 packet pair
-		//  intervals (PI) using the values in Packet Pair Window, and the
-		//  link capacity is 1/PI (number of packets per second).
-		let mut sorted = [TimeSpan::ZERO; 16];
-		for (slot, value) in sorted.iter_mut().zip(self.packet_pair_window.iter()) {
-			*slot = *value;
-		}
-		sorted.sort_unstable();
-		// A median pair that arrived together, or out of order, measures no capacity.
-		let median = sorted[7].as_secs_f64();
-		(median > 0.).then(|| (1. / median) as u32)
-	}
-
-	pub(super) fn record_data_packet(&mut self, now: Instant, seq_number: SeqNumber) {
-		if seq_number % 16 == 0 {
-			self.probe_time = Some(now)
-		} else if seq_number % 16 == 1 {
-			if let Some(pt) = self.probe_time {
-				let interval = TimeSpan::from_interval(pt, now);
-				self.packet_pair_window.push_back(interval);
-			}
-			self.probe_time = None
-		}
-	}
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct AutomaticRepeatRequestAlgorithm {
-	link_capacity_estimate: LinkCapacityEstimate,
-	arrival_speed: ArrivalSpeed,
+	/// When packets arrived, which measures their speed and the capacity of the link.
+	arrivals: api::Arrivals,
 
 	/// https://tools.ietf.org/html/draft-gg-udt-03#page-12
 	/// Receiver's Loss List: It is a list of tuples whose values include:
@@ -200,7 +35,7 @@ pub(crate) struct AutomaticRepeatRequestAlgorithm {
 	/// ACK History Window: A circular array of each sent ACK and the time
 	/// it is sent out. The most recent value will overwrite the oldest
 	/// one if no more free space in the array.
-	ack_history_window: AckHistoryWindow,
+	acks: api::Acks,
 
 	rtt: RttEstimate,
 
@@ -240,8 +75,7 @@ impl AutomaticRepeatRequestAlgorithm {
 		nak_capacity: usize,
 	) -> Self {
 		Self {
-			link_capacity_estimate: LinkCapacityEstimate::new(),
-			arrival_speed: ArrivalSpeed::new(),
+			arrivals: api::Arrivals::new(),
 			receive_buffer: ReceiveBuffer::new(
 				peer_clock,
 				tsbpd_latency,
@@ -249,8 +83,8 @@ impl AutomaticRepeatRequestAlgorithm {
 				init_seq_num,
 				buffer_size_packets,
 			),
-			ack_history_window: AckHistoryWindow::new(tsbpd_latency, init_seq_num),
-			rtt: RttEstimate::Guessed(rtt),
+			acks: api::Acks::new(tsbpd_latency.as_nanos()),
+			rtt: RttEstimate::guessed(rtt),
 			// A range takes two entries, so a NAK always fits one.
 			nak_capacity: nak_capacity.max(2),
 		}
@@ -282,8 +116,7 @@ impl AutomaticRepeatRequestAlgorithm {
 	}
 
 	pub(crate) fn unacked_packet_count(&self) -> u32 {
-		self.ack_history_window
-			.unacked_packet_count(self.receive_buffer.next_ack_dsn())
+		self.acks.waiting(self.receive_buffer.next())
 	}
 
 	pub(crate) fn next_message_release_time(&self) -> Option<Instant> {
@@ -292,10 +125,10 @@ impl AutomaticRepeatRequestAlgorithm {
 
 	pub(crate) fn clear(&mut self) {
 		self.receive_buffer.clear();
-		self.ack_history_window.reset(self.receive_buffer.next_ack_dsn());
+		self.acks.reset(self.receive_buffer.next());
 	}
 
-	pub(crate) fn sample_drift(&mut self, now: Instant, ts: TimeStamp) -> Option<ClockAdjustment> {
+	pub(crate) fn sample_drift(&mut self, now: Instant, ts: TimeStamp) -> bool {
 		self.receive_buffer.sample_drift(now, ts)
 	}
 
@@ -305,24 +138,28 @@ impl AutomaticRepeatRequestAlgorithm {
 			return None;
 		}
 
-		let (fasn, dsn) =
-			self.ack_history_window
-				.next_full_ack(now, self.rtt.rtt().mean(), self.receive_buffer.next_ack_dsn())?;
+		let round_trip = self.rtt.rtt().mean_as_duration().as_nanos();
+		let number = self.acks.full(now.nanos(), round_trip, self.receive_buffer.next())?;
+		let fasn = FullAckSeqNumber::new(number)?;
 
-		let arrival_speed = self.arrival_speed.calculate();
-		let estimated_link_capacity = arrival_speed.and(self.link_capacity_estimate.calculate());
+		let arrival_speed = self.arrivals.speed();
+		let estimated_link_capacity = arrival_speed.and(self.arrivals.capacity());
 
 		// The wire carries each rate only after the ones before it, so the byte rate goes only
 		// with a link capacity, and that only with a packet rate.
 		let statistics = AckStatistics {
-			rtt: *self.rtt.rtt(),
+			rtt: self.rtt.rtt(),
 			buffer_available: self.receive_buffer.buffer_available() as u32,
 			packet_receive_rate: arrival_speed.map(|(packets, _)| packets),
 			estimated_link_capacity,
 			data_receive_rate: estimated_link_capacity.and(arrival_speed.map(|(_, bytes)| bytes)),
 		};
 
-		Some(Acknowledgement::Full(dsn, statistics, fasn))
+		Some(Acknowledgement::Full(
+			self.receive_buffer.next_ack_dsn(),
+			statistics,
+			fasn,
+		))
 	}
 
 	pub(crate) fn on_nak_event(&mut self, now: Instant) -> Option<CompressedLossList> {
@@ -340,7 +177,8 @@ impl AutomaticRepeatRequestAlgorithm {
 		let action = match self.receive_buffer.push_packet(now, packet)? {
 			DataPacketAction::Received { lrsn, recovered } => {
 				if !recovered {
-					self.update_link_estimates(now, seq_number, size);
+					let size = size.try_into().unwrap_or(u32::MAX);
+					self.arrivals.arrive(now.nanos(), seq_number.as_raw(), size);
 				}
 				self.next_light_ack(lrsn, recovered)
 			}
@@ -349,36 +187,23 @@ impl AutomaticRepeatRequestAlgorithm {
 		Ok(action)
 	}
 
-	fn update_link_estimates(&mut self, now: Instant, seq_number: SeqNumber, size: usize) {
-		// 4) If the sequence number of the current data packet is 16n + 1,
-		//     where n is an integer, record the time interval between this
-		self.link_capacity_estimate.record_data_packet(now, seq_number);
-
-		// 5) Record the packet arrival time in PKT History Window.
-		self.arrival_speed.record_data_packet(now, size);
-	}
-
 	fn next_light_ack(&mut self, lrsn: SeqNumber, recovered: bool) -> DataPacketAction {
 		use DataPacketAction::*;
-		self.ack_history_window
-			.next_light_ack(lrsn)
-			.map(|light_ack| ReceivedWithLightAck { light_ack, recovered })
-			.unwrap_or(Received { lrsn, recovered })
+		if self.acks.light(self.receive_buffer.next()) {
+			ReceivedWithLightAck {
+				light_ack: lrsn,
+				recovered,
+			}
+		} else {
+			Received { lrsn, recovered }
+		}
 	}
 
-	pub(crate) fn handle_ack2_packet(&mut self, now: Instant, ack_seq_num: FullAckSeqNumber) -> Option<&Rtt> {
-		if let Some(rtt) = self.ack_history_window.calculate_ack2_rtt(now, ack_seq_num) {
-			// 3) Calculate new rtt according to the ACK2 arrival time and the ACK
-			//    , and update the RTT value as: RTT = (RTT * 7 +
-			//    rtt) / 8
-			// 4) Update RTTVar by: RTTVar = (RTTVar * 3 + abs(RTT - rtt)) / 4.
-			//
-			// The first sample replaces the handshake's guess instead.
-			self.rtt.update(rtt);
-			Some(self.rtt.rtt())
-		} else {
-			None
-		}
+	/// The new estimate, if the ACK2 measures a round trip.
+	pub(crate) fn handle_ack2_packet(&mut self, now: Instant, ack_seq_num: FullAckSeqNumber) -> Option<Rtt> {
+		let sample = self.acks.answer(now.nanos(), ack_seq_num.into())?;
+		self.rtt.update(sample);
+		Some(self.rtt.rtt())
 	}
 
 	pub(crate) fn handle_drop_request(&mut self, _now: Instant, range: Range<SeqNumber>) -> usize {
@@ -396,6 +221,54 @@ impl AutomaticRepeatRequestAlgorithm {
 
 	pub(crate) fn rx_acknowledged_time(&self) -> Duration {
 		self.receive_buffer.rx_acknowledged_time()
+	}
+}
+
+impl Clone for AutomaticRepeatRequestAlgorithm {
+	fn clone(&self) -> Self {
+		Self {
+			arrivals: self.arrivals.copy(),
+			receive_buffer: self.receive_buffer.clone(),
+			acks: self.acks.copy(),
+			rtt: self.rtt,
+			nak_capacity: self.nak_capacity,
+		}
+	}
+}
+
+impl PartialEq for AutomaticRepeatRequestAlgorithm {
+	fn eq(&self, other: &Self) -> bool {
+		self.arrivals.state() == other.arrivals.state()
+			&& self.receive_buffer == other.receive_buffer
+			&& self.acks.state() == other.acks.state()
+			&& self.rtt == other.rtt
+			&& self.nak_capacity == other.nak_capacity
+	}
+}
+
+impl Eq for AutomaticRepeatRequestAlgorithm {}
+
+impl Hash for AutomaticRepeatRequestAlgorithm {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		self.arrivals.state().hash(state);
+		self.receive_buffer.hash(state);
+		self.acks.state().hash(state);
+		self.rtt.hash(state);
+		self.nak_capacity.hash(state);
+	}
+}
+
+impl fmt::Debug for AutomaticRepeatRequestAlgorithm {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		f.debug_struct("AutomaticRepeatRequestAlgorithm")
+			.field("arrival_speed", &self.arrivals.speed())
+			.field("link_capacity", &self.arrivals.capacity())
+			.field("receive_buffer", &self.receive_buffer)
+			.field("first_ack", &self.acks.first())
+			.field("acks", &self.acks.len())
+			.field("rtt", &self.rtt)
+			.field("nak_capacity", &self.nak_capacity)
+			.finish()
 	}
 }
 

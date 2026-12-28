@@ -1,7 +1,9 @@
 mod arq;
 mod buffer;
+#[cfg(test)]
+mod drift;
+#[cfg(test)]
 mod history;
-mod time;
 
 use std::{ops::RangeInclusive, time::Duration};
 
@@ -122,7 +124,7 @@ impl<'a> ReceiverContext<'a> {
 	/// they leave. The handshake set the clock, and a late copy of one, or an induction's answer that
 	/// echoes our own timestamp, says nothing of it.
 	pub(crate) fn sample_drift(&mut self, now: Instant, ts: TimeStamp) {
-		if self.receiver.arq.sample_drift(now, ts).is_some() {
+		if self.receiver.arq.sample_drift(now, ts) {
 			self.stats.rx_clock_adjustments += 1;
 		}
 	}
@@ -203,7 +205,7 @@ impl<'a> ReceiverContext<'a> {
 		let rtt = self.receiver.arq.handle_ack2_packet(now, seq_num);
 		if let Some(rtt) = rtt {
 			self.stats.rx_average_rtt = Some(rtt.mean_as_duration());
-			self.timers.update_rtt(rtt);
+			self.timers.update_rtt(&rtt);
 			self.sample_drift(now, ts);
 		} else {
 			self.stats.rx_ack2_errors += 1;

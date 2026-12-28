@@ -5,6 +5,7 @@ modular_num! {
 }
 
 impl SeqNumber {
+	#[cfg(test)]
 	pub(crate) const MAX_DIFF: u32 = Self::MAX / 2;
 
 	#[must_use]

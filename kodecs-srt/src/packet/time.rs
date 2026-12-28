@@ -47,6 +47,7 @@ impl TimeSpan {
 		Self(us)
 	}
 
+	#[cfg(test)]
 	pub(crate) const fn from_millis(ms: i32) -> Self {
 		Self(ms.saturating_mul(1_000))
 	}
@@ -58,10 +59,6 @@ impl TimeSpan {
 
 	pub(crate) const fn as_micros(self) -> i32 {
 		self.0
-	}
-
-	pub(crate) fn as_secs_f64(self) -> f64 {
-		self.0 as f64 / 1e6
 	}
 }
 

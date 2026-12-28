@@ -1,239 +1,201 @@
-use std::time::Duration;
-
-use crate::Instant;
+use std::{
+	fmt,
+	hash::{Hash, Hasher},
+	time::Duration,
+};
 
 use tracing::info;
 
-use crate::{Reason, packet::SocketId};
+use crate::{
+	Instant, Reason, api,
+	packet::SocketId,
+	protocol::{output::Output, time::Timers},
+};
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
-enum LinkStatus {
-	Open,
-	Drain(Instant),
-	Closed,
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
-enum SenderStatus {
-	Open(Duration),
-	Shutdown(Instant),
-	Drain(Instant),
-	Closed,
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
-enum ReceiverStatus {
-	Open(Duration),
-	Drain(Instant),
-	Closed,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
-pub(crate) struct ConnectionStatus {
-	/// The first event that started closing the connection. Later ones never replace it.
-	cause: Option<Reason>,
-	connection: LinkStatus,
-	sender: SenderStatus,
-	receiver: ReceiverStatus,
-}
+/// How the connection closes: each direction on its own, and then the link.
+pub(crate) struct ConnectionStatus(api::Status);
 
 impl ConnectionStatus {
 	pub(super) fn new(flush_timeout: Duration, receive_timeout: Duration) -> Self {
-		Self {
-			cause: None,
-			connection: LinkStatus::Open,
-			receiver: ReceiverStatus::Open(receive_timeout),
-			sender: SenderStatus::Open(flush_timeout),
-		}
+		Self(api::Status::new(flush_timeout.as_nanos(), receive_timeout.as_nanos()))
 	}
 
 	pub(crate) fn is_open(&self) -> bool {
 		!self.is_closed()
 	}
 
+	/// The first event that started closing the connection.
 	pub(super) fn close_cause(&self) -> Option<Reason> {
-		self.cause
+		self.0.cause().map(reason)
 	}
 
 	pub(crate) fn is_closed(&self) -> bool {
-		matches!(self.connection, LinkStatus::Closed)
+		self.0.is_closed()
 	}
 
 	pub(super) fn sending(&self) -> bool {
-		self.is_open() && matches!(self.sender, SenderStatus::Open(_) | SenderStatus::Shutdown(_))
+		self.0.sends()
 	}
 
 	/// The deadline for flushing what the sender holds, once the data stream ended.
 	pub(crate) fn sender_deadline(&self) -> Option<Instant> {
-		match self.sender {
-			SenderStatus::Shutdown(deadline) | SenderStatus::Drain(deadline) => Some(deadline),
-			SenderStatus::Open(_) | SenderStatus::Closed => None,
+		self.0.flush_by().map(Instant::from_nanos)
+	}
+
+	/// Begins a turn. The peer that falls silent ends the network, and then it begins again.
+	pub(super) fn begin(&mut self, now: Instant, timers: &mut Timers, drained: bool) -> api::Begin {
+		let Timers {
+			full_ack,
+			nak,
+			peer_idle,
+			..
+		} = timers;
+		let begun = api::begin(
+			&mut self.0,
+			&peer_idle.0,
+			&mut full_ack.0,
+			&mut nak.0,
+			now.nanos(),
+			drained,
+		);
+		if let api::Begin::Silent = begun {
+			info!("the peer is silent, draining");
 		}
+		begun
 	}
 
-	/// Only a graceful local close waits for peer playout. The flush timeout remains absolute.
-	fn shutdown_at(&self, now: Instant, timeout: Instant, playout: Option<Instant>, flushed: bool) -> Instant {
-		if !flushed {
-			return timeout;
-		}
-		if matches!(self.receiver, ReceiverStatus::Open(_)) {
-			return playout.unwrap_or(now).min(timeout).max(now);
-		}
-		now
-	}
-
-	/// When [`check_sender_shutdown`](Self::check_sender_shutdown) or
-	/// [`check_receive_close_timeout`](Self::check_receive_close_timeout) next changes anything,
-	/// given what each waits for.
-	pub(crate) fn next_check(
-		&self,
-		now: Instant,
-		playout: Option<Instant>,
-		send_buffer_flushed: bool,
-		receive_buffer_drained: bool,
-		output_empty: bool,
-	) -> Option<Instant> {
-		let sender = match self.sender {
-			SenderStatus::Shutdown(timeout) => {
-				Some(self.shutdown_at(now, timeout, playout, send_buffer_flushed && output_empty))
-			}
-			SenderStatus::Drain(_) if send_buffer_flushed && output_empty => Some(now),
-			SenderStatus::Drain(deadline) => Some(deadline),
-			SenderStatus::Closed
-				if matches!(self.connection, LinkStatus::Open) && receive_buffer_drained && output_empty =>
-			{
-				Some(now)
-			}
-			SenderStatus::Open(_) | SenderStatus::Closed => None,
-		};
-		let receiver = match self.receiver {
-			ReceiverStatus::Drain(_) if receive_buffer_drained => Some(now),
-			ReceiverStatus::Drain(deadline) => Some(deadline),
-			ReceiverStatus::Open(_) | ReceiverStatus::Closed => None,
-		};
-		[sender, receiver].into_iter().flatten().min()
-	}
-
-	pub(crate) fn on_data_stream_closed(&mut self, now: Instant) {
-		if let SenderStatus::Open(timeout) = self.sender {
-			self.cause.get_or_insert(Reason::Local);
-			info!("data stream closed, sender is in shutdown");
-			self.sender = SenderStatus::Shutdown(now.saturating_add(timeout));
-		}
-	}
-
-	fn drain_receiver(&mut self, now: Instant, cause: Reason) {
-		if let ReceiverStatus::Open(timeout) = self.receiver {
-			self.cause.get_or_insert(cause);
-			info!(?cause, "receiver is draining");
-			self.receiver = ReceiverStatus::Drain(now.saturating_add(timeout));
-		}
-	}
-
-	pub(crate) fn peer_idle(&mut self, now: Instant) {
-		self.drain_locally(now, Reason::PeerIdle);
-	}
-
-	/// The driver's socket is gone.
-	pub(crate) fn disconnect(&mut self, now: Instant) {
-		self.drain_locally(now, Reason::Socket);
-	}
-
-	/// Stop network I/O while media already owned by the receiver drains.
-	fn drain_locally(&mut self, now: Instant, cause: Reason) {
-		self.drain_receiver(now, cause);
-		self.sender = SenderStatus::Closed;
-		self.connection = match self.receiver {
-			ReceiverStatus::Open(_) => LinkStatus::Open,
-			ReceiverStatus::Drain(deadline) => LinkStatus::Drain(deadline),
-			ReceiverStatus::Closed => LinkStatus::Closed,
-		};
-	}
-
-	pub(crate) fn local_drain_deadline(&self) -> Option<Instant> {
-		match self.connection {
-			LinkStatus::Drain(deadline) => Some(deadline),
-			LinkStatus::Open | LinkStatus::Closed => None,
-		}
-	}
-
-	/// Close at once for `reason`, draining neither side.
-	pub(crate) fn close(&mut self, reason: Reason) {
-		self.cause.get_or_insert(reason);
-		self.connection = LinkStatus::Closed;
-		self.sender = SenderStatus::Closed;
-		self.receiver = ReceiverStatus::Closed;
-	}
-
-	pub(crate) fn handle_shutdown_packet(&mut self, now: Instant, log_sockid: SocketId) {
-		if let ReceiverStatus::Open(timeout) = self.receiver {
-			self.cause.get_or_insert(Reason::Shutdown);
-			info!(socket_id = ?log_sockid, ?timeout, "received shutdown packet, draining");
-			self.receiver = ReceiverStatus::Drain(now.saturating_add(timeout));
-		}
-	}
-
-	/// Moves the sender through shutdown, and closes the connection once it is closed and the
-	/// receiver released what it holds. A peer stops on our SHUTDOWN, so no ACK2 is awaited.
-	pub(crate) fn check_sender_shutdown(
+	/// Ends a turn: what became of a draining receiver, and whether to send our SHUTDOWN.
+	pub(super) fn end(
 		&mut self,
 		now: Instant,
-		playout: Option<Instant>,
-		send_buffer_flushed: bool,
-		receive_buffer_drained: bool,
-		output_empty: bool,
-	) -> bool {
-		let result = match self.sender {
-			SenderStatus::Shutdown(timeout)
-				if now >= self.shutdown_at(now, timeout, playout, send_buffer_flushed && output_empty) =>
-			{
-				info!("sender Shutdown -> Drain");
-				self.sender = SenderStatus::Drain(timeout);
-				true
-			}
-			SenderStatus::Drain(timeout) if send_buffer_flushed && output_empty || now >= timeout => {
-				info!("sender Drain -> Closed");
-				self.sender = SenderStatus::Closed;
-				// The peer may miss our SHUTDOWN and send on, so the receiver has a deadline too.
-				self.drain_receiver(now, Reason::Local);
-				false
-			}
-			_ => false,
-		};
-		if matches!(self.sender, SenderStatus::Closed) && receive_buffer_drained && output_empty {
-			info!("sender closed and receiver drained, socket is closed");
-			self.connection = LinkStatus::Closed;
+		pacer: &mut api::Pacer,
+		ready: u32,
+		waits: api::Waits,
+	) -> (api::Drained, bool) {
+		let mut end = |status: &mut api::Status| api::end(status, pacer, now.nanos(), ready, waits);
+		if self.0.opened() {
+			return end(&mut self.0);
+		}
+		self.logged(end)
+	}
+
+	/// What to do with a datagram that arrives.
+	pub(super) fn hear(&mut self, now: Instant, timers: &Timers) -> api::Hear {
+		let heard = api::hear(&mut self.0, &timers.peer_idle.0, now.nanos());
+		if let api::Hear::Silent = heard {
+			info!("the peer is silent, draining");
+		}
+		heard
+	}
+
+	/// Close at once for `cause`, draining neither side. What to tell the peer, whose handshake may be
+	/// `unanswered` still.
+	pub(super) fn abort(&mut self, unanswered: bool, cause: api::Cause) -> api::Bye {
+		api::abort(&mut self.0, unanswered, cause)
+	}
+
+	pub(super) fn leave(&self, now: Instant, timers: &Timers, output: &Output, idle: bool) -> api::Leave {
+		let keepalive = &output.keepalive.0;
+		api::leave(&self.0, &timers.snd, keepalive, now.nanos(), output.is_empty(), idle)
+	}
+
+	/// When the connection next needs a turn.
+	pub(super) fn sleep(&self, now: Instant, timers: &Timers, output: &Output, needs: api::Needs) -> Instant {
+		Instant::from_nanos(api::sleep(
+			&self.0,
+			&timers.peer_idle.0,
+			&timers.full_ack.0,
+			&timers.nak.0,
+			&output.keepalive.0,
+			now.nanos(),
+			needs,
+		))
+	}
+
+	/// Logs what a step changes.
+	fn logged<T>(&mut self, step: impl FnOnce(&mut api::Status) -> T) -> T {
+		let (sender, receiver) = (self.0.sender(), self.0.receiver());
+		let result = step(&mut self.0);
+		let (sends, receives) = (self.0.sender(), self.0.receiver());
+		if sends != sender {
+			info!(from = ?sender, to = ?sends, "sender is closing");
+		}
+		if receives != receiver {
+			info!(from = ?receiver, to = ?receives, cause = ?self.0.cause(), "receiver is closing");
 		}
 		result
 	}
 
-	/// Close a draining receiver once it releases what it holds, or at its deadline. Only the
-	/// application is left to wait for, so this needs no ACK2.
-	pub(crate) fn check_receive_close_timeout(
-		&mut self,
-		now: Instant,
-		receive_buffer_drained: bool,
-		log_sockid: SocketId,
-	) -> bool {
-		match self.receiver {
-			ReceiverStatus::Drain(_) if receive_buffer_drained => {
-				self.receiver = ReceiverStatus::Closed;
-				self.connection = LinkStatus::Closed;
-				info!(socket_id = ?log_sockid, "receiver closed and flushed, connection is closed");
-				false
-			}
-			ReceiverStatus::Drain(timeout) if now >= timeout => {
-				self.receiver = ReceiverStatus::Closed;
-				self.connection = LinkStatus::Closed;
-				info!(
-					socket_id = ?log_sockid,
-					late = ?(now - timeout),
-					"receiver timed out flushing, connection is closed"
-				);
-				true
-			}
-			_ => false,
+	pub(crate) fn on_data_stream_closed(&mut self, now: Instant) {
+		self.logged(|status| status.finish(now.nanos()));
+	}
+
+	/// The driver's socket is gone. Stop network I/O while media already owned by the receiver
+	/// drains.
+	pub(crate) fn disconnect(&mut self, now: Instant) {
+		self.logged(|status| status.cut(now.nanos(), api::Cause::Socket));
+	}
+
+	/// Whether the application and the network still reach the protocol: it is neither closed nor
+	/// draining what it already holds.
+	pub(super) fn takes_input(&self) -> bool {
+		self.0.hears()
+	}
+
+	#[cfg(test)]
+	pub(crate) fn local_drain_deadline(&self) -> Option<Instant> {
+		self.0.drain_by().map(Instant::from_nanos)
+	}
+
+	pub(crate) fn handle_shutdown_packet(&mut self, now: Instant, log_sockid: SocketId) {
+		if self.0.shut(now.nanos()) {
+			info!(socket_id = ?log_sockid, "received shutdown packet, draining");
 		}
+	}
+}
+
+type Parts = (Option<api::Cause>, api::Link, api::Sending, api::Receiving);
+
+impl ConnectionStatus {
+	fn parts(&self) -> Parts {
+		(self.0.cause(), self.0.link(), self.0.sender(), self.0.receiver())
+	}
+}
+
+impl Clone for ConnectionStatus {
+	fn clone(&self) -> Self {
+		Self(self.0.copy())
+	}
+}
+
+impl PartialEq for ConnectionStatus {
+	fn eq(&self, other: &Self) -> bool {
+		self.parts() == other.parts()
+	}
+}
+
+impl Eq for ConnectionStatus {}
+
+impl Hash for ConnectionStatus {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		self.parts().hash(state);
+	}
+}
+
+impl fmt::Debug for ConnectionStatus {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		f.debug_tuple("ConnectionStatus").field(&self.parts()).finish()
+	}
+}
+
+fn reason(cause: api::Cause) -> Reason {
+	match cause {
+		api::Cause::Shutdown => Reason::Shutdown,
+		api::Cause::PeerIdle => Reason::PeerIdle,
+		api::Cause::Local => Reason::Local,
+		api::Cause::Aborted => Reason::Aborted,
+		api::Cause::Socket => Reason::Socket,
+		api::Cause::Protocol => Reason::Protocol,
 	}
 }
 

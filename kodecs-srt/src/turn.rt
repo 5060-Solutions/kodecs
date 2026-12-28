@@ -1,0 +1,213 @@
+//! What an open connection does with a turn, a datagram and a call, and in which order.
+//!
+//! The caller does what each step says: it owns the packets, and what they carry.
+use crate::pace::{Pacer, Timer};
+use crate::status::{Cause, Drained, Status, Waits};
+
+/// What the rest of a turn does.
+#[derive(Clone, Copy, Drop)]
+pub enum Begin {
+    /// The connection is over.
+    Over,
+    /// The peer fell silent, so the network is given up. The rest of the turn is still to come.
+    Silent,
+    /// Only the application is left to wait for.
+    Draining(Drained),
+    /// It goes on, and a full ACK is due, and a NAK.
+    Report(bool, bool),
+}
+
+/// Begins a turn. After [`Begin::Silent`] it begins again, and never gives that twice.
+pub fn begin(status: &mut Status, idle: &Timer, ack: &mut Timer, nak: &mut Timer, now: u128, drained: bool) -> Begin
+    ensures keeps { specs.is_closed status.old ≡ false → specs.Keeps status.old status.new }
+    ensures over { specs.is_closed status.old ≡ true → result ≡ types.turn-Begin.Over }
+    ensures silent { result ≡ types.turn-Begin.Silent → specs.hears status.new ≡ false }
+    ensures once { specs.hears status.old ≡ false → result ≢ types.turn-Begin.Silent }
+    ensures heard { (full lost : _) → result ≡ types.turn-Begin.Report full lost → now < specs.next idle.now }
+    ensures ack {
+        (full lost : _) → result ≡ types.turn-Begin.Report full lost → ack.old.last ≤ now → now < types.clock-END → now < specs.next ack.new
+    }
+    ensures nak {
+        (full lost : _) → result ≡ types.turn-Begin.Report full lost → nak.old.last ≤ now → now < types.clock-END → now < specs.next nak.new
+    }
+{
+    if status.is_closed() {
+        return Begin::Over;
+    }
+    if !status.hears() {
+        return Begin::Draining(status.drained(now, drained));
+    }
+    if now >= idle.next() {
+        status.cut(now, Cause::PeerIdle);
+        return Begin::Silent;
+    }
+    let full = ack.expired(now).is_some();
+    let lost = nak.expired(now).is_some();
+    Begin::Report(full, lost)
+}
+
+/// Ends a turn, once its reports are queued and what is too late to send is gone.
+///
+/// Gives what became of a draining receiver, and whether to send a SHUTDOWN.
+pub fn end(status: &mut Status, pacer: &mut Pacer, now: u128, ready: u32, waits: Waits) -> (Drained, bool)
+    ensures keeps { specs.Keeps status.old status.new }
+    ensures rested { pacer.old.timer.last ≤ now → now < types.clock-END → specs.Rested now pacer.new }
+    ensures credit { pacer.new.credit ≤ max ready types.pace-BURST }
+{
+    pacer.advance(now, ready);
+    if status.opened() {
+        return (Drained::Waiting, false);
+    }
+    let drained = status.drained(now, waits.drained);
+    // Out of time, the receiver loses the rest, so it holds nothing.
+    let empty = match drained {
+        Drained::Late(_) => true,
+        _ => waits.drained,
+    };
+    let shutdown = status.flushed(now, Waits { drained: empty, ..waits });
+    (drained, shutdown)
+}
+
+/// What to do with a datagram.
+#[derive(Clone, Copy, Drop)]
+pub enum Hear {
+    Ignore,
+    /// It is too late to revive a peer that fell silent, so the network is given up.
+    Silent,
+    Take,
+}
+
+pub fn hear(status: &mut Status, idle: &Timer, now: u128) -> Hear
+    ensures keeps { specs.is_closed status.old ≡ false → specs.Keeps status.old status.new }
+    ensures take { result ≡ types.turn-Hear.Take → (specs.hears status.old ≡ true) × (now < specs.next idle.now) × (status.new ≡ status.old) }
+    ensures silent { result ≡ types.turn-Hear.Silent → specs.hears status.new ≡ false }
+{
+    if !status.hears() {
+        return Hear::Ignore;
+    }
+    if now >= idle.next() {
+        status.cut(now, Cause::PeerIdle);
+        return Hear::Silent;
+    }
+    Hear::Take
+}
+
+/// What to tell the peer of a connection that closes at once.
+#[derive(Clone, Copy, Drop)]
+pub enum Bye {
+    /// It was over.
+    Nothing,
+    /// The network is gone.
+    Silent,
+    /// Its caller waits for the answer still. A SHUTDOWN means nothing to it before that, and after
+    /// it, it would think it connected.
+    Refuse,
+    Shutdown,
+}
+
+pub fn abort(status: &mut Status, unanswered: bool, cause: Cause) -> Bye
+    ensures closed { specs.is_closed status.new ≡ true }
+    ensures keeps { specs.Keeps status.old status.new }
+    ensures told { result ≡ types.turn-Bye.Shutdown → (specs.hears status.old ≡ true) × (unanswered ≡ false) }
+{
+    if status.is_closed() {
+        return Bye::Nothing;
+    }
+    let network = status.hears();
+    status.close(cause);
+    if unanswered {
+        Bye::Refuse
+    } else if network {
+        Bye::Shutdown
+    } else {
+        Bye::Silent
+    }
+}
+
+/// What leaves next.
+#[derive(Clone, Copy, Drop)]
+pub enum Leave {
+    /// Media, or else what this gives for a sender that has nothing.
+    Media,
+    KeepAlive,
+    /// The first packet of the control queue, if it has one.
+    Control,
+}
+
+/// The control queue goes first. `idle` says that the sender has nothing for now.
+pub fn leave(status: &Status, pacer: &Pacer, keepalive: &Timer, now: u128, quiet: bool, idle: bool) -> Leave
+    ensures media { result ≡ types.turn-Leave.Media → (quiet ≡ true) × (idle ≡ false) × (0 < pacer.now.credit) × (specs.is_closed status.now ≡ false) }
+    ensures keepalive { result ≡ types.turn-Leave.KeepAlive → (quiet ≡ true) × (specs.next keepalive.now ≤ now) × (specs.is_closed status.now ≡ false) }
+{
+    if !quiet || !status.sends() {
+        Leave::Control
+    } else if !idle && pacer.can_send() {
+        Leave::Media
+    } else if now >= keepalive.next() {
+        Leave::KeepAlive
+    } else {
+        Leave::Control
+    }
+}
+
+/// What a connection that sleeps waits for, apart from its timers.
+#[derive(Clone, Copy, Drop)]
+pub struct Needs {
+    /// When the sender has something to do.
+    pub send: Option<u128>,
+    /// When the next message is due.
+    pub message: Option<u128>,
+    /// A packet is missing.
+    pub lost: bool,
+    /// Packets arrived that no full ACK names yet.
+    pub unacked: bool,
+    pub waits: Waits,
+}
+
+/// When the connection next needs a turn: the earliest deadline whose state is there, so a quiet one
+/// sleeps until something is due.
+pub fn sleep(status: &Status, idle: &Timer, ack: &Timer, nak: &Timer, keepalive: &Timer, now: u128, needs: Needs) -> u128
+    ensures now { now ≤ result }
+    ensures sleeps {
+        specs.hears status.now ≡ true → now < specs.next idle.now → now < specs.next ack.now → now < specs.next nak.now
+        → (needs.waits.quiet ≡ true → now < specs.next keepalive.now)
+        → specs.After now needs.send → specs.After now needs.message → specs.Opened status.now
+        → now < result
+    }
+{
+    if status.is_closed() {
+        return now;
+    }
+    if let Some(deadline) = status.drain_by() {
+        return if needs.waits.drained { now } else { from(now, sooner(deadline, needs.message)) };
+    }
+    let at = idle.next();
+    let at = if needs.waits.quiet && status.sends() { least(at, keepalive.next()) } else { at };
+    let at = if needs.lost { least(at, nak.next()) } else { at };
+    let at = if needs.unacked { least(at, ack.next()) } else { at };
+    let at = if status.sends() { sooner(at, needs.send) } else { at };
+    let at = sooner(at, needs.message);
+    from(now, if status.opened() { at } else { sooner(at, status.next(now, needs.waits)) })
+}
+
+fn least(at: u128, other: u128) -> u128
+    ensures { result ≡ min at other }
+{
+    if other < at { other } else { at }
+}
+
+fn sooner(at: u128, other: Option<u128>) -> u128
+    ensures none { other ≡ None → result ≡ at }
+    ensures some { (time : _) → other ≡ Some time → result ≡ min at time }
+{
+    match other {
+        Some(other) => least(at, other),
+        None => at,
+    }
+}
+
+fn from(now: u128, at: u128) -> u128
+    ensures { result ≡ max now at }
+{
+    if at < now { now } else { at }
+}

@@ -1,0 +1,120 @@
+//! Where a packet goes, and the clocks of a call and a listener.
+use crate::clock::later;
+
+/// Where a packet goes.
+#[derive(Clone, Copy, Drop)]
+pub enum Route {
+    /// Someone else sent it.
+    Stranger,
+    /// A caller that still lacks our answer, so it can't know our socket id.
+    Repeat,
+    WrongSocket,
+    /// Media, against the one direction it was agreed to flow in.
+    Breach,
+    Take,
+}
+
+pub fn route(from_peer: bool, repeats: bool, socket: u32, dest: u32, media: bool, receives: bool) -> Route
+    ensures take { result ≡ types.engine-Route.Take → (from_peer ≡ true) × (dest ≡ socket) × (media ≡ true → receives ≡ true) }
+    ensures breach { result ≡ types.engine-Route.Breach → (from_peer ≡ true) × (dest ≡ socket) }
+{
+    if !from_peer {
+        Route::Stranger
+    } else if repeats && dest == 0 {
+        Route::Repeat
+    } else if socket != dest {
+        Route::WrongSocket
+    } else if media && !receives {
+        Route::Breach
+    } else {
+        Route::Take
+    }
+}
+
+/// How often a caller repeats its handshake, as libsrt's does.
+pub const RETRY: u128 = 100_000_000;
+/// How long it waits for the listener, as libsrt's `SRTO_CONNTIMEO` defaults to.
+pub const TIMEOUT: u128 = 3_000_000_000;
+
+/// From when a listener repeats an answer that it sent at `now`. The caller's repeats and those of
+/// its conclusion share one. Half the caller's interval is left for a delay and the jitter.
+pub fn answers_from(now: u128) -> u128
+    ensures { now < types.clock-END → now < result }
+{
+    later(now, RETRY / 2)
+}
+
+/// Whether to repeat the answer to one more handshake: only if it left, and not too soon after.
+pub fn answers(sent: bool, from: Option<u128>, now: u128) -> bool
+    ensures { result ≡ true → (sent ≡ true) × ((at : ℕ) × (from ≡ Some at) × (at ≤ now)) }
+{
+    match from {
+        Some(from) => sent && now >= from,
+        None => false,
+    }
+}
+
+/// The clocks of a call that the listener hasn't answered.
+#[derive(Clone, Copy, Drop)]
+pub struct Call {
+    pub retry: u128,
+    pub timeout: u128,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Turn { Wait, Repeat, Expire }
+
+pub fn call(now: u128) -> Call {
+    Call { retry: later(now, RETRY), timeout: later(now, TIMEOUT) }
+}
+
+pub fn wake_call(call: Call) -> u128
+    ensures { result ≡ min call.retry call.timeout }
+{
+    if call.retry < call.timeout { call.retry } else { call.timeout }
+}
+
+/// The next phase is its own first try. The time for the whole call stays as it was.
+pub fn proceed(call: Call, now: u128) -> Call
+    ensures timeout { result.timeout ≡ call.timeout }
+    ensures retry { now < types.clock-END → now < result.retry }
+{
+    Call { retry: later(now, RETRY), timeout: call.timeout }
+}
+
+pub fn turn(call: &mut Call, now: u128) -> Turn
+    ensures timeout { call.new.timeout ≡ call.old.timeout }
+    ensures expires { result ≡ types.engine-Turn.Expire ↔ call.old.timeout ≤ now }
+    ensures sleeps { call.old.timeout ≤ types.clock-END → result ≢ types.engine-Turn.Expire → now < min call.new.retry call.new.timeout }
+{
+    if now >= call.timeout {
+        return Turn::Expire;
+    }
+    if now < call.retry {
+        return Turn::Wait;
+    }
+    *call = proceed(*call, now);
+    Turn::Repeat
+}
+
+/// How long a SYN cookie stays valid: the bucket it was minted in and the next one.
+const BUCKET: u128 = 60_000_000_000;
+/// The answers a listener holds: one for each datagram that a single `recvmmsg` returns, at most
+/// Linux's `UIO_MAXIOV`.
+pub const REPLIES: usize = 1_024;
+
+pub fn bucket(start: u128, now: u128) -> u64 {
+    let count = now.saturating_sub(start) / BUCKET;
+    if count < 0xffff_ffff { count as u64 } else { 0xffff_ffff }
+}
+
+/// When a cookie of this bucket stops being accepted.
+pub fn cookie_expiry(start: u128, bucket: u64) -> u128 {
+    later(start, (bucket as u128 + 2) * BUCKET)
+}
+
+pub fn queues(replies: usize) -> bool
+    ensures { result ≡ true → replies + 1 ≤ types.engine-REPLIES }
+{
+    replies < REPLIES
+}

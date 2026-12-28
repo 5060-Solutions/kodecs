@@ -11,6 +11,8 @@ use crate::{
 	protocol::time::TimeBase,
 };
 
+/// Silence after which unanswered repairs slow down to this pace.
+const KEEPALIVE: Duration = crate::protocol::output::KEEPALIVE;
 const MILLIS: Duration = Duration::from_millis(1);
 const TSBPD: Duration = Duration::from_secs(2);
 
@@ -71,6 +73,29 @@ impl SendBuffer {
 
 	fn drain(&mut self, now: Instant) -> Vec<DataPacket> {
 		std::iter::from_fn(|| self.take(now)).collect()
+	}
+
+	fn burst(&self) -> usize {
+		self.window.burst()
+	}
+
+	fn has_packets_to_send(&self, now: Instant, closing: Option<Instant>) -> bool {
+		self.window.is_busy(now.nanos(), closing.map(Instant::nanos))
+	}
+
+	fn next_deadline(&self, now: Instant) -> Option<Instant> {
+		self.window.next_deadline(now.nanos()).map(Instant::from_nanos)
+	}
+
+	/// The earliest retransmission deadline.
+	fn next_rto(&self) -> Option<Instant> {
+		self.window.next_timeout().map(|(at, _)| Instant::from_nanos(at))
+	}
+
+	/// An ACK of nothing new that reports the RTT.
+	fn report_rtt(&mut self, rtt: Rtt) {
+		self.update_largest_acked_seq_number(SeqNumber(0), None, Some(rtt))
+			.unwrap();
 	}
 }
 
@@ -161,7 +186,7 @@ fn eviction_removes_retransmissions_and_bytes() {
 	buffer.push_data(first).unwrap();
 	buffer.take(Instant::ZERO).unwrap();
 	assert!(buffer.push_data(next.clone()).is_err());
-	assert_eq!(buffer.len_bytes(), next.wire_size());
+	assert_eq!(buffer.len_bytes(), next.wire_size() as u64);
 	buffer.take(Instant::ZERO).unwrap();
 	assert_eq!(buffer.take(at(TSBPD)).unwrap().seq_number, next.seq_number);
 	assert!(buffer.drop_too_late_packets(at(2 * TSBPD)).is_some());
@@ -201,15 +226,15 @@ fn rto_retransmit() {
 #[test]
 fn a_repeated_nak_spares_the_repair_in_flight() {
 	let mut buffer = SendBuffer::new(&new_settings(), None);
-	buffer.rtt = Rtt::new(TimeSpan::from_millis(50), TimeSpan::from_millis(2)).unwrap();
 	for n in 0..3 {
 		buffer.push_data(test_data_packet(n, false)).unwrap();
 	}
+	buffer.report_rtt(Rtt::new(TimeSpan::from_millis(50), TimeSpan::from_millis(2)).unwrap());
 	assert_eq!(buffer.drain(Instant::ZERO).len(), 3);
 	let nak = |buffer: &mut SendBuffer, ms: u32| {
 		buffer.add_to_loss_list([SeqNumber(1)].iter().collect()).count();
 		let packet = buffer.take(at(ms * MILLIS));
-		assert!(buffer.lost_list.is_empty());
+		assert_eq!(buffer.window.losses(), 0);
 		packet
 	};
 	assert_eq!(nak(&mut buffer, 10), Some(test_data_packet(1, true)));
@@ -294,9 +319,12 @@ fn only_unacknowledged_packets_count_as_dropped() {
 		buffer.push_data(test_data_packet(n, false)).unwrap();
 	}
 	buffer.drain(Instant::ZERO);
-	for _ in 0..4 {
-		buffer.pop_front();
-	}
+	// Too late for all but the last message.
+	let late = at(TSBPD + TSBPD / 4 + 3 * MILLIS + MILLIS / 2);
+	assert_eq!(
+		buffer.drop_too_late_packets(late),
+		Some((SeqNumber(0)..SeqNumber(4), wire(4)))
+	);
 	assert_eq!(
 		losses(&mut buffer),
 		[
@@ -327,8 +355,10 @@ fn only_unacknowledged_packets_count_as_dropped() {
 	);
 	assert_eq!(losses(&mut buffer)[1], (Dropped, SeqNumber(2)..SeqNumber(4)));
 
-	buffer.pop_front();
-	buffer.pop_front();
+	assert_eq!(
+		buffer.drop_too_late_packets(at(2 * TSBPD)),
+		Some((SeqNumber(4)..SeqNumber(6), wire(2)))
+	);
 	assert_eq!(
 		losses(&mut buffer)[1],
 		(Dropped, SeqNumber(2)..SeqNumber(6)),
@@ -359,8 +389,9 @@ fn loss_ranges_spanning_half_the_space() {
 			(Ignored, SeqNumber(5)..SeqNumber(2 + half))
 		]
 	);
-	assert_eq!(buffer.lost_list.iter().copied().collect::<Vec<_>>(), [2, 3, 4]);
-	buffer.lost_list.clear();
+	assert_eq!(buffer.window.losses(), 3);
+	let repairs = [2, 3, 4].map(|n| test_data_packet(n, true));
+	assert_eq!(buffer.drain(Instant::ZERO), repairs);
 
 	// Its start compares after the buffer's front and its end before the next to send, yet
 	// it never touches the buffer.
@@ -374,7 +405,7 @@ fn loss_ranges_spanning_half_the_space() {
 			(Ignored, start..SeqNumber(half + 5))
 		]
 	);
-	assert!(buffer.lost_list.is_empty());
+	assert_eq!(buffer.window.losses(), 0);
 }
 
 /// On close, an unacknowledged last packet whose retransmission timeout would miss the
@@ -387,7 +418,7 @@ fn closing_retries_the_tail_once() {
 	}
 	assert_eq!(buffer.drain(Instant::ZERO).len(), 2);
 	// The tail fills the window the peer granted.
-	buffer.apply_credit(SeqNumber(0), 1);
+	buffer.apply_credit(1);
 	assert_eq!(buffer.burst(), 0);
 
 	// Its timeout falls before a generous deadline, so the normal path retries it.
@@ -412,7 +443,7 @@ fn ack_credit_bounds_the_flow_window() {
 	for n in 0..4 {
 		assert_eq!(buffer.push_data(test_data_packet(n, false)), Ok(()));
 	}
-	buffer.apply_credit(SeqNumber(0), 2);
+	buffer.apply_credit(2);
 	let sent = buffer.drain(Instant::ZERO).len();
 	assert_eq!(sent, 2);
 	assert!(!buffer.has_packets_to_send(Instant::ZERO, None));
@@ -427,10 +458,10 @@ fn ack_credit_bounds_the_flow_window() {
 		.update_largest_acked_seq_number(SeqNumber(3), None, None)
 		.unwrap();
 	// No space still lets one packet probe for more.
-	buffer.apply_credit(SeqNumber(3), 0);
+	buffer.apply_credit(0);
 	assert!(buffer.has_packets_to_send(Instant::ZERO, None));
-	buffer.apply_credit(SeqNumber(2), u32::MAX);
-	assert_eq!(buffer.credit_limit, Some(SeqNumber(2) + SeqNumber::MAX_DIFF));
+	buffer.apply_credit(u32::MAX);
+	assert_eq!(buffer.burst(), 1, "all that waits");
 }
 
 #[test]
@@ -442,7 +473,7 @@ fn ack_credit_survives_evicting_the_unsent_packet() {
 		},
 		None,
 	);
-	buffer.apply_credit(SeqNumber(0), 1);
+	buffer.apply_credit(1);
 	buffer.push_data(test_data_packet(0, false)).unwrap();
 	buffer.push_data(test_data_packet(1, false)).unwrap();
 	assert!(buffer.push_data(test_data_packet(2, false)).is_err());
@@ -459,15 +490,14 @@ fn late_packets_drop_behind_a_full_window() {
 	let mut buffer = SendBuffer::new(&settings, None);
 	// What a Full ACK at the wire's limit reports.
 	let longest = TimeSpan::from_micros(i32::MAX);
-	buffer.rtt = Rtt::new(longest, longest).unwrap();
 	for n in 0..2 {
 		buffer.push_data(test_data_packet(n, false)).unwrap();
 	}
+	buffer.report_rtt(Rtt::new(longest, longest).unwrap());
 	assert_eq!(buffer.take(Instant::ZERO), Some(test_data_packet(0, false)));
-	buffer.apply_credit(SeqNumber(0), 1);
+	buffer.apply_credit(1);
 	assert_eq!(buffer.burst(), 0);
-	let rto = buffer.next_rto().map(|(rto, _)| rto);
-	assert_eq!(rto, Some(at(settings.peer_idle_timeout)), "capped");
+	assert_eq!(buffer.next_rto(), Some(at(settings.peer_idle_timeout)), "capped");
 
 	// 125% of the 2 s latency, a microsecond past which packet 0 is too late.
 	let expiry = at(TSBPD + TSBPD / 4 + Duration::from_micros(1));
@@ -493,7 +523,7 @@ fn startup_retry_observes_the_feedback_delay() {
 		let mut buffer = SendBuffer::new(&settings, None);
 		buffer.push_data(test_data_packet(0, false)).unwrap();
 		assert_eq!(buffer.drain(Instant::ZERO).len(), 1);
-		assert_eq!(buffer.next_rto().unwrap().0, at(320 * MILLIS));
+		assert_eq!(buffer.next_rto().unwrap(), at(320 * MILLIS));
 		buffer
 			.update_largest_acked_seq_number(SeqNumber(0), FullAckSeqNumber::new(1), Some(Rtt::initial(settings.rtt)))
 			.unwrap();
@@ -502,10 +532,10 @@ fn startup_retry_observes_the_feedback_delay() {
 		buffer.peer_received();
 		assert_eq!(buffer.drain(now).len(), 1);
 		let due = at((feedback + timeout) * MILLIS);
-		assert_eq!(buffer.next_rto().unwrap().0, due);
+		assert_eq!(buffer.next_rto().unwrap(), due);
 		assert!(buffer.take(at((feedback + timeout - 1) * MILLIS)).is_none());
 		assert!(buffer.take(due).is_some());
-		assert_eq!(buffer.next_rto().unwrap().0, at((feedback + timeout + 650) * MILLIS));
+		assert_eq!(buffer.next_rto().unwrap(), at((feedback + timeout + 650) * MILLIS));
 	}
 }
 
@@ -525,7 +555,7 @@ fn first_nak_repair_bounds_unmeasured_and_measured_rto() {
 			.unwrap();
 		buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count();
 		buffer.take(at(10 * MILLIS)).unwrap();
-		assert_eq!(buffer.next_rto().unwrap().0, at(70 * MILLIS));
+		assert_eq!(buffer.next_rto().unwrap(), at(70 * MILLIS));
 	}
 
 	// A measured low-variance RTT remains the tighter bound than a slower NAK turnaround.
@@ -538,7 +568,7 @@ fn first_nak_repair_bounds_unmeasured_and_measured_rto() {
 		.unwrap();
 	buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count();
 	buffer.take(at(100 * MILLIS)).unwrap();
-	assert_eq!(buffer.next_rto().unwrap().0, at(133 * MILLIS));
+	assert_eq!(buffer.next_rto().unwrap(), at(133 * MILLIS));
 
 	// Feedback above 100 ms is not clamped to the startup estimate.
 	let settings = ConnectionSettings {
@@ -554,7 +584,7 @@ fn first_nak_repair_bounds_unmeasured_and_measured_rto() {
 		.unwrap();
 	buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count();
 	buffer.take(at(400 * MILLIS)).unwrap();
-	assert_eq!(buffer.next_rto().unwrap().0, at(910 * MILLIS));
+	assert_eq!(buffer.next_rto().unwrap(), at(910 * MILLIS));
 }
 
 #[test]
@@ -569,12 +599,12 @@ fn non_nak_and_later_repairs_keep_normal_backoff() {
 	// An RTO retransmission does not use the NAK turnaround shortcut.
 	assert!(buffer.take(at(319 * MILLIS)).is_none());
 	assert!(buffer.take(at(320 * MILLIS)).is_some());
-	assert_eq!(buffer.next_rto().unwrap().0, at(650 * MILLIS));
+	assert_eq!(buffer.next_rto().unwrap(), at(650 * MILLIS));
 	// A third transmission backs off normally even when it follows a NAK.
 	buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count();
 	buffer.peer_received();
 	buffer.take(at(340 * MILLIS)).unwrap();
-	assert_eq!(buffer.next_rto().unwrap().0, at(990 * MILLIS));
+	assert_eq!(buffer.next_rto().unwrap(), at(990 * MILLIS));
 }
 
 /// A NAK can name an interior packet with no timeout of its own.
@@ -595,12 +625,12 @@ fn a_small_budget_preserves_repairs_and_allows_new_media() {
 	}
 	buffer.add_to_loss_list([SeqNumber(1)].iter().collect()).count();
 	for budget in [0, 5, 6] {
-		buffer.repair_budget = budget;
+		buffer.set_repair_budget(budget);
 		let before = buffer.clone();
 		assert_eq!(buffer.transmit(now, None, 21), Action::Leave);
 		assert_eq!(buffer, before, "larger segment untouched");
 	}
-	buffer.repair_budget = 5;
+	buffer.set_repair_budget(5);
 	let fresh = buffer.take(now).unwrap();
 	assert_eq!(fresh.seq_number, SeqNumber(3));
 	assert!(!fresh.retransmitted);
@@ -610,7 +640,7 @@ fn a_small_budget_preserves_repairs_and_allows_new_media() {
 
 	// Both the pending NAK and a new one can be honored before the RTO.
 	buffer.add_to_loss_list([SeqNumber(2)].iter().collect()).count();
-	buffer.repair_budget = 12;
+	buffer.set_repair_budget(12);
 	let sent = buffer.drain(now);
 	assert_eq!(sent.iter().map(|p| p.seq_number.0).collect::<Vec<_>>(), [1, 2]);
 	assert!(sent.iter().all(|packet| packet.retransmitted));
@@ -628,11 +658,11 @@ fn a_saturated_timeout_can_only_fire_once() {
 		})
 		.unwrap();
 	assert!(!buffer.take(end.saturating_sub(MILLIS)).unwrap().retransmitted);
-	buffer.repair_budget = 0;
+	buffer.set_repair_budget(0);
 	assert_eq!(buffer.take(end), None);
-	buffer.repair_budget = 6;
+	buffer.set_repair_budget(6);
 	assert!(buffer.take(end).unwrap().retransmitted);
-	buffer.repair_budget = 6;
+	buffer.set_repair_budget(6);
 	assert_eq!(buffer.take(end), None);
 }
 
@@ -645,7 +675,9 @@ fn feedback_resumes_timed_repairs_after_silence() {
 	assert_eq!(buffer.drain(Instant::ZERO).len(), 3);
 	let now = at(100 * MILLIS);
 	assert_eq!(buffer.drain(now), [test_data_packet(0, true)]);
-	buffer.pop_front();
+	buffer
+		.update_largest_acked_seq_number(SeqNumber(1), None, None)
+		.unwrap();
 	assert_eq!(buffer.next_deadline(now), Some(now.saturating_add(KEEPALIVE)));
 	buffer.peer_received();
 	assert_eq!(
@@ -662,7 +694,7 @@ fn quiet_before_sending_is_not_unanswered_media() {
 		buffer.push_data(test_data_packet(n, false)).unwrap();
 	}
 	assert_eq!(buffer.drain(start).len(), 2);
-	let due = start.saturating_add(buffer.retransmission_timeout(1));
+	let due = buffer.next_rto().unwrap();
 	assert_eq!(
 		buffer.drain(due),
 		[test_data_packet(0, true), test_data_packet(1, true)]

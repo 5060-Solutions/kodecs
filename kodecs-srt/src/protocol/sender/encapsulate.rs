@@ -1,6 +1,6 @@
 use bytes::Bytes;
 
-use crate::{connection::ConnectionSettings, options::PacketSize, packet::*};
+use crate::{api, connection::ConnectionSettings, options::PacketSize, packet::*};
 
 #[derive(Debug)]
 pub(super) struct Encapsulation {
@@ -28,7 +28,8 @@ impl Encapsulation {
 			timestamp,
 			message_number: self.next_message_number.increment(),
 			remaining: data,
-			packet_location: PacketLocation::FIRST,
+			first: true,
+			last: false,
 			remote_socket_id: self.remote_socket_id,
 			max_packet_size: self.max_packet_size,
 			next_sequence_number: &mut self.next_sequence_number,
@@ -41,7 +42,8 @@ struct MessageEncapsulationIterator<'a> {
 	remote_socket_id: SocketId,
 	max_packet_size: PacketSize,
 	remaining: Bytes,
-	packet_location: PacketLocation,
+	first: bool,
+	last: bool,
 	message_number: MsgNumber,
 	timestamp: TimeStamp,
 }
@@ -50,20 +52,14 @@ impl<'a> Iterator for MessageEncapsulationIterator<'a> {
 	type Item = DataPacket;
 
 	fn next(&mut self) -> Option<Self::Item> {
-		if self.packet_location.contains(PacketLocation::LAST) {
+		if self.last {
 			return None;
 		}
-
-		let (payload, message_loc) = if self.remaining.len() > self.max_packet_size.into() {
-			let payload = self.remaining.split_to(self.max_packet_size.into());
-			let packet_location = self.packet_location;
-			self.packet_location = PacketLocation::MIDDLE;
-			(payload, packet_location)
-		} else {
-			let payload = self.remaining.split_to(self.remaining.len());
-			self.packet_location |= PacketLocation::LAST;
-			(payload, self.packet_location)
-		};
+		let piece = api::fragment(self.remaining.len(), self.max_packet_size.into(), self.first);
+		let payload = self.remaining.split_to(piece.size);
+		let message_loc = PacketLocation::from_bits_truncate(piece.location);
+		self.first = false;
+		self.last = message_loc.contains(PacketLocation::LAST);
 
 		Some(DataPacket {
 			dest_sockid: self.remote_socket_id,

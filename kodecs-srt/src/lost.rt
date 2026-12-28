@@ -1,0 +1,78 @@
+//! The places that are missing, in runs that were found missing together and are reported together.
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Loss {
+    /// One past the last missing packet.
+    pub end: u64,
+    /// When it was last reported.
+    pub since: u128,
+}
+
+/// The last run that starts before `at`.
+fn before(lost: &BTreeMap<u64, Loss>, at: u64) -> Option<(u64, Loss)>
+    ensures { result ≡ specs.last_below at lost.now }
+    ensures before { (run : _) → result ≡ Some run → run.0 < at }
+{
+    let (&first, &loss) = lost.range(..at).next_back()?;
+    Some((first, loss))
+}
+
+/// The first missing place.
+pub(crate) fn first(lost: &BTreeMap<u64, Loss>) -> Option<u64>
+    ensures { result ≡ specs.first_lost lost.now }
+{
+    let (&first, _) = lost.first_key_value()?;
+    Some(first)
+}
+
+/// Whether a place is missing.
+pub(crate) fn has(lost: &BTreeMap<u64, Loss>, at: u64) -> bool {
+    match before(lost, at.saturating_add(1)) {
+        Some((_, loss)) => at < loss.end,
+        None => false,
+    }
+}
+
+/// Adds a run where nothing is missing yet.
+pub(crate) fn add(lost: &mut BTreeMap<u64, Loss>, first: u64, loss: Loss)
+    requires { first < loss.end }
+    ensures {
+        (low high : ℕ) → specs.Runs low high lost.old → specs.Clear first loss.end lost.old → low ≤ first → loss.end < high
+        → specs.Runs low high lost.new
+    }
+{
+    lost.insert(first, loss);
+}
+
+/// Stops waiting for the places from `from` up to `to`. Gives how many of them were missing.
+pub(crate) fn take(lost: &mut BTreeMap<u64, Loss>, from: u64, to: u64) -> u64
+    requires { from < to }
+    ensures runs { (low high : ℕ) → specs.Runs low high lost.old → specs.Runs low high lost.new }
+    ensures apart { (low high : ℕ) → specs.Runs low high lost.old → specs.Apart from to lost.new }
+{
+    if lost.is_empty() {
+        return 0;
+    }
+    let mut count: u64 = 0;
+    let mut below = to;
+    // Going backwards, the run that starts before the range is the last one to reach into it.
+    'below: while let Some((first, loss)) = before(lost, below) {
+        if loss.end <= from {
+            return count;
+        }
+        lost.remove(&first);
+        if loss.end > to {
+            lost.insert(to, loss);
+        }
+        let start = if first < from { from } else { first };
+        let end = if loss.end < to { loss.end } else { to };
+        count = count.saturating_add(end.saturating_sub(start));
+        if first < from {
+            lost.insert(first, Loss { end: from, since: loss.since });
+            return count;
+        }
+        below = first;
+    }
+    count
+}

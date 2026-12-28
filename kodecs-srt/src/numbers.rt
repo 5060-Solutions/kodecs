@@ -20,7 +20,9 @@ pub fn clock_sub(value: u32, offset: u32) -> u32
 }
 
 /// Signed shortest-path timestamp difference, in microseconds.
-pub fn timestamp_diff(left: u32, right: u32) -> i32 {
+pub fn timestamp_diff(left: u32, right: u32) -> i32
+    ensures { result ≡ specs.signed ((left + 2 ^ 32 - right) % (2 ^ 32)) }
+{
     clock_sub(left, right).cast_signed()
 }
 

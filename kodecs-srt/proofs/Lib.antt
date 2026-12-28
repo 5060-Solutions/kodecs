@@ -1,4 +1,32 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+pub mod Answers
+pub mod Lost
+pub mod Queue
+pub mod Ring
+pub mod Store
+pub mod Window
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, drop_next, take_next
+from Rattle.kodecs_srt.crate.proofs.Lost use
+    apart_before, apart_inserted, apart_none, apart_split, below_found, below_less, clear_inserted, clear_narrow, clear_removed,
+    done_all, done_inserted, done_removed, runs_clear, runs_empty, runs_from, runs_inserted, runs_more, runs_removed, runs_since
+from Rattle.kodecs_srt.crate.proofs.Queue use all_counted, count_append, count_le, count_removed, count_set
+from Rattle.kodecs_srt.crate.proofs.Store use checked_more, checked_none, checked_same, whole_same
+from Rattle.kodecs_srt.crate.proofs.Window use
+    ascend_append, ascend_set, drop_head, ends_append, ends_set, nothing_fits, payloads_append, payloads_set, small_append, small_set, small_total, within_altered, within_first,
+    within_more, within_removed
+from Rattle.kodecs_srt.crate.proofs.Ring use
+    at_other, at_same, flat_appended, held_none, held_most, held_over, held_set, held_unset, in_pages_appended, in_pages_set, none_held
+from native.List use get_elem?-eq-none, set-set
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, get_elem?-eq-none, at_set_same, drop_next, take_next,
+    all_counted, count_append, count_le, count_removed, count_set,
+    ascend_append, ascend_set, drop_head, ends_append, ends_set, nothing_fits, payloads_append, payloads_set, small_append, small_set, small_total, within_altered, within_first,
+    within_more, within_removed,
+    at_other, at_same, flat_appended, held_none, held_most, held_over, held_set, held_unset, in_pages_appended, in_pages_set, none_held, set-set, checked_more, checked_none, checked_same, whole_same,
+    apart_before, apart_inserted, apart_none, apart_split, below_found, below_less, clear_inserted, clear_narrow, clear_removed,
+    done_all, done_inserted, done_removed, runs_clear, runs_empty, runs_from, runs_inserted, runs_more, runs_removed, runs_since)

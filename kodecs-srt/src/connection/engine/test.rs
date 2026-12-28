@@ -42,7 +42,7 @@ impl Engine {
 		} else if let Some(data) = self.next_data(now) {
 			ReleaseData(data)
 		} else {
-			WaitForData(self.next_timer(now, true) - now)
+			WaitForData(self.next_timer(now, None) - now)
 		}
 	}
 
@@ -253,7 +253,7 @@ fn idle_ends_network_input_while_local_playout_drains() {
 		c.hear(idle, media(SeqNumber(1), b"expired"));
 		assert_eq!(c.stats.rx_unique_data, 1);
 		let release = now.saturating_add(latency);
-		assert_eq!(c.next_timer(idle, true), release);
+		assert_eq!(c.next_timer(idle, None), release);
 		assert!(c.next_data(idle).is_none());
 		assert_eq!(c.next_data(release).unwrap().1, &b"final"[..]);
 		assert!(c.ends_by(release));
@@ -285,7 +285,7 @@ fn a_silent_peer_leaves_only_deliverable_media_to_drain() {
 		assert_eq!(c.close_cause(), Some(Reason::PeerIdle));
 		assert_eq!(c.stats.rx_dropped_data, 2);
 		let release = now.saturating_add(latency);
-		assert_eq!(c.next_timer(idle, true), release);
+		assert_eq!(c.next_timer(idle, None), release);
 		assert_eq!(c.next_data(release).unwrap().1, &b"whole"[..]);
 		assert!(c.next_data(release).is_none());
 		assert!(c.ends_by(release));
@@ -315,7 +315,7 @@ fn a_lost_socket_and_an_abort_have_distinct_causes() {
 	assert_eq!(c.close_cause(), Some(Reason::Socket));
 
 	let mut c = Engine::new(new_connection(now));
-	c.abort(now, Reason::Aborted);
+	c.abort(now, api::Cause::Aborted);
 	assert!(!c.is_open());
 	assert_eq!(c.close_cause(), Some(Reason::Aborted));
 }
@@ -421,8 +421,8 @@ fn a_full_driver_sleeps_through_a_waiting_message() {
 
 	let now = now.saturating_add(TSBPD * 2);
 	receiver.run_timers(now);
-	assert_eq!(receiver.next_timer(now, true), now, "the message is due");
-	assert!(receiver.next_timer(now, false) > now);
+	assert_eq!(receiver.next_timer(now, None), now, "the message is due");
+	assert!(receiver.next_timer(now, Some(now)) > now);
 	assert!(receiver.next_data(now).is_some());
 }
 
@@ -619,7 +619,7 @@ fn a_quiet_connection_sleeps_between_keepalives() {
 	while now < start.saturating_add(Duration::from_secs(30)) {
 		c.run_timers(now);
 		while c.next_packet(now).is_some() {}
-		let next = c.next_timer(now, true);
+		let next = c.next_timer(now, None);
 		assert!(next > now, "spun at {now:?}");
 		now = next;
 		wakes += 1;
@@ -653,7 +653,7 @@ fn a_nak_fits_the_negotiated_segment() {
 		}) = packet
 		{
 			assert!(packet.wire_size() <= largest, "{} bytes", packet.wire_size());
-			reported += losses.iter_compressed().count();
+			reported += losses.words().len();
 		}
 	}
 	assert_eq!(reported, 1456 / 4, "one full NAK this period");
@@ -822,7 +822,7 @@ fn a_split_driver_keeps_pacing_after_idling() {
 	assert_eq!(sent(&mut c, frame), Timers::BURST as usize);
 	assert_eq!(sent(&mut c, frame), 0);
 	let next = frame.saturating_add(Duration::from_micros(40));
-	assert_eq!(c.next_timer(frame, true), next);
+	assert_eq!(c.next_timer(frame, None), next);
 	assert_eq!(sent(&mut c, next), 4);
 }
 
@@ -942,7 +942,8 @@ fn both_handshake_paths_share_one_throttled_reply() {
 		response: Box::new(Handshake(response)),
 	};
 	let mut c = Engine::new(config);
-	let retry = super::super::dial::RETRY / 2;
+	// Half the interval at which a caller repeats its handshake.
+	let retry = Duration::from_millis(50);
 	for round in 0..3 {
 		let now = start.saturating_add(round * retry);
 		for id in [SocketId(0), local_sockid()].into_iter().cycle().take(100) {
@@ -992,10 +993,10 @@ fn blocked_timeout_does_not_spin_or_postpone_keepalive() {
 	let deadline = sent.saturating_add(Duration::from_secs(1));
 	let mut buf = Vec::new();
 	let rto = sent.saturating_add(2 * Timers::SYN);
-	assert_eq!(c.next_timer(sent, true), rto);
+	assert_eq!(c.next_timer(sent, None), rto);
 	c.run_timers(rto);
 	assert_eq!(c.transmit(rto, 0, usize::MAX, &mut buf), None);
-	assert_eq!(c.next_timer(rto, true), deadline);
+	assert_eq!(c.next_timer(rto, None), deadline);
 	c.run_timers(deadline);
 	assert_eq!(c.transmit(deadline, 0, usize::MAX, &mut buf), Some(0));
 	assert_matches!(
@@ -1060,7 +1061,7 @@ fn repairs_alone_wake_for_a_batch() {
 		}),
 	);
 	assert_eq!(drain(&mut c, now), 6);
-	assert_eq!(c.next_timer(now, true), now.saturating_add(tick));
+	assert_eq!(c.next_timer(now, None), now.saturating_add(tick));
 	assert_eq!(drain(&mut c, now.saturating_add(tick)), 6);
 	assert_eq!(c.stats.tx_retransmit_data, 12);
 }
@@ -1087,7 +1088,7 @@ fn blocked_repairs_leave_no_backlog_credit_for_fresh_media() {
 		}),
 	);
 	assert_eq!(c.transmit(now, 0, usize::MAX, &mut Vec::new()), None);
-	assert_eq!(c.next_timer(now, true), Instant::from_elapsed(2 * Timers::SYN));
+	assert_eq!(c.next_timer(now, None), Instant::from_elapsed(2 * Timers::SYN));
 	let now = now.saturating_add(4 * MILLIS);
 	queue(&mut c, now);
 	assert_eq!(drain(&mut c, now), Timers::BURST as usize);
@@ -1113,7 +1114,7 @@ fn a_refill_sends_pending_and_new_naks_before_timeout() {
 	let mut buf = Vec::new();
 	assert_eq!(c.transmit(now, 0, usize::MAX, &mut buf), None);
 	c.hear(now, nak(1));
-	assert_eq!(c.next_timer(now, true), Instant::from_elapsed(2 * Timers::SYN));
+	assert_eq!(c.next_timer(now, None), Instant::from_elapsed(2 * Timers::SYN));
 	for seq in [1, 2] {
 		buf.clear();
 		assert_eq!(c.transmit(now, 4, usize::MAX, &mut buf), Some(4));

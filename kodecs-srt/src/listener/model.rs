@@ -121,6 +121,10 @@ struct Run {
 	late_admitted: bool,
 }
 
+fn identity(caller: &api::Caller) -> super::Caller {
+	(SocketId(caller.socket), SeqNumber::new_truncate(caller.sequence))
+}
+
 impl Run {
 	fn new() -> Self {
 		Self {
@@ -161,16 +165,22 @@ impl Run {
 	}
 
 	/// The listener's sessions at [`CALLER`].
-	fn sessions(&self) -> impl Iterator<Item = &Session> {
+	fn sessions(&self) -> impl Iterator<Item = api::Caller> {
 		self.listener
 			.callers
 			.get(&CALLER)
 			.into_iter()
-			.flat_map(|address| &address.slots)
-			.filter_map(|slot| match slot {
-				Slot::Live(session) => Some(&**session),
-				Slot::Retired { .. } => None,
-			})
+			.flat_map(|address| address.all())
+			.filter(|caller| caller.stage != api::Stage::Retired)
+	}
+
+	/// The session `packet` reaches. It arrives at the origin, so the session is heard no later for it.
+	fn route(&mut self, packet: &Packet) -> Option<ConnectionId> {
+		let (generation, _) = self.listener.hear(CALLER, packet, Instant::ZERO)?;
+		Some(ConnectionId {
+			remote: CALLER,
+			generation,
+		})
 	}
 
 	/// The session each answered caller other than `sender` reaches, by the probe that does.
@@ -178,7 +188,7 @@ impl Run {
 		let probes: Vec<_> = self.probes.iter().filter(|(c, _)| *c != sender).cloned().collect();
 		probes
 			.into_iter()
-			.filter_map(|(_, probe)| Some((self.listener.route(CALLER, &probe)?.id, probe)))
+			.filter_map(|(_, probe)| Some((self.route(&probe)?, probe)))
 			.collect()
 	}
 
@@ -219,7 +229,7 @@ impl Run {
 				// Each caller has its own session, so a conclusion, however late and from whichever
 				// caller, leaves every other caller the listener answered reaching its own.
 				for (id, probe) in held {
-					if self.listener.route(CALLER, &probe).map(|s| s.id) != Some(id) {
+					if self.route(&probe) != Some(id) {
 						Self::require(cx, false, "ConclusionDisplacesAnsweredCaller");
 					}
 				}
@@ -274,8 +284,11 @@ impl Run {
 			assert_eq!(incoming.remote(), CALLER);
 			let id = incoming.id;
 			self.unanswered.insert(id, incoming);
-			let session = self.sessions().find(|session| session.id == id).expect("it waits");
-			self.asked(id, self.caller(session.caller), cx);
+			let session = self
+				.sessions()
+				.find(|caller| caller.generation == id.generation)
+				.expect("it waits");
+			self.asked(id, self.caller(identity(&session)), cx);
 		}
 		self.send();
 	}
@@ -506,7 +519,7 @@ fn handshakes() {
 		.cover("restarted", |_, run| {
 			run.opened[0].is_some()
 				&& run.callers.len() == CALLERS
-				&& run.sessions().any(|s| s.caller == run.callers[1].identity)
+				&& run.sessions().any(|s| identity(&s) == run.callers[1].identity)
 		})
 		// Caller 0 concludes, restarts as caller 1, which the listener answers, then caller 0's
 		// conclusion arrives.

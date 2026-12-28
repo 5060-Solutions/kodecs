@@ -4,19 +4,18 @@ mod encapsulate;
 #[cfg(test)]
 mod model;
 
-use std::{convert::TryFrom, time::Duration};
-
-use crate::Instant;
+use std::time::Duration;
 
 use bytes::Bytes;
 
 use crate::{
+	Instant, api,
 	connection::ConnectionSettings,
 	options::*,
 	packet::*,
 	protocol::{
 		output::Output,
-		time::{DRIFT_DEVIATION_TOLERANCE, TimeBase, Timers},
+		time::{TimeBase, Timers},
 	},
 	settings::CipherSettings,
 	statistics::SocketStatistics,
@@ -43,7 +42,7 @@ impl Sender {
 			latest_origin: None,
 			encapsulation: Encapsulation::new(settings),
 			send_buffer: SendBuffer::new(settings, cipher),
-			congestion_control: SenderCongestionControl::default(),
+			congestion_control: SenderCongestionControl::new(),
 		}
 	}
 
@@ -55,24 +54,18 @@ impl Sender {
 	/// Allow for one-way delay and the receiver's clock tolerance.
 	pub(crate) fn playout_deadline(&self, latency: Duration) -> Option<Instant> {
 		let origin = self.latest_origin?;
-		let margin = self.send_buffer.rtt().mean_as_duration() / 2 + DRIFT_DEVIATION_TOLERANCE.as_duration();
-		Some(origin.saturating_add(latency).saturating_add(margin))
+		let at = api::played(origin.nanos(), latency.as_nanos(), self.send_buffer.rtt().0);
+		Some(Instant::from_nanos(at))
 	}
 
 	pub(crate) fn ready(&self) -> u32 {
 		self.send_buffer.ready()
 	}
 
-	/// Whether the pacing timer has work at `now`, given the sender's drain `deadline` once
-	/// closing.
-	pub(crate) fn has_packets_to_send(&self, now: Instant, deadline: Option<Instant>) -> bool {
-		self.send_buffer.has_packets_to_send(now, deadline)
-	}
-
-	/// The earliest retransmission timeout or late packet drop, which the pacing timer serves
-	/// once it passes.
-	pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
-		self.send_buffer.next_deadline(now)
+	/// When the sender next has something to do: work for `pacer`, a retransmission timeout, or a
+	/// late packet drop, given its drain deadline once `closing`.
+	pub(crate) fn wake(&self, pacer: &api::Pacer, now: Instant, closing: Option<Instant>) -> Option<Instant> {
+		self.send_buffer.wake(pacer, now, closing)
 	}
 
 	pub(crate) fn initial_period(size: PacketSize) -> Duration {
@@ -84,7 +77,7 @@ impl Sender {
 	}
 
 	pub(crate) fn set_repair_budget(&mut self, budget: u64) {
-		self.send_buffer.repair_budget = budget;
+		self.send_buffer.set_repair_budget(budget);
 	}
 
 	pub(crate) fn transmit(&mut self, now: Instant, closing: Option<Instant>, room: usize) -> Action<'_> {
@@ -92,15 +85,15 @@ impl Sender {
 	}
 
 	pub(crate) fn tx_buffered_time(&self) -> Duration {
-		self.send_buffer.duration()
+		Duration::from_micros(self.send_buffer.duration().into())
 	}
 
 	pub(crate) fn tx_buffered_packets(&self) -> u64 {
-		u64::try_from(self.send_buffer.len()).unwrap()
+		self.send_buffer.len() as u64
 	}
 
 	pub(crate) fn tx_buffered_bytes(&self) -> u64 {
-		u64::try_from(self.send_buffer.len_bytes()).unwrap()
+		self.send_buffer.len_bytes()
 	}
 
 	#[cfg(any(test, feature = "fuzz"))]
@@ -190,9 +183,7 @@ impl<'a> SenderContext<'a> {
 			self.stats.tx_average_rtt = Some(self.sender.send_buffer.rtt().mean_as_duration());
 		}
 		if let Some(stats) = ack.statistics() {
-			self.sender
-				.send_buffer
-				.apply_credit(ack.ack_number(), stats.buffer_available);
+			self.sender.send_buffer.apply_credit(stats.buffer_available);
 		}
 		self.timers.trim_snd(self.sender.ready());
 		if let Some(full_ack) = full_ack {

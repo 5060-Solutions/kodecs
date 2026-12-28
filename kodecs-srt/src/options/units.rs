@@ -1,7 +1,6 @@
 use std::{
 	fmt,
-	ops::{Add, Deref, Div, Mul, Sub},
-	time::Duration,
+	ops::{Add, Deref, Mul, Sub},
 };
 
 macro_rules! unit {
@@ -47,27 +46,3 @@ impl From<PacketCount> for usize {
 		value.0 as usize
 	}
 }
-
-unit!(DataRate, "bytes/s");
-
-unit!(PacketRate, "packets/s");
-
-impl Div<PacketRate> for DataRate {
-	type Output = PacketSize;
-
-	/// The mean packet size, zero at no packet rate.
-	fn div(self, rhs: PacketRate) -> Self::Output {
-		PacketSize(crate::api::mean_size(self.0, rhs.0))
-	}
-}
-
-impl DataRate {
-	/// The time between packets of `size` at this rate in whole microseconds, or `None` for zero
-	/// throughput or less than one microsecond.
-	pub(crate) fn period(self, size: PacketSize) -> Option<Duration> {
-		crate::api::period(self.0, size.0).map(Duration::from_micros)
-	}
-}
-
-#[cfg(test)]
-mod test;

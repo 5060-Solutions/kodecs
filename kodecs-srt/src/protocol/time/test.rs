@@ -4,6 +4,25 @@ use super::*;
 
 use crate::packet::TimeSpan;
 
+impl Default for Rtt {
+	fn default() -> Self {
+		Self(api::Rtt {
+			mean: 10_000,
+			variance: 1_000,
+		})
+	}
+}
+
+impl Rtt {
+	fn update(&mut self, sample: TimeSpan) {
+		self.0 = api::smooth(self.0, sample.as_micros().try_into().unwrap());
+	}
+
+	fn variance_as_duration(&self) -> Duration {
+		self.variance().as_duration()
+	}
+}
+
 proptest! {
 	#[test]
 	fn nak(simulated_rtt in 0i32..500_000) {
@@ -110,7 +129,7 @@ fn idle_credit_is_bounded_and_spent_once() {
 		timers.advance_snd(now, 0);
 		assert!(!timers.can_send());
 		let next = now.saturating_add(period);
-		assert_eq!(timers.next_snd(now, 1), next);
+		assert_eq!(timers.snd.wake(now.nanos(), 1), next.nanos());
 		timers.advance_snd(next, 0);
 		timers.sent();
 		assert!(!timers.can_send());

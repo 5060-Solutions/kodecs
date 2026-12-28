@@ -15,6 +15,8 @@ use super::Reason;
 use crate::{
 	Instant,
 	access::CoreRejectReason,
+	api,
+	instant::duration,
 	options::*,
 	packet::*,
 	protocol::{
@@ -198,8 +200,8 @@ impl Engine {
 	/// Append a single UDP payload that fits the current segment. Return
 	/// the repair bytes charged to this batch, or None to end it.
 	pub(super) fn transmit(&mut self, now: Instant, budget: u64, room: usize, buf: &mut Vec<u8>) -> Option<u64> {
-		if self.takes_input() && self.timers.peer_idle_expired(now) {
-			self.on_peer_idle_timeout(now);
+		if let api::Hear::Silent = self.status.hear(now, &self.timers) {
+			self.on_silence(now);
 		}
 		if let Some(response) = self.handshake.take_unsent() {
 			self.output.send_control_first(now, response);
@@ -214,12 +216,18 @@ impl Engine {
 		sent
 	}
 
+	/// What leaves next. `idle` says that the sender has nothing for now.
+	fn leave(&self, now: Instant, idle: bool) -> api::Leave {
+		self.status.leave(now, &self.timers, &self.output, idle)
+	}
+
 	fn write_packet(&mut self, now: Instant, room: usize, buf: &mut Vec<u8>) -> Option<u64> {
-		if self.output.is_empty() && self.status.sending() && self.timers.can_send() {
+		let mut next = self.leave(now, false);
+		if let api::Leave::Media = next {
 			match self.sender.transmit(now, self.status.sender_deadline(), room) {
 				MediaAction::Leave => return None,
 				MediaAction::Idle => {}
-				MediaAction::Close => self.abort(now, Reason::Protocol),
+				MediaAction::Close => self.abort(now, api::Cause::Protocol),
 				MediaAction::Announce(km) => self.output.send_control(
 					now,
 					ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(Box::new(km))),
@@ -244,8 +252,9 @@ impl Engine {
 					return Some(0);
 				}
 			}
+			next = self.leave(now, true);
 		}
-		if self.output.is_empty() && self.status.sending() && now >= self.output.next_keepalive() {
+		if let api::Leave::KeepAlive = next {
 			self.output.send_control(now, ControlTypes::KeepAlive);
 		}
 		let control = self.output.next_packet()?;
@@ -266,7 +275,9 @@ impl Engine {
 			}
 			ControlTypes::Nak(_) => self.stats.tx_nak += 1,
 			ControlTypes::Ack2(_) => self.stats.tx_ack2 += 1,
-			ControlTypes::Handshake(_) => self.handshake_retry = Some(now.saturating_add(super::dial::RETRY / 2)),
+			ControlTypes::Handshake(_) => {
+				self.handshake_retry = Some(Instant::from_nanos(api::answers_from(now.nanos())))
+			}
 			_ => {}
 		}
 		self.debug(now, "send", &packet);
@@ -322,89 +333,80 @@ impl Engine {
 	}
 
 	/// When the connection next needs a turn: the earliest deadline it schedules, each from the
-	/// state that arms it, so a quiet connection sleeps until something is due. A driver with no
-	/// room for released data passes `releasing: false`, so a message waiting for that room
-	/// doesn't wake it until then.
-	pub(crate) fn next_timer(&self, now: Instant, releasing: bool) -> Instant {
-		if !self.is_open() {
-			return now;
+	/// state that arms it, so a quiet connection sleeps until something is due. A message that was
+	/// already due when the driver last asked for one waits for the driver's room, so it doesn't
+	/// wake it: `offered` is when that was.
+	pub(crate) fn next_timer(&self, now: Instant, offered: Option<Instant>) -> Instant {
+		let sending = self.status.sending();
+		let needs = api::Needs {
+			send: sending
+				.then(|| self.sender.wake(&self.timers.snd, now, self.status.sender_deadline()))
+				.flatten()
+				.map(Instant::nanos),
+			message: self
+				.next_release()
+				.filter(|&release| Some(release) > offered)
+				.map(Instant::nanos),
+			lost: self.receiver.has_loss(),
+			unacked: self.receiver.arq.unacked_packet_count() > 0,
+			waits: self.waits(),
+		};
+		self.status.sleep(now, &self.timers, &self.output, needs)
+	}
+
+	/// What closing waits for.
+	fn waits(&self) -> api::Waits {
+		let quiet = self.output.is_empty();
+		api::Waits {
+			playout: self.sender_playout().map(Instant::nanos),
+			flushed: self.sender.is_flushed() && quiet,
+			drained: self.receiver.is_drained(),
+			quiet,
 		}
-		let next_message = releasing
-			.then(|| self.receiver.arq.next_message_release_time())
-			.flatten();
-		if let Some(deadline) = self.status.local_drain_deadline() {
-			if self.receiver.is_drained() {
-				return now;
-			}
-			return next_message.map_or(deadline, |release| release.min(deadline)).max(now);
-		}
-		let busy = self.status.sending() && self.sender.has_packets_to_send(now, self.status.sender_deadline());
-		let deadlines = [
-			Some(self.timers.next_peer_idle()),
-			(self.status.sending() && self.output.is_empty()).then(|| self.output.next_keepalive()),
-			self.receiver.has_loss().then(|| self.timers.next_nak()),
-			(self.receiver.arq.unacked_packet_count() > 0).then(|| self.timers.next_full_ack()),
-			busy.then(|| self.timers.next_snd(now, self.sender.ready())),
-			// A due deadline makes the sender busy, so pacing then decides when it is served.
-			(self.status.sending() && !busy)
-				.then(|| self.sender.next_deadline(now))
-				.flatten(),
-			next_message,
-			self.status.next_check(
-				now,
-				self.sender_playout(),
-				self.sender.is_flushed(),
-				self.receiver.is_drained(),
-				self.output.is_empty(),
-			),
-		];
-		deadlines
-			.into_iter()
-			.flatten()
-			.min()
-			.map_or(now, |deadline| deadline.max(now))
 	}
 
 	/// Run the timers due at `now`.
 	pub(crate) fn run_timers(&mut self, now: Instant) {
-		if !self.is_open() {
-			return;
+		let mut turn = self.begin(now);
+		if let api::Begin::Silent = turn {
+			self.on_silence(now);
+			turn = self.begin(now);
 		}
-		if self.timers.peer_idle_expired(now) && self.status.local_drain_deadline().is_none() {
-			self.on_peer_idle_timeout(now);
-		}
-		if self.status.local_drain_deadline().is_some() {
-			if self
-				.status
-				.check_receive_close_timeout(now, self.receiver.is_drained(), self.settings.local_sockid)
-			{
-				self.receiver().on_close_timeout();
-			}
-			return;
-		}
-		if self.timers.check_full_ack(now).is_some() {
+		let (full_ack, nak) = match turn {
+			api::Begin::Over | api::Begin::Silent => return,
+			api::Begin::Draining(drained) => return self.on_drained(drained),
+			api::Begin::Report(full_ack, nak) => (full_ack, nak),
+		};
+		if full_ack {
 			self.receiver().on_full_ack_event(now);
 		}
-		if self.timers.check_nak(now).is_some() {
+		if nak {
 			self.receiver().on_nak_event(now);
 		}
 		self.sender().expire(now);
-		self.timers.advance_snd(now, self.sender.ready());
-
-		if self
-			.status
-			.check_receive_close_timeout(now, self.receiver.is_drained(), self.settings.local_sockid)
-		{
-			self.receiver().on_close_timeout();
-		}
-		if self.status.check_sender_shutdown(
-			now,
-			self.sender_playout(),
-			self.sender.is_flushed(),
-			self.receiver.is_drained(),
-			self.output.is_empty(),
-		) {
+		let (ready, waits) = (self.sender.ready(), self.waits());
+		let (drained, shutdown) = self.status.end(now, &mut self.timers.snd, ready, waits);
+		self.on_drained(drained);
+		if shutdown {
 			self.output.send_control(now, ControlTypes::Shutdown);
+		}
+	}
+
+	fn begin(&mut self, now: Instant) -> api::Begin {
+		self.status.begin(now, &mut self.timers, self.receiver.is_drained())
+	}
+
+	/// A receiver out of time to drain loses the rest.
+	fn on_drained(&mut self, drained: api::Drained) {
+		let socket_id = self.settings.local_sockid;
+		match drained {
+			api::Drained::Waiting => {}
+			api::Drained::Empty => tracing::info!(?socket_id, "receiver closed and flushed, connection is closed"),
+			api::Drained::Late(late) => {
+				let late = duration(late);
+				tracing::info!(?socket_id, ?late, "receiver timed out flushing, connection is closed");
+				self.receiver().on_close_timeout();
+			}
 		}
 	}
 
@@ -430,18 +432,16 @@ impl Engine {
 	/// Whether the application and the network still reach the protocol: it is neither closed nor
 	/// draining what it already holds.
 	fn takes_input(&self) -> bool {
-		self.is_open() && self.status.local_drain_deadline().is_none()
+		self.status.takes_input()
 	}
 
 	/// Take a datagram `from` sent. A malformed one is counted, and one arriving after the idle
 	/// deadline cannot revive the peer.
 	pub(crate) fn handle(&mut self, now: Instant, packet: Result<Packet, PacketParseError>, from: SocketAddr) {
-		if !self.takes_input() {
-			return;
-		}
-		if self.timers.peer_idle_expired(now) {
-			self.on_peer_idle_timeout(now);
-			return;
+		match self.status.hear(now, &self.timers) {
+			api::Hear::Ignore => return,
+			api::Hear::Silent => return self.on_silence(now),
+			api::Hear::Take => {}
 		}
 		self.debug(now, "packet", &packet);
 		match packet {
@@ -453,22 +453,22 @@ impl Engine {
 		}
 	}
 
-	/// Close at once for `reason`, telling the peer unless the network is already gone. Does nothing
+	/// Close at once for `cause`, telling the peer unless the network is already gone. Does nothing
 	/// once closed.
 	///
 	/// A caller whose response has yet to leave is refused instead: a SHUTDOWN means nothing to it
 	/// before that, and after it, it would think it connected.
-	pub(crate) fn abort(&mut self, now: Instant, reason: Reason) {
-		if !self.is_open() {
-			return;
+	pub(crate) fn abort(&mut self, now: Instant, cause: api::Cause) {
+		match self.status.abort(self.handshake.is_unsent(), cause) {
+			api::Bye::Nothing | api::Bye::Silent => {}
+			api::Bye::Refuse => {
+				if let Some(rejection) = self.handshake.take_rejection(CoreRejectReason::Close.into()) {
+					self.output.clear();
+					self.output.send_control(now, rejection);
+				}
+			}
+			api::Bye::Shutdown => self.output.shutdown(now),
 		}
-		if let Some(rejection) = self.handshake.take_rejection(CoreRejectReason::Close.into()) {
-			self.output.clear();
-			self.output.send_control(now, rejection);
-		} else if self.status.local_drain_deadline().is_none() {
-			self.output.shutdown(now);
-		}
-		self.status.close(reason);
 	}
 
 	/// Stop network traffic without another packet, dropping any queued, and let the receiver
@@ -482,41 +482,30 @@ impl Engine {
 		}
 	}
 
-	/// Stop network traffic and let the receiver drain buffered messages after peer silence.
-	fn on_peer_idle_timeout(&mut self, now: Instant) {
+	/// The peer fell silent: stop network traffic, while the receiver drains what arrived.
+	fn on_silence(&mut self, now: Instant) {
 		self.output.shutdown(now);
 		self.receiver().on_peer_gone();
-		self.status.peer_idle(now);
 	}
 
 	fn handle_packet(&mut self, now: Instant, packet: Packet, from: SocketAddr) {
-		if from != self.settings.remote {
-			self.unsolicited(now, "invalid address", &(packet, from));
-			return;
-		}
-
-		// A caller still waiting for the conclusion response does not know our socket ID.
-		if let Packet::Control(ControlPacket {
-			dest_sockid: SocketId(0),
-			control_type: ControlTypes::Handshake(request),
-			..
-		}) = &packet
-			&& let Handshake::Listener { response, .. } = &self.handshake
-			&& let ControlTypes::Handshake(response) = response.as_ref()
-			&& request.shake_type == ShakeType::Conclusion
-			&& request.socket_id == self.settings.remote_sockid
-			&& request.init_seq_num == self.settings.init_seq_num
-			&& request.syn_cookie == response.syn_cookie
-		{
-			self.timers.peer_received(now);
-			self.sender.peer_received();
-			self.handle_handshake_packet(now);
-			return;
-		}
-
-		if self.settings.local_sockid != packet.dest_sockid() {
-			self.unsolicited(now, "invalid socket id", &(packet, from));
-			return;
+		let route = api::route(
+			from == self.settings.remote,
+			self.repeats_conclusion(&packet),
+			self.settings.local_sockid.0,
+			packet.dest_sockid().0,
+			matches!(packet, Packet::Data(_)),
+			self.encrypted != Some(MediaDirection::Send),
+		);
+		match route {
+			api::Route::Stranger => return self.unsolicited(now, "invalid address", &(packet, from)),
+			api::Route::WrongSocket => return self.unsolicited(now, "invalid socket id", &(packet, from)),
+			api::Route::Repeat => {
+				self.timers.peer_received(now);
+				self.sender.peer_received();
+				return self.handle_handshake_packet(now);
+			}
+			api::Route::Breach | api::Route::Take => {}
 		}
 
 		self.timers.peer_received(now);
@@ -525,9 +514,27 @@ impl Engine {
 		self.stats.rx_all_packets += 1;
 		self.stats.rx_all_bytes += u64::try_from(packet.wire_size()).unwrap();
 		match packet {
-			Packet::Data(_) if self.encrypted == Some(MediaDirection::Send) => self.abort(now, Reason::Protocol),
+			Packet::Data(_) if matches!(route, api::Route::Breach) => self.abort(now, api::Cause::Protocol),
 			Packet::Data(data) => self.receiver().handle_data_packet(now, data),
 			Packet::Control(control) => self.handle_control_packet(now, control),
+		}
+	}
+
+	/// Whether a caller still waits for the conclusion's answer, so it can't know our socket id.
+	fn repeats_conclusion(&self, packet: &Packet) -> bool {
+		if let Packet::Control(ControlPacket {
+			control_type: ControlTypes::Handshake(request),
+			..
+		}) = packet
+			&& let Handshake::Listener { response, .. } = &self.handshake
+			&& let ControlTypes::Handshake(response) = response.as_ref()
+		{
+			request.shake_type == ShakeType::Conclusion
+				&& request.socket_id == self.settings.remote_sockid
+				&& request.init_seq_num == self.settings.init_seq_num
+				&& request.syn_cookie == response.syn_cookie
+		} else {
+			false
 		}
 	}
 
@@ -554,8 +561,8 @@ impl Engine {
 
 	/// A listener repeats its response to a peer's handshake on an open connection.
 	fn handle_handshake_packet(&mut self, now: Instant) {
-		if let Handshake::Listener { response, sent: true } = &self.handshake
-			&& self.handshake_retry.is_some_and(|retry| now >= retry)
+		if let Handshake::Listener { response, sent } = &self.handshake
+			&& api::answers(*sent, self.handshake_retry.map(Instant::nanos), now.nanos())
 		{
 			// Both paths share one reply. Leave half the caller retry
 			// interval for acceptance delay and network jitter.

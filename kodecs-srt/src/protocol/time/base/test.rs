@@ -1,6 +1,19 @@
+use std::time::Duration;
+
 use proptest::prelude::*;
 
 use super::*;
+use crate::packet::TimeSpan;
+
+impl TimeBase {
+	fn instant_from(&self, timestamp: TimeStamp) -> Instant {
+		Instant::from_nanos(api::due(self.0, timestamp.as_micros(), 0))
+	}
+
+	fn adjust(&mut self, now: Instant, drift: TimeSpan) {
+		self.0 = api::adjust(self.0, now.nanos(), drift.as_micros());
+	}
+}
 
 proptest! {
 	#[test]

@@ -30,15 +30,26 @@ pub fn version_bytes(word: u32) -> (u8, u8, u8) {
     (major, minor, patch)
 }
 
-pub fn mean_size(rate: u64, packets: u64) -> u64 {
-    if packets == 0 { 0 } else { rate / packets }
-}
-
-pub fn period(rate: u64, size: u64) -> Option<u64> {
-    let us = mean_size(size.saturating_mul(1000000), rate);
-    if us == 0 { None } else { Some(us) }
-}
-
 pub fn valid_socket(id: u32) -> bool {
     id != 0
+}
+
+/// The largest payload that an IP packet of 1,500 bytes has room for.
+const FULL: usize = 1_456;
+
+pub fn payload_fits(bytes: usize) -> bool
+    ensures { (result ≡ true) ↔ (1 ≤ bytes × bytes ≤ types.options-FULL) }
+{
+    bytes >= 1 && bytes <= FULL
+}
+
+/// How many packets a buffer of so many bytes holds, if that is from 32, libsrt's smallest receive
+/// buffer, to what the flow window of 25,600 can carry.
+pub fn buffer_packets(bytes: usize) -> Option<usize>
+    ensures { (packets : ℕ) → result ≡ Some packets → (32 ≤ packets) × (packets ≤ 26373) }
+{
+    if bytes < 32 * FULL || bytes > 25_600 * 1_500 {
+        return None;
+    }
+    Some(bytes / FULL)
 }

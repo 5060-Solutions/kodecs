@@ -1,12 +1,186 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.kodecs_srt.crate.given use extension-extensions-given
-from RattleGenerated.Prelude use ⊤, length
+from Rattle.kodecs_srt.crate.given use extension-extensions-given, ring-impl-Ring-copy-given, feedback-impl-Acks-answer-given, feedback-impl-Acks-full-given, lost-take-given, queue-counted-given, queue-earlier-given, queue-last_nak-given,
+    receive-impl-Store-discard-given, receive-impl-Store-expire-given, receive-impl-Store-finish-given, receive-impl-Store-is_whole-given, receive-impl-Store-pop-given, receive-impl-Store-report-given, receive-impl-Store-settle-given,
+    ring-impl-Ring-advance-given, ring-impl-Ring-next-given, ring-impl-Ring-pages-given, ring-impl-Ring-put-given,
+    send-impl-Window-drop_front-given, send-impl-Window-late-given, send-impl-Window-lose-given, send-impl-Window-report-given,
+    send-impl-Window-select-given, send-raise-given
+from Rattle.kodecs_srt.types use feedback-HISTORY
+from Rattle.kodecs_srt.specs use Ascend, Checked, Fit, IsSound, first_lost, Done, Keeping, Packed, Runs, Settled, slot, EndsBy, Held, Small, Within, count, in_pages, keys, payloads, tag
+from RattleGenerated.Prelude use ℕ, drop, false, max, take, ◌*◌, ◌/◌, ◌%◌, length, min, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
 
 -- Even a zero-word extension consumes its four-byte header.
 abbrev pub extension-extensions {𝓁} : extension-extensions-given {𝓁, _}
 extension-extensions = record {
   blocks = λ _. ⊤;
   blocks-measure = λ now. length now.rest;
+}
+
+abbrev pub queue-counted {𝓁} : queue-counted-given {𝓁, _}
+queue-counted = record {
+  entries = λ now. now.count + count now.tag now.entries-iterator ≡ count now.tag now.args.entries.now;
+}
+
+abbrev pub queue-earlier {𝓁} : queue-earlier-given {𝓁, _}
+queue-earlier = record {
+  at = λ now. (now.at ≤ length now.args.entries.now)
+    × (2 ≤ tag now.kind → count (tag now.kind) (drop now.at now.args.entries.now) ≡ count (tag now.kind) now.args.entries.now);
+  at-measure = λ now. length now.entries - now.at;
+}
+
+abbrev pub queue-last_nak {𝓁} : queue-last_nak-given {𝓁, _}
+queue-last_nak = record {
+  at = λ now. now.at ≤ length now.args.entries.now;
+  at-measure = λ now. now.at;
+}
+
+abbrev pub send-raise {𝓁} : send-raise-given {𝓁, _}
+send-raise = record {
+  lost = λ now. (low high : ℕ) → Within low high (keys now.args.lost.old) → Within low high (keys now.lost.old);
+  lost-measure = λ now. length now.lost;
+}
+
+abbrev pub send-impl-Window-drop_front {𝓁} : send-impl-Window-drop_front-given {𝓁, _}
+send-impl-Window-drop_front = record {
+  left = λ now. (done : ℕ) × (done + now.left ≡ now.count) × (done ≤ length now.args.self.old.packets)
+    × (now.self.old.packets ≡ drop done now.args.self.old.packets)
+    × (now.self.old.front ≡ now.args.self.old.front + done)
+    × (now.self.old.flight ≡ now.args.self.old.flight - done)
+    × (now.self.old.bytes ≡ payloads now.self.old.packets) × Small now.self.old.packets
+    × (now.self.old ≡ record now.args.self.old { packets = now.self.old.packets; front = now.self.old.front; flight = now.self.old.flight; bytes = now.self.old.bytes });
+  left-measure = λ now. now.left;
+}
+
+abbrev pub send-impl-Window-lose {𝓁} : send-impl-Window-lose-given {𝓁, _}
+send-impl-Window-lose = record {
+  at = λ now. (now.self.old ≡ record now.args.self.old { lost = now.self.old.lost })
+    × Within now.self.old.front (now.self.old.front + now.self.old.flight) (keys now.self.old.lost);
+  at-measure = λ now. now.end - now.at;
+}
+
+abbrev pub send-impl-Window-late {𝓁} : send-impl-Window-late-given {𝓁, _}
+send-impl-Window-late = record {
+  at = λ now. now.at ≤ length now.args.self.now.packets;
+  at-measure = λ now. length now.self.packets - now.at;
+}
+
+abbrev pub send-impl-Window-select {𝓁} : send-impl-Window-select-given {𝓁, _}
+send-impl-Window-select = record {
+  losses = λ now. (now.self.old ≡ record now.args.self.old { lost = now.self.old.lost })
+    × Within now.self.old.front (now.self.old.front + now.self.old.flight) (keys now.self.old.lost);
+  losses-measure = λ now. length now.self.lost;
+}
+
+abbrev pub send-impl-Window-report {𝓁} : send-impl-Window-report-given {𝓁, _}
+send-impl-Window-report = record {
+  rest = λ now. (now.rest ≤ length now.args.words.now) × (now.self.old ≡ now.args.self.old);
+  rest-measure = λ now. length now.words - now.rest;
+  pieces = λ now. (now.self.old ≡ record now.args.self.old { lost = now.self.old.lost })
+    × Within now.self.old.front (now.self.old.front + now.self.old.flight) (keys now.self.old.lost)
+    × Ascend 0 now.found × EndsBy now.covered now.found;
+}
+
+abbrev pub ring-impl-Ring-pages {𝓁} : ring-impl-Ring-pages-given {𝓁, _}
+ring-impl-Ring-pages = record {
+  at = λ now. (now.at ≤ length now.args.self.now.pages) × (now.count ≤ now.at);
+  at-measure = λ now. length now.self.pages - now.at;
+}
+
+abbrev pub ring-impl-Ring-put {𝓁} : ring-impl-Ring-put-given {𝓁, _}
+ring-impl-Ring-put = record {
+  place = λ now. (now.self.old ≡ record now.args.self.old { pages = now.self.old.pages })
+    × ((length now.self.old.pages ≡ length now.args.self.old.pages) ⊎ ((length now.args.self.old.pages ≤ length now.self.old.pages) × (length now.self.old.pages ≤ now.place + 1)))
+    × ((other : ℕ) → in_pages now.self.old.base now.self.old.pages other ≡ in_pages now.args.self.old.base now.args.self.old.pages other);
+  place-measure = λ now. now.place + 1 - length now.self.pages;
+}
+
+abbrev pub ring-impl-Ring-next {𝓁} : ring-impl-Ring-next-given {𝓁, _}
+ring-impl-Ring-next = record {
+  at = λ now. (now.args.at ≤ now.end → (now.args.at ≤ now.at) × (now.at ≤ now.end));
+  at-measure = λ now. now.end - now.at;
+}
+
+abbrev pub ring-impl-Ring-advance {𝓁} : ring-impl-Ring-advance-given {𝓁, _}
+ring-impl-Ring-advance = record {
+  pages = λ now. (now.args.self.old.base ≤ now.self.old.base) × (now.self.old.base ≤ max now.args.self.old.base now.to)
+    × (length now.self.old.pages ≡ length now.args.self.old.pages - (now.self.old.base - now.args.self.old.base))
+    × ((other : ℕ) → now.self.old.base ≤ other / 64 → in_pages now.self.old.base now.self.old.pages other ≡ in_pages now.args.self.old.base now.args.self.old.pages other);
+  pages-measure = λ now. now.to - now.self.base;
+}
+
+abbrev pub lost-take {𝓁} : lost-take-given {𝓁, _}
+lost-take = record {
+  below = λ now. (low high : ℕ) → Runs low high now.args.lost.old
+    → Runs low high now.lost.old × Done now.below now.to now.lost.old × (now.below ≤ now.to);
+  below-measure = λ now. now.below;
+}
+
+abbrev pub receive-impl-Store-settle {𝓁} : receive-impl-Store-settle-given {𝓁, _}
+receive-impl-Store-settle = record {
+  head = λ now. IsSound now.self.old × Keeping now.args.self.old now.self.old;
+  head-measure = λ now. 2 * (now.self.end - now.self.start) - now.self.prefix;
+}
+
+abbrev pub receive-impl-Store-discard {𝓁} : receive-impl-Store-discard-given {𝓁, _}
+receive-impl-Store-discard = record {
+  at = λ now. (now.self.old ≡ record now.args.self.old { ring = now.self.old.ring; lost = now.self.old.lost; prefix = 0; broken = false })
+    × (now.self.old.start ≤ now.at) × (now.at ≤ now.to) × Packed now.self.old.ring now.self.old.start now.self.old.end
+    × Runs now.to now.self.old.end now.self.old.lost
+    × ((at : ℕ) → now.to ≤ at → slot now.self.old.ring at ≡ slot now.args.self.old.ring at);
+  at-measure = λ now. now.to - now.at;
+}
+
+abbrev pub receive-impl-Store-pop {𝓁} : receive-impl-Store-pop-given {𝓁, _}
+receive-impl-Store-pop = record {
+  at = λ now. (now.start ≤ now.at) × (now.at ≤ now.to) × (now.self.old.start ≡ now.start) × (now.to ≤ now.self.old.end)
+    × (now.self.old.prefix ≡ 0) × (now.self.old.broken ≡ false) × (now.self.old.limits ≡ now.args.self.old.limits)
+    × Runs now.self.old.start now.self.old.end now.self.old.lost × Fit now.self.old.limits now.self.old.start now.self.old.end
+    × Packed now.self.old.ring now.self.old.start now.self.old.end;
+  at-measure = λ now. now.to - now.at;
+}
+
+abbrev pub receive-impl-Store-is_whole {𝓁} : receive-impl-Store-is_whole-given {𝓁, _}
+receive-impl-Store-is_whole = record {
+  next = λ now. now.at ≤ now.next;
+  next-measure = λ now. now.self.end - now.next;
+}
+
+abbrev pub receive-impl-Store-expire {𝓁} : receive-impl-Store-expire-given {𝓁, _}
+receive-impl-Store-expire = record {
+  at = λ now. (now.start ≤ now.to) × (now.to ≤ now.at) × (now.at ≤ now.self.old.end) × (now.self.old ≡ now.args.self.old);
+  at-measure = λ now. now.self.end - now.at;
+}
+
+abbrev pub receive-impl-Store-report {𝓁} : receive-impl-Store-report-given {𝓁, _}
+receive-impl-Store-report = record {
+  runs = λ now. (length now.due + now.left ≤ now.capacity);
+  due = λ now. (length now.found + length now.due-iterator ≤ now.capacity)
+    × (now.self.old ≡ record now.args.self.old { lost = now.self.old.lost })
+    × Runs now.self.old.start now.self.old.end now.self.old.lost × (first_lost now.self.old.lost ≡ first_lost now.args.self.old.lost);
+}
+
+abbrev pub receive-impl-Store-finish {𝓁} : receive-impl-Store-finish-given {𝓁, _}
+receive-impl-Store-finish = record {
+  to = λ now. (now.self.old ≡ record now.args.self.old { ring = now.self.old.ring; prefix = 0; broken = false })
+    × (now.self.old.start ≤ now.to) × (now.to ≤ now.self.old.end) × Packed now.self.old.ring now.self.old.start now.self.old.end;
+  to-measure = λ now. now.to;
+}
+
+abbrev pub feedback-impl-Acks-full {𝓁} : feedback-impl-Acks-full-given {𝓁, _}
+feedback-impl-Acks-full = record {
+  sent = λ now. (length now.self.old.sent ≤ feedback-HISTORY) × (now.self.old ≡ record now.args.self.old { sent = now.self.old.sent });
+  sent-measure = λ now. length now.self.sent;
+}
+
+abbrev pub feedback-impl-Acks-answer {𝓁} : feedback-impl-Acks-answer-given {𝓁, _}
+feedback-impl-Acks-answer = record {
+  left = λ now. length now.self.old.sent ≤ length now.args.self.old.sent;
+  left-measure = λ now. now.left;
+}
+
+abbrev pub ring-impl-Ring-copy {𝓁} : ring-impl-Ring-copy-given {𝓁, _}
+ring-impl-Ring-copy = record {
+  at = λ now. (now.pages ≡ take now.at now.args.self.now.pages) × (now.at ≤ length now.args.self.now.pages);
+  at-measure = λ now. length now.args.self.pages - now.at;
 }

@@ -594,18 +594,16 @@ fn idle_timeout() -> Duration {
 
 /// How many sessions the listener holds.
 fn live(listener: &Listener) -> usize {
-	let slots = listener.callers.values().flat_map(|address| &address.slots);
-	slots.filter(|slot| matches!(slot, Slot::Live(_))).count()
+	let callers = listener.callers.values().flat_map(|address| address.all());
+	callers.filter(|caller| caller.stage != api::Stage::Retired).count()
 }
 
 /// When each caller the listener retired stops being remembered.
 fn retired(listener: &Listener) -> Vec<Instant> {
-	let slots = listener.callers.values().flat_map(|address| &address.slots);
-	slots
-		.filter_map(|slot| match slot {
-			Slot::Retired { until, .. } => Some(*until),
-			Slot::Live(_) => None,
-		})
+	let callers = listener.callers.values().flat_map(|address| address.all());
+	callers
+		.filter(|caller| caller.stage == api::Stage::Retired)
+		.map(|caller| Instant::from_nanos(caller.until))
 		.collect()
 }
 
@@ -995,21 +993,19 @@ struct Remembered {
 type Everyone = std::collections::BTreeMap<SocketAddr, Vec<Remembered>>;
 
 fn remembered(listener: &Listener) -> Everyone {
-	let remember = |slot: &Slot| Remembered {
-		generation: slot.generation(),
-		caller: slot.caller(),
-		live: match slot {
-			Slot::Live(session) => Some((session.since(), session.state.retires())),
-			Slot::Retired { .. } => None,
-		},
-		until: match slot {
-			Slot::Live(session) => session.cookie_expiry,
-			Slot::Retired { until, .. } => *until,
-		},
+	let remember = |caller: api::Caller| Remembered {
+		generation: caller.generation,
+		caller: (SocketId(caller.socket), SeqNumber::new_truncate(caller.sequence)),
+		live: session::since(&caller).map(|since| (since, caller.stage != api::Stage::Waiting)),
+		until: Instant::from_nanos(caller.until),
 	};
 	let callers = listener.callers.iter();
 	callers
-		.map(|(from, address)| (*from, address.slots.iter().map(remember).collect()))
+		.map(|(from, address)| {
+			let mut callers: Vec<_> = address.all().map(remember).collect();
+			callers.sort_by_key(|caller| caller.generation);
+			(*from, callers)
+		})
 		.collect()
 }
 

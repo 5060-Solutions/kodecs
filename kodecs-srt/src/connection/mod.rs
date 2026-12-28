@@ -8,6 +8,7 @@ pub(crate) use engine::{ConnectionSettings, Opened};
 
 use std::{
 	net::{IpAddr, SocketAddr},
+	panic::RefUnwindSafe,
 	time::Duration,
 };
 
@@ -95,6 +96,9 @@ pub struct Connection {
 	/// Whether [`Event::Closed`] was returned.
 	closed: bool,
 }
+
+// The Rattle core keeps plain values behind an `UnsafeCell`, which no shared reference writes to.
+impl RefUnwindSafe for Connection {}
 
 #[derive(Debug)]
 enum State {
@@ -409,10 +413,7 @@ impl Connection {
 			// An event waits, or a last datagram does before it.
 			_ if self.connected.is_some() => self.now,
 			State::Dialing(dialing) => dialing.next_timer(),
-			State::Open(connection) if connection.is_open() => {
-				let releasing = connection.next_release().is_some_and(|release| release > self.offered);
-				connection.next_timer(self.now, releasing)
-			}
+			State::Open(connection) if connection.is_open() => connection.next_timer(self.now, Some(self.offered)),
 			State::Open(_) | State::Ended(_) if self.closed => return None,
 			State::Open(_) | State::Ended(_) => self.now,
 		};
@@ -461,7 +462,7 @@ impl Connection {
 	pub fn abort(&mut self, now: Instant) {
 		let now = self.advance(now);
 		match &mut self.state {
-			State::Open(connection) => connection.abort(now, Reason::Aborted),
+			State::Open(connection) => connection.abort(now, crate::api::Cause::Aborted),
 			State::Dialing(_) => self.state = State::Ended(Reason::Aborted),
 			State::Ended(_) => {}
 		}

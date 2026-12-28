@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use crate::{
+	api,
 	options::{Encryption, MAX_LATENCY, PacketCount, PacketSize},
 	packet::Packet,
 	settings::{ConnInitSettings, KeyMaterialRefreshSettings},
@@ -101,7 +102,7 @@ impl Config {
 	/// The most bytes of media one packet carries, 1 to 1,456. Longer payloads are split.
 	/// Defaults to 1,316, seven MPEG-TS packets.
 	pub fn with_max_payload(self, max_payload: usize) -> Result<Self, ConfigError> {
-		if !(1..=MAX_PAYLOAD).contains(&max_payload) {
+		if !api::payload_fits(max_payload) {
 			return Err(ConfigError::MaxPayload(max_payload));
 		}
 		Ok(Self { max_payload, ..self })
@@ -111,7 +112,7 @@ impl Config {
 	/// full. Leave room for a whole keyframe on top of a latency's worth of media. Defaults to
 	/// 8,192 packets.
 	pub fn with_buffer(self, buffer: usize) -> Result<Self, ConfigError> {
-		if !(MIN_BUFFER..=MAX_BUFFER).contains(&buffer) {
+		if api::buffer_packets(buffer).is_none() {
 			return Err(ConfigError::Buffer(buffer));
 		}
 		Ok(Self { buffer, ..self })
@@ -127,7 +128,7 @@ impl Config {
 
 	/// The handshake settings for one connection under `encryption`.
 	pub(crate) fn settings(&self, encryption: Option<Encryption>) -> ConnInitSettings {
-		let buffer = PacketCount((self.buffer / MAX_PAYLOAD) as u64);
+		let buffer = PacketCount(api::buffer_packets(self.buffer).expect("a valid buffer") as u64);
 		ConnInitSettings {
 			send_latency: self.peer_latency,
 			recv_latency: self.latency,

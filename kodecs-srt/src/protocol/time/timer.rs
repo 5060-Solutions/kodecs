@@ -1,7 +1,6 @@
-use std::cmp::max;
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
-use crate::Instant;
+use crate::{Instant, api};
 
 //4. Timers
 //
@@ -44,55 +43,36 @@ use crate::Instant;
 //   to represent the associated event, the variable itself, or the value
 //   of its period, depending on the context. For example, ACK can mean
 //   either the ACK event or the value of ACK period.
-#[derive(Debug)]
-pub(crate) struct Timer {
-	period: Duration,
-	last: Instant,
-}
+pub(crate) struct Timer(pub(crate) api::Timer);
 
 impl Timer {
-	const MIN_PERIOD: Duration = Duration::from_micros(1);
-
 	pub(crate) fn new(now: Instant, period: Duration) -> Timer {
-		Timer {
-			period: max(period, Self::MIN_PERIOD),
-			last: now,
-		}
+		Timer(api::Timer::new(now.nanos(), period.as_nanos()))
 	}
 
 	pub(crate) fn next_instant(&self) -> Instant {
-		self.after(1)
-	}
-
-	pub(super) fn periods_in(&self, elapsed: Duration) -> u32 {
-		u32::try_from(elapsed.as_nanos() / self.period.as_nanos()).unwrap_or(u32::MAX)
-	}
-
-	pub(super) fn after(&self, periods: u32) -> Instant {
-		self.last.saturating_add(self.period.saturating_mul(periods))
+		Instant::from_nanos(self.0.next())
 	}
 
 	pub(crate) fn reset(&mut self, now: Instant) {
-		self.last = now;
+		self.0.reset(now.nanos());
 	}
 
 	pub(crate) fn set_period(&mut self, period: Duration) {
-		self.period = max(period, Self::MIN_PERIOD);
+		self.0.set_period(period.as_nanos());
 	}
 
+	#[cfg(test)]
 	/// The whole periods elapsed by `now`, if any, moving on by them. The count saturates, but the
 	/// timer still moves to the period boundary just before `now`, so no credit carries over.
 	pub(crate) fn check_expired(&mut self, now: Instant) -> Option<u32> {
-		if now < self.next_instant() {
-			return None;
-		}
-		let elapsed = (now - self.last).as_nanos();
-		let period = self.period.as_nanos();
-		// Below one period, so it fits in a duration.
-		let phase = elapsed % period;
-		let phase = Duration::new((phase / 1_000_000_000) as u64, (phase % 1_000_000_000) as u32);
-		self.last = now.saturating_sub(phase);
-		Some(u32::try_from(elapsed / period).unwrap_or(u32::MAX))
+		self.0.expired(now.nanos())
+	}
+}
+
+impl fmt::Debug for Timer {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		f.debug_struct("Timer").field("next", &self.next_instant()).finish()
 	}
 }
 

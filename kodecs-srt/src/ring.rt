@@ -1,0 +1,252 @@
+//! Packets by their place in the stream. What is held costs what arrived, a page for each 64
+//! places that hold any, rather than what the places span.
+use std::collections::VecDeque;
+
+pub const SLOTS: usize = 64;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Arrival {
+    pub stamp: u32,
+    pub message: u32,
+    /// Whether it is the first of its message, and the last.
+    pub first: bool,
+    pub last: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Page {
+    slots: [Option<Arrival>; 64],
+    /// How many of them hold a packet.
+    count: u32,
+    ghost counted: { count ≡ specs.held slots × length slots ≡ 64 },
+}
+
+impl Page {
+    fn new() -> Page
+        ensures { (at : ℕ) → specs.in_page (Some result) at ≡ None }
+    {
+        Page { slots: [None; 64], count: 0 }
+    }
+
+    fn put(&mut self, at: usize, packet: Arrival)
+        requires { at < 64 }
+        ensures stores { specs.in_page (Some self.new) at ≡ Some packet }
+        ensures others { (other : ℕ) → other ≢ at → specs.in_page (Some self.new) other ≡ specs.in_page (Some self.old) other }
+    {
+        if self.slots[at].is_none() {
+            self.count += 1;
+        }
+        self.slots[at] = Some(packet);
+    }
+
+    /// Whether there was one.
+    fn remove(&mut self, at: usize) -> bool
+        requires { at < 64 }
+        ensures gone { specs.in_page (Some self.new) at ≡ None }
+        ensures others { (other : ℕ) → other ≢ at → specs.in_page (Some self.new) other ≡ specs.in_page (Some self.old) other }
+    {
+        if self.slots[at].is_none() {
+            return false;
+        }
+        self.count -= 1;
+        self.slots[at] = None;
+        true
+    }
+
+    fn is_empty(&self) -> bool
+        ensures { result ≡ true → (at : ℕ) → specs.in_page (Some self.now) at ≡ None }
+    {
+        self.count == 0
+    }
+}
+
+#[derive(Drop)]
+pub struct Ring {
+    /// The place of the first page, in pages.
+    base: u64,
+    pages: VecDeque<Option<Box<Page>>>,
+    /// All the packets.
+    count: u64,
+}
+
+fn tell(slot: Option<Arrival>) -> u128 {
+    match slot {
+        Some(packet) => {
+            let flags = if packet.first { 4 } else { 0 } + if packet.last { 2 } else { 0 };
+            (packet.stamp as u128 * 0x1_0000_0000 + packet.message as u128) * 8 + flags + 1
+        }
+        None => 0,
+    }
+}
+
+fn index(at: u64) -> usize
+    ensures { result ≡ at % 64 }
+    ensures below { result < 64 }
+{
+    (at % 64) as usize
+}
+
+impl Ring {
+    pub(crate) fn new() -> Ring
+        ensures { (at : ℕ) → specs.slot result at ≡ None }
+        ensures pages { result.pages ≡ [] }
+        ensures base { result.base ≡ 0 }
+    {
+        Ring { base: 0, pages: VecDeque::new(), count: 0 }
+    }
+
+    pub(crate) fn copy(&self) -> Ring
+        ensures { result ≡ self.now }
+    {
+        let mut pages = VecDeque::new();
+        let mut at = 0;
+        'at: while at < self.pages.len() {
+            pages.push_back(match self.pages.get(at) {
+                Some(Some(page)) => Some(Box::new(**page)),
+                _ => None,
+            });
+            at += 1;
+        }
+        Ring { base: self.base, pages, count: self.count }
+    }
+
+    pub(crate) fn state(&self, all: &mut Vec<u128>) {
+        all.push(self.base as u128);
+        'pages: for page in &self.pages {
+            match page {
+                Some(page) => 'slots: for &slot in &page.slots {
+                    all.push(tell(slot));
+                },
+                None => all.push(0),
+            }
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub(crate) fn pages(&self) -> usize
+        ensures { result ≤ length self.now.pages }
+    {
+        let mut count = 0usize;
+        let mut at = 0;
+        'at: while at < self.pages.len() {
+            if let Some(Some(_)) = self.pages.get(at) {
+                count += 1;
+            }
+            at += 1;
+        }
+        count
+    }
+
+    pub(crate) fn get(&self, at: u64) -> Option<Arrival>
+        ensures { result ≡ specs.slot self.now at }
+    {
+        let page = (at / 64).checked_sub(self.base)?;
+        if page >= self.pages.len() as u64 {
+            return None;
+        }
+        match self.pages.get(page as usize)? {
+            Some(page) => page.slots[index(at)],
+            None => None,
+        }
+    }
+
+    /// Stores a packet at `at`, where there is none.
+    pub(crate) fn put(&mut self, at: u64, packet: Arrival)
+        requires { self.old.base ≤ at / 64 × at / 64 < self.old.base + 2 ^ 31 }
+        ensures stores { specs.slot self.new at ≡ Some packet }
+        ensures others { (other : ℕ) → other ≢ at → specs.slot self.new other ≡ specs.slot self.old other }
+        ensures base { self.new.base ≡ self.old.base }
+        ensures pages { length self.new.pages ≡ max (length self.old.pages) (at / 64 + 1 - self.old.base) }
+    {
+        let place = (at / 64 - self.base) as usize;
+        'place: while self.pages.len() <= place {
+            self.pages.push_back(None);
+        }
+        let mut page = match self.pages[place].take() {
+            Some(page) => page,
+            None => Box::new(Page::new()),
+        };
+        page.put(index(at), packet);
+        self.pages[place] = Some(page);
+        self.count = self.count.saturating_add(1);
+    }
+
+    /// Removes the packet at `at`, and its page with the last one there.
+    pub(crate) fn remove(&mut self, at: u64)
+        ensures gone { specs.slot self.new at ≡ None }
+        ensures others { (other : ℕ) → other ≢ at → specs.slot self.new other ≡ specs.slot self.old other }
+        ensures base { self.new.base ≡ self.old.base }
+        ensures pages { length self.new.pages ≡ length self.old.pages }
+    {
+        let Some(place) = (at / 64).checked_sub(self.base) else { return };
+        if place >= self.pages.len() as u64 {
+            return;
+        }
+        let place = place as usize;
+        let Some(mut page) = self.pages[place].take() else { return };
+        if page.remove(index(at)) {
+            self.count = self.count.saturating_sub(1);
+        }
+        if !page.is_empty() {
+            self.pages[place] = Some(page);
+        }
+    }
+
+    /// The first place from `at` that holds a packet, or `end`.
+    pub(crate) fn next(&self, at: u64, end: u64) -> u64
+        ensures bounds { at ≤ end → (at ≤ result) × (result ≤ end) }
+        ensures found { result < end → specs.slot self.now result ≢ None }
+    {
+        let mut at = at;
+        'at: while at < end {
+            let held = match (at / 64).checked_sub(self.base) {
+                Some(page) if page < self.pages.len() as u64 => match self.pages.get(page as usize) {
+                    Some(Some(_)) => true,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !held {
+                let skip = 64 - at % 64;
+                if end - at <= skip {
+                    return end;
+                }
+                at += skip;
+            } else if self.get(at).is_some() {
+                return at;
+            } else {
+                at += 1;
+            }
+        }
+        end
+    }
+
+    /// Drops the pages before that of `at`.
+    pub(crate) fn advance(&mut self, at: u64)
+        ensures later { (other : ℕ) → at / 64 ≤ other / 64 → specs.slot self.new other ≡ specs.slot self.old other }
+        ensures base { self.new.base ≡ max self.old.base (at / 64) }
+        ensures pages { length self.new.pages ≡ length self.old.pages - (at / 64 - self.old.base) }
+    {
+        let to = at / 64;
+        'pages: while self.base < to {
+            if self.pages.is_empty() {
+                self.base = to;
+                return;
+            }
+            self.pages.pop_front();
+            self.base += 1;
+        }
+    }
+
+    pub(crate) fn clear(&mut self)
+        ensures { (at : ℕ) → specs.slot self.new at ≡ None }
+        ensures pages { self.new.pages ≡ [] }
+        ensures base { self.new.base ≡ self.old.base }
+    {
+        self.pages.clear();
+        self.count = 0;
+    }
+}

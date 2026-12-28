@@ -1,0 +1,306 @@
+//! Time as the driver counts it, and as the peer's 32-bit microsecond timestamps do.
+//!
+//! An instant is the nanoseconds since the driver's origin. It has the range of Rust's `Duration`
+//! and saturates at both ends of it, as nothing here may panic on a clock that is far off.
+use crate::numbers::{clock_add, clock_sub, timestamp_diff};
+
+/// How far a receiver's estimate of its peer's clock may be off. A receiver waits this much longer
+/// before it drops a packet as too late, and a sender before it closes.
+pub(crate) const TOLERANCE: u128 = 5_000_000;
+/// The last instant, and the longest duration.
+pub const END: u128 = 18_446_744_073_709_551_615_999_999_999;
+const WIDE: u128 = 0x1_0000_0000_0000_0000;
+const LONGEST: u128 = 0x7fff_ffff;
+
+pub fn later(at: u128, by: u128) -> u128
+    ensures { result ≡ min (at + by) types.clock-END }
+{
+    let sum = at.saturating_add(by);
+    if sum < END { sum } else { END }
+}
+
+pub fn earlier(at: u128, by: u128) -> u128
+    ensures { result ≡ at - by }
+{
+    at.saturating_sub(by)
+}
+
+pub fn soonest(one: Option<u128>, other: Option<u128>) -> Option<u128>
+    ensures { result ≡ specs.soonest one other }
+{
+    match (one, other) {
+        (Some(a), Some(b)) => Some(if a < b { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, b) => b,
+    }
+}
+
+/// Whole microseconds. Only a duration above 584 years needs the slow division.
+pub(crate) fn micros(time: u128) -> u128
+    ensures { result ≡ time / 1000 }
+{
+    if time < WIDE { (time as u64 / 1000) as u128 } else { time / 1000 }
+}
+
+/// How many whole times `time` has `by`, without the slow division if both fit 64 bits.
+pub(crate) fn count(time: u128, by: u128) -> u128
+    requires { 0 < by }
+    ensures { result ≡ time / by }
+{
+    if time < WIDE && by < WIDE { (time as u64 / by as u64) as u128 } else { time / by }
+}
+
+/// `value * n`, up to the longest duration.
+pub(crate) fn times(value: u128, n: u128) -> u128
+    ensures { result ≡ min (value * n) types.clock-END }
+{
+    let product = value.saturating_mul(n);
+    if product < END { product } else { END }
+}
+
+/// A duration as a span of at most 2^31 - 1 microseconds.
+pub fn span(time: u128) -> i32
+    ensures { result ≡ pos (min (time / 1000) types.clock-LONGEST) }
+{
+    let us = micros(time);
+    if us < LONGEST { us as i32 } else { i32::MAX }
+}
+
+/// The signed time from `begin` to `end`.
+pub fn between(begin: u128, end: u128) -> i32 {
+    if begin <= end { span(end - begin) } else { 0 - span(begin - end) }
+}
+
+/// A span as a duration, or zero if it is negative.
+pub(crate) fn length(span: i32) -> u128
+    ensures { result ≤ types.clock-LONGEST * 1000 }
+{
+    if span > 0 { span as u128 * 1000 } else { 0 }
+}
+
+/// The instant a signed count of microseconds away.
+pub(crate) fn shift(at: u128, us: i64) -> u128
+    ensures { pos 0 <ℤ us → at < types.clock-END → at < result }
+{
+    let by = us.unsigned_abs() as u128 * 1000;
+    if us >= 0 { later(at, by) } else { earlier(at, by) }
+}
+
+/// One moment on the local clock and on the peer's.
+#[derive(Clone, Copy, Drop)]
+pub struct Base {
+    pub at: u128,
+    pub stamp: u32,
+}
+
+fn low(us: u128) -> u32
+    ensures { result ≡ us % 2 ^ 32 }
+{
+    (us % 0x1_0000_0000) as u32
+}
+
+pub fn stamp(base: Base, now: u128) -> u32
+    ensures { result ≡ specs.stamp base now }
+{
+    if now < base.at {
+        clock_sub(base.stamp, low(micros(base.at - now)))
+    } else {
+        clock_add(base.stamp, low(micros(now - base.at)))
+    }
+}
+
+/// When `stamp` is `delay` old, even if it predates the origin.
+pub fn due(base: Base, stamp: u32, delay: u128) -> u128
+    ensures { result ≡ specs.due base stamp delay }
+{
+    let offset = timestamp_diff(stamp, base.stamp);
+    let by = offset.unsigned_abs() as u128 * 1000;
+    if offset >= 0 {
+        later(later(base.at, delay), by)
+    } else if by > delay {
+        earlier(base.at, by - delay)
+    } else {
+        later(base.at, delay - by)
+    }
+}
+
+/// Aligns the peer's clock at `now` by its measured drift. The anchor stays a whole number of
+/// microseconds from the last one, so repeated adjustments lose nothing below that.
+pub fn adjust(base: Base, now: u128, drift: i32) -> Base {
+    let at = if now >= base.at {
+        later(base.at, micros(now - base.at) * 1000)
+    } else {
+        base.at - micros(base.at - now) * 1000
+    };
+    Base { at, stamp: clock_sub(stamp(base, at), drift.cast_unsigned()) }
+}
+
+/// The peer's clock on ours, corrected only by the drift that jitter can't explain.
+///
+/// libsrt follows every average, but a burst of queueing or a step in delay moves one too. How far
+/// to trust one can't come from the spread of its samples, which aren't independent, so the clock
+/// moves only as far as two averages in a row agree on.
+#[derive(Clone, Copy, Drop)]
+pub struct Peer {
+    pub base: Base,
+    /// The last release, which none may precede.
+    pub released: Option<u128>,
+    pub samples: u16,
+    /// The sum of the samples, in microseconds.
+    pub sum: i64,
+    /// The last window's average, less the correction made since.
+    pub previous: i32,
+}
+
+impl Peer {
+    pub(crate) fn state(&self) -> Vec<u128> {
+        let mut all: Vec<u128> = Vec::new();
+        all.extend_from_slice(&[
+            self.base.at,
+            self.base.stamp as u128,
+            tell(self.released),
+            self.samples as u128,
+            self.sum.cast_unsigned() as u128,
+            self.previous.cast_unsigned() as u128,
+        ]);
+        all
+    }
+}
+
+/// Each number as two words.
+pub(crate) fn halves(all: &[u128]) -> Vec<u64> {
+    let mut words: Vec<u64> = Vec::new();
+    'all: for &one in all {
+        words.push((one / WIDE) as u64);
+        words.push((one % WIDE) as u64);
+    }
+    words
+}
+
+/// An option as one number.
+pub(crate) fn tell(at: Option<u128>) -> u128 {
+    match at {
+        Some(at) => at.saturating_add(1),
+        None => 0,
+    }
+}
+
+/// As in libsrt.
+pub const SAMPLES: u16 = 1_000;
+
+pub fn peer(base: Base) -> Peer {
+    Peer { base, released: None, samples: 0, sum: 0, previous: 0 }
+}
+
+/// What both averages measured: nothing if they disagree on its sign, and never more than either.
+fn agreed(mean: i32, previous: i32) -> i32
+    ensures { specs.Agreed mean previous result }
+{
+    if mean >= 0 && previous >= 0 {
+        if mean < previous { mean } else { previous }
+    } else if mean < 0 && previous < 0 {
+        if mean > previous { mean } else { previous }
+    } else {
+        0
+    }
+}
+
+/// Takes the drift of a packet that the peer stamped as it left, arriving at `now`. Gives how far
+/// that moved the clock.
+pub fn sample(clock: &mut Peer, now: u128, sent: u32) -> i32
+    ensures patient { clock.old.samples + 1 < types.clock-SAMPLES → result ≡ pos 0 }
+{
+    let drift = timestamp_diff(stamp(clock.base, now), sent) as i64;
+    let sum = clock.sum.saturating_add(drift);
+    let samples = clock.samples.saturating_add(1);
+    if samples < SAMPLES {
+        clock.samples = samples;
+        clock.sum = sum;
+        return 0;
+    }
+    let mean = narrow(sum / samples as i64);
+    let moved = agreed(mean, clock.previous);
+    clock.base = adjust(clock.base, now, moved);
+    clock.samples = 0;
+    clock.sum = 0;
+    clock.previous = mean - moved;
+    moved
+}
+
+fn narrow(value: i64) -> i32 {
+    if value > 0x7fff_ffff { i32::MAX } else if value < -0x8000_0000 { i32::MIN } else { value as i32 }
+}
+
+/// A packet's source time on our clock, or the last release if that is later.
+pub fn release(clock: &mut Peer, sent: u32) -> u128
+    ensures forward { (last : ℕ) → clock.old.released ≡ Some last → last ≤ result }
+    ensures kept { clock.new ≡ record clock.old { released = Some result } }
+    ensures due { specs.due clock.old.base sent 0 ≤ result }
+{
+    let at = due(clock.base, sent, 0);
+    let at = match clock.released {
+        Some(last) => if last < at { at } else { last },
+        None => at,
+    };
+    clock.released = Some(at);
+    at
+}
+
+/// A round-trip time and its variance, in microseconds.
+#[derive(Clone, Copy, Drop)]
+pub struct Rtt {
+    pub mean: u32,
+    pub variance: u32,
+}
+
+/// The estimate from a sample alone, as libsrt starts from one.
+pub fn sampled(sample: u32) -> Rtt
+    ensures { (result.mean ≡ sample) × (result.variance ≡ sample / 2) }
+{
+    Rtt { mean: sample, variance: sample / 2 }
+}
+
+/// What ACK2s measured, or the handshake's guess until the first one does.
+#[derive(Clone, Copy, Drop)]
+pub struct Estimate {
+    pub rtt: Rtt,
+    pub measured: bool,
+}
+
+pub fn measure(estimate: Estimate, sample: u32) -> Estimate
+    ensures { (result.measured ≡ true) × (result.rtt.mean ≤ max sample (cond estimate.measured estimate.rtt.mean 0)) }
+{
+    Estimate { rtt: if estimate.measured { smooth(estimate.rtt, sample) } else { sampled(sample) }, measured: true }
+}
+
+/// The estimate before any sample. A caller's measurement spans its retries and the listener's
+/// access control, so it counts as at most libsrt's initial 100 ms.
+pub fn guess(rtt: u128) -> Rtt
+    ensures { result.mean ≤ 100000 }
+{
+    let us = micros(rtt);
+    sampled(if us < 100_000 { us as u32 } else { 100_000 })
+}
+
+/// Folds in a sample. The estimate never leaves the range of what it was and what it saw.
+pub fn smooth(rtt: Rtt, sample: u32) -> Rtt
+    ensures mean { (min rtt.mean sample ≤ result.mean) × (result.mean ≤ max rtt.mean sample) }
+    ensures variance { result.variance ≤ max rtt.variance (max rtt.mean sample) }
+{
+    let mean = ((rtt.mean as u64 * 7 + sample as u64) / 8) as u32;
+    let off = if mean < sample { sample - mean } else { mean - sample };
+    Rtt { mean, variance: ((rtt.variance as u64 * 3 + off as u64) / 4) as u32 }
+}
+
+pub(crate) fn mean(rtt: Rtt) -> u128
+    ensures { result ≡ rtt.mean * 1000 }
+{
+    rtt.mean as u128 * 1000
+}
+
+/// The mean plus `4 * variance`.
+pub(crate) fn slow(rtt: Rtt) -> u128
+    ensures { result ≡ rtt.mean * 1000 + rtt.variance * 4000 }
+{
+    rtt.mean as u128 * 1000 + rtt.variance as u128 * 4000
+}

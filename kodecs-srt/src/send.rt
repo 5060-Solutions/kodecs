@@ -1,0 +1,776 @@
+//! The packets that the peer may still ask for, and when each leaves.
+//!
+//! The caller keeps their payloads in the same order. Here a packet goes by its place in the
+//! stream, which unlike its sequence number never wraps.
+use crate::clock::{self, Base, Rtt, later, soonest, stamp, times};
+use crate::loss::loss_range;
+use crate::numbers::{ack_add, ack_distance, add, clock_add, subtract, timestamp_diff};
+use crate::pace::{Pacer, SYN};
+use std::collections::{BTreeSet, VecDeque};
+
+/// Sequence numbers only order within half their space, so no more packets than that are held.
+pub const HALF: u64 = 0x4000_0000;
+/// The SRT header of a data packet.
+const HEADER: u64 = 16;
+const LAST: u64 = 0x7fff_ffff_ffff_ffff;
+/// Silence before the first unanswered transmission is ordinary idle time. After it, repairs that
+/// nothing answers slow to the pace of keepalives.
+const PROBE: u128 = 1_000_000_000;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Packet {
+    pub payload: u32,
+    pub stamp: u32,
+    pub message: u32,
+    /// The transmissions, with those that may be lost.
+    pub count: u32,
+    /// When it was last sent.
+    pub at: u128,
+    /// The retransmission deadline on the RTT at the time, possibly sooner after a first repair.
+    pub armed: u128,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Limits {
+    pub sequence: u32,
+    pub packets: usize,
+    /// The handshake's flow window: the most packets in flight.
+    pub flow: usize,
+    /// The most bytes of payload in one packet.
+    pub payload: u64,
+    /// How old a packet may become, in microseconds of the peer's clock, unless it never expires.
+    pub latency: Option<u32>,
+    /// The longest retransmission timeout, whatever RTT the peer reports.
+    pub idle: u128,
+}
+
+#[derive(Drop)]
+pub struct Window {
+    limits: Limits,
+    base: Base,
+    packets: VecDeque<Packet>,
+    /// The first one's place in the stream.
+    front: u64,
+    /// How many of them were sent.
+    flight: usize,
+    /// The first place that the peer hasn't acknowledged. It trails the front once packets are
+    /// dropped, and the peer can still miss only those between the two.
+    acked: u64,
+    /// The places of what it reported lost, and hasn't been sent again.
+    lost: BTreeSet<u64>,
+    /// The first place that the peer's last advertised receive space doesn't cover.
+    credit: Option<u64>,
+    next_ack: u32,
+    bytes: u64,
+    /// The payload that repairs may still take. Only a repair that fits can wake the pacer.
+    budget: u64,
+    unanswered: Option<u128>,
+    probe: Option<u128>,
+    rtt: Rtt,
+    ghost held: { specs.Held limits packets front flight acked lost bytes },
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Push {
+    Queued,
+    /// The oldest made room for it.
+    Dropped,
+    /// The stream is out of places, after 2^63 packets.
+    Exhausted,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Refused {
+    /// Nothing waits for one.
+    Empty,
+    /// It names what was acknowledged, or never sent.
+    Range,
+    /// It is older than the last.
+    Stale,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Loss { Added, Dropped, Ignored }
+
+/// What a NAK says of the sequence numbers from `start` up to `end`, both counted from
+/// [`Window::horizon`].
+#[derive(Clone, Copy, Drop)]
+pub struct Found {
+    pub loss: Loss,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// The next datagram, by index.
+#[derive(Clone, Copy, Drop)]
+pub enum Choice {
+    Idle,
+    /// It doesn't fit the room that is left.
+    Leave,
+    /// Again, and whether the peer asked for it.
+    Repeat(usize, bool),
+    /// For the first time.
+    Fresh(usize),
+}
+
+/// Forgets the losses before `front`.
+fn raise(lost: &mut BTreeSet<u64>, front: u64)
+    ensures { (low high : ℕ) → specs.Within low high (specs.keys lost.old) → specs.Within front high (specs.keys lost.new) }
+{
+    'lost: while !lost.is_empty() {
+        if let Some(&first) = lost.first() {
+            if first >= front {
+                return;
+            }
+        }
+        lost.pop_first();
+    }
+}
+
+impl Window {
+    pub fn new(limits: Limits, base: Base, rtt: Rtt) -> Window {
+        let packets = limits.packets.clamp(1, HALF as usize);
+        let limits = Limits { packets, payload: limits.payload.max(1), ..limits };
+        Window {
+            limits,
+            base,
+            packets: VecDeque::new(),
+            front: 0,
+            flight: 0,
+            acked: 0,
+            lost: BTreeSet::new(),
+            credit: None,
+            next_ack: 1,
+            bytes: 0,
+            budget: u64::MAX,
+            unanswered: None,
+            probe: None,
+            rtt,
+        }
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.packets }
+        ensures bounded { result ≤ types.send-HALF }
+    {
+        self.packets.len()
+    }
+
+    /// The payload of all of them.
+    pub fn bytes(&self) -> u64
+        ensures { result ≡ specs.payloads self.now.packets }
+    {
+        self.bytes
+    }
+
+    /// The place of the first packet in the stream.
+    pub fn front(&self) -> u64
+        ensures { result ≡ self.now.front }
+    {
+        self.front
+    }
+
+    /// Sets the payload that repairs may still take.
+    pub fn afford(&mut self, budget: u64)
+        ensures { self.new ≡ record self.old { budget = budget } }
+    {
+        self.budget = budget;
+    }
+
+    /// The peer's round trip, as the last ACK that was accepted carried it.
+    pub fn rtt(&self) -> Rtt
+        ensures { result ≡ self.now.rtt }
+    {
+        self.rtt
+    }
+
+    pub fn copy(&self) -> Window
+        ensures { result ≡ self.now }
+    {
+        Window {
+            limits: self.limits,
+            base: self.base,
+            packets: self.packets.clone(),
+            front: self.front,
+            flight: self.flight,
+            acked: self.acked,
+            lost: self.lost.clone(),
+            credit: self.credit,
+            next_ack: self.next_ack,
+            bytes: self.bytes,
+            budget: self.budget,
+            unanswered: self.unanswered,
+            probe: self.probe,
+            rtt: self.rtt,
+        }
+    }
+
+    /// All of it but its limits, to compare or hash.
+    pub fn state(&self) -> Vec<u64> {
+        let credit = match self.credit {
+            Some(credit) => Some(credit as u128),
+            None => None,
+        };
+        let mut all: Vec<u128> = Vec::new();
+        all.extend_from_slice(&[
+            self.front as u128,
+            self.flight as u128,
+            self.acked as u128,
+            clock::tell(credit),
+            self.next_ack as u128,
+            self.budget as u128,
+            clock::tell(self.unanswered),
+            clock::tell(self.probe),
+            self.rtt.mean as u128,
+            self.rtt.variance as u128,
+            self.packets.len() as u128,
+        ]);
+        'packets: for &packet in &self.packets {
+            let word = (packet.payload as u128 * 0x1_0000_0000 + packet.stamp as u128) * 0x1_0000_0000 + packet.message as u128;
+            all.extend_from_slice(&[word, packet.count as u128, packet.at, packet.armed]);
+        }
+        'lost: for &place in &self.lost {
+            all.push(place as u128);
+        }
+        clock::halves(&all)
+    }
+
+    pub fn losses(&self) -> usize {
+        self.lost.len()
+    }
+
+    pub fn is_flushed(&self) -> bool {
+        self.packets.is_empty() && self.lost.is_empty()
+    }
+
+    fn sequence(&self, place: u64) -> u32 {
+        add(self.limits.sequence, (place % 0x8000_0000) as u32, false)
+    }
+
+    /// The sequence number of the first packet, or the next one if there is none.
+    pub fn first(&self) -> u32 {
+        self.sequence(self.front)
+    }
+
+    /// The sequence number of the next packet to send.
+    pub fn next(&self) -> u32 {
+        self.sequence(self.front + self.flight as u64)
+    }
+
+    /// The microseconds from the oldest packet to the newest.
+    pub fn duration(&self) -> u32 {
+        match (self.packets.front(), self.packets.back()) {
+            (Some(front), Some(back)) => {
+                let us = timestamp_diff(back.stamp, front.stamp);
+                if us > 0 { us as u32 } else { 0 }
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn packet(&self, index: usize) -> Option<Packet> {
+        self.packets.get(index).copied()
+    }
+
+    /// Queues a packet. A full buffer drops its oldest first.
+    pub fn push(&mut self, payload: u32, stamp: u32, message: u32) -> Push
+        ensures { length self.new.packets ≤ length self.old.packets + 1 }
+        ensures full { result ≡ types.send-Push.Dropped → length self.new.packets ≡ length self.old.packets }
+        ensures end { result ≡ types.send-Push.Exhausted → self.new ≡ self.old }
+    {
+        if self.front >= LAST - HALF {
+            return Push::Exhausted;
+        }
+        let full = self.packets.len() >= self.limits.packets;
+        if full {
+            self.drop_front(1);
+        }
+        self.packets.push_back(Packet { payload, stamp, message, count: 0, at: 0, armed: 0 });
+        self.bytes += payload as u64;
+        if full { Push::Dropped } else { Push::Queued }
+    }
+
+    /// Drops the first `count`, with what is lost of them.
+    fn drop_front(&mut self, count: usize)
+        ensures { self.new.packets ≡ drop count self.old.packets }
+        ensures front { self.new.front ≡ self.old.front + min count (length self.old.packets) }
+        ensures rest { self.new.flight ≡ self.old.flight - count }
+        ensures acked { self.new.acked ≡ self.old.acked }
+        ensures limits { self.new.limits ≡ self.old.limits }
+    {
+        let mut left = count;
+        'left: while left > 0 {
+            let Some(packet) = self.packets.pop_front() else { break };
+            self.bytes -= packet.payload as u64;
+            self.front += 1;
+            self.flight = self.flight.saturating_sub(1);
+            left -= 1;
+        }
+        raise(&mut self.lost, self.front);
+    }
+
+    /// Takes an acknowledgement of all before `number`. Gives how many packets that releases.
+    pub fn ack(&mut self, number: u32, full: Option<u32>, rtt: Option<Rtt>) -> Result<usize, Refused>
+        ensures releases { (count : ℕ) → result ≡ Ok count → self.new.packets ≡ drop count self.old.packets }
+        ensures sent { (count : ℕ) → result ≡ Ok count → count ≤ self.old.flight }
+        ensures refused { (why : _) → result ≡ Err why → self.new.packets ≡ self.old.packets }
+    {
+        // One short of the front still tells which dropped packets the peer has given up on.
+        let moved = subtract(number, self.sequence(self.acked), false) as u64;
+        if moved <= self.front - self.acked {
+            self.acked += moved;
+        }
+        let count = subtract(number, self.first(), false) as u64;
+        if self.packets.is_empty() && !(full.is_some() && count == 0) {
+            return Err(Refused::Empty);
+        }
+        if count > self.flight as u64 {
+            return Err(Refused::Range);
+        }
+        if let Some(full) = full {
+            if ack_distance(full, self.next_ack) > u32::MAX / 2 {
+                // libsrt repeats its last one until our ACK2 arrives.
+                let repeats = self.flight == 0 && ack_add(full, 1) == self.next_ack;
+                return if repeats { Ok(0) } else { Err(Refused::Stale) };
+            }
+            self.next_ack = ack_add(full, 1);
+        }
+        if let Some(rtt) = rtt {
+            self.rtt = rtt;
+        }
+        let count = count as usize;
+        self.drop_front(count);
+        self.acked = self.front;
+        Ok(count)
+    }
+
+    /// Limits new packets to the receive space that the accepted ACK advertises, counted from what
+    /// it acknowledged, so a later Lite ACK can't spend it again. At least one packet stays
+    /// allowed, so a peer that acknowledged everything while full hears from us again once playout
+    /// frees space, as it never ACKs unprompted.
+    pub fn allow(&mut self, available: u32)
+        ensures { self.new ≡ record self.old { credit = Some (self.old.acked + min (max available 1) types.send-HALF) } }
+    {
+        let available = (available as u64).clamp(1, HALF);
+        self.credit = Some(self.acked + available);
+    }
+
+    /// The sequence number that a NAK's ranges count from: half the space before the next packet.
+    pub fn horizon(&self) -> u32 {
+        subtract(self.next(), HALF as u32, false)
+    }
+
+    /// Adds what a NAK names to the losses, and classifies all of it, in order.
+    ///
+    /// Works range by range, so a peer naming a huge range costs no more than one the size of the
+    /// buffer. Only packets that the peer can still miss are `Dropped`.
+    pub fn report(&mut self, words: &[u32]) -> Vec<Found>
+        ensures ascends { specs.Ascend 0 result }
+        ensures packets { self.new.packets ≡ self.old.packets }
+    {
+        // Numbers only order transitively within half the space, and a peer's range can span that.
+        // So everything goes by its offset from the horizon.
+        let base = self.horizon();
+        let mut pieces: Vec<(u64, u64)> = Vec::new();
+        let mut rest = 0;
+        'rest: while let Some((used, first, last)) = loss_range(&words[rest..]) {
+            rest += used;
+            let start = subtract(first, base, false) as u64;
+            let end = start + subtract(last, first, false) as u64 + 1;
+            if end > 2 * HALF {
+                pieces.push((start, 2 * HALF));
+                pieces.push((0, end - 2 * HALF));
+            } else {
+                pieces.push((start, end));
+            }
+        }
+        pieces.sort_unstable();
+        // Before `acked` it was acknowledged or precedes the stream, before the front it was
+        // dropped, and from the next packet on it was never sent.
+        let front = HALF - self.flight as u64;
+        let acked = HALF - (self.front + self.flight as u64 - self.acked).min(HALF);
+        let mut found = Vec::new();
+        let mut covered = 0;
+        'pieces: for &(start, end) in &pieces {
+            covered = find(&mut found, Loss::Ignored, start, end.min(acked), covered);
+            covered = find(&mut found, Loss::Dropped, start, end.min(front), covered);
+            let from = if start < covered { covered } else { start };
+            covered = find(&mut found, Loss::Added, start, end.min(HALF), covered);
+            if from >= front && from < covered {
+                self.lose((from - front) as usize, (covered - front) as usize);
+            }
+            covered = find(&mut found, Loss::Ignored, start, end, covered);
+        }
+        found
+    }
+
+    /// Adds the packets in flight from one index up to another to the losses.
+    fn lose(&mut self, start: usize, end: usize)
+        ensures { self.new ≡ record self.old { lost = self.new.lost } }
+    {
+        let end = end.min(self.flight);
+        let mut at = start;
+        'at: while at < end {
+            self.lost.insert(self.front + at as u64);
+            at += 1;
+        }
+    }
+
+    /// The index of the first loss.
+    fn first_loss(&self) -> Option<usize>
+        ensures { (index : ℕ) → result ≡ Some index → index < self.now.flight }
+        ensures some { (index : ℕ) → result ≡ Some index → 0 < length self.now.lost }
+    {
+        let first = *self.lost.first()?;
+        Some((first - self.front) as usize)
+    }
+
+    fn fits(&self, index: usize) -> bool
+        ensures { result ≡ true → specs.Fits self.now.budget index self.now.packets }
+    {
+        match self.packets.get(index) {
+            Some(packet) => packet.payload as u64 <= self.budget,
+            None => false,
+        }
+    }
+
+    /// How many new packets the window lets out.
+    pub fn burst(&self) -> usize
+        ensures { result ≡ specs.burst self.now }
+        ensures bounded { result ≤ length self.now.packets - self.now.flight }
+    {
+        let waiting = self.len() - self.flight;
+        let count = waiting.min(self.limits.flow.saturating_sub(self.flight));
+        match self.credit {
+            Some(credit) => {
+                let next = self.front + self.flight as u64;
+                let credit = if next < credit { (credit - next).min(HALF) as usize } else if self.flight == 0 { 1 } else { 0 };
+                count.min(credit)
+            }
+            None => count,
+        }
+    }
+
+    /// How many packets can leave now. Counts only losses that surely fit: after the first, it
+    /// allows for full payloads rather than looking at each. Sending charges the actual sizes.
+    pub fn ready(&self) -> u32 {
+        let fresh = self.burst();
+        let Some(index) = self.first_loss() else { return fresh as u32 };
+        let Some(first) = self.packets.get(index) else { return fresh as u32 };
+        if first.payload as u64 > self.budget {
+            return fresh as u32;
+        }
+        let left = (self.budget - first.payload as u64) / self.limits.payload;
+        let losses = (self.lost.len() as u64).clamp(1, HALF) - 1;
+        fresh as u32 + 1 + losses.min(left) as u32
+    }
+
+    /// How long after its `count`th transmission a packet is sent again: RTT + 4 * RTTVar +
+    /// 2 * SYN, and each retransmission backs off by another multiple. The peer reports the RTT,
+    /// so however long it claims, a lost packet goes again before the peer could have gone idle.
+    fn timeout(&self, rtt: Rtt, count: u32) -> u128
+        ensures { result ≤ self.now.limits.idle }
+    {
+        let base = later(clock::slow(rtt), 2 * SYN);
+        let timeout = if count <= 1 { base } else { later(times(base, (count - 1) as u128), SYN) };
+        timeout.min(self.limits.idle)
+    }
+
+    /// When a packet that was sent goes again: on the RTT it was last sent with or the current
+    /// one, whichever is sooner, so a higher RTT reported since never postpones it.
+    fn repeat_at(&self, packet: Packet) -> Option<u128>
+        ensures { (at : ℕ) → result ≡ Some at → packet.at < at }
+    {
+        if packet.count == 0 {
+            return None;
+        }
+        let current = later(packet.at, self.timeout(self.rtt, packet.count));
+        let due = packet.armed.min(current);
+        // At the last instant a new timer can't advance.
+        if due > packet.at { Some(due) } else { None }
+    }
+
+    /// The earliest timeout, and the packet that it is for.
+    ///
+    /// Only the oldest packet and the last one sent time out. The cumulative ACK stalls at a gap,
+    /// so it can't tell whether the packets between them arrived, but the last one reveals them to
+    /// the peer, whose NAKs name those that didn't.
+    pub fn next_timeout(&self) -> Option<(u128, usize)>
+        ensures { (at index : ℕ) → result ≡ Some (at, index) → index < self.now.flight }
+    {
+        if self.flight == 0 {
+            return None;
+        }
+        let last = self.flight - 1;
+        let one = self.repeat_at(*self.packets.front()?);
+        let other = self.repeat_at(*self.packets.get(last)?);
+        match (one, other) {
+            (Some(one), Some(other)) => Some(if other < one { (other, last) } else { (one, 0) }),
+            (Some(one), None) => Some((one, 0)),
+            (None, Some(other)) => Some((other, last)),
+            (None, None) => None,
+        }
+    }
+
+    fn next_repair(&self) -> Option<(u128, usize)>
+        ensures { (at index : ℕ) → result ≡ Some (at, index) → index < self.now.flight }
+    {
+        let (due, index) = self.next_timeout()?;
+        let due = match self.probe {
+            Some(probe) => due.max(probe),
+            None => due,
+        };
+        Some((due, index))
+    }
+
+    /// Anything from the peer answers what was sent.
+    pub fn answered(&mut self)
+        ensures { self.new.packets ≡ self.old.packets }
+    {
+        self.unanswered = None;
+        self.probe = None;
+    }
+
+    /// The microseconds that `packet` still has at `now`, on the peer's wrapping clock.
+    fn left(&self, packet: Packet, latency: u32, now: u128) -> i32
+        ensures { result ≡ specs.left self.now.base packet latency now }
+    {
+        timestamp_diff(clock_add(packet.stamp, latency), stamp(self.base, now))
+    }
+
+    /// When the oldest packet becomes too late to deliver: a microsecond past its latency.
+    pub fn next_drop(&self, now: u128) -> Option<u128>
+        ensures { (at : ℕ) → result ≡ Some at → specs.is_late self.now now ≡ false → now < types.clock-END → now < at }
+    {
+        let left = self.left(*self.packets.front()?, self.limits.latency?, now);
+        Some(clock::shift(now, left as i64 + 1))
+    }
+
+    /// A loss that the peer reported goes before a timeout, or the last retry on close.
+    fn repair(&self, now: u128, closing: Option<u128>) -> Option<(usize, bool)>
+        ensures sent { (index : ℕ) (asked : Bool) → result ≡ Some (index, asked) → index < self.now.flight }
+        ensures fits { (index : ℕ) (asked : Bool) → result ≡ Some (index, asked) → specs.Fits self.now.budget index self.now.packets }
+    {
+        let (index, asked) = if let Some(index) = self.first_loss() {
+            (index, true)
+        } else {
+            match self.next_repair() {
+                Some((due, index)) if due <= now => (index, false),
+                _ => (self.tail_retry(closing?)?, false),
+            }
+        };
+        if self.fits(index) { Some((index, asked)) } else { None }
+    }
+
+    /// The last packet, if the stream ended with it sent once and its timeout falls past the
+    /// sender's `deadline`: with nothing after it the peer can't report it, so it goes once more,
+    /// early. It stays until acknowledged or dropped.
+    fn tail_retry(&self, deadline: u128) -> Option<usize>
+        ensures { (index : ℕ) → result ≡ Some index → index < self.now.flight }
+    {
+        let tail = *self.packets.back()?;
+        if self.flight == self.len() && tail.count == 1 && self.repeat_at(tail)? > deadline {
+            Some(self.flight - 1)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the pacer has work at `now`: a loss, a new packet that the window lets out, a
+    /// timeout or a drop that is due, or the last retry before the sender's `closing` deadline.
+    /// Behind a full window only an ACK or [`next_deadline`](Self::next_deadline) changes anything.
+    pub fn is_busy(&self, now: u128, closing: Option<u128>) -> bool
+        ensures idle {
+            self.now.budget ≡ 0 → specs.Loaded self.now.packets → now < types.clock-END → result ≡ true
+            → (0 < specs.burst self.now) ⊎ specs.is_late self.now now ≡ true
+        }
+    {
+        if self.burst() != 0 {
+            return true;
+        }
+        if let Some((_, _)) = self.repair(now, closing) {
+            return true;
+        }
+        match self.next_drop(now) {
+            Some(at) => at <= now,
+            None => false,
+        }
+    }
+
+    /// The next timeout or drop. A timeout that is due is up to the pacer if it fits, or waits for
+    /// more budget. Neither hides a later drop.
+    pub fn next_deadline(&self, now: u128) -> Option<u128>
+        ensures { (at : ℕ) → result ≡ Some at → specs.is_late self.now now ≡ false → now < types.clock-END → now < at }
+    {
+        let timeout = match self.next_repair() {
+            Some((due, _)) if due > now => Some(due),
+            _ => None,
+        };
+        soonest(timeout, self.next_drop(now))
+    }
+
+    /// When the sender next has something to do.
+    pub fn wake(&self, pacer: &Pacer, now: u128, closing: Option<u128>) -> Option<u128>
+        ensures paced {
+            (at : ℕ) → result ≡ Some at → specs.Rested now pacer.now → pacer.now.credit ≡ 0
+            → specs.is_late self.now now ≡ false → now < at
+        }
+        ensures starved {
+            (at : ℕ) → result ≡ Some at → now < types.clock-END → self.now.budget ≡ 0 → specs.Loaded self.now.packets
+            → specs.burst self.now ≡ 0 → specs.is_late self.now now ≡ false → now < at
+        }
+    {
+        if self.is_busy(now, closing) { Some(pacer.wake(now, self.ready())) } else { self.next_deadline(now) }
+    }
+
+    /// Whether the peer reported it before its last retransmission could have arrived. A libsrt
+    /// receiver repeats its loss list about twice per round trip, and libsrt's sender ignores
+    /// these reports too, by the same margin for jitter. The peer reports it again if that
+    /// retransmission was lost.
+    fn is_in_flight(&self, now: u128, packet: Packet) -> bool {
+        let round_trip = clock::mean(self.rtt).saturating_sub(self.rtt.variance as u128 * 4_000);
+        packet.count > 1 && now.saturating_sub(packet.at) < round_trip
+    }
+
+    /// Picks the next datagram, of at most `room` bytes with its SRT header. A repair over budget
+    /// stays first in the losses, while new packets can still leave.
+    pub fn select(&mut self, now: u128, closing: Option<u128>, room: u64) -> Choice
+        ensures packets { self.new.packets ≡ self.old.packets }
+        ensures repeats { (index : ℕ) (asked : Bool) → result ≡ types.send-Choice.Repeat index asked → index < self.new.flight }
+        ensures fresh { (index : ℕ) → result ≡ types.send-Choice.Fresh index → (index ≡ self.new.flight) × (index < length self.new.packets) }
+    {
+        'losses: while let Some(index) = self.first_loss() {
+            let Some(&packet) = self.packets.get(index) else { break };
+            if !self.is_in_flight(now, packet) {
+                break;
+            }
+            self.lost.pop_first();
+        }
+        let (index, choice) = match self.repair(now, closing) {
+            Some((index, asked)) => (index, Choice::Repeat(index, asked)),
+            None if self.burst() != 0 => (self.flight, Choice::Fresh(self.flight)),
+            None => return Choice::Idle,
+        };
+        match self.packets.get(index) {
+            Some(packet) if packet.payload as u64 + HEADER <= room => choice,
+            _ => Choice::Leave,
+        }
+    }
+
+    /// Counts what [`select`](Self::select) chose as sent.
+    pub fn sent(&mut self, now: u128, choice: Choice)
+        ensures { length self.new.packets ≡ length self.old.packets }
+        ensures charges { self.new.budget ≤ self.old.budget }
+    {
+        let (index, asked) = match choice {
+            Choice::Repeat(index, asked) if index < self.flight => (index, asked),
+            Choice::Fresh(index) if index == self.flight && index < self.len() => (index, false),
+            _ => return,
+        };
+        let packet = self.packets[index];
+        let round_trip = self.timeout(self.rtt, 1);
+        if index < self.flight {
+            self.budget = self.budget.saturating_sub(packet.payload as u64);
+            self.lost.remove(&(self.front + index as u64));
+            // Two unanswered timeouts allow a first repair and its feedback. Then probe as often as
+            // keepalives go, even as expiry exposes a different overdue packet each time.
+            if let Some(start) = self.unanswered {
+                if !asked && now.saturating_sub(start) >= times(round_trip, 2) {
+                    self.probe = Some(later(now, PROBE));
+                }
+            }
+        } else {
+            self.flight += 1;
+        }
+        if self.unanswered.is_none() {
+            self.unanswered = Some(now);
+        }
+        let count = packet.count.saturating_add(1);
+        let mut timeout = self.timeout(self.rtt, count);
+        if asked && count == 2 {
+            // A NAK may be the only feedback before playout if this repair is also lost. Its
+            // turnaround shortens this timer only, not the RTT of others or later repairs.
+            let feedback = clock::micros(now.saturating_sub(packet.at));
+            let feedback = if feedback < 0xffff_ffff { feedback as u32 } else { u32::MAX };
+            timeout = timeout.min(self.timeout(clock::sampled(feedback), count));
+        }
+        self.packets[index] = Packet { count, at: now, armed: later(now, timeout), ..packet };
+    }
+
+    /// Drops the packets that are too late to deliver, with the rest of their last message. Gives
+    /// how many.
+    pub fn expire(&mut self, now: u128) -> usize
+        ensures { self.new.packets ≡ drop result self.old.packets }
+        ensures bounded { result ≤ length self.old.packets }
+    {
+        let count = self.late(now);
+        self.drop_front(count);
+        count
+    }
+
+    fn late(&self, now: u128) -> usize
+        ensures { result ≤ length self.now.packets }
+    {
+        let Some(latency) = self.limits.latency else { return 0 };
+        let mut message = None;
+        let mut at = 0;
+        'at: while at < self.packets.len() {
+            let packet = self.packets[at];
+            if self.left(packet, latency, now) < 0 {
+                message = Some(packet.message);
+            } else if message != Some(packet.message) {
+                break;
+            }
+            at += 1;
+        }
+        at
+    }
+}
+
+/// How old a packet may become before it is too late: 125% of the latency, or a second.
+pub fn lifetime(latency: u128) -> u32
+    ensures { (1000000 ≤ result) × (result < 2 ^ 31) }
+{
+    let us = clock::micros(later(latency, latency / 4));
+    if us < 1_000_000 { 1_000_000 } else if us < 0x7fff_ffff { us as u32 } else { 0x7fff_ffff }
+}
+
+/// When the peer has played media of `origin`. An ACK means that it arrived, but libsrt discards
+/// what still waits for its playout on SHUTDOWN. Allows for the way there and the peer's clock.
+pub fn played(origin: u128, latency: u128, rtt: Rtt) -> u128
+    ensures { origin ≤ types.clock-END → origin ≤ result }
+{
+    later(later(origin, latency), clock::mean(rtt) / 2 + clock::TOLERANCE)
+}
+
+/// Adds what is new of a range to what was found, and gives where that now ends.
+fn find(found: &mut Vec<Found>, loss: Loss, start: u64, end: u64, covered: u64) -> u64
+    requires { specs.EndsBy covered found.old }
+    ensures { specs.EndsBy result found.new }
+    ensures ascends { specs.Ascend 0 found.old → specs.Ascend 0 found.new }
+    ensures covers { result ≡ max covered end ⊎ result ≡ covered }
+{
+    let start = start.max(covered);
+    if start >= end {
+        return covered;
+    }
+    let joins = match found.last() {
+        Some(last) => last.end == start && same(last.loss, loss),
+        None => false,
+    };
+    if joins {
+        if let Some(last) = found.last_mut() {
+            last.end = end;
+        }
+        return end;
+    }
+    found.push(Found { loss, start, end });
+    end
+}
+
+fn same(one: Loss, other: Loss) -> bool {
+    match (one, other) {
+        (Loss::Added, Loss::Added) | (Loss::Dropped, Loss::Dropped) | (Loss::Ignored, Loss::Ignored) => true,
+        _ => false,
+    }
+}

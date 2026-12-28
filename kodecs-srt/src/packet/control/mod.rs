@@ -658,16 +658,9 @@ impl Debug for ControlTypes {
 }
 
 impl CompressedLossList {
-	/// Join outgoing loss reports that are already in sequence order
-	/// and fit in one negotiated segment. Never expand a loss range.
-	pub(crate) fn append(&mut self, next: &Self, capacity: usize) -> bool {
-		let Some(&last) = self.0.last() else { return false };
-		let Some(&first) = next.0.first() else { return false };
-		if !crate::api::can_append(self.0.len(), next.0.len(), capacity, last, first) {
-			return false;
-		}
+	/// Appends the words of a later report, once the output queue decided that they join.
+	pub(crate) fn extend(&mut self, next: &Self) {
 		self.0.extend_from_slice(&next.0);
-		true
 	}
 
 	pub(crate) fn try_from_iter(iter: impl Iterator<Item = SeqNumber>) -> Option<CompressedLossList> {
@@ -696,8 +689,9 @@ impl CompressedLossList {
 		(!list.is_empty()).then_some(CompressedLossList(list))
 	}
 
-	pub(crate) fn iter_compressed(&self) -> impl Iterator<Item = u32> + '_ {
-		self.0.iter().copied()
+	/// The losses as the wire carries them.
+	pub(crate) fn words(&self) -> &[u32] {
+		&self.0
 	}
 
 	/// The losses as inclusive `(first, last)` ranges, without expanding them.
@@ -746,6 +740,7 @@ impl Debug for CompressedLossList {
 }
 
 impl FullAckSeqNumber {
+	#[cfg(test)]
 	pub(crate) const INITIAL: FullAckSeqNumber = FullAckSeqNumber(1);
 
 	pub(crate) fn new(raw: u32) -> Option<FullAckSeqNumber> {

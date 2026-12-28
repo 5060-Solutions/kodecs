@@ -1,0 +1,640 @@
+//! The packets that arrived and wait for their playout, and those that are missing.
+//!
+//! The caller keeps their payloads by the same places in the stream. From `start` to `end`, a place
+//! that holds no packet and isn't missing was dropped.
+use crate::clock::{self, Base, Peer, between, due, later};
+use crate::lost::{self, Loss};
+use crate::numbers::{add, subtract, timestamp_diff};
+use crate::ring::{Arrival, Ring};
+use std::collections::BTreeMap;
+
+ghost { from Rattle.kodecs_srt.types use ring-Arrival as Arrived };
+
+const HALF: u64 = 0x4000_0000;
+const LAST: u64 = 0x7fff_ffff_ffff_ffff;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Playout {
+    pub sequence: u32,
+    /// The most places from the first packet to the last.
+    pub packets: usize,
+    pub latency: u128,
+    /// Whether what is too late is dropped. If not, a gap waits for its repair however long.
+    pub drops_late: bool,
+}
+
+#[derive(Drop)]
+pub struct Store {
+    limits: Playout,
+    /// The first place neither released nor dropped.
+    start: u64,
+    /// One past the last packet seen.
+    end: u64,
+    /// The packets at the head that were checked: up to the first that is absent, or that ends its
+    /// message.
+    prefix: u64,
+    /// Whether one of them isn't of the head's message.
+    broken: bool,
+    /// What precedes the head was dropped, so its first packets may be the rest of a message.
+    discarding: bool,
+    drops: u64,
+    clock: Peer,
+    ring: Ring,
+    lost: BTreeMap<u64, Loss>,
+    ghost sound: { specs.Sound limits start end prefix broken ring lost },
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Stored {
+    /// It precedes the window.
+    Late,
+    Full,
+    /// It is beyond the window, which would have to be this much larger.
+    Early(usize),
+    Duplicate,
+    /// It is the next one, and goes to this place.
+    Next(u64),
+    /// It was missing.
+    Repaired(u64),
+    /// It goes to the second place, and all from the first up to it are missing.
+    Gap(u64, u64),
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Pop {
+    Wait,
+    /// A message for its time, from a place on and with so many packets.
+    Message(u128, u64, usize),
+    /// What was too late from one place up to another, and by how many microseconds.
+    Late(u64, u64, i32),
+}
+
+impl Store {
+    pub fn new(limits: Playout, base: Base) -> Store
+        ensures { specs.Settled result }
+    {
+        let limits = Playout { packets: limits.packets.clamp(1, HALF as usize), ..limits };
+        Store {
+            limits,
+            start: 0,
+            end: 0,
+            prefix: 0,
+            broken: false,
+            discarding: false,
+            drops: 0,
+            clock: clock::peer(base),
+            ring: Ring::new(),
+            lost: BTreeMap::new(),
+        }
+    }
+
+    /// The first place whose payload is still needed.
+    pub fn start(&self) -> u64
+        ensures { result ≡ self.now.start }
+    {
+        self.start
+    }
+
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
+    pub fn copy(&self) -> Store
+        ensures { result ≡ self.now }
+    {
+        Store {
+            limits: self.limits,
+            start: self.start,
+            end: self.end,
+            prefix: self.prefix,
+            broken: self.broken,
+            discarding: self.discarding,
+            drops: self.drops,
+            clock: self.clock,
+            ring: self.ring.copy(),
+            lost: self.lost.clone(),
+        }
+    }
+
+    /// All of it but its limits, to compare or hash.
+    pub fn state(&self) -> Vec<u64> {
+        let mut all = self.clock.state();
+        let flags = if self.broken { 1 } else { 0 } + if self.discarding { 2 } else { 0 };
+        all.extend_from_slice(&[self.start as u128, self.end as u128, self.prefix as u128, flags, self.drops as u128]);
+        self.ring.state(&mut all);
+        'lost: for (&first, &loss) in self.lost.iter() {
+            all.extend_from_slice(&[first as u128, loss.end as u128, loss.since]);
+        }
+        clock::halves(&all)
+    }
+
+    /// Whether a packet waits at a place.
+    pub fn holds(&self, place: u64) -> bool
+        ensures { result ≡ true → specs.slot self.now.ring place ≢ None }
+    {
+        self.ring.get(place).is_some()
+    }
+
+    /// The sequence number of a place.
+    pub fn sequence(&self, place: u64) -> u32 {
+        add(self.limits.sequence, (place % 0x8000_0000) as u32, false)
+    }
+
+    /// The places from the first to the last.
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.end - self.now.start }
+        ensures bounded { result ≤ self.now.limits.packets }
+    {
+        (self.end - self.start) as usize
+    }
+
+    pub fn available(&self) -> usize {
+        self.limits.packets - self.len()
+    }
+
+    /// Whether every packet that arrived was released or dropped.
+    pub fn is_drained(&self) -> bool {
+        self.ring.is_empty()
+    }
+
+    pub fn has_loss(&self) -> bool {
+        !self.lost.is_empty()
+    }
+
+    /// The runs that are missing.
+    pub fn losses(&self) -> usize
+        ensures { 2 * result ≤ self.now.limits.packets }
+    {
+        self.lost.len()
+    }
+
+    /// The pages of 64 packets that are allocated.
+    pub fn pages(&self) -> usize
+        ensures { result ≤ self.now.limits.packets / 64 + 2 }
+    {
+        self.ring.pages()
+    }
+
+    /// All that was dropped for good.
+    pub fn drops(&self) -> u64 {
+        self.drops
+    }
+
+    /// The first missing place, or the next one if there is none, which is what an ACK names.
+    pub fn next(&self) -> u64
+        ensures { (self.now.start ≤ result) × (result ≤ self.now.end) }
+        ensures missing { result < self.now.end → specs.first_lost self.now.lost ≡ Some result }
+    {
+        match lost::first(&self.lost) {
+            Some(first) => first,
+            None => self.end,
+        }
+    }
+
+    /// Takes the drift of a packet that the peer stamped as it left. Gives how far that moved its
+    /// clock, in microseconds.
+    pub fn drift(&mut self, now: u128, sent: u32) -> i32
+        ensures ring { self.new.ring ≡ self.old.ring }
+        ensures settled { specs.Settled self.old → specs.Settled self.new }
+    {
+        clock::sample(&mut self.clock, now, sent)
+    }
+
+    /// How many packets from the head on are a whole message, if they are.
+    fn whole(&self, head: Arrival) -> Option<usize>
+        requires { specs.slot self.now.ring self.now.start ≡ Some head }
+        ensures some { (count : ℕ) → result ≡ Some count → (count ≡ self.now.prefix + 1) × (self.now.start + count ≤ self.now.end) × specs.Whole self.now.ring self.now.start count }
+        ensures none {
+            result ≡ None → self.now.limits.drops_late ≡ false → specs.Settled self.now → specs.Waiting self.now
+        }
+    {
+        if self.broken || self.start + self.prefix >= self.end {
+            return None;
+        }
+        let last = if self.prefix == 0 { head } else { self.ring.get(self.start + self.prefix)? };
+        if last.last && follows(head, self.prefix, last) { Some(self.prefix as usize + 1) } else { None }
+    }
+
+    /// Whether a packet after the prefix is at the right place in the head's message.
+    fn continues(&self, packet: Arrival) -> bool
+        ensures other { (head : Arrived) → specs.slot self.now.ring self.now.start ≡ Some head → specs.Framed head self.now.prefix packet → result ≡ true }
+        ensures framed {
+            result ≡ true → (head : Arrived) × (specs.slot self.now.ring self.now.start ≡ Some head) × specs.Framed head self.now.prefix packet
+        }
+    {
+        match self.ring.get(self.start) {
+            Some(head) => follows(head, self.prefix, packet),
+            None => false,
+        }
+    }
+
+    /// Counts the packet after the prefix as checked.
+    fn extend(&mut self, packet: Arrival, valid: bool)
+        requires there { specs.slot self.old.ring (self.old.start + self.old.prefix) ≡ Some packet × packet.last ≡ false × self.old.start + self.old.prefix < self.old.end }
+        requires valid {
+            valid ≡ true → (head : Arrived) × (specs.slot self.old.ring self.old.start ≡ Some head) × specs.Framed head self.old.prefix packet
+        }
+        requires strict { self.old.limits.drops_late ≡ false → valid ≡ true }
+        ensures { self.new ≡ record self.old { prefix = self.old.prefix + 1; broken = self.new.broken } }
+    {
+        if !valid {
+            self.broken = true;
+        }
+        self.prefix += 1;
+    }
+
+    /// Drops what can't be delivered: what is left of a message that lost a packet for good or,
+    /// without a late drop, that isn't framed right. After it the head waits for a repair or for
+    /// more, or ends its message.
+    fn settle(&mut self)
+        ensures settled { specs.Settled self.new }
+        ensures keeps { specs.Keeping self.old self.new }
+    {
+        'head: loop {
+            let next = self.start + self.prefix;
+            if next >= self.end {
+                return;
+            }
+            match self.ring.get(next) {
+                Some(packet) => {
+                    let valid = self.continues(packet);
+                    if !valid && (self.discarding || !self.limits.drops_late) {
+                        // It is an orphan at the head, or else it may start the next message.
+                        let to = if self.prefix == 0 { next + 1 } else { next };
+                        self.discard(to);
+                        continue;
+                    }
+                    self.discarding = false;
+                    if packet.last {
+                        return;
+                    }
+                    self.extend(packet, valid);
+                }
+                None => {
+                    let first = self.next();
+                    if first == next {
+                        return;
+                    }
+                    self.discarding = true;
+                    let end = if first > next { first } else { self.end };
+                    let to = self.ring.next(next + 1, end);
+                    self.discard(to);
+                }
+            }
+        }
+    }
+
+    /// Moves the head on to `to`, and drops all before it.
+    fn discard(&mut self, to: u64)
+        requires { self.old.start < to × to ≤ self.old.end }
+        ensures start { (self.new.start ≡ to) × (self.new.prefix ≡ 0) × (self.new.broken ≡ false) }
+        ensures rest { (self.new.end ≡ self.old.end) × (self.new.limits ≡ self.old.limits) × (self.new.clock ≡ self.old.clock) × (self.new.discarding ≡ self.old.discarding) }
+        ensures later { (at : ℕ) → to ≤ at → specs.slot self.new.ring at ≡ specs.slot self.old.ring at }
+    {
+        self.prefix = 0;
+        self.broken = false;
+        let mut count = lost::take(&mut self.lost, self.start, to);
+        let mut at = self.start;
+        'at: while at < to {
+            at = self.ring.next(at, to);
+            if at < to {
+                self.ring.remove(at);
+                count = count.saturating_add(1);
+                at += 1;
+            }
+        }
+        self.drops = self.drops.saturating_add(count);
+        self.move_to(to);
+    }
+
+    fn move_to(&mut self, to: u64)
+        requires { self.old.start ≤ to × to ≤ self.old.end × specs.Runs to self.old.end self.old.lost }
+        ensures start { (self.new.start ≡ to) × (self.new.prefix ≡ 0) × (self.new.broken ≡ false) }
+        ensures rest { (self.new.end ≡ self.old.end) × (self.new.limits ≡ self.old.limits) × (self.new.clock ≡ self.old.clock) × (self.new.discarding ≡ self.old.discarding) }
+        ensures later { (at : ℕ) → to ≤ at → specs.slot self.new.ring at ≡ specs.slot self.old.ring at }
+    {
+        self.start = to;
+        self.prefix = 0;
+        self.broken = false;
+        self.ring.advance(to);
+    }
+
+    pub fn push(&mut self, now: u128, sequence: u32, packet: Arrival) -> Stored
+        ensures settled { specs.Settled self.old → specs.Settled self.new }
+        ensures gap { (first at : ℕ) → result ≡ types.receive-Stored.Gap first at → first < at }
+    {
+        self.clock.base = clock::adjust(self.clock.base, now, 0);
+        let offset = subtract(sequence, self.sequence(self.start), false) as u64;
+        if offset >= HALF {
+            return Stored::Late;
+        }
+        if self.end >= LAST - 2 * HALF {
+            return Stored::Full;
+        }
+        if offset >= self.limits.packets as u64 {
+            if self.available() == 0 {
+                return Stored::Full;
+            }
+            if self.start != self.end || !self.limits.drops_late {
+                return Stored::Early(offset as usize + 1 - self.len());
+            }
+            self.skip(offset);
+            return self.append(now, self.start, packet);
+        }
+        let at = self.start + offset;
+        if at >= self.end {
+            return self.append(now, at, packet);
+        }
+        if self.ring.get(at).is_some() || !lost::has(&self.lost, at) {
+            return Stored::Duplicate;
+        }
+        self.repair(at, packet);
+        Stored::Repaired(at)
+    }
+
+    /// Moves an empty window on. The sender can drop a gap without announcing it. A message that
+    /// started in it can never be completed, even if its tail arrives in order.
+    fn skip(&mut self, count: u64)
+        requires { self.old.start ≡ self.old.end × self.old.end + count ≤ types.receive-LAST }
+        ensures { (self.new.start ≡ self.old.end + count) × (self.new.end ≡ self.new.start) × (self.new.limits ≡ self.old.limits) }
+        ensures empty { self.new.prefix ≡ 0 }
+    {
+        self.drops = self.drops.saturating_add(count);
+        self.start += count;
+        self.end = self.start;
+        self.prefix = 0;
+        self.broken = false;
+        self.discarding = true;
+        self.ring.advance(self.start);
+    }
+
+    /// Stores a packet that was missing.
+    fn repair(&mut self, at: u64, packet: Arrival)
+        requires { self.old.start ≤ at × at < self.old.end × specs.slot self.old.ring at ≡ None }
+        ensures settled { specs.Settled self.new }
+    {
+        lost::take(&mut self.lost, at, at + 1);
+        self.ring.put(at, packet);
+        self.settle();
+    }
+
+    /// Stores a packet at the end or beyond it.
+    fn append(&mut self, now: u128, at: u64, packet: Arrival) -> Stored
+        requires { self.old.end ≤ at × at < self.old.start + self.old.limits.packets × at < types.receive-LAST }
+        ensures settled { specs.Settled self.new }
+        ensures gap { (first last : ℕ) → result ≡ types.receive-Stored.Gap first last → first < last }
+    {
+        let first = self.end;
+        self.end = at + 1;
+        if first < at {
+            lost::add(&mut self.lost, first, Loss { end: at, since: now });
+        }
+        self.ring.put(at, packet);
+        self.settle();
+        if first < at { Stored::Gap(first, at) } else { Stored::Next(at) }
+    }
+
+    /// Releases the message at the head once it is due, or drops what is too late.
+    pub fn pop(&mut self, now: u128) -> Pop
+        ensures whole { (time start count : ℕ) → result ≡ types.receive-Pop.Message time start count → specs.Whole self.old.ring start count }
+        ensures timely {
+            (time start count : ℕ) → result ≡ types.receive-Pop.Message time start count
+            → (head : Arrived) × (specs.slot self.old.ring start ≡ Some head)
+                × (specs.due self.old.clock.base head.stamp self.old.limits.latency ≤ now)
+        }
+        ensures settled { specs.Settled self.old → specs.Settled self.new }
+        ensures late { (start end : ℕ) (by : ℤ) → result ≡ types.receive-Pop.Late start end by → start < end }
+        ensures waits {
+            result ≡ types.receive-Pop.Wait → self.old.limits.drops_late ≡ false → specs.Settled self.old
+            → specs.Waiting self.new ⊎ specs.Early self.new now
+        }
+    {
+        let Some(head) = self.ring.get(self.start) else { return self.expire(now) };
+        if now < due(self.clock.base, head.stamp, self.limits.latency) {
+            return Pop::Wait;
+        }
+        let Some(count) = self.whole(head) else { return self.expire(now) };
+        let time = clock::release(&mut self.clock, head.stamp);
+        let start = self.start;
+        let to = start + count as u64;
+        self.prefix = 0;
+        self.broken = false;
+        let mut at = start;
+        'at: while at < to {
+            self.ring.remove(at);
+            at += 1;
+        }
+        lost::take(&mut self.lost, start, to);
+        self.move_to(to);
+        self.discarding = false;
+        self.settle();
+        Pop::Message(time, start, count)
+    }
+
+    /// Whether the packets from `at` on are a whole message, for one after the head.
+    fn is_whole(&self, at: u64) -> bool {
+        let Some(head) = self.ring.get(at) else { return false };
+        let mut next = at;
+        'next: while next < self.end {
+            let Some(packet) = self.ring.get(next) else { return false };
+            if !follows(head, next - at, packet) {
+                return false;
+            }
+            if packet.last {
+                return true;
+            }
+            next += 1;
+        }
+        false
+    }
+
+    /// The first packet that arrived, if any still waits.
+    fn front(&self) -> u64
+        ensures { (self.now.start ≤ result) × (result ≤ self.now.end) }
+    {
+        self.ring.next(self.start, self.end)
+    }
+
+    fn expire(&mut self, now: u128) -> Pop
+        ensures settled { specs.Settled self.old → specs.Settled self.new }
+        ensures late { (start end : ℕ) (by : ℤ) → result ≡ types.receive-Pop.Late start end by → start < end }
+        ensures message { (time start count : ℕ) → result ≢ types.receive-Pop.Message time start count }
+        ensures keeps { self.old.limits.drops_late ≡ false → self.new ≡ self.old }
+    {
+        if !self.limits.drops_late {
+            return Pop::Wait;
+        }
+        let late = later(self.limits.latency, clock::TOLERANCE);
+        let start = self.start;
+        let mut to = start;
+        let mut first = None;
+        let mut at = self.front();
+        'at: while at < self.end {
+            let Some(packet) = self.ring.get(at) else { break };
+            if now < due(self.clock.base, packet.stamp, late) {
+                break;
+            }
+            if first.is_none() {
+                first = Some(packet.stamp);
+            }
+            if self.is_whole(at) {
+                // What it waited for is too late, but it can still be delivered.
+                to = at;
+                break;
+            }
+            to = at + 1;
+            at = self.ring.next(to, self.end);
+        }
+        let Some(first) = first else { return Pop::Wait };
+        if to == start {
+            return Pop::Wait;
+        }
+        self.discard(to);
+        self.settle();
+        Pop::Late(start, to, between(due(self.clock.base, first, self.limits.latency), now))
+    }
+
+    /// When [`pop`](Self::pop) next has something to do.
+    pub fn next_release(&self) -> Option<u128> {
+        let head = self.ring.get(self.start);
+        if let Some(head) = head {
+            if self.whole(head).is_some() {
+                return Some(due(self.clock.base, head.stamp, self.limits.latency));
+            }
+        }
+        if !self.limits.drops_late {
+            return None;
+        }
+        let packet = match head {
+            Some(head) => head,
+            None => self.ring.get(self.front())?,
+        };
+        Some(due(self.clock.base, packet.stamp, later(self.limits.latency, clock::TOLERANCE)))
+    }
+
+    /// Takes the losses to report at `now`, as sequence numbers from the first up to the second, in
+    /// at most `capacity` words.
+    ///
+    /// Each is reported again a round trip after its last report, by when the repair that asked for
+    /// would have arrived. UDT backs off by another round trip each time, which leaves a live packet
+    /// only a couple of chances before playout.
+    ///
+    /// A run costs one word, or two as a range, and one that doesn't fit waits whole for a later
+    /// NAK, as libsrt's does. Only what is sent counts as reported.
+    pub fn report(&mut self, now: u128, round_trip: u128, capacity: usize) -> Vec<(u32, u32)>
+        ensures bounded { length result ≤ capacity }
+        ensures ring { self.new.ring ≡ self.old.ring }
+        ensures settled { specs.Settled self.old → specs.Settled self.new }
+    {
+        let mut due: Vec<(u64, u64)> = Vec::new();
+        let mut left = capacity;
+        'runs: for (&first, &loss) in self.lost.iter() {
+            if now > later(loss.since, round_trip) {
+                let words = if loss.end.saturating_sub(first) == 1 { 1 } else { 2 };
+                if words > left {
+                    break;
+                }
+                left -= words;
+                due.push((first, loss.end));
+            }
+        }
+        let mut found = Vec::new();
+        'due: for &(first, end) in &due {
+            if let Some(loss) = self.lost.get_mut(&first) {
+                loss.since = now;
+            }
+            found.push((self.sequence(first), self.sequence(end)));
+        }
+        found
+    }
+
+    /// Stops waiting for a range of sequence numbers, of which the peer has none left. Gives how
+    /// many were missing.
+    pub fn forget(&mut self, first: u32, end: u32) -> u64
+        ensures settled { specs.Settled self.old → specs.Settled self.new }
+    {
+        let span = subtract(end, first, false) as u64;
+        if span == 0 || span > HALF {
+            return 0;
+        }
+        // Both ends count from the start of the window, which the range may precede.
+        let offset = subtract(first, self.sequence(self.start), false) as u64;
+        let (from, to) = if offset >= HALF {
+            (0, (offset + span).saturating_sub(2 * HALF))
+        } else {
+            (offset, offset + span)
+        };
+        let len = self.end - self.start;
+        let to = if to < len { to } else { len };
+        if from >= to {
+            return 0;
+        }
+        let count = lost::take(&mut self.lost, self.start + from, self.start + to);
+        self.drops = self.drops.saturating_add(count);
+        self.settle();
+        count
+    }
+
+    /// Drops what only another packet could complete, once none can arrive, so the rest drains as
+    /// soon as it is due. Gives the place from which all is gone.
+    pub fn finish(&mut self) -> u64
+        ensures settled { specs.Settled self.new }
+    {
+        // Without a late drop, nothing behind a loss may be delivered.
+        let limit = if self.limits.drops_late { self.end } else { self.next() };
+        self.prefix = 0;
+        self.broken = false;
+        let mut to = self.end;
+        let mut count: u64 = 0;
+        'to: while to > self.start {
+            let at = to - 1;
+            if let Some(packet) = self.ring.get(at) {
+                if at < limit && packet.last {
+                    break;
+                }
+                self.ring.remove(at);
+                count = count.saturating_add(1);
+            }
+            to = at;
+        }
+        if self.start < self.end {
+            count = count.saturating_add(lost::take(&mut self.lost, self.start, self.end));
+        }
+        self.lost.clear();
+        self.drops = self.drops.saturating_add(count);
+        self.settle();
+        to
+    }
+
+    /// Drops everything, and moves past it so a late copy isn't taken as new.
+    pub fn clear(&mut self)
+        ensures { self.new.start ≡ self.new.end }
+        ensures settled { specs.Settled self.new }
+    {
+        self.prefix = 0;
+        self.broken = false;
+        self.lost.clear();
+        self.ring.clear();
+        self.move_to(self.end);
+    }
+
+    /// The media that is acknowledged and waits, in microseconds.
+    pub fn duration(&self) -> u32 {
+        let next = self.next();
+        let last = if next > self.start { next - 1 } else { self.start };
+        match (self.ring.get(self.start), self.ring.get(last)) {
+            (Some(first), Some(last)) => {
+                let us = timestamp_diff(last.stamp, first.stamp);
+                if us > 0 { us as u32 } else { 0 }
+            }
+            _ => 0,
+        }
+    }
+}
+
+/// Whether a packet is at the right place in the head's message.
+fn follows(head: Arrival, index: u64, packet: Arrival) -> bool
+    ensures { (result ≡ true) ↔ specs.Framed head index packet }
+{
+    packet.first == (index == 0) && packet.message == head.message
+}

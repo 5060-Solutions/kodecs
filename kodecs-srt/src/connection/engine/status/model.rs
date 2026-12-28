@@ -51,7 +51,7 @@ enum Event {
 	/// The peer idle timer expires.
 	PeerIdle,
 	/// The application aborts the connection, or the peer breaks the protocol.
-	Abort(Reason),
+	Abort(api::Cause),
 	/// The driver's socket is gone.
 	Disconnect,
 	/// The peer's media arrives.
@@ -91,7 +91,7 @@ impl Shutdown {
 	/// Whether the network still feeds the connection, as `Engine::takes_input`
 	/// decides.
 	fn takes_input(&self) -> bool {
-		self.status.is_open() && self.status.local_drain_deadline().is_none()
+		self.status.takes_input()
 	}
 
 	/// The status's part of `Engine::next_timer`.
@@ -102,34 +102,27 @@ impl Shutdown {
 		if let Some(deadline) = self.status.local_drain_deadline() {
 			return Some(if self.receive_drained { self.now } else { deadline });
 		}
-		self.status.next_check(
-			self.now,
-			self.playout,
-			self.send_flushed,
-			self.receive_drained,
-			self.output_empty,
-		)
+		let next = self.status.0.next(self.now.nanos(), self.waits());
+		next.map(Instant::from_nanos)
+	}
+
+	fn waits(&self) -> api::Waits {
+		api::Waits {
+			playout: self.playout.map(Instant::nanos),
+			flushed: self.send_flushed && self.output_empty,
+			drained: self.receive_drained,
+			quiet: self.output_empty,
+		}
 	}
 
 	/// The status's part of `Engine::run_timers`.
 	fn poll(&mut self) {
-		if self.status.is_closed() {
+		// Timers of their own, of which the peer's silence is never due: [`Event`] has that.
+		let mut timers = Timers::new(self.now, Duration::MAX, &crate::protocol::time::Rtt::default(), RECEIVE);
+		let api::Begin::Report(..) = self.status.begin(self.now, &mut timers, self.receive_drained) else {
 			return;
-		}
-		if self.status.local_drain_deadline().is_some() {
-			self.status
-				.check_receive_close_timeout(self.now, self.receive_drained, SOCKET);
-			return;
-		}
-		self.status
-			.check_receive_close_timeout(self.now, self.receive_drained, SOCKET);
-		if self.status.check_sender_shutdown(
-			self.now,
-			self.playout,
-			self.send_flushed,
-			self.receive_drained,
-			self.output_empty,
-		) {
+		};
+		if self.status.end(self.now, &mut timers.snd, 0, self.waits()).1 {
 			self.output_empty = false;
 			self.shutdown_queued = true;
 		}
@@ -137,14 +130,15 @@ impl Shutdown {
 
 	fn record(&mut self) {
 		self.sender_deadline = self.sender_deadline.or(self.status.sender_deadline());
-		if let ReceiverStatus::Drain(deadline) = self.status.receiver {
-			self.receiver_deadline.get_or_insert(deadline);
+		if let api::Receiving::Drain(deadline) = self.status.0.receiver() {
+			self.receiver_deadline.get_or_insert(Instant::from_nanos(deadline));
 		}
 	}
 
 	/// Whether either direction started closing.
 	fn closing(&self) -> bool {
-		!matches!(self.status.sender, SenderStatus::Open(_)) || !matches!(self.status.receiver, ReceiverStatus::Open(_))
+		!matches!(self.status.0.sender(), api::Sending::Open(_))
+			|| !matches!(self.status.0.receiver(), api::Receiving::Open(_))
 	}
 }
 
@@ -153,13 +147,13 @@ impl Shutdown {
 		use Event::*;
 		let now = self.now;
 		match event {
-			Abort(reason) => {
+			Abort(cause) => {
 				if self.takes_input() {
 					self.output_empty = false;
 					self.shutdown_queued = true;
 				}
 				if self.status.is_open() {
-					self.status.close(reason);
+					self.status.abort(false, cause);
 				}
 			}
 			Disconnect => {
@@ -185,7 +179,7 @@ impl Shutdown {
 				// `Output::shutdown` replaces the queue with a SHUTDOWN.
 				self.output_empty = false;
 				self.shutdown_queued = true;
-				self.status.peer_idle(now);
+				self.status.0.cut(now.nanos(), api::Cause::PeerIdle);
 			}
 			// Each packet may queue an ACK or NAK.
 			Receive if self.takes_input() && !self.shutdown_sent && (self.receive_drained || self.output_empty) => {
@@ -233,8 +227,8 @@ impl Machine for Shutdown {
 			Send(Duration::from_secs(3)),
 			ShutdownPacket,
 			PeerIdle,
-			Abort(Reason::Aborted),
-			Abort(Reason::Protocol),
+			Abort(api::Cause::Aborted),
+			Abort(api::Cause::Protocol),
 			Disconnect,
 			Receive,
 			Flush(Duration::ZERO),
@@ -257,7 +251,7 @@ impl Machine for Shutdown {
 		if self.status.close_cause().is_some() != (self.closing() || self.status.is_closed()) {
 			return Err("CauseExactlyWhileClosingOrClosed");
 		}
-		if self.peer_idle && self.status.sender != SenderStatus::Closed {
+		if self.peer_idle && self.status.0.sender() != api::Sending::Closed {
 			return Err("PeerIdleClosesSender");
 		}
 		// An abort's SHUTDOWN cuts playout short on purpose.
@@ -290,7 +284,7 @@ impl Machine for Shutdown {
 			ShutdownPacket => Some(Reason::Shutdown),
 			Disconnect => Some(Reason::Socket),
 			PeerIdle => Some(Reason::PeerIdle),
-			Abort(reason) => Some(*reason),
+			Abort(cause) => Some(reason(*cause)),
 			_ => None,
 		};
 		if next.status.close_cause() != self.status.close_cause().or(cause) {
@@ -304,8 +298,8 @@ impl Machine for Shutdown {
 			return next.status.is_closed().then_some(()).ok_or("AbortCloses");
 		}
 		// Unless the peer is gone, the sender stops only once it flushed or its deadline passed.
-		if self.status.sender != SenderStatus::Closed
-			&& next.status.sender == SenderStatus::Closed
+		if self.status.0.sender() != api::Sending::Closed
+			&& next.status.0.sender() == api::Sending::Closed
 			&& !matches!(event, PeerIdle | Disconnect)
 			&& !(next.send_flushed && next.output_empty)
 			&& next.sender_deadline.is_none_or(|deadline| next.now < deadline)
@@ -371,14 +365,14 @@ fn shutdown_closes() {
 				.cover("flushed before playout deadline", |m| {
 					m.send_flushed
 						&& m.output_empty && m.receiver_deadline.is_none()
-						&& matches!(m.status.sender, SenderStatus::Shutdown(timeout)
-						if m.playout.is_some_and(|at| m.now < at && at <= timeout))
+						&& matches!(m.status.0.sender(), api::Sending::Shutdown(timeout)
+						if m.playout.is_some_and(|at| m.now < at && at.nanos() <= timeout))
 				})
 				.cover("flushed after playout deadline", |m| {
 					m.send_flushed
 						&& m.output_empty && m.receiver_deadline.is_none()
-						&& matches!(m.status.sender, SenderStatus::Shutdown(timeout)
-						if m.playout.is_some_and(|at| m.now < at && at > timeout))
+						&& matches!(m.status.0.sender(), api::Sending::Shutdown(timeout)
+						if m.playout.is_some_and(|at| m.now < at && at.nanos() > timeout))
 				})
 				// The sender drains its media, then closes the link.
 				.cover("local close after draining", |m| {
@@ -391,7 +385,7 @@ fn shutdown_closes() {
 				// The sender's drain deadline passes with media still unacknowledged.
 				.cover("sender drain deadline", |m| {
 					m.status.is_closed()
-						&& m.status.sender == SenderStatus::Closed
+						&& m.status.0.sender() == api::Sending::Closed
 						&& m.receiver_deadline.is_some()
 						&& !m.peer_idle && !m.disconnected
 						&& !m.send_flushed
@@ -408,7 +402,7 @@ fn shutdown_closes() {
 				.cover("peer shutdown", |m| {
 					m.status.is_closed()
 						&& m.status.close_cause() == Some(Reason::Shutdown)
-						&& m.status.sender != SenderStatus::Closed
+						&& m.status.0.sender() != api::Sending::Closed
 						&& !m.peer_idle && m.receiver_deadline.is_some()
 				})
 				// The receiver's drain deadline passes with media still held, after the peer went idle.

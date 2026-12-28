@@ -1,0 +1,77 @@
+-- What a change of one page does to the packets at all places.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, drop, eqb, false, length, ltb, max, min, refl, take, true, ℕ, ⊤, ◌%◌, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.kodecs_srt.specs use flat, held, in_page, in_pages
+from Rattle.kodecs_srt.types use ring-Arrival, ring-Page
+from native.List use get_elem?, replicate, set
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub flat_appended : {A : Type 0} (xs : List (Option A)) (at : ℕ) → flat (get_elem? (xs ++ [ None ]) at) ≡ flat (get_elem? xs at)
+flat_appended [] zero = refl
+flat_appended [] (suc at) = refl
+flat_appended (x ∷ xs) zero = refl
+flat_appended (x ∷ xs) (suc at) = grind (flat_appended xs at)
+
+pub in_pages_appended : (base at : ℕ) (pages : List (Option ring-Page)) → in_pages base (pages ++ [ None ]) at ≡ in_pages base pages at
+in_pages_appended base at pages = grind (flat_appended pages (at / 64 - base))
+
+pub at_other : {A : Type 0} (xs : List A) (i k : ℕ) (x : A) → k ≢ i → get_elem? (set xs i x) k ≡ get_elem? xs k
+at_other [] i k x apart = grind
+at_other (y ∷ xs) zero zero x apart = grind
+at_other (y ∷ xs) zero (suc k) x apart = grind
+at_other (y ∷ xs) (suc i) zero x apart = grind
+at_other (y ∷ xs) (suc i) (suc k) x apart = grind (at_other xs i k x)
+
+pub at_same : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → i < length xs → get_elem? (set xs i x) i ≡ Some x
+at_same [] i x below = grind
+at_same (y ∷ xs) zero x below = grind
+at_same (y ∷ xs) (suc i) x below = grind (at_same xs i x)
+
+by_page : (one : Bool) → (base at other : ℕ) → eqb (other / 64) (at / 64) ≡ one → (old : List (Option ring-Page)) (page : Option ring-Page)
+    → other ≢ at → base ≤ at / 64 → at / 64 - base < length old
+    → ((j : ℕ) → j ≢ at % 64 → in_page page j ≡ in_page (flat (get_elem? old (at / 64 - base))) j)
+    → in_pages base (set old (at / 64 - base) page) other ≡ in_pages base old other
+by_page true base at other one old page apart above inside same = grind (same (other % 64), at_same old (at / 64 - base) page)
+by_page false base at other two old page apart above inside same = grind (at_other old (at / 64 - base) (other / 64 - base) page)
+
+pub in_pages_set : (base at other : ℕ) (old : List (Option ring-Page)) (page : Option ring-Page)
+    → other ≢ at → base ≤ at / 64 → at / 64 - base < length old
+    → ((j : ℕ) → j ≢ at % 64 → in_page page j ≡ in_page (flat (get_elem? old (at / 64 - base))) j)
+    → in_pages base (set old (at / 64 - base) page) other ≡ in_pages base old other
+in_pages_set base at other old page = by_page (eqb (other / 64) (at / 64)) base at other refl old page
+
+pub held_set : (at : ℕ) (xs : List (Option ring-Arrival)) (packet : ring-Arrival) → get_elem? xs at ≡ Some None → held (set xs at (Some packet)) ≡ held xs + 1
+held_set _ [] packet is = grind
+held_set zero (x ∷ xs) packet is = grind
+held_set (suc at) (None ∷ xs) packet is = grind (held_set at xs packet is)
+held_set (suc at) (Some x ∷ xs) packet is = grind (held_set at xs packet is)
+
+pub held_over : (at : ℕ) (xs : List (Option ring-Arrival)) (old packet : ring-Arrival) → get_elem? xs at ≡ Some (Some old) → held (set xs at (Some packet)) ≡ held xs
+held_over _ [] old packet is = grind
+held_over zero (x ∷ xs) old packet is = grind
+held_over (suc at) (None ∷ xs) old packet is = grind (held_over at xs old packet is)
+held_over (suc at) (Some x ∷ xs) old packet is = grind (held_over at xs old packet is)
+
+pub held_unset : (at : ℕ) (xs : List (Option ring-Arrival)) (old : ring-Arrival) → get_elem? xs at ≡ Some (Some old) → held (set xs at None) + 1 ≡ held xs
+held_unset _ [] old is = grind
+held_unset zero (x ∷ xs) old is = grind
+held_unset (suc at) (None ∷ xs) old is = grind (held_unset at xs old is)
+held_unset (suc at) (Some x ∷ xs) old is = grind (held_unset at xs old is)
+
+pub none_held : (at : ℕ) (xs : List (Option ring-Arrival)) → held xs ≡ 0 → flat (get_elem? xs at) ≡ None
+none_held at [] _ = grind
+none_held zero (None ∷ xs) none = grind
+none_held (suc at) (None ∷ xs) none = grind (none_held at xs none)
+none_held at (Some x ∷ xs) none = grind
+
+pub held_most : (xs : List (Option ring-Arrival)) → held xs ≤ length xs
+held_most [] = omega
+held_most (None ∷ xs) = grind (held_most xs)
+held_most (Some x ∷ xs) = grind (held_most xs)
+
+pub held_none : (count : ℕ) → held (replicate count None) ≡ 0
+unfolding replicate
+held_none zero = refl
+held_none (suc count) = grind (held_none count)

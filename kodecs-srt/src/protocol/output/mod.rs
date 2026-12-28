@@ -1,8 +1,7 @@
-use std::{collections::VecDeque, time::Duration};
-
-use crate::Instant;
+use std::{collections::VecDeque, fmt, time::Duration};
 
 use crate::{
+	Instant, api,
 	connection::ConnectionSettings,
 	packet::*,
 	protocol::time::{TimeBase, Timer},
@@ -10,32 +9,35 @@ use crate::{
 
 pub(crate) const KEEPALIVE: Duration = Duration::from_secs(1);
 
-#[derive(Debug)]
+/// The control packets that wait to leave, which [`api::Queue`] bounds whatever the peer sends.
 pub(crate) struct Output {
 	remote_sockid: SocketId,
 	time_base: TimeBase,
+	/// Says where each packet goes, and knows them in the same order.
+	queue: api::Queue,
 	packets: VecDeque<ControlPacket>,
-	/// All queued drop replies together fit one negotiated datagram's wire budget.
-	drop_capacity: usize,
-	nak_words: usize,
-	nak_capacity: usize,
-	keepalive: Timer,
+	/// The most drop requests and NAKs, for [`Self::assert_bounded`].
+	#[cfg(any(test, feature = "fuzz"))]
+	most: (usize, usize),
+	pub(crate) keepalive: Timer,
 }
 
 impl Output {
 	pub(crate) fn new(settings: &ConnectionSettings) -> Self {
-		let nak_words = (usize::from(settings.max_recv_payload_size) / size_of::<u32>()).max(2);
 		Self {
-			nak_words,
-			// Each newly discovered gap uses at most one word per missing packet.
-			// Allow a trailing unused word per segment for an unsplit range,
-			// and a separate periodic report of older losses.
-			nak_capacity: usize::from(settings.recv_buffer_size).div_ceil(nak_words - 1) + 1,
 			remote_sockid: settings.remote_sockid,
 			time_base: TimeBase::new(settings.socket_start_time),
+			queue: api::Queue::new(settings.max_recv_payload_size.into(), settings.recv_buffer_size.into()),
 			packets: VecDeque::new(),
-			drop_capacity: (usize::from(settings.max_recv_payload_size) + ControlPacket::HEADER_SIZE)
-				/ ControlPacket::DROP_REQUEST_SIZE,
+			#[cfg(any(test, feature = "fuzz"))]
+			most: {
+				let payload = usize::from(settings.max_recv_payload_size);
+				let words = (payload / size_of::<u32>()).max(2);
+				(
+					(payload + ControlPacket::HEADER_SIZE) / ControlPacket::DROP_REQUEST_SIZE,
+					usize::from(settings.recv_buffer_size).div_ceil(words - 1) + 1,
+				)
+			},
 			keepalive: Timer::new(settings.peer_last_seen, KEEPALIVE),
 		}
 	}
@@ -44,61 +46,48 @@ impl Output {
 		self.packets.is_empty()
 	}
 
-	/// Apart from loss and drop reports, one outstanding reply per kind.
-	/// ACKs are cumulative and ACK2 samples the latest round trip.
-	/// A Lite ACK must never replace a full ACK carrying flow credit.
-	fn same_kind(a: &ControlTypes, b: &ControlTypes) -> bool {
-		use ControlTypes::*;
-		match (a, b) {
-			(Nak(_), Nak(_)) => false,
-			(Ack(a), Ack(b)) => a.full_ack_seq_number().is_some() == b.full_ack_seq_number().is_some(),
-			(DropRequest { range: a, .. }, DropRequest { range: b, .. }) => a == b,
-			(Srt(a), Srt(b)) => std::mem::discriminant(a) == std::mem::discriminant(b),
-			_ => std::mem::discriminant(a) == std::mem::discriminant(b),
-		}
-	}
-
+	/// How many drop requests may answer a NAK.
 	pub(crate) fn drop_slots(&self, nak: &CompressedLossList) -> usize {
-		// Answer at least one gap even when a one-word NAK is four bytes
-		// shorter than a DropRequest. Periodic NAKs carry remaining gaps.
-		let bytes = ControlPacket::HEADER_SIZE + nak.iter_compressed().count() * size_of::<u32>();
-		let budget = (bytes / ControlPacket::DROP_REQUEST_SIZE).max(1);
-		let pending = self
-			.packets
-			.iter()
-			.filter(|p| matches!(p.control_type, ControlTypes::DropRequest { .. }))
-			.count();
-		budget.min(self.drop_capacity - pending)
+		self.queue.drop_slots(nak.words().len())
 	}
 
 	pub(crate) fn send_control(&mut self, now: Instant, control: ControlTypes) {
-		if let ControlTypes::Nak(next) = &control {
-			let mut reports = self
-				.packets
-				.iter_mut()
-				.rev()
-				.filter_map(|packet| match &mut packet.control_type {
-					ControlTypes::Nak(report) => Some(report),
-					_ => None,
-				});
-			if let Some(last) = reports.next()
-				&& (last.append(next, self.nak_words) || 1 + reports.count() >= self.nak_capacity)
-			{
-				return;
-			}
-		} else if let Some(i) = self
-			.packets
-			.iter()
-			.position(|p| Self::same_kind(&p.control_type, &control))
-		{
-			self.packets.remove(i);
-		}
-		self.packets.push_back(self.stamp(now, control));
+		self.queue_control(now, control, false);
 	}
 
 	/// Only the initial listener response jumps the queue.
 	pub(crate) fn send_control_first(&mut self, now: Instant, control: ControlTypes) {
-		self.packets.push_front(self.stamp(now, control));
+		self.queue_control(now, control, true);
+	}
+
+	fn queue_control(&mut self, now: Instant, control: ControlTypes, first: bool) {
+		let place = match &control {
+			ControlTypes::Nak(nak) => {
+				let words = nak.words();
+				let (Some(first), Some(last)) = (words.first(), words.last()) else {
+					return;
+				};
+				self.queue.push_nak(words.len(), *first, *last)
+			}
+			control => self.queue.push(kind(control), first),
+		};
+		match (place, &control) {
+			(api::Place::Back, _) => {}
+			(api::Place::Replace(i), _) => drop(self.packets.remove(i)),
+			(api::Place::Merge(i), ControlTypes::Nak(next)) => {
+				if let ControlTypes::Nak(report) = &mut self.packets[i].control_type {
+					report.extend(next);
+				}
+				return;
+			}
+			(api::Place::Merge(_) | api::Place::Full, _) => return,
+		}
+		let packet = self.stamp(now, control);
+		if first {
+			self.packets.push_front(packet);
+		} else {
+			self.packets.push_back(packet);
+		}
 	}
 
 	fn stamp(&self, now: Instant, control_type: ControlTypes) -> ControlPacket {
@@ -115,6 +104,7 @@ impl Output {
 	}
 
 	pub(crate) fn clear(&mut self) {
+		self.queue.clear();
 		self.packets.clear();
 	}
 
@@ -122,40 +112,54 @@ impl Output {
 		self.keepalive.reset(now);
 	}
 
-	/// When an idle link next sends a keepalive.
-	pub(crate) fn next_keepalive(&self) -> Instant {
-		self.keepalive.next_instant()
-	}
-
 	pub(crate) fn next_packet(&self) -> Option<&ControlPacket> {
 		self.packets.front()
 	}
 
 	pub(crate) fn pop_packet(&mut self) -> Option<ControlPacket> {
+		self.queue.pop();
 		self.packets.pop_front()
 	}
 
+	/// Panics if the queue lost track of the packets, or holds more than it may of a kind.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn assert_bounded(&self) {
-		assert!(
-			self.packets
-				.iter()
-				.filter(|p| matches!(p.control_type, ControlTypes::DropRequest { .. }))
-				.count() <= self.drop_capacity
-		);
-		assert!(
-			self.packets
-				.iter()
-				.filter(|p| matches!(p.control_type, ControlTypes::Nak(_)))
-				.count() <= self.nak_capacity
-		);
-		for (i, packet) in self.packets.iter().enumerate() {
-			assert!(
-				self.packets
-					.iter()
-					.take(i)
-					.all(|other| !Self::same_kind(&other.control_type, &packet.control_type))
-			);
+		assert_eq!(self.queue.len(), self.packets.len());
+		let kinds: Vec<_> = self.packets.iter().map(|packet| kind(&packet.control_type)).collect();
+		let count = |matches: fn(&api::Kind) -> bool| kinds.iter().filter(|kind| matches(kind)).count();
+		assert!(count(|kind| matches!(kind, api::Kind::Drop(..))) <= self.most.0);
+		assert!(count(|kind| matches!(kind, api::Kind::Nak)) <= self.most.1);
+		for (i, kind) in kinds.iter().enumerate() {
+			assert!(matches!(kind, api::Kind::Nak) || !kinds[..i].contains(kind));
 		}
+	}
+}
+
+fn kind(control: &ControlTypes) -> api::Kind {
+	use api::Kind;
+	match control {
+		ControlTypes::Nak(_) => Kind::Nak,
+		ControlTypes::DropRequest { range, .. } => Kind::Drop(range.start().as_raw(), range.end().as_raw()),
+		ControlTypes::Ack(ack) if ack.full_ack_seq_number().is_some() => Kind::Ack,
+		ControlTypes::Ack(_) => Kind::LightAck,
+		ControlTypes::Ack2(_) => Kind::Ack2,
+		ControlTypes::KeepAlive => Kind::KeepAlive,
+		ControlTypes::Shutdown => Kind::Shutdown,
+		ControlTypes::Handshake(_) => Kind::Handshake,
+		ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(_)) => Kind::KeyRequest,
+		ControlTypes::Srt(SrtControlPacket::KeyRefreshResponse(_)) => Kind::KeyResponse,
+		ControlTypes::CongestionWarning | ControlTypes::PeerError(_) | ControlTypes::Srt(_) => {
+			unreachable!("an open connection never sends {control:?}")
+		}
+	}
+}
+
+impl fmt::Debug for Output {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		f.debug_struct("Output")
+			.field("remote_sockid", &self.remote_sockid)
+			.field("packets", &self.packets)
+			.field("keepalive", &self.keepalive)
+			.finish()
 	}
 }

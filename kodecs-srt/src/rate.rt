@@ -1,0 +1,95 @@
+//! The rate of the application's media, which paces the sender.
+use crate::clock::{later, micros};
+
+const PERIOD: u128 = 100_000_000;
+/// libsrt's default ceiling, one gigabit per second.
+const GIGABIT: u64 = 125_000_000;
+
+/// A mean for each second, of what is counted over whole periods.
+#[derive(Clone, Copy, Drop)]
+pub struct Mean {
+    /// What arrived since the last period ended.
+    pub count: u64,
+    pub mean: u64,
+    pub variance: u64,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Input {
+    pub next: Option<u128>,
+    pub packets: Mean,
+    pub bytes: Mean,
+}
+
+pub fn input() -> Input {
+    let none = Mean { count: 0, mean: 0, variance: 0 };
+    Input { next: None, packets: none, bytes: none }
+}
+
+/// Folds in a period of `us`, following a faster rate sooner than a slower one.
+fn fold(old: Mean, us: u128) -> Mean
+    ensures { result.count ≡ 0 }
+{
+    let rate = old.count as u128 * 1_000_000 / if us > 0 { us } else { 1 };
+    let rate = if rate < 0xffff_ffff_ffff_ffff { rate as u64 } else { u64::MAX };
+    if old.mean == 0 && old.variance == 0 {
+        return Mean { count: 0, mean: rate, variance: 0 };
+    }
+    let mean = if rate > old.mean {
+        ((old.mean as u128 + rate as u128) / 2) as u64
+    } else {
+        ((old.mean as u128 * 7 + rate as u128) / 8) as u64
+    };
+    let off = if mean < rate { rate - mean } else { mean - rate };
+    Mean { count: 0, mean, variance: ((old.variance as u128 * 3 + off as u128) / 4) as u64 }
+}
+
+/// Counts what the application sent at `now`. Gives the period between packets, in nanoseconds,
+/// once a period of the estimate is over.
+pub fn count(input: &mut Input, now: u128, packets: u64, bytes: u64) -> Option<u128>
+    ensures { (period : ℕ) → result ≡ Some period → 0 < period }
+{
+    let mut period = None;
+    match input.next {
+        None => input.next = Some(later(now, PERIOD)),
+        Some(next) => if now >= next {
+            let elapsed = later((now - next) / PERIOD * PERIOD, PERIOD);
+            input.next = Some(later(next, elapsed));
+            let us = micros(elapsed);
+            input.packets = fold(input.packets, us);
+            input.bytes = fold(input.bytes, us);
+            let size = if input.packets.mean == 0 { 0 } else { input.bytes.mean / input.packets.mean };
+            period = Some(paced(size));
+        },
+    }
+    input.packets.count = input.packets.count.saturating_add(packets);
+    input.bytes.count = input.bytes.count.saturating_add(bytes);
+    period
+}
+
+/// The time between packets of `size` bytes, in whole microseconds.
+pub fn paced(size: u64) -> u128
+    ensures { 1000 ≤ result }
+{
+    let us = size.saturating_mul(1_000_000) / GIGABIT;
+    if us == 0 { 1_000 } else { us as u128 * 1_000 }
+}
+
+/// The next packet of a message.
+#[derive(Clone, Copy, Drop)]
+pub struct Piece {
+    pub size: usize,
+    /// The bits of its place in the message.
+    pub location: u8,
+}
+
+/// Cuts a packet of at most `most` bytes off what is left of a message. An empty one takes a
+/// packet too.
+pub fn fragment(left: usize, most: usize, first: bool) -> Piece
+    ensures fits { (result.size ≤ left) × (result.size ≤ max most 1) }
+    ensures moves { result.size ≡ left ⊎ 0 < result.size }
+{
+    let most = if most == 0 { 1 } else { most };
+    let start = if first { 128 } else { 0 };
+    if left > most { Piece { size: most, location: start } } else { Piece { size: left, location: start | 64 } }
+}

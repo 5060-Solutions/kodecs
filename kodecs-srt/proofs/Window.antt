@@ -1,0 +1,105 @@
+-- What each step does to the packets that wait, to the places of the losses and to what a NAK found.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Option, Some, cond, drop, eqb, false, length, max, min, refl, take, true, ℕ, ⊤, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, nat_cmp
+from Rattle.kodecs_srt.specs use Ascend, EndsBy, Fits, Loaded, Small, Within, keys, payloads
+from Rattle.kodecs_srt.types use send-Found, send-Loss, send-Packet
+from Rattle.std.specs.Collections.BTree use Ascends, altered
+from native.List use get_elem?, set
+from std.List use List, [], map, ◌++◌, ◌∷◌
+
+pub payloads_append : (xs ys : List send-Packet) → payloads (xs ++ ys) ≡ payloads xs + payloads ys
+payloads_append [] ys = grind
+payloads_append (x ∷ xs) ys = grind (payloads_append xs ys)
+
+pub small_append : (xs : List send-Packet) (x : send-Packet) → Small xs → x.payload < 4294967296 → Small (xs ++ [ x ])
+small_append [] x _ less = grind
+small_append (y ∷ xs) x known less = grind (small_append xs x known.1 less)
+
+pub small_total : (xs : List send-Packet) → Small xs → payloads xs ≤ length xs * 4294967296
+small_total [] _ = grind
+small_total (x ∷ xs) known = grind (small_total xs known.1)
+
+pub payloads_set : (at : ℕ) (xs : List send-Packet) (x new : send-Packet) → get_elem? xs at ≡ Some x → new.payload ≡ x.payload
+    → payloads (set xs at new) ≡ payloads xs
+payloads_set _ [] _ _ is _ = grind
+payloads_set zero (y ∷ xs) x new is same = grind
+payloads_set (suc at) (y ∷ xs) x new is same = grind (payloads_set at xs x new is same)
+
+pub small_set : (at : ℕ) (xs : List send-Packet) (x new : send-Packet) → get_elem? xs at ≡ Some x → new.payload ≡ x.payload
+    → Small xs → Small (set xs at new)
+small_set _ [] _ _ is _ _ = grind
+small_set zero (y ∷ xs) x new is same known = grind
+small_set (suc at) (y ∷ xs) x new is same known = grind (small_set at xs x new is same known.1)
+
+pub loaded_at : (at : ℕ) (xs : List send-Packet) (x : send-Packet) → Loaded xs → get_elem? xs at ≡ Some x → 0 < x.payload
+loaded_at _ [] _ _ is = grind
+loaded_at zero (y ∷ xs) x known is = grind
+loaded_at (suc at) (y ∷ xs) x known is = grind (loaded_at at xs x known.1 is)
+
+pub nothing_fits : (budget at : ℕ) (xs : List send-Packet) → budget ≡ 0 → Loaded xs → ¬ (Fits budget at xs)
+nothing_fits budget at xs none known fits = grind (loaded_at at xs fits.0 known fits.1)
+
+-- ---- Places
+
+pub within_more : (low high more : ℕ) (xs : List ℕ) → high ≤ more → Within low high xs → Within low more xs
+within_more _ _ _ [] _ _ = tt
+within_more low high more (x ∷ xs) less known = grind (within_more low high more xs less known.2)
+
+pub within_altered : {V : Type 0} (low high : ℕ) (query : ℕ → Ordering) (key : ℕ) (value : V) (other : V) (xs : List (ℕ × V))
+    → low ≤ key → key < high → Within low high (keys xs) → Within low high (keys (altered query (Some (key, value)) (Some other) xs))
+within_altered _ _ _ _ _ _ [] above below _ = grind
+within_altered low high query key value other (x ∷ xs) above below known =
+    grind (within_altered low high query key value other xs above below known.2)
+
+pub within_removed : {V : Type 0} (low high : ℕ) (query : ℕ → Ordering) (xs : List (ℕ × V))
+    → Within low high (keys xs) → Within low high (keys (altered query None None xs))
+within_removed _ _ _ [] _ = grind
+within_removed low high query (x ∷ xs) known = grind (within_removed low high query xs known.2)
+
+-- Keys ascend, so none is below the first.
+pub within_first : {V : Type 0} (low high front : ℕ) (x : ℕ × V) (xs : List (ℕ × V)) → Ascends nat_cmp (x ∷ xs)
+    → front ≤ x.0 → Within low high (keys (x ∷ xs)) → Within front high (keys (x ∷ xs))
+within_first low high front x [] rises above known = grind
+within_first low high front x (y ∷ xs) rises above known = grind (within_first low high front y xs rises.1)
+
+pub within_first_at : {V : Type 0} (low high front x : ℕ) (xs : List (ℕ × V)) → Ascends nat_cmp xs → get_elem? (map (λ (it : ℕ × V). it.0) xs) 0 ≡ Some x
+    → front ≤ x → Within low high (keys xs) → Within front high (keys xs)
+within_first_at low high front x [] rises is above known = grind
+within_first_at low high front x (y ∷ xs) rises is above known = within_first low high front y xs rises grind known
+
+pub drop_head : (count : ℕ) (xs : List send-Packet) (x : send-Packet) (rest : List send-Packet) → drop count xs ≡ x ∷ rest
+    → (drop (count + 1) xs ≡ rest) × (count < length xs)
+drop_head _ [] x rest is = grind
+drop_head zero (y ∷ xs) x rest is = grind
+drop_head (suc count) (y ∷ xs) x rest is = grind (drop_head count xs x rest is)
+
+-- ---- What a NAK found
+
+pub ends_more : (covered more : ℕ) (xs : List send-Found) → covered ≤ more → EndsBy covered xs → EndsBy more xs
+ends_more _ _ [] _ _ = tt
+ends_more covered more (x ∷ xs) less known = grind (ends_more covered more xs less known.1)
+
+pub ends_append : (covered : ℕ) (xs : List send-Found) (x : send-Found) → EndsBy covered xs → covered ≤ x.end → EndsBy x.end (xs ++ [ x ])
+ends_append covered [] x _ more = grind
+ends_append covered (y ∷ xs) x known more = grind (ends_append covered xs x known.1 more)
+
+pub ascend_append : (from covered : ℕ) (xs : List send-Found) (x : send-Found) → Ascend from xs → EndsBy covered xs
+    → from ≤ x.start → covered ≤ x.start → x.start < x.end → Ascend from (xs ++ [ x ])
+ascend_append from covered [] x _ _ above more some = grind
+ascend_append from covered (y ∷ xs) x known ends above more some =
+    grind (ascend_append y.end covered xs x known.2 ends.1 (omega (ends.0, more)) more some)
+
+pub ends_set : (covered at : ℕ) (xs : List send-Found) (new : send-Found) → EndsBy covered xs → covered ≤ new.end
+    → EndsBy new.end (set xs at new)
+ends_set covered _ [] new _ more = grind
+ends_set covered zero (y ∷ xs) new known more = grind (ends_more covered new.end xs more known.1)
+ends_set covered (suc at) (y ∷ xs) new known more = grind (ends_set covered at xs new known.1 more)
+
+pub ascend_set : (from at : ℕ) (xs : List send-Found) (x new : send-Found) → Ascend from xs → get_elem? xs at ≡ Some x
+    → at + 1 ≡ length xs → new.start ≡ x.start → x.end ≤ new.end → Ascend from (set xs at new)
+ascend_set from _ [] x new _ is _ _ _ = grind
+ascend_set from zero (y ∷ []) x new known is last same more = grind
+ascend_set from zero (y ∷ z ∷ xs) x new known is last same more = grind
+ascend_set from (suc at) (y ∷ xs) x new known is last same more = grind (ascend_set y.end at xs x new known.2 is)

@@ -1,0 +1,145 @@
+-- What each step does to the runs of what is missing.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Option, Some, cond, drop, false, inl, inr, length, ltb, refl, take, true, ℕ, ⊤, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, nat_cmp
+from Rattle.kodecs_srt.specs use Apart, Clear, Done, Runs, first_lost, last_below, or_first
+from Rattle.kodecs_srt.types use lost-Loss
+from Rattle.std.specs.Collections.BTree use altered, lookup
+from Rattle.std.specs.Collections.KeyRanges use below, tie_as
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev Lost : Type 0
+Lost = List (ℕ × lost-Loss)
+
+pub runs_lower : (low less high : ℕ) (xs : Lost) → less ≤ low → Runs low high xs → Runs less high xs
+runs_lower _ _ _ [] _ _ = tt
+runs_lower low less high (x ∷ xs) below known = grind
+
+pub runs_removed : (low high key : ℕ) (xs : Lost) → Runs low high xs → Runs low high (altered (nat_cmp key) None None xs)
+runs_removed _ _ _ [] _ = grind
+runs_removed low high key (x ∷ xs) known = grind (runs_removed (x.1.end + 1) high key xs known.3, runs_lower (x.1.end + 1) low high xs)
+
+pub runs_inserted : (low high key : ℕ) (loss : lost-Loss) (xs : Lost) → Runs low high xs → Clear key loss.end xs → low ≤ key → key < loss.end
+    → loss.end < high → Runs low high (altered (nat_cmp key) (Some (key, loss)) (Some loss) xs)
+runs_inserted low high key loss [] _ _ above some below = grind
+runs_inserted low high key loss (x ∷ xs) known clear above some below =
+    grind (runs_inserted (x.1.end + 1) high key loss xs known.3 clear.1)
+
+pub clear_after : (low high first end : ℕ) (xs : Lost) → Runs low high xs → end < low → Clear first end xs
+clear_after _ _ _ _ [] _ _ = tt
+clear_after low high first end (x ∷ xs) known below = grind (clear_after (x.1.end + 1) high first end xs known.3)
+
+pub clear_removed : (low high key : ℕ) (loss : lost-Loss) (xs : Lost) → Runs low high xs → lookup (nat_cmp key) xs ≡ Some loss
+    → Clear key loss.end (altered (nat_cmp key) None None xs)
+clear_removed _ _ _ _ [] _ is = grind
+clear_removed low high key loss (x ∷ xs) known is =
+    grind (clear_removed (x.1.end + 1) high key loss xs known.3, clear_after (x.1.end + 1) high key loss.end xs known.3)
+
+pub clear_narrow : (first end from to : ℕ) (xs : Lost) → Clear first end xs → first ≤ from → to ≤ end → from ≤ to → Clear from to xs
+clear_narrow _ _ _ _ [] _ _ _ _ = tt
+clear_narrow first end from to (x ∷ xs) known above below some = grind (clear_narrow first end from to xs known.1 above below some)
+
+pub clear_inserted : (first end key : ℕ) (loss : lost-Loss) (xs : Lost) → Clear first end xs → (loss.end < first) ⊎ (end < key)
+    → Clear first end (altered (nat_cmp key) (Some (key, loss)) (Some loss) xs)
+clear_inserted first end key loss [] _ apart = grind
+clear_inserted first end key loss (x ∷ xs) known apart = grind (clear_inserted first end key loss xs known.1 apart)
+
+-- ---- Looking back from a place
+
+pub below_found : (at : ℕ) (xs : Lost) (run : ℕ × lost-Loss) (low high : ℕ) → Runs low high xs → last_below at xs ≡ Some run
+    → (run.0 < at) × (low ≤ run.0) × (run.0 < run.1.end) × (run.1.end < high) × (lookup (nat_cmp run.0) xs ≡ Some run.1)
+below_found at [] run low high _ is = grind
+below_found at (x ∷ xs) run low high known is = grind (below_found at xs run (x.1.end + 1) high known.3)
+
+pub take_below : (query : ℕ → Ordering) (xs : Lost) → drop 0 (take (length (below query xs)) xs) ≡ below query xs
+take_below query [] = grind
+take_below query (x ∷ xs) = grind (take_below query xs)
+
+pub below_empty : (at : ℕ) (xs : Lost) → below (tie_as Less (nat_cmp at)) xs ≡ [] → last_below at xs ≡ None
+below_empty at [] _ = refl
+below_empty at (x ∷ xs) none = grind
+
+pub below_last : (at : ℕ) (xs left : Lost) (run : ℕ × lost-Loss) → below (tie_as Less (nat_cmp at)) xs ≡ left ++ [ run ] → last_below at xs ≡ Some run
+below_last at [] [] run is = grind
+below_last at [] (y ∷ left) run is = grind
+below_last at (x ∷ xs) [] run is = grind (below_empty at xs)
+below_last at (x ∷ xs) (y ∷ left) run is = grind (below_last at xs left run)
+
+pub below_less : (at : ℕ) (xs : Lost) (run : ℕ × lost-Loss) → last_below at xs ≡ Some run → run.0 < at
+below_less at [] run is = grind
+below_less at (x ∷ xs) run is = grind (below_less at xs run)
+
+pub later_all : (at to low high : ℕ) (xs : Lost) → Runs low high xs → at ≤ low → Done at to xs → Done 0 to xs
+later_all _ _ _ _ [] _ _ _ = tt
+later_all at to low high (x ∷ xs) known above done = grind (later_all at to (x.1.end + 1) high xs known.3)
+
+pub none_later : (at to low high : ℕ) (xs : Lost) → Runs low high xs → Done at to xs → last_below at xs ≡ None → Done 0 to xs
+none_later _ _ _ _ [] _ _ _ = tt
+none_later at to low high (x ∷ xs) known done none = grind (later_all at to (x.1.end + 1) high xs known.3)
+
+pub done_more : (at to : ℕ) (xs : Lost) → Done 0 to xs → Done at to xs
+done_more _ _ [] _ = tt
+done_more at to (x ∷ xs) done = grind (done_more at to xs done.1)
+
+pub done_apart : (from to : ℕ) (xs : Lost) → Done 0 to xs → Apart from to xs
+done_apart _ _ [] _ = tt
+done_apart from to (x ∷ xs) done = grind (done_apart from to xs done.1)
+
+pub done_removed : (at to : ℕ) (xs : Lost) (run : ℕ × lost-Loss) (low high : ℕ) → Runs low high xs → Done at to xs → last_below at xs ≡ Some run
+    → Done run.0 to (altered (nat_cmp run.0) None None xs)
+done_removed at to [] run low high _ _ is = grind
+done_removed at to (x ∷ xs) run low high known done is =
+    grind (done_removed at to xs run (x.1.end + 1) high known.3 done.1, below_found at xs run (x.1.end + 1) high known.3, done_more x.0 to xs, none_later at to (x.1.end + 1) high xs known.3 done.1)
+
+pub done_inserted : (at to key : ℕ) (loss : lost-Loss) (xs : Lost) → Done at to xs → to ≤ key → Done at to (altered (nat_cmp key) (Some (key, loss)) (Some loss) xs)
+done_inserted at to key loss [] _ above = grind
+done_inserted at to key loss (x ∷ xs) known above = grind (done_inserted at to key loss xs known.1 above)
+
+pub done_all : (to : ℕ) (xs : Lost) → Done to to xs
+done_all _ [] = tt
+done_all to (x ∷ xs) = grind (done_all to xs)
+
+pub apart_none : (from at to : ℕ) (xs : Lost) (low high : ℕ) → Runs low high xs → Done at to xs → last_below at xs ≡ None → Apart from to xs
+apart_none from at to xs low high known done none = done_apart from to xs (none_later at to low high xs known done none)
+
+pub apart_before : (from at to : ℕ) (xs : Lost) (run : ℕ × lost-Loss) (low high : ℕ) → Runs low high xs → Done at to xs → last_below at xs ≡ Some run
+    → run.1.end ≤ from → Apart from to xs
+apart_before from at to [] run low high _ _ is less = grind
+apart_before from at to (x ∷ xs) run low high known done is less =
+    grind (apart_before from at to xs run (x.1.end + 1) high known.3 done.1, apart_none from at to xs (x.1.end + 1) high known.3 done.1, below_found at xs run (x.1.end + 1) high known.3)
+
+pub apart_split : (from first end to : ℕ) (xs : Lost) → Clear first end xs → Done first to xs → first ≤ from → first < end → Apart from to xs
+apart_split _ _ _ _ [] _ _ _ _ = tt
+apart_split from first end to (x ∷ xs) clear done less some = grind (apart_split from first end to xs clear.1 done.1 less some)
+
+pub apart_inserted : (from to key : ℕ) (loss : lost-Loss) (xs : Lost) → Apart from to xs → (loss.end ≤ from) ⊎ (to ≤ key)
+    → Apart from to (altered (nat_cmp key) (Some (key, loss)) (Some loss) xs)
+apart_inserted from to key loss [] _ apart = grind
+apart_inserted from to key loss (x ∷ xs) known apart = grind (apart_inserted from to key loss xs known.1 apart)
+
+-- What isn't missing before a place leaves only runs from there on.
+pub runs_from : (low high to : ℕ) (xs : Lost) → Runs low high xs → Apart low to xs → Runs to high xs
+runs_from _ _ _ [] _ _ = tt
+runs_from low high to (x ∷ xs) known apart = grind
+
+pub runs_more : (low high more : ℕ) (xs : Lost) → Runs low high xs → high ≤ more → Runs low more xs
+runs_more _ _ _ [] _ _ = tt
+runs_more low high more (x ∷ xs) known less = grind (runs_more (x.1.end + 1) high more xs known.3 less)
+
+pub runs_clear : (low high first end : ℕ) (xs : Lost) → Runs low high xs → high ≤ first → Clear first end xs
+runs_clear _ _ _ _ [] _ _ = tt
+runs_clear low high first end (x ∷ xs) known less = grind (runs_clear (x.1.end + 1) high first end xs known.3 less)
+
+pub runs_since : (low high key : ℕ) (old new : lost-Loss) (xs : Lost) → Runs low high xs → lookup (nat_cmp key) xs ≡ Some old → new.end ≡ old.end
+    → Runs low high (altered (nat_cmp key) None (Some new) xs)
+runs_since _ _ _ _ _ [] _ is _ = grind
+runs_since low high key old new (x ∷ xs) known is same = grind (runs_since (x.1.end + 1) high key old new xs known.3)
+
+pub runs_empty : (low high : ℕ) (xs : Lost) → Runs low high xs → high ≤ low → xs ≡ []
+runs_empty _ _ [] _ _ = refl
+runs_empty low high (x ∷ xs) known less = absurd (omega (known.0, known.1, known.2, less))
+
+pub runs_count : (low high : ℕ) (xs : Lost) → Runs low high xs → low ≤ high → 2 * length xs ≤ high - low
+runs_count _ _ [] _ _ = omega
+runs_count low high (x ∷ xs) known less = grind (runs_count (x.1.end + 1) high xs known.3)

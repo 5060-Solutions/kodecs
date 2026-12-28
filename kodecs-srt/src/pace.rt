@@ -1,0 +1,186 @@
+//! The timers of a connection: pacing, full ACKs, NAKs, and the peer's silence.
+use crate::clock::{self, END, Rtt, later, slow, times};
+
+/// How often a full ACK may leave.
+pub const SYN: u128 = 10_000_000;
+/// One live slot from #448. Six 1316-byte packets every 25 ms fit the 50 ms queue in
+/// `live_slots_fit_a_shallow_queue` with room for repairs.
+pub const BURST: u32 = 6;
+/// A 250 Hz kernel timer can wake a busy driver this late.
+const TICK: u128 = 4_000_000;
+const SHORTEST_NAK: u128 = 20_000_000;
+
+/// A periodic event, from when it last fired.
+#[derive(Drop)]
+pub struct Timer {
+    period: u128,
+    last: u128,
+    ghost moves: { 0 < period },
+}
+
+impl Timer {
+    pub fn new(now: u128, period: u128) -> Timer
+        ensures { result.last ≡ now }
+    {
+        Timer { period: if period < 1_000 { 1_000 } else { period }, last: now }
+    }
+
+    pub fn copy(&self) -> Timer
+        ensures { result ≡ self.now }
+    {
+        Timer { period: self.period, last: self.last }
+    }
+
+    pub fn period(&self) -> u128
+        ensures { result ≡ self.now.period }
+    {
+        self.period
+    }
+
+    /// When it next fires.
+    pub fn next(&self) -> u128
+        ensures { result ≡ min (self.now.last + self.now.period) types.clock-END }
+    {
+        later(self.last, self.period)
+    }
+
+    /// When it fires for the `count`th time from now on.
+    pub fn after(&self, count: u32) -> u128
+        ensures { result ≡ min (self.now.last + self.now.period * count) types.clock-END }
+    {
+        later(self.last, times(self.period, count as u128))
+    }
+
+    pub fn reset(&mut self, now: u128)
+        ensures { self.new ≡ record self.old { last = now } }
+    {
+        self.last = now;
+    }
+
+    pub fn set_period(&mut self, period: u128)
+        ensures { self.new.last ≡ self.old.last }
+    {
+        self.period = if period < 1_000 { 1_000 } else { period };
+    }
+
+    /// The whole periods that `elapsed` has.
+    pub fn periods(&self, elapsed: u128) -> u32
+        ensures { result ≡ min (elapsed / self.now.period) (2 ^ 32 - 1) }
+    {
+        let count = clock::count(elapsed, self.period);
+        if count < 0xffff_ffff { count as u32 } else { u32::MAX }
+    }
+
+    /// The periods that passed by `now`, if any. The count saturates, but the timer still moves to
+    /// the last period boundary, so it keeps no credit and is never due again at once.
+    pub fn expired(&mut self, now: u128) -> Option<u32>
+        ensures period { self.new.period ≡ self.old.period }
+        ensures ahead { self.old.last ≤ now → now < self.new.last + self.new.period ⊎ types.clock-END ≤ now }
+        ensures behind { self.old.last ≤ now → self.new.last ≤ now }
+    {
+        if now < self.next() {
+            return None;
+        }
+        let elapsed = now.saturating_sub(self.last);
+        let count = clock::count(elapsed, self.period);
+        self.last = now.saturating_sub(elapsed - count * self.period);
+        Some(if count < 0xffff_ffff { count as u32 } else { u32::MAX })
+    }
+}
+
+/// Sends at a period, and catches up only on work that was already waiting.
+#[derive(Drop)]
+pub struct Pacer {
+    timer: Timer,
+    credit: u32,
+    /// Work left from the previous turn.
+    backlog: u32,
+}
+
+impl Pacer {
+    pub fn new(now: u128, period: u128) -> Pacer {
+        Pacer { timer: Timer::new(now, period), credit: BURST, backlog: 0 }
+    }
+
+    pub fn set_period(&mut self, period: u128) {
+        self.timer.set_period(period);
+    }
+
+    pub fn can_send(&self) -> bool
+        ensures { result ≡ ltb 0 self.now.credit }
+    {
+        self.credit > 0
+    }
+
+    /// When the next batch may leave. A driver that is awake anyway can spend a part of it sooner.
+    ///
+    /// Without credit that is always ahead of a turn that [`Pacer::advance`] took, so work that may
+    /// not leave yet never wakes the driver at once.
+    pub fn wake(&self, now: u128, ready: u32) -> u128
+        ensures ready { 0 < self.now.credit → result ≡ now }
+        ensures ahead { specs.Rested now self.now → self.now.credit ≡ 0 → now < result }
+    {
+        if self.credit > 0 {
+            return now;
+        }
+        let count = if ready < 1 { 1 } else if ready > BURST { BURST } else { ready };
+        self.timer.after(count)
+    }
+
+    /// Takes the periods that passed. Work that was already waiting can recover one late tick of
+    /// the kernel. Fresh work after a pause spends at most one live slot.
+    pub fn advance(&mut self, now: u128, ready: u32)
+        ensures credit { self.new.credit ≤ max ready types.pace-BURST }
+        ensures rested { self.old.timer.last ≤ now → now < types.clock-END → specs.Rested now self.new }
+        ensures behind { self.old.timer.last ≤ now → self.new.timer.last ≤ now }
+    {
+        let waiting = if self.backlog < ready { self.backlog } else { ready };
+        self.backlog = ready;
+        if let Some(passed) = self.timer.expired(now) {
+            let tick = burst(self.timer.periods(TICK));
+            let credit = self.credit.saturating_add(passed);
+            self.credit = if credit < tick { credit } else { tick };
+        }
+        let most = burst(waiting);
+        if self.credit > most {
+            self.credit = most;
+        }
+    }
+
+    /// An ACK or a single poll can remove many repairs without spending credit. What they would
+    /// have caught up on can't go to fresh work.
+    pub fn trim(&mut self, ready: u32)
+        ensures credit { self.new.credit ≤ max ready types.pace-BURST }
+        ensures timer { self.new.timer ≡ self.old.timer }
+    {
+        if self.backlog > ready {
+            self.backlog = ready;
+        }
+        let most = burst(self.backlog);
+        if self.credit > most {
+            self.credit = most;
+        }
+    }
+
+    pub fn sent(&mut self)
+        ensures credit { self.new.credit ≡ self.old.credit - 1 }
+        ensures timer { self.new.timer ≡ self.old.timer }
+    {
+        self.credit = self.credit.saturating_sub(1);
+        self.backlog = self.backlog.saturating_sub(1);
+    }
+}
+
+fn burst(count: u32) -> u32
+    ensures { result ≡ max count types.pace-BURST }
+{
+    if count < BURST { BURST } else { count }
+}
+
+/// UDT's `4 * RTT + RTTVar + SYN` leaves a live packet too few reports. This is libsrt's.
+pub fn nak_period(rtt: Rtt) -> u128
+    ensures { types.pace-SHORTEST_NAK ≤ result }
+{
+    let period = slow(rtt) / 2;
+    if period < SHORTEST_NAK { SHORTEST_NAK } else { period }
+}

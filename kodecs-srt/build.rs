@@ -54,7 +54,7 @@ mod {name};
 }
 
 fn emit(out: &Path) {
-	for path in ["../snek.toml", "../just/rattle.py", "proofs", "mir"] {
+	for path in ["../snek.toml", "../just/rattle.py", "proofs", "specs", "mir"] {
 		println!("cargo::rerun-if-changed={path}");
 	}
 	// Watching all of src would translate again after every edit to the Rust shell.

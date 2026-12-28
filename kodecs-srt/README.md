@@ -17,15 +17,30 @@ Licensed under [Apache-2.0](LICENSE), as the upstream crate is.
 ## Implementation and verification
 
 The native Rattle core handles packet framing, loss lists, sequence and message
-numbers, microsecond clocks, option bounds and HSv5 negotiation. Rattle proves
-termination and absence of panics on its MIR. Contracts cover modular arithmetic,
-the 512-byte stream ID limit and progress through NAKs. Each step consumes one
-or two words and returns endpoints, even for a range spanning a billion packets.
+numbers, option bounds, HSv5 negotiation, the sender's and receiver's ARQ
+windows, timed delivery with drift correction, round-trip estimates, pacing and
+the other timers, the control queue, what an open connection does in each turn
+and how it closes, and which callers a listener remembers. Rattle proves
+termination and absence of panics on its MIR. Contracts also cover:
 
-Rust owns the driver API, packet buffers, addresses, clocks, randomness, keyed
-listener cookies and RustCrypto operations. Tests exercise the generated Rust
-and its runtime, the handwritten adapters and interoperability with libsrt.
-These layers are outside the MIR proof.
+- Modular arithmetic, the 512-byte stream ID limit and progress through NAKs.
+  Each step consumes one or two words and returns endpoints, even for a range
+  spanning a billion packets.
+- Memory. The receive window never exceeds its limit in packets or pages, the
+  control queue its limits for NAKs and drop requests plus one of each other
+  kind, and the ACK history 1,024 entries, whatever the peer sends.
+- Delivery. A released message is whole and due. Without too-late drop, the
+  receiver waits only for a repair, for more packets or for the playout time.
+- Timers. An open connection never asks to be woken at once unless one of its
+  deadlines is due, and a pacer without credit always waits.
+- Callers. An address holds at most two, never the same one twice, and is checked
+  no later than either of their deadlines.
+
+Rust owns the driver API, payload bytes, packet buffers, addresses, randomness,
+keyed listener cookies, RustCrypto operations, counters and logs, and carries out
+what each step of the core decides. Klaw models, property tests, fuzzing, a
+simulated lossy link and interoperability with libsrt test that shell, and the
+generated Rust with its runtime. These layers are outside the MIR proof.
 
 Git builds use the workspace's pinned snek toolchain. Published archives contain
 the generated Rust and build offline with Cargo once dependencies are cached.

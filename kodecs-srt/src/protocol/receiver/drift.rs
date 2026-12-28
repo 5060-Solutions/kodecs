@@ -1,11 +1,41 @@
+//! The peer's clock follows its drift, and neither jitter nor steps in the delay.
+
 use std::time::Duration;
 
 use proptest::prelude::*;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
-use super::*;
+use crate::{
+	Instant, api,
+	packet::{TimeSpan, TimeStamp},
+	protocol::time::TimeBase,
+};
 
-const WINDOW: i32 = DriftWindow::SAMPLES as i32;
+/// The samples in one average, as in libsrt.
+const WINDOW: i32 = 1_000;
+
+/// The peer's clock as [`api::Store`] keeps it.
+struct SynchronizedRemoteClock(api::Peer);
+
+impl SynchronizedRemoteClock {
+	fn new(base: TimeBase) -> Self {
+		Self(api::peer(base.0))
+	}
+
+	/// How far a sample moves the clock, if it does.
+	fn sample(&mut self, now: Instant, ts: TimeStamp) -> Option<TimeSpan> {
+		let moved = api::sample(&mut self.0, now.nanos(), ts.as_micros());
+		(moved != 0).then_some(TimeSpan::from_micros(moved))
+	}
+
+	fn monotonic_instant_from(&mut self, ts: TimeStamp) -> Instant {
+		Instant::from_nanos(api::release(&mut self.0, ts.as_micros()))
+	}
+
+	fn instant_from(&self, ts: TimeStamp) -> Instant {
+		Instant::from_nanos(api::due(self.0.base, ts.as_micros(), 0))
+	}
+}
 
 #[test]
 fn a_peer_older_than_the_driver() {
@@ -200,7 +230,7 @@ proptest! {
 			let ts = start_ts + elapsed;
 			let now = start + elapsed + offset;
 			let corrected = sample == 2 * WINDOW && offset != TimeSpan::ZERO;
-			prop_assert_eq!(clock.sample(now, ts), corrected.then_some(ClockAdjustment(offset)));
+			prop_assert_eq!(clock.sample(now, ts), corrected.then_some(offset));
 			let expected = if sample < 2 * WINDOW { start + elapsed } else { now };
 			prop_assert_eq!(clock.instant_from(ts), expected, "sample {}", sample);
 		}

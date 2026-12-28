@@ -153,11 +153,6 @@ impl Listen<ConclusionWait> {
 }
 
 impl Listen<AccessControlWait> {
-	/// When the conclusion arrived.
-	pub(crate) fn arrived(&self) -> Instant {
-		self.state.arrived
-	}
-
 	/// The size of the keys the caller sent, if it sent any.
 	pub(crate) fn key_size(&self) -> Option<KeySize> {
 		let HandshakeVsInfo::V5(info) = &self.state.shake.info else {

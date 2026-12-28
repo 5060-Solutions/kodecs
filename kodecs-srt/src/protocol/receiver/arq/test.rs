@@ -295,33 +295,33 @@ fn arrival_speed() {
 	let seconds = Duration::from_secs;
 	let mut now = Instant::ZERO;
 
-	let mut arrival_speed = ArrivalSpeed::new();
+	let mut arrivals = api::Arrivals::new();
 
 	let bytes_per_second = 1_000_000;
 	let packets_per_second = bytes_per_second / 1_000;
 	let packet_interval = seconds(1) / packets_per_second;
 	for _ in 1..=7 {
-		assert_eq!(arrival_speed.calculate(), None);
+		assert_eq!(arrivals.speed(), None);
 		now = now.saturating_add(packet_interval);
-		arrival_speed.record_data_packet(now, 1_000);
+		arrivals.arrive(now.nanos(), 2, 1_000);
 	}
 
 	// these outliers should be tossed out
-	assert_eq!(arrival_speed.calculate(), None);
+	assert_eq!(arrivals.speed(), None);
 	now = now.saturating_add(packet_interval / 8);
-	arrival_speed.record_data_packet(now, 1_000);
+	arrivals.arrive(now.nanos(), 2, 1_000);
 
-	assert_eq!(arrival_speed.calculate(), None);
+	assert_eq!(arrivals.speed(), None);
 	now = now.saturating_add(packet_interval * 8);
-	arrival_speed.record_data_packet(now, 1_000);
+	arrivals.arrive(now.nanos(), 2, 1_000);
 
 	for _ in 10..=17 {
-		assert_eq!(arrival_speed.calculate(), None);
+		assert_eq!(arrivals.speed(), None);
 		now = now.saturating_add(packet_interval);
-		arrival_speed.record_data_packet(now, 1_000);
+		arrivals.arrive(now.nanos(), 2, 1_000);
 	}
 
-	assert_eq!(arrival_speed.calculate(), Some((packets_per_second, bytes_per_second)));
+	assert_eq!(arrivals.speed(), Some((packets_per_second, bytes_per_second)));
 }
 
 #[test]
@@ -329,20 +329,20 @@ fn link_capacity_estimate() {
 	let seconds = Duration::from_secs;
 	let mut now = Instant::ZERO;
 	let mut data_seq_number = SeqNumber(0);
-	let mut link_capacity_estimate = LinkCapacityEstimate::new();
+	let mut arrivals = api::Arrivals::new();
 
-	assert_eq!(link_capacity_estimate.calculate(), None);
+	assert_eq!(arrivals.capacity(), None);
 
 	for pairs in 1..=16 {
 		let packets_per_second = pairs * 100;
 		for _ in 1..=16 {
 			now = now.saturating_add(seconds(1) / packets_per_second);
-			link_capacity_estimate.record_data_packet(now, data_seq_number);
+			arrivals.arrive(now.nanos(), data_seq_number.as_raw(), 0);
 			data_seq_number += 1;
 		}
 	}
 
-	assert_eq!(link_capacity_estimate.calculate(), Some(900));
+	assert_eq!(arrivals.capacity(), Some(900));
 
 	let packets_per_second = 1700;
 	let interval = seconds(1) / packets_per_second;
@@ -350,28 +350,57 @@ fn link_capacity_estimate() {
 	for n in 0..16 {
 		if n != 0 {
 			now = now.saturating_add(interval);
-			link_capacity_estimate.record_data_packet(now, data_seq_number);
+			arrivals.arrive(now.nanos(), data_seq_number.as_raw(), 0);
 		}
 		data_seq_number += 1;
 	}
-	assert_eq!(link_capacity_estimate.calculate(), Some(900));
+	assert_eq!(arrivals.capacity(), Some(900));
 
 	// skip seq_number % 16 == 1
 	for n in 0..16 {
 		if n != 1 {
 			now = now.saturating_add(interval);
-			link_capacity_estimate.record_data_packet(now, data_seq_number);
+			arrivals.arrive(now.nanos(), data_seq_number.as_raw(), 0);
 		}
 		data_seq_number += 1;
 	}
-	assert_eq!(link_capacity_estimate.calculate(), Some(900));
+	assert_eq!(arrivals.capacity(), Some(900));
 
 	// the median calculation should update as the oldest data packet pairs leave
 	// the link capacity estimate window window
 	for _ in 1..=2 {
 		now = now.saturating_add(interval);
-		link_capacity_estimate.record_data_packet(now, data_seq_number);
+		arrivals.arrive(now.nanos(), data_seq_number.as_raw(), 0);
 		data_seq_number += 1;
 	}
-	assert_eq!(link_capacity_estimate.calculate(), Some(1_000));
+	assert_eq!(arrivals.capacity(), Some(1_000));
+}
+
+/// A sender can skip ahead without notice, but its ACKs count packets, not sequence numbers, so
+/// skips that add up to more than half of those don't stop them.
+#[test]
+fn full_acks_survive_skips_past_half_the_sequence_space() {
+	let start = Instant::ZERO;
+	let mut arq = AutomaticRepeatRequestAlgorithm::new(
+		TimeBase::new(start),
+		Duration::ZERO,
+		true,
+		SeqNumber(0),
+		PacketCount(32),
+	);
+	let mut seq_number = SeqNumber(0);
+	let mut now = start;
+	for _ in 0..5 {
+		let packet = DataPacket {
+			seq_number,
+			message_loc: PacketLocation::ONLY,
+			..basic_pack()
+		};
+		arq.handle_data_packet(start, packet).unwrap();
+		assert_matches!(arq.pop_next_message(start), Ok(Some(_)));
+		seq_number += 600_000_000;
+		assert!(arq.unacked_packet_count() > 0);
+		assert_matches!(arq.on_full_ack_event(now), Some(_));
+		now = now.saturating_add(Duration::from_secs(1));
+	}
 }

@@ -281,7 +281,7 @@ impl Arq {
 					return;
 				}
 				if let Some(stats) = ack.statistics() {
-					self.send.apply_credit(ack.ack_number(), stats.buffer_available);
+					self.send.apply_credit(stats.buffer_available);
 				}
 				if let Some(full_ack) = full_ack {
 					self.send_forward(ToReceiver::Ack2(full_ack));

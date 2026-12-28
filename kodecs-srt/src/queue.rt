@@ -1,0 +1,234 @@
+//! The control packets that wait to leave. Whatever the peer sends, they stay within what one
+//! round of answers takes.
+//!
+//! The packets stay with the caller, in the same order as the entries here.
+use crate::loss::can_append;
+use crate::numbers::truncate;
+
+#[derive(Clone, Copy, Drop)]
+pub enum Kind {
+    Nak,
+    /// The range of sequence numbers, with the last one.
+    Drop(u32, u32),
+    Ack,
+    /// It never replaces a full ACK, which carries flow credit.
+    LightAck,
+    Ack2,
+    KeepAlive,
+    Shutdown,
+    Handshake,
+    KeyRequest,
+    KeyResponse,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Entry {
+    kind: Kind,
+    /// The words of a NAK.
+    words: usize,
+    /// The last of them.
+    last: u32,
+}
+
+/// What to do with a new packet.
+#[derive(Clone, Copy, Drop)]
+pub enum Place {
+    /// It goes to the end.
+    Back,
+    /// The entry there goes, and then it goes to the end.
+    Replace(usize),
+    /// Its words go to the end of the NAK there.
+    Merge(usize),
+    /// The queue has all that it may of its kind. A later report repeats what it says.
+    Full,
+}
+
+fn tag(kind: Kind) -> u8
+    ensures { result ≡ specs.tag kind }
+{
+    match kind {
+        Kind::Nak => 0,
+        Kind::Drop(_, _) => 1,
+        Kind::Ack => 2,
+        Kind::LightAck => 3,
+        Kind::Ack2 => 4,
+        Kind::KeepAlive => 5,
+        Kind::Shutdown => 6,
+        Kind::Handshake => 7,
+        Kind::KeyRequest => 8,
+        Kind::KeyResponse => 9,
+    }
+}
+
+/// Whether the newer one makes the older one useless.
+fn repeats(new: Kind, old: Kind) -> bool
+    ensures { result ≡ true → specs.tag new ≡ specs.tag old }
+    ensures one { specs.tag new ≡ specs.tag old → 2 ≤ specs.tag new → result ≡ true }
+{
+    match (new, old) {
+        (Kind::Nak, _) => false,
+        (Kind::Drop(a, b), Kind::Drop(c, d)) => a == c && b == d,
+        _ => tag(new) == tag(old),
+    }
+}
+
+fn counted(entries: &Vec<Entry>, tag: u8) -> usize
+    ensures { result ≡ specs.count tag entries.now }
+{
+    let mut count = 0usize;
+    'entries: for entry in entries {
+        if self::tag(entry.kind) == tag {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn put(entries: &mut Vec<Entry>, entry: Entry, first: bool)
+    ensures length { length entries.new ≡ length entries.old + 1 }
+    ensures counts { (which : ℕ) → specs.count which entries.new ≡ specs.count which (entry ∷ entries.old) }
+{
+    if first {
+        entries.insert(0, entry);
+    } else {
+        entries.push(entry);
+    }
+}
+
+fn earlier(entries: &Vec<Entry>, kind: Kind) -> Option<usize>
+    ensures found { (at : ℕ) → result ≡ Some at → specs.TagAt at (specs.tag kind) entries.now }
+    ensures none { result ≡ None → 2 ≤ specs.tag kind → specs.count (specs.tag kind) entries.now ≡ 0 }
+{
+    let mut at = 0;
+    'at: while at < entries.len() {
+        if repeats(kind, entries[at].kind) {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The NAK that would leave last.
+fn last_nak(entries: &Vec<Entry>) -> Option<usize>
+    ensures { (at : ℕ) → result ≡ Some at → at < length entries.now }
+{
+    let mut at = entries.len();
+    'at: while at > 0 {
+        at -= 1;
+        if let Kind::Nak = entries[at].kind {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// The entries of the queue, in order.
+#[derive(Drop)]
+pub struct Queue {
+    entries: Vec<Entry>,
+    /// The words that one NAK may have.
+    words: usize,
+    naks: usize,
+    drops: usize,
+    ghost bounded: { specs.Bounded naks drops entries },
+}
+
+impl Queue {
+    /// For datagrams of at most `payload` bytes behind an SRT header, and a receive buffer of
+    /// `window` packets.
+    pub fn new(payload: usize, window: usize) -> Queue {
+        let words = if payload / 4 < 2 { 2 } else { payload / 4 };
+        Queue {
+            entries: Vec::new(),
+            words,
+            // Each newly discovered gap uses at most one word for each missing packet. Allow an
+            // unused word in each NAK for a range that isn't split, and one report of older losses.
+            naks: window.div_ceil(words - 1).saturating_add(1),
+            // Together, the drop replies fit the wire budget of one datagram.
+            drops: payload.saturating_add(44) / DROP,
+        }
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.entries }
+        ensures bounded { result ≤ self.now.naks + self.now.drops + 8 }
+    {
+        self.entries.len()
+    }
+
+    /// How many drop replies a NAK of `words` may cause. Each is as long as the words that name it,
+    /// but one gap is always answered, although a NAK of one word is four bytes shorter.
+    pub fn drop_slots(&self, words: usize) -> usize
+        ensures { specs.count 1 self.now.entries + result ≤ max self.now.drops (specs.count 1 self.now.entries) }
+    {
+        let budget = words.saturating_mul(4).saturating_add(44) / DROP;
+        let budget = if budget == 0 { 1 } else { budget };
+        let left = self.drops.saturating_sub(counted(&self.entries, 1));
+        if budget < left { budget } else { left }
+    }
+
+    /// Queues a packet, of which the caller does the same with its own. The answer of a listener
+    /// goes `first`.
+    pub fn push(&mut self, kind: Kind, first: bool) -> Place
+        ensures length { length self.new.entries ≤ length self.old.entries + 1 }
+        ensures place { specs.Placed result (length self.old.entries) (length self.new.entries) }
+    {
+        let entry = Entry { kind, words: 0, last: 0 };
+        if let Some(at) = earlier(&self.entries, kind) {
+            self.entries.remove(at);
+            put(&mut self.entries, entry, first);
+            return Place::Replace(at);
+        }
+        if let Kind::Drop(_, _) = kind {
+            if counted(&self.entries, 1) >= self.drops {
+                return Place::Full;
+            }
+        }
+        if let Kind::Nak = kind {
+            return Place::Full;
+        }
+        put(&mut self.entries, entry, first);
+        Place::Back
+    }
+
+    /// Queues a NAK of `words`. Reports of new losses that fit one datagram leave as one.
+    pub fn push_nak(&mut self, words: usize, first: u32, last: u32) -> Place
+        ensures length { length self.new.entries ≤ length self.old.entries + 1 }
+        ensures place { specs.Placed result (length self.old.entries) (length self.new.entries) }
+    {
+        let last = truncate(last, false);
+        if let Some(at) = last_nak(&self.entries) {
+            let old = self.entries[at];
+            if words > 0 && old.words > 0 && can_append(old.words, words, self.words, old.last, first) {
+                self.entries[at] = Entry { kind: old.kind, words: old.words + words, last };
+                return Place::Merge(at);
+            }
+        }
+        if counted(&self.entries, 0) >= self.naks {
+            return Place::Full;
+        }
+        self.entries.push(Entry { kind: Kind::Nak, words, last });
+        Place::Back
+    }
+
+    pub fn pop(&mut self) -> bool
+        ensures { length self.new.entries ≡ length self.old.entries - 1 }
+        ensures some { result ≡ ltb 0 (length self.old.entries) }
+    {
+        if self.entries.is_empty() {
+            return false;
+        }
+        self.entries.remove(0);
+        true
+    }
+
+    pub fn clear(&mut self)
+        ensures { self.new.entries ≡ [] }
+    {
+        self.entries.clear();
+    }
+}
+
+/// The wire size of a drop request, with its IPv4, UDP and SRT headers.
+const DROP: usize = 52;

@@ -1,0 +1,26 @@
+-- What each step does to the packets at the head.
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, eqb, false, inl, inr, ltb, refl, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.kodecs_srt.specs use Checked, Framed, Inside, Whole, slot
+from Rattle.kodecs_srt.types use ring-Arrival, ring-Ring
+
+pub checked_none : (ring : ring-Ring) (start : ℕ) (broken : Bool) → Checked ring start 0 broken
+checked_none ring start broken index below = absurd (omega below)
+
+pub checked_same : (old new : ring-Ring) (start prefix : ℕ) (broken : Bool)
+    → ((index : ℕ) → index < prefix → slot new (start + index) ≡ slot old (start + index)) → Checked old start prefix broken → Checked new start prefix broken
+checked_same old new start prefix broken same known index below =
+    grind (same index below, same 0, known index below)
+
+pub checked_more : (ring : ring-Ring) (start prefix : ℕ) (broken now : Bool) (packet : ring-Arrival) → Checked ring start prefix broken
+    → slot ring (start + prefix) ≡ Some packet → packet.last ≡ false → (now ≡ false → broken ≡ false)
+    → (now ≡ false → (head : ring-Arrival) × (slot ring start ≡ Some head) × Framed head prefix packet)
+    → Checked ring start (prefix + 1) now
+checked_more ring start prefix broken now packet known is more was framed index below = by_index (eqb index prefix) refl where
+    by_index : (last : Bool) → eqb index prefix ≡ last → Inside ring start index now
+    by_index true one = grind
+    by_index false other = grind (known index)
+
+pub whole_same : (old new : ring-Ring) (start count : ℕ) → ((at : ℕ) → start ≤ at → slot new at ≡ slot old at) → Whole new start count → Whole old start count
+whole_same old new start count same whole =
+    (whole.0, grind (same start, whole.1), λ index below. grind (same (start + index), whole.2 index below))

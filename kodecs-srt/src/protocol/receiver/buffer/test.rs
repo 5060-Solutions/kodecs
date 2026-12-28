@@ -3,6 +3,16 @@ use super::*;
 use DataPacketAction::*;
 use DataPacketError::*;
 
+/// How much later than its playout an incomplete message is dropped.
+const TOLERANCE: Duration = Duration::from_millis(5);
+
+/// The packets that the allocated pages have room for, of which the store and the payloads have
+/// as many.
+fn slots(buf: &ReceiveBuffer) -> usize {
+	assert_eq!(buf.store.pages(), buf.payloads.pages());
+	buf.store.pages() * 64
+}
+
 fn basic_pack() -> DataPacket {
 	DataPacket {
 		seq_number: SeqNumber(1),
@@ -75,7 +85,7 @@ fn multi_packet_message_lost_last_packet() {
 	assert_eq!(buf.next_ack_dsn(), init_seq_num + 1);
 	assert_eq!(
 		buf.next_message_release_time(),
-		Some(start.saturating_add(tsbpd + buf.tsbpd_tolerance))
+		Some(start.saturating_add(tsbpd + TOLERANCE))
 	);
 	assert_eq!(buf.pop_next_message(start.saturating_add(tsbpd)), Ok(None));
 
@@ -94,7 +104,7 @@ fn multi_packet_message_lost_last_packet() {
 	assert_eq!(buf.next_ack_dsn(), init_seq_num + 1);
 	assert_eq!(
 		buf.next_message_release_time(),
-		Some(start.saturating_add(tsbpd + buf.tsbpd_tolerance))
+		Some(start.saturating_add(tsbpd + TOLERANCE))
 	);
 	assert_eq!(
 		buf.pop_next_message(start.saturating_add(tsbpd * 2)),
@@ -130,7 +140,7 @@ fn multi_packet_message_incomplete_transmission() {
 	assert_eq!(buf.next_ack_dsn(), init_seq_num + 1);
 	assert_eq!(
 		buf.next_message_release_time(),
-		Some(start.saturating_add(tsbpd + buf.tsbpd_tolerance))
+		Some(start.saturating_add(tsbpd + TOLERANCE))
 	);
 	assert_eq!(buf.pop_next_message(start.saturating_add(tsbpd)), Ok(None));
 	assert_eq!(buf.pop_next_message(start.saturating_add(tsbpd)), Ok(None));
@@ -152,7 +162,7 @@ fn multi_packet_message_incomplete_transmission() {
 	assert_eq!(buf.next_ack_dsn(), init_seq_num + 2);
 	assert_eq!(
 		buf.next_message_release_time(),
-		Some(start.saturating_add(tsbpd + buf.tsbpd_tolerance))
+		Some(start.saturating_add(tsbpd + TOLERANCE))
 	);
 	assert_eq!(buf.pop_next_message(start.saturating_add(tsbpd)), Ok(None));
 }
@@ -992,22 +1002,22 @@ fn memory_follows_what_arrived() {
 		SeqNumber(0),
 		PacketCount(8192),
 	);
-	assert_eq!(buf.received.allocated_slots(), 0);
+	assert_eq!(slots(&buf), 0);
 	let far = DataPacket {
 		seq_number: SeqNumber(8000),
 		..basic_pack()
 	};
 	buf.push_packet(start, far).unwrap();
 	assert_eq!(buf.buffer_available(), 8192 - 8001);
-	assert_eq!(buf.lost.len(), 1);
-	assert_eq!(buf.received.allocated_slots(), 64);
+	assert_eq!(buf.store.losses(), 1);
+	assert_eq!(slots(&buf), 64);
 	assert_eq!(buf.drop_packets(SeqNumber(0)..SeqNumber(8000)), 8000);
 	assert!(
 		buf.pop_next_message(start.saturating_add(Duration::from_secs(1)))
 			.unwrap()
 			.is_some()
 	);
-	assert_eq!(buf.received.allocated_slots(), 0);
+	assert_eq!(slots(&buf), 0);
 }
 
 /// Fill a gap between fragment runs across a page and the sequence wrap. A full
@@ -1042,7 +1052,7 @@ fn reordered_fragments_join_across_wrap_and_reuse_pages() {
 			buf.pop_next_message(now),
 			Ok(Some((now, Bytes::from((0..128).collect::<Vec<u8>>()))))
 		);
-		assert_eq!(buf.received.allocated_slots(), 0);
+		assert_eq!(slots(&buf), 0);
 	}
 }
 

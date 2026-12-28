@@ -1,0 +1,269 @@
+//! What a listener remembers of the callers at one address: a caller, and the restart that follows
+//! it.
+//!
+//! The listener keeps what it answers them with, and the next deadline of each address.
+use crate::clock::{later, soonest};
+
+#[derive(Clone, Copy, Drop)]
+pub enum Stage {
+    /// It waits for the application's answer.
+    Waiting,
+    /// It was refused, and is told again each time it concludes.
+    Refused,
+    /// The application holds its connection.
+    Open,
+    /// Its session ended after the listener answered it. A late copy of its conclusion must not
+    /// open it again under the same keys, so it stays until its cookie expires.
+    Retired,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Caller {
+    /// Which of the listener's sessions it is.
+    pub generation: u64,
+    /// Its own socket id and initial sequence number, which name its handshake.
+    pub socket: u32,
+    pub sequence: u32,
+    pub cookie: i32,
+    /// The socket id that the listener gave its session.
+    pub local: u32,
+    pub stage: Stage,
+    pub arrived: u128,
+    /// When it last sent a packet.
+    pub seen: u128,
+    /// When its cookie stops being accepted.
+    pub until: u128,
+}
+
+/// When its peer has been silent for `idle`, or has waited that long for an answer however often it
+/// asks, or its cookie expires.
+fn deadline(caller: Caller, idle: u128) -> u128
+    ensures { result ≡ specs.deadline caller idle }
+{
+    match caller.stage {
+        Stage::Waiting => later(caller.arrived, idle),
+        Stage::Refused | Stage::Open => later(caller.seen, idle),
+        Stage::Retired => caller.until,
+    }
+}
+
+/// What is left of a caller whose session ends. One that never was answered can start over, since
+/// nothing was sent under its keys.
+fn ended(caller: Caller, now: u128) -> Option<Caller>
+    ensures { (left : _) → result ≡ Some left → (left ≡ record caller { stage = types.callers-Stage.Retired }) × (now < left.until) }
+{
+    match caller.stage {
+        Stage::Waiting => None,
+        _ => if now < caller.until { Some(Caller { stage: Stage::Retired, ..caller }) } else { None },
+    }
+}
+
+fn expired(slot: Option<Caller>, idle: u128, now: u128) -> Option<Caller>
+    ensures left { (left : _) → result ≡ Some left → now < specs.deadline left idle }
+    ensures same { (left : _) → result ≡ Some left → (old : _) × (slot ≡ Some old) × specs.Same old left }
+{
+    let caller = slot?;
+    if now < deadline(caller, idle) { Some(caller) } else { ended(caller, now) }
+}
+
+fn is(slot: Option<Caller>, generation: u64) -> bool
+    ensures { result ≡ specs.is slot generation }
+{
+    match slot {
+        Some(caller) => caller.generation == generation,
+        None => false,
+    }
+}
+
+/// Whether it is the caller that this handshake names.
+fn names(slot: Option<Caller>, socket: u32, sequence: u32) -> bool
+    ensures { result ≡ specs.names slot socket sequence }
+{
+    match slot {
+        Some(caller) => caller.socket == socket && caller.sequence == sequence,
+        None => false,
+    }
+}
+
+fn due(slot: Option<Caller>, idle: u128) -> Option<u128>
+    ensures some { (caller : _) → slot ≡ Some caller → result ≡ Some (specs.deadline caller idle) }
+    ensures none { slot ≡ None → result ≡ None }
+{
+    Some(deadline(slot?, idle))
+}
+
+/// Who a packet is from.
+#[derive(Clone, Copy, Drop)]
+pub enum Source {
+    /// A conclusion's socket id, sequence number and cookie.
+    Handshake(u32, u32, i32),
+    /// Where any other packet is addressed.
+    Socket(u32),
+}
+
+fn sent(slot: &Option<Caller>, source: Source) -> bool {
+    let Some(caller) = slot else { return false };
+    if let Stage::Retired = caller.stage {
+        return false;
+    }
+    match source {
+        Source::Handshake(socket, sequence, cookie) => {
+            caller.socket == socket && caller.sequence == sequence && caller.cookie == cookie
+        }
+        Source::Socket(local) => caller.local == local,
+    }
+}
+
+/// The callers at one address, at most two and none of them twice.
+#[derive(Drop)]
+pub struct Callers {
+    idle: u128,
+    one: Option<Caller>,
+    two: Option<Caller>,
+    /// When to check them next: no later than any of their deadlines. A live session's deadline
+    /// moves with every packet, so this stays put until it comes due.
+    wake: u128,
+    ghost known: { specs.Remembered idle one two wake },
+}
+
+impl Callers {
+    pub fn new(idle: u128) -> Callers {
+        Callers { idle, one: None, two: None, wake: 0 }
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ true → (self.now.one ≡ None) × (self.now.two ≡ None) }
+    {
+        self.one.is_none() && self.two.is_none()
+    }
+
+    pub fn wake(&self) -> u128
+        ensures one { (caller : _) → self.now.one ≡ Some caller → result ≤ specs.deadline caller self.now.idle }
+        ensures two { (caller : _) → self.now.two ≡ Some caller → result ≤ specs.deadline caller self.now.idle }
+    {
+        self.wake
+    }
+
+    /// Both places, of which either may be empty.
+    pub fn all(&self) -> (Option<Caller>, Option<Caller>)
+        ensures distinct {
+            (a b : _) → result.0 ≡ Some a → result.1 ≡ Some b → a.socket ≡ b.socket → a.sequence ≢ b.sequence
+        }
+    {
+        (self.one, self.two)
+    }
+
+    /// Moves the check to the earliest deadline, if it was due or that came closer.
+    fn arm(one: Option<Caller>, two: Option<Caller>, idle: u128, wake: u128, now: u128) -> u128
+        ensures one { (caller : _) → one ≡ Some caller → result ≤ specs.deadline caller idle }
+        ensures two { (caller : _) → two ≡ Some caller → result ≤ specs.deadline caller idle }
+    {
+        match soonest(due(one, idle), due(two, idle)) {
+            Some(next) => if wake <= next && now < wake { wake } else { next },
+            None => wake,
+        }
+    }
+
+    /// Whether a caller may conclude: one more fits, and it isn't here already.
+    ///
+    /// Forgetting one early to make room would let a late copy of its conclusion open its session
+    /// again.
+    pub fn admits(&self, socket: u32, sequence: u32) -> bool
+        ensures room { result ≡ true → (self.now.one ≡ None) ⊎ (self.now.two ≡ None) }
+        ensures new {
+            result ≡ true → (specs.names self.now.one socket sequence ≡ false) × (specs.names self.now.two socket sequence ≡ false)
+        }
+    {
+        (self.one.is_none() || self.two.is_none())
+            && !names(self.one, socket, sequence)
+            && !names(self.two, socket, sequence)
+    }
+
+    /// Takes a caller that is admitted. Gives whether it was.
+    pub fn add(&mut self, caller: Caller, now: u128) -> bool {
+        if !self.admits(caller.socket, caller.sequence) {
+            return false;
+        }
+        let caller = Caller { arrived: now, seen: now, ..caller };
+        if self.one.is_none() {
+            self.one = Some(caller);
+        } else {
+            self.two = Some(caller);
+        }
+        self.wake = Callers::arm(self.one, self.two, self.idle, self.wake, now);
+        true
+    }
+
+    /// Takes a packet from a live session, whose peer is there. Gives its generation and stage.
+    pub fn hear(&mut self, source: Source, now: u128) -> Option<(u64, Stage)> {
+        let caller = if sent(&self.one, source) {
+            self.one.as_mut()?
+        } else if sent(&self.two, source) {
+            self.two.as_mut()?
+        } else {
+            return None;
+        };
+        if caller.seen < now {
+            caller.seen = now;
+        }
+        Some((caller.generation, caller.stage))
+    }
+
+    /// The application's answer to a caller, which only one that waits takes. Gives whether it did.
+    pub fn answer(&mut self, generation: u64, accepted: bool) -> bool {
+        let stage = if accepted { Stage::Open } else { Stage::Refused };
+        if is(self.one, generation) {
+            let Some(caller) = self.one else { return false };
+            let Stage::Waiting = caller.stage else { return false };
+            self.one = Some(Caller { stage, ..caller });
+            true
+        } else if is(self.two, generation) {
+            let Some(caller) = self.two else { return false };
+            let Stage::Waiting = caller.stage else { return false };
+            self.two = Some(Caller { stage, ..caller });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ends the sessions whose peers went silent, and forgets those whose cookies expired.
+    pub fn expire(&mut self, now: u128)
+        ensures one { (caller : _) → self.new.one ≡ Some caller → now < specs.deadline caller self.new.idle }
+        ensures two { (caller : _) → self.new.two ≡ Some caller → now < specs.deadline caller self.new.idle }
+    {
+        if now < self.wake {
+            return;
+        }
+        self.one = expired(self.one, self.idle, now);
+        self.two = expired(self.two, self.idle, now);
+        self.wake = Callers::arm(self.one, self.two, self.idle, self.wake, now);
+    }
+
+    /// Ends a session. Its caller stays while its cookie is accepted, if it was answered.
+    pub fn end(&mut self, generation: u64, now: u128) {
+        if is(self.one, generation) {
+            self.one = match self.one { Some(caller) => ended(caller, now), None => None };
+        }
+        if is(self.two, generation) {
+            self.two = match self.two { Some(caller) => ended(caller, now), None => None };
+        }
+        self.wake = Callers::arm(self.one, self.two, self.idle, self.wake, now);
+    }
+
+    /// Forgets a caller that was refused, whatever its cookie. Nothing was sent under its keys, so
+    /// one that concludes again is only asked about again.
+    pub fn evict(&mut self, generation: u64, now: u128)
+        ensures {
+            (specs.is self.new.one generation ≡ false) × (specs.is self.new.two generation ≡ false)
+        }
+    {
+        if is(self.one, generation) {
+            self.one = None;
+        }
+        if is(self.two, generation) {
+            self.two = None;
+        }
+        self.wake = Callers::arm(self.one, self.two, self.idle, self.wake, now);
+    }
+}

@@ -1,20 +1,12 @@
-use std::{
-	net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-	time::Duration,
-};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use super::{Config, Opened, Reason};
 use crate::{
-	Instant,
+	Instant, api,
 	options::{Encryption, StreamId},
 	packet::{Packet, SocketId},
 	protocol::pending_connection::connect::{ConclusionStep, ConclusionWait, Connect, InductionStep, InductionWait},
 };
-
-/// How often a caller repeats its handshake until it is answered, as libsrt's does.
-pub(super) const RETRY: Duration = Duration::from_millis(100);
-/// How long a caller waits for the listener, as libsrt's `SRTO_CONNTIMEO` defaults to.
-const TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Who to call, and how.
 #[derive(Clone, Debug)]
@@ -38,8 +30,8 @@ pub(super) struct Dialing {
 	phase: Phase,
 	/// The handshake packet to send, until it is.
 	pub(super) output: Option<Packet>,
-	retry: Instant,
-	timeout: Instant,
+	/// When it repeats that, and gives up.
+	call: api::Call,
 }
 
 #[derive(Debug)]
@@ -70,8 +62,7 @@ impl Dialing {
 			remote,
 			phase: Phase::Induction(induction),
 			output: Some(packet),
-			retry: now.saturating_add(RETRY),
-			timeout: now.saturating_add(TIMEOUT),
+			call: api::call(now.nanos()),
 		}
 	}
 
@@ -83,26 +74,26 @@ impl Dialing {
 	}
 
 	pub(super) fn next_timer(&self) -> Instant {
-		self.retry.min(self.timeout)
+		Instant::from_nanos(api::wake_call(self.call))
 	}
 
 	pub(super) fn handle_timeout(mut self, now: Instant) -> Step {
-		if now >= self.timeout {
-			return Step::Ended(Reason::Timeout);
-		}
-		if now >= self.retry {
-			self.output = Some(match &self.phase {
-				Phase::Induction(connect) => connect.retransmit(),
-				Phase::Conclusion(connect) => connect.retransmit(now),
-			});
-			self.retry = now.saturating_add(RETRY);
+		match api::turn(&mut self.call, now.nanos()) {
+			api::Turn::Expire => return Step::Ended(Reason::Timeout),
+			api::Turn::Wait => {}
+			api::Turn::Repeat => {
+				self.output = Some(match &self.phase {
+					Phase::Induction(connect) => connect.retransmit(),
+					Phase::Conclusion(connect) => connect.retransmit(now),
+				});
+			}
 		}
 		Step::Dialing(self)
 	}
 
 	/// Take a packet from `from`. Only the listener's can end the call.
 	pub(super) fn handle(self, now: Instant, packet: Packet, from: SocketAddr) -> Step {
-		if now >= self.timeout {
+		if now.nanos() >= self.call.timeout {
 			return Step::Ended(Reason::Timeout);
 		}
 		let remote = self.remote;
@@ -113,7 +104,7 @@ impl Dialing {
 					return Step::Dialing(Self {
 						phase: Phase::Conclusion(connect),
 						output: Some(packet),
-						retry: now.saturating_add(RETRY),
+						call: api::proceed(self.call, now.nanos()),
 						..self
 					});
 				}

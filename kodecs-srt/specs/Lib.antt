@@ -1,0 +1,303 @@
+-- What the contracts of the SRT core say. Times are nanoseconds.
+
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, eqb, false, inl, inr, length, ltb, max, min, not, pos, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌≤ℤ◌, ◌≢◌, ◌⊎◌
+from Rattle.kodecs_srt.types use
+    callers-Caller, callers-Stage, clock-Base, clock-END, lost-Loss, pace-Pacer, pace-Timer, queue-Entry, queue-Kind, queue-Place, receive-HALF, receive-LAST, receive-Playout, receive-Store, ring-Arrival, ring-Page, ring-Ring, status-Cause, status-Link, status-Receiving, status-Sending, status-Status,
+    send-Found, send-HALF, send-LAST, send-Limits, send-Packet, send-Window
+from RattleIntegers.Integer use ltb_ℤ
+from native.List use get_elem?
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub soonest : Option ℕ → Option ℕ → Option ℕ
+soonest (Some a) (Some b) = Some (cond (ltb a b) a b)
+soonest (Some a) None = Some a
+soonest None b = b
+
+-- A correction has the sign of both averages and is no larger than either.
+abbrev pub Agreed : ℤ → ℤ → ℤ → Type 0
+Agreed mean previous moved =
+    (pos 0 ≤ℤ moved → moved ≡ pos 0 ⊎ ((moved ≤ℤ mean) × (moved ≤ℤ previous)))
+    × (moved ≤ℤ pos 0 → moved ≡ pos 0 ⊎ ((mean ≤ℤ moved) × (previous ≤ℤ moved)))
+
+-- The pacer took every period that passed by `now`.
+abbrev pub Rested : ℕ → pace-Pacer → Type 0
+Rested now pacer = (now < pacer.timer.last + pacer.timer.period) × (now < clock-END)
+
+abbrev pub is_closed : status-Status → Bool
+is_closed status = elim status.link [ status-Link.Closed ↦ true | status-Link.Open ↦ false | status-Link.Drain _ ↦ false ]
+
+-- The network still reaches it.
+abbrev pub hears : status-Status → Bool
+hears status = elim status.link [ status-Link.Open ↦ true | status-Link.Drain _ ↦ false | status-Link.Closed ↦ false ]
+
+-- Neither direction began to close.
+abbrev pub Opened : status-Status → Type 0
+Opened status = ((flush : ℕ) × (status.sender ≡ status-Sending.Open flush)) × ((read : ℕ) × (status.receiver ≡ status-Receiving.Open read))
+
+-- When a timer fires.
+abbrev pub next : pace-Timer → ℕ
+next timer = min (timer.last + timer.period) clock-END
+
+abbrev pub first : Option status-Cause → status-Cause → Option status-Cause
+first None cause = Some cause
+first (Some old) _ = Some old
+
+-- Nothing replaces the first cause, and nothing opens a closed link.
+abbrev pub Keeps : status-Status → status-Status → Type 0
+Keeps old new =
+    ((cause : status-Cause) → old.cause ≡ Some cause → new.cause ≡ Some cause)
+    × (is_closed old ≡ true → is_closed new ≡ true)
+
+-- A deadline that isn't there is never due.
+abbrev pub After : ℕ → Option ℕ → Type 0
+After _ None = ⊤
+After now (Some at) = now < at
+
+-- ---- The control queue
+
+abbrev pub tag : queue-Kind → ℕ
+tag kind = elim kind [
+    queue-Kind.Nak ↦ 0 | queue-Kind.Drop _ _ ↦ 1 | queue-Kind.Ack ↦ 2 | queue-Kind.LightAck ↦ 3 | queue-Kind.Ack2 ↦ 4
+  | queue-Kind.KeepAlive ↦ 5 | queue-Kind.Shutdown ↦ 6 | queue-Kind.Handshake ↦ 7 | queue-Kind.KeyRequest ↦ 8
+  | queue-Kind.KeyResponse ↦ 9 ]
+
+abbrev pub count : ℕ → List queue-Entry → ℕ
+count _ [] = 0
+count which (entry ∷ rest) = cond (eqb (tag entry.kind) which) 1 0 + count which rest
+
+abbrev pub TagAt : ℕ → ℕ → List queue-Entry → Type 0
+TagAt at which entries = (entry : queue-Entry) × (get_elem? entries at ≡ Some entry) × (tag entry.kind ≡ which)
+
+-- At most one of each kind that a newer one replaces.
+abbrev pub Bounded : (naks drops : ℕ) → List queue-Entry → Type 0
+Bounded naks drops entries =
+    (count 0 entries ≤ naks) × (count 1 entries ≤ drops) × ((which : ℕ) → 2 ≤ which → count which entries ≤ 1)
+
+abbrev pub Placed : queue-Place → (before after : ℕ) → Type 0
+Placed place before after = elim place [
+    queue-Place.Back ↦ after ≡ before + 1
+  | queue-Place.Replace at ↦ (at < before) × (after ≡ before)
+  | queue-Place.Merge at ↦ (at < before) × (after ≡ before)
+  | queue-Place.Full ↦ after ≡ before ]
+
+-- ---- The peer's clock
+
+-- The bits of a 32-bit number as one with a sign.
+abbrev pub signed : ℕ → ℤ
+signed bits = cond (ltb bits 2147483648) (pos bits) (pos bits -ℤ pos 4294967296)
+
+abbrev pub stamp : clock-Base → ℕ → ℕ
+stamp base now = cond (ltb now base.at)
+    ((base.stamp + 2 ^ 32 - (base.at - now) / 1000 % 2 ^ 32) % 2 ^ 32)
+    ((base.stamp + (now - base.at) / 1000 % 2 ^ 32) % 2 ^ 32)
+
+abbrev pub due : clock-Base → (stamp delay : ℕ) → ℕ
+due base stamp delay =
+    let ahead = (stamp + 2 ^ 32 - base.stamp) % 2 ^ 32 in
+    cond (ltb ahead 2147483648) (min (min (base.at + delay) clock-END + ahead * 1000) clock-END)
+      (cond (ltb delay ((4294967296 - ahead) * 1000)) (base.at - ((4294967296 - ahead) * 1000 - delay))
+        (min (base.at + (delay - (4294967296 - ahead) * 1000)) clock-END))
+
+-- ---- The send window
+
+-- Every key is in a range.
+abbrev pub Within : (low high : ℕ) → List ℕ → Type 0
+Within _ _ [] = ⊤
+Within low high (key ∷ rest) = (low ≤ key) × (key < high) × Within low high rest
+
+abbrev pub keys : {V : Type 0} → List (ℕ × V) → List ℕ
+keys [] = []
+keys (entry ∷ rest) = entry.0 ∷ keys rest
+
+abbrev pub Small : List send-Packet → Type 0
+Small [] = ⊤
+Small (packet ∷ rest) = (packet.payload < 4294967296) × Small rest
+
+abbrev pub payloads : List send-Packet → ℕ
+payloads [] = 0
+payloads (packet ∷ rest) = packet.payload + payloads rest
+
+-- No payload is empty.
+abbrev pub Loaded : List send-Packet → Type 0
+Loaded [] = ⊤
+Loaded (packet ∷ rest) = (0 < packet.payload) × Loaded rest
+
+abbrev pub Held : send-Limits → List send-Packet → (front flight acked : ℕ) → List (ℕ × Unit {0}) → (bytes : ℕ) → Type 0
+Held limits packets front flight acked lost bytes =
+    (length packets ≤ limits.packets) × (0 < limits.packets) × (limits.packets ≤ send-HALF) × (0 < limits.payload) × Small packets × (flight ≤ length packets) × (acked ≤ front) × (front + length packets ≤ send-LAST)
+    × (bytes ≡ payloads packets) × Within front (front + flight) (keys lost)
+
+abbrev pub Fits : (budget index : ℕ) → List send-Packet → Type 0
+Fits budget index packets = (packet : send-Packet) × (get_elem? packets index ≡ Some packet) × (packet.payload ≤ budget)
+
+abbrev pub credited : Option ℕ → (next flight count : ℕ) → ℕ
+credited None _ _ count = count
+credited (Some credit) next flight count = min count (cond (ltb next credit) (min (credit - next) send-HALF) (cond (eqb flight 0) 1 0))
+
+-- How many new packets the flow window and the peer's space let out.
+abbrev pub burst : send-Window → ℕ
+burst it = credited it.credit (it.front + it.flight) it.flight (min (length it.packets - it.flight) (it.limits.flow - it.flight))
+
+abbrev pub left : clock-Base → send-Packet → (latency now : ℕ) → ℤ
+left base packet latency now = signed (((packet.stamp + latency) % 2 ^ 32 + 2 ^ 32 - stamp base now) % 2 ^ 32)
+
+abbrev pub is_first_late : clock-Base → List send-Packet → Option ℕ → ℕ → Bool
+is_first_late _ _ None _ = false
+is_first_late _ [] (Some _) _ = false
+is_first_late base (packet ∷ _) (Some latency) now = ltb_ℤ (left base packet latency now) (pos 0)
+
+abbrev pub is_late : send-Window → ℕ → Bool
+is_late it now = is_first_late it.base it.packets it.limits.latency now
+
+-- What was found is in order, and nothing is there twice.
+abbrev pub Ascend : ℕ → List send-Found → Type 0
+Ascend _ [] = ⊤
+Ascend from (found ∷ rest) = (from ≤ found.start) × (found.start < found.end) × Ascend found.end rest
+
+abbrev pub EndsBy : ℕ → List send-Found → Type 0
+EndsBy _ [] = ⊤
+EndsBy covered (found ∷ rest) = (found.end ≤ covered) × EndsBy covered rest
+
+-- ---- The packets that arrived
+
+abbrev pub flat : {A : Type 0} → Option (Option A) → Option A
+flat None = None
+flat (Some it) = it
+
+abbrev pub in_page : Option ring-Page → ℕ → Option ring-Arrival
+in_page None _ = None
+in_page (Some page) at = flat (get_elem? page.slots at)
+
+abbrev pub in_pages : (base : ℕ) → List (Option ring-Page) → ℕ → Option ring-Arrival
+in_pages base pages at = cond (ltb (at / 64) base) None (in_page (flat (get_elem? pages (at / 64 - base))) (at % 64))
+
+-- The packet at a place.
+abbrev pub slot : ring-Ring → ℕ → Option ring-Arrival
+slot ring at = in_pages ring.base ring.pages at
+
+abbrev pub held : List (Option ring-Arrival) → ℕ
+held [] = 0
+held (None ∷ rest) = held rest
+held (Some _ ∷ rest) = 1 + held rest
+
+-- ---- The runs of what is missing
+
+-- They ascend and don't touch, and something follows the last.
+abbrev pub Runs : (low high : ℕ) → List (ℕ × lost-Loss) → Type 0
+Runs _ _ [] = ⊤
+Runs low high (run ∷ rest) = (low ≤ run.0) × (run.0 < run.1.end) × (run.1.end < high) × Runs (run.1.end + 1) high rest
+
+-- None touches these places.
+abbrev pub Clear : (first end : ℕ) → List (ℕ × lost-Loss) → Type 0
+Clear _ _ [] = ⊤
+Clear first end (run ∷ rest) = ((run.1.end < first) ⊎ (end < run.0)) × Clear first end rest
+
+-- None of these places is missing.
+abbrev pub Apart : (from to : ℕ) → List (ℕ × lost-Loss) → Type 0
+Apart _ _ [] = ⊤
+Apart from to (run ∷ rest) = ((run.1.end ≤ from) ⊎ (to ≤ run.0)) × Apart from to rest
+
+-- None starts between these.
+abbrev pub Done : (below to : ℕ) → List (ℕ × lost-Loss) → Type 0
+Done _ _ [] = ⊤
+Done below to (run ∷ rest) = ((run.0 < below) ⊎ (to ≤ run.0)) × Done below to rest
+
+abbrev pub first_lost : List (ℕ × lost-Loss) → Option ℕ
+first_lost [] = None
+first_lost (run ∷ _) = Some run.0
+
+abbrev pub or_first : Option (ℕ × lost-Loss) → ℕ × lost-Loss → Option (ℕ × lost-Loss)
+or_first None run = Some run
+or_first (Some found) _ = Some found
+
+abbrev pub last_below : ℕ → List (ℕ × lost-Loss) → Option (ℕ × lost-Loss)
+last_below _ [] = None
+last_below at (run ∷ rest) = cond (ltb run.0 at) (or_first (last_below at rest) run) None
+
+-- ---- The receive store
+
+abbrev pub Fit : receive-Playout → (start end : ℕ) → Type 0
+Fit limits start end =
+    (start ≤ end) × (end ≤ start + limits.packets) × (0 < limits.packets) × (limits.packets ≤ receive-HALF) × (end ≤ receive-LAST)
+
+-- The pages cover no more than the window.
+abbrev pub Packed : ring-Ring → (start end : ℕ) → Type 0
+Packed ring start end = (ring.base ≡ start / 64) × (ring.base + length ring.pages ≤ (end + 63) / 64)
+
+-- A packet is at the right place in a message.
+abbrev pub Framed : (head : ring-Arrival) (index : ℕ) (packet : ring-Arrival) → Type 0
+Framed head index packet = (packet.first ≡ eqb index 0) × (packet.message ≡ head.message)
+
+abbrev pub Inside : ring-Ring → (start index : ℕ) (broken : Bool) → Type 0
+Inside ring start index broken =
+    (packet : ring-Arrival) × (slot ring (start + index) ≡ Some packet) × (packet.last ≡ false)
+    × (broken ≡ false → (head : ring-Arrival) × (slot ring start ≡ Some head) × Framed head index packet)
+
+-- The first packets are there, and none ends a message. Unless `broken`, they are all of one.
+abbrev pub Checked : ring-Ring → (start prefix : ℕ) (broken : Bool) → Type 0
+Checked ring start prefix broken = (index : ℕ) → index < prefix → Inside ring start index broken
+
+abbrev pub Sound : receive-Playout → (start end prefix : ℕ) (broken : Bool) → ring-Ring → List (ℕ × lost-Loss) → Type 0
+Sound limits start end prefix broken ring lost =
+    Fit limits start end × Runs start end lost × Packed ring start end × (start + prefix ≤ end)
+    × (limits.drops_late ≡ false → broken ≡ false) × Checked ring start prefix broken
+
+abbrev pub IsSound : receive-Store → Type 0
+IsSound it = Sound it.limits it.start it.end it.prefix it.broken it.ring it.lost
+
+-- These are all the packets of one message, in order.
+abbrev pub Whole : ring-Ring → (start count : ℕ) → Type 0
+Whole ring start count = (head : ring-Arrival) × (slot ring start ≡ Some head)
+    × ((index : ℕ) → index < count → (packet : ring-Arrival) × (slot ring (start + index) ≡ Some packet)
+        × Framed head index packet × (packet.last ≡ eqb (index + 1) count))
+
+-- More has to arrive before the head can be delivered: all that is there is its start, or a packet
+-- that can still be repaired is missing.
+abbrev pub Waiting : receive-Store → Type 0
+Waiting it = (it.start + it.prefix ≡ it.end) ⊎ (first_lost it.lost ≡ Some (it.start + it.prefix))
+
+-- The packet after the prefix ends its message, which is the head's unless that is up to a late drop.
+abbrev pub Ends : receive-Store → Type 0
+Ends it = (packet : ring-Arrival) × (slot it.ring (it.start + it.prefix) ≡ Some packet) × (packet.last ≡ true)
+    × (it.limits.drops_late ≡ false → (head : ring-Arrival) × (slot it.ring it.start ≡ Some head) × Framed head it.prefix packet)
+
+abbrev pub Settled : receive-Store → Type 0
+Settled it = Waiting it ⊎ Ends it
+
+abbrev pub Keeping : receive-Store → receive-Store → Type 0
+Keeping old new = (new.end ≡ old.end) × (new.limits ≡ old.limits) × (new.clock ≡ old.clock) × (old.start ≤ new.start)
+    × ((at : ℕ) → new.start ≤ at → slot new.ring at ≡ slot old.ring at)
+
+abbrev pub Early : receive-Store → ℕ → Type 0
+Early it now = (packet : ring-Arrival) × (slot it.ring it.start ≡ Some packet) × (now < due it.clock.base packet.stamp it.limits.latency)
+
+-- ---- The callers of a listener
+
+abbrev pub deadline : callers-Caller → ℕ → ℕ
+deadline caller idle = elim caller.stage [
+    callers-Stage.Waiting ↦ min (caller.arrived + idle) clock-END
+  | callers-Stage.Refused ↦ min (caller.seen + idle) clock-END
+  | callers-Stage.Open ↦ min (caller.seen + idle) clock-END
+  | callers-Stage.Retired ↦ caller.until ]
+
+abbrev pub is : Option callers-Caller → ℕ → Bool
+is None _ = false
+is (Some caller) generation = eqb caller.generation generation
+
+abbrev pub names : Option callers-Caller → (socket sequence : ℕ) → Bool
+names None _ _ = false
+names (Some caller) socket sequence = eqb caller.socket socket && eqb caller.sequence sequence
+
+-- Only its stage differs.
+abbrev pub Same : callers-Caller → callers-Caller → Type 0
+Same old new = new ≡ record old { stage = new.stage }
+
+-- It is checked no later than its deadline.
+abbrev pub Known : (idle wake : ℕ) → Option callers-Caller → Type 0
+Known idle wake slot = (caller : callers-Caller) → slot ≡ Some caller → (caller.arrived ≤ caller.seen) × (wake ≤ deadline caller idle)
+
+abbrev pub Remembered : (idle : ℕ) → (one two : Option callers-Caller) → (wake : ℕ) → Type 0
+Remembered idle one two wake =
+    Known idle wake one × Known idle wake two
+    × ((a b : callers-Caller) → one ≡ Some a → two ≡ Some b → a.socket ≡ b.socket → a.sequence ≢ b.sequence)

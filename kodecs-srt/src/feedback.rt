@@ -1,0 +1,262 @@
+//! What the receiver tells the sender: which ACKs it sent, and how fast packets arrive.
+use crate::clock::{self, between, later, micros};
+use crate::numbers::{ack_add, ack_distance};
+use std::collections::VecDeque;
+
+/// libsrt remembers as many.
+pub const HISTORY: usize = 1_024;
+/// How many packets a light ACK acknowledges.
+const LIGHT: u64 = 64;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Sent {
+    /// One past the last packet that it acknowledged.
+    pub next: u64,
+    pub number: u32,
+    pub at: u128,
+    /// Whether an ACK2 measured a round trip from it.
+    pub sampled: bool,
+}
+
+/// The ACKs that an ACK2 may still answer.
+#[derive(Drop)]
+pub struct Acks {
+    latency: u128,
+    /// What the last ACK acknowledged, full or light.
+    last: u64,
+    /// The most that an ACK2 answered.
+    answered: u64,
+    sent: VecDeque<Sent>,
+    ghost bounded: { length sent ≤ types.feedback-HISTORY },
+}
+
+impl Acks {
+    pub fn new(latency: u128) -> Acks {
+        Acks { latency, last: 0, answered: 0, sent: VecDeque::new() }
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≤ types.feedback-HISTORY }
+    {
+        self.sent.len()
+    }
+
+    pub fn copy(&self) -> Acks
+        ensures { result ≡ self.now }
+    {
+        Acks { latency: self.latency, last: self.last, answered: self.answered, sent: self.sent.clone() }
+    }
+
+    pub fn first(&self) -> Option<Sent> {
+        self.sent.front().copied()
+    }
+
+    /// All of it but its latency, to compare or hash.
+    pub fn state(&self) -> Vec<u64> {
+        let mut all: Vec<u128> = Vec::new();
+        all.extend_from_slice(&[self.last as u128, self.answered as u128]);
+        'sent: for &ack in &self.sent {
+            all.extend_from_slice(&[ack.next as u128, ack.number as u128, ack.at, if ack.sampled { 1 } else { 0 }]);
+        }
+        clock::halves(&all)
+    }
+
+    /// Starts over from `next`, with nothing to answer.
+    pub fn reset(&mut self, next: u64) {
+        self.sent.clear();
+        self.answered = next;
+    }
+
+    /// How many packets were not acknowledged yet, as far as the sender answered.
+    pub fn waiting(&self, next: u64) -> u32 {
+        let count = next.saturating_sub(self.answered);
+        if count < 0xffff_ffff { count as u32 } else { u32::MAX }
+    }
+
+    /// The number of the ACK for all before `next`, if one is to be sent: not if an ACK2 answered
+    /// that, nor if the last one said the same less than two round trips ago.
+    pub fn full(&mut self, now: u128, round_trip: u128, next: u64) -> Option<u32>
+        ensures none { next ≡ self.old.answered → result ≡ None }
+    {
+        if next == self.answered {
+            return None;
+        }
+        let round_trips = later(round_trip, round_trip);
+        let mut number = 1;
+        if let Some(&last) = self.sent.back() {
+            if next < last.next || next == last.next && now.saturating_sub(last.at) < round_trips {
+                return None;
+            }
+            number = ack_add(last.number, 1);
+        }
+        let lives = later(self.latency, round_trips);
+        'sent: while self.sent.len() > 1 {
+            let Some(&first) = self.sent.front() else { break };
+            if self.sent.len() < HISTORY && now <= later(first.at, lives) {
+                break;
+            }
+            self.sent.pop_front();
+        }
+        self.last = next;
+        self.sent.push_back(Sent { next, number, at: now, sampled: false });
+        Some(number)
+    }
+
+    /// Whether a light ACK is due.
+    pub fn light(&mut self, next: u64) -> bool
+        ensures { result ≡ true → self.old.last + 64 ≤ next }
+    {
+        if next.saturating_sub(self.last) < LIGHT {
+            return false;
+        }
+        self.last = next;
+        true
+    }
+
+    /// The round trip in microseconds that an ACK2 measures, once for each ACK. Older ACKs leave the
+    /// history, as in libsrt's. One too long for a span is no sample.
+    pub fn answer(&mut self, now: u128, number: u32) -> Option<u32>
+        ensures { (us : ℕ) → result ≡ Some us → us < 2 ^ 31 }
+        ensures shrinks { length self.new.sent ≤ length self.old.sent }
+    {
+        let index = ack_distance(number, self.sent.front()?.number) as usize;
+        let sent = self.sent.get_mut(index)?;
+        if sent.sampled {
+            return None;
+        }
+        sent.sampled = true;
+        let (next, at) = (sent.next, sent.at);
+        if next > self.answered {
+            self.answered = next;
+        }
+        let mut left = index;
+        'left: while left > 0 {
+            self.sent.pop_front();
+            left -= 1;
+        }
+        let us = micros(now.saturating_sub(at));
+        if us < 0x8000_0000 { Some(us as u32) } else { None }
+    }
+}
+
+/// The last 16 of something.
+#[derive(Clone, Copy, Drop)]
+struct Recent {
+    /// Microseconds.
+    spans: [i32; 16],
+    sizes: [u32; 16],
+    next: u8,
+    count: u8,
+}
+
+fn recent() -> Recent {
+    Recent { spans: [0; 16], sizes: [0; 16], next: 0, count: 0 }
+}
+
+fn remember(recent: &mut Recent, span: i32, size: u32) {
+    let at = (recent.next % 16) as usize;
+    recent.spans[at] = span;
+    recent.sizes[at] = size;
+    recent.next = (at as u8 + 1) % 16;
+    if recent.count < 16 {
+        recent.count += 1;
+    }
+}
+
+fn list(recent: &Recent, all: &mut Vec<u128>) {
+    all.extend_from_slice(&[recent.next as u128, recent.count as u128]);
+    for at in 0..16usize {
+        all.push(recent.spans[at].cast_unsigned() as u128);
+        all.push(recent.sizes[at] as u128);
+    }
+}
+
+fn narrow(rate: u64) -> u32 {
+    if rate < 0xffff_ffff { rate as u32 } else { u32::MAX }
+}
+
+/// When packets arrived.
+#[derive(Drop)]
+pub struct Arrivals {
+    recent: Recent,
+    last: Option<u128>,
+    /// The time between the packets of each probing pair, which leave at once.
+    pairs: Recent,
+    probe: Option<u128>,
+}
+
+impl Arrivals {
+    pub fn new() -> Arrivals {
+        Arrivals { recent: recent(), last: None, pairs: recent(), probe: None }
+    }
+
+    pub fn copy(&self) -> Arrivals
+        ensures { result ≡ self.now }
+    {
+        Arrivals { recent: self.recent, last: self.last, pairs: self.pairs, probe: self.probe }
+    }
+
+    /// All of it, to compare or hash.
+    pub fn state(&self) -> Vec<u64> {
+        let mut all: Vec<u128> = Vec::new();
+        all.extend_from_slice(&[clock::tell(self.last), clock::tell(self.probe)]);
+        list(&self.recent, &mut all);
+        list(&self.pairs, &mut all);
+        clock::halves(&all)
+    }
+
+    pub fn arrive(&mut self, now: u128, sequence: u32, size: u32) {
+        if sequence % 16 == 0 {
+            self.probe = Some(now);
+        } else if sequence % 16 == 1 {
+            if let Some(probe) = self.probe {
+                remember(&mut self.pairs, between(probe, now), 0);
+            }
+            self.probe = None;
+        }
+        if let Some(last) = self.last {
+            remember(&mut self.recent, between(last, now), size);
+        }
+        self.last = Some(now);
+    }
+
+    /// How many packets and bytes arrive in a second. Intervals far from the median don't count, and
+    /// most have to.
+    ///
+    /// https://tools.ietf.org/html/draft-gg-udt-03#page-12
+    pub fn speed(&self) -> Option<(u32, u32)> {
+        if self.recent.count < 16 {
+            return None;
+        }
+        let mut sorted = self.recent.spans;
+        sorted.sort_unstable();
+        let median = sorted[8];
+        let (mut count, mut us, mut bytes) = (0u64, 0i64, 0u64);
+        for at in 0..16usize {
+            let span = self.recent.spans[at];
+            if span / 8 < median && span > median / 8 {
+                count = count.saturating_add(1);
+                us = us.saturating_add(span as i64);
+                bytes = bytes.saturating_add(self.recent.sizes[at] as u64);
+            }
+        }
+        // The driver's clock can stand still or step back, which leaves no time to divide by.
+        if count <= 8 || us <= 0 {
+            return None;
+        }
+        let us = us as u64;
+        Some((narrow(count.saturating_mul(1_000_000) / us), narrow(bytes.saturating_mul(1_000_000) / us)))
+    }
+
+    /// How many packets the link could carry in a second, by the median time between those of a
+    /// pair. One that arrived together, or out of order, measures none.
+    pub fn capacity(&self) -> Option<u32> {
+        if self.pairs.count < 16 {
+            return None;
+        }
+        let mut sorted = self.pairs.spans;
+        sorted.sort_unstable();
+        let median = sorted[7];
+        if median > 0 { Some(1_000_000 / median as u32) } else { None }
+    }
+}

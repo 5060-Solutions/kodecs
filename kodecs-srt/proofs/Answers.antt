@@ -1,0 +1,97 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Answers ⦃this_target : ThisTarget⦄ where
+
+-- The goals that the default tactic leaves.
+from Rattle.kodecs_srt.crate.needs use
+    receive-impl-Store-append-invariant_of-self-goal, receive-impl-Store-extend-invariant_of-self-goal, receive-impl-Store-losses-returns-goal,
+    receive-impl-Store-pop-returns-clause-whole-goal, receive-impl-Store-repair-invariant_of-self-goal,
+    lost-before-returns-goal, lost-before-returns-clause-before-goal,
+    send-impl-Window-drop_front-invariant_of-self-goal, send-impl-Window-is_busy-returns-in-Some-clause-idle-goal,
+    ring-impl-Ring-copy-returns-goal, send-raise-returns-then-first-front-goal
+from Rattle.core.specs.Traits.Cmp use Less, nat_cmp
+from Rattle.kodecs_srt.crate.proofs.Lost use below_empty, below_last, below_less, take_below
+from Rattle.std.specs.Collections.KeyRanges use tie_as
+from Rattle.kodecs_srt.crate.proofs.Lost use runs_clear, runs_count, runs_more
+from Rattle.kodecs_srt.crate.proofs.Store use checked_more, checked_same
+from Rattle.kodecs_srt.crate.proofs.Window use nothing_fits, small_total, within_first_at, within_more
+from RattleGenerated.Prelude use
+    None, Option, Some, cond, drop, eqb, false, inl, inr, length, max, min, refl, take, true, ℕ, ⊤, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.kodecs_srt.specs use Within, keys, last_below
+from native.List use length-drop, take_of_length-le
+from std.Path use sym, ◌∙◌
+
+pub send-raise-returns-then-first-front {𝓁} : send-raise-returns-then-first-front-goal {𝓁}
+send-raise-returns-then-first-front known low high within =
+    grind (within_first_at low high known.args.front known.in-Some.field-0.now known.lost.lost, known.lost.invariant low high within, known.is_empty.ensures.valid)
+
+pub send-impl-Window-is_busy-returns-in-Some-clause-idle {𝓁} : send-impl-Window-is_busy-returns-in-Some-clause-idle-goal {𝓁}
+send-impl-Window-is_busy-returns-in-Some-clause-idle known none loaded _ _ =
+    absurd (nothing_fits known.args.self.now.budget known.in-Some.field-0.0 known.args.self.now.packets none loaded
+      (known.repair.ensures.fits known.in-Some.field-0.0 known.in-Some.field-0.1 grind))
+
+pub send-impl-Window-drop_front-invariant_of-self {𝓁} : send-impl-Window-drop_front-invariant_of-self-goal {𝓁}
+send-impl-Window-drop_front-invariant_of-self known =
+    let old = known.args.self.old in
+    let held = known.ranges.self-invariant.held in
+    let inside = known.raise.ensures.value old.front (old.front + old.flight) held.9 in
+    elim known.after-left.branch [
+        inl way ↦ grind (length-drop, within_more, inside, held, way, known.left.invariant)
+      | inr way ↦ grind (length-drop, within_more, inside, held, way, known.left.invariant)
+    ]
+
+pub lost-before-returns {𝓁} : lost-before-returns-goal {𝓁}
+lost-before-returns known =
+    grind (take_below (tie_as Less (nat_cmp known.args.at)) known.args.lost.now, below_last known.args.at known.args.lost.now known.borrow-next_back.new,
+      known.next_back-first.ensures.value.lower, known.range.ensures.all)
+
+pub lost-before-returns-clause-before {𝓁} : lost-before-returns-clause-before-goal {𝓁}
+lost-before-returns-clause-before known run is = below_less known.args.at known.args.lost.now run (sym (lost-before-returns known) ∙ is)
+
+-- ---- The receive store
+
+pub receive-impl-Store-extend-invariant_of-self {𝓁} : receive-impl-Store-extend-invariant_of-self-goal {𝓁}
+receive-impl-Store-extend-invariant_of-self known =
+    let it = known.args.self.old in
+    let sound = known.ranges.self-invariant.sound in
+    let there = known.requires.there in
+    elim known.if-not-valid.branch [
+        inl way ↦ grind (checked_more it.ring it.start it.prefix it.broken true known.args.packet sound.5 there.0 there.1, sound, way, there, known.requires.strict)
+      | inr way ↦ grind (checked_more it.ring it.start it.prefix it.broken it.broken known.args.packet sound.5 there.0 there.1, sound, way, there, known.requires.valid)
+    ]
+
+pub receive-impl-Store-repair-invariant_of-self {𝓁} : receive-impl-Store-repair-invariant_of-self-goal {𝓁}
+receive-impl-Store-repair-invariant_of-self known =
+    let it = known.args.self.old in
+    let sound = known.ranges.self-invariant.sound in
+    let apart : (index : ℕ) → index < it.prefix → it.start + index ≢ known.args.at = λ (index : ℕ). λ (below : index < it.prefix). grind (sound.5 index below, known.requires) in
+    let checked = checked_same it.ring known.borrow-put.new it.start it.prefix it.broken
+      (λ index below. known.put.ensures.others (it.start + index) (apart index below)) sound.5 in
+    grind (checked, sound, known.requires, known.put.ensures.base, known.put.ensures.pages, known.take.ensures.runs it.start it.end sound.1)
+
+pub receive-impl-Store-append-invariant_of-self {𝓁} : receive-impl-Store-append-invariant_of-self-goal {𝓁}
+receive-impl-Store-append-invariant_of-self known =
+    let it = known.args.self.old in
+    let sound = known.ranges.self-invariant.sound in
+    let checked = checked_same it.ring known.borrow-put.new it.start it.prefix it.broken
+      (λ index below. known.put.ensures.others (it.start + index) (grind (below, sound.3, known.requires))) sound.5 in
+    let more = runs_more it.start it.end (known.args.at + 1) it.lost sound.1 (grind (known.requires)) in
+    elim known.if-first-at.branch [
+        inl way ↦ grind (checked, sound, known.requires, known.put.ensures.base, known.put.ensures.pages, way,
+          way.add.ensures.value it.start (known.args.at + 1) more, runs_clear it.start it.end it.end known.args.at it.lost sound.1)
+      | inr way ↦ grind (checked, sound, known.requires, known.put.ensures.base, known.put.ensures.pages, way, more)
+    ]
+
+pub receive-impl-Store-pop-returns-clause-whole {𝓁} : receive-impl-Store-pop-returns-clause-whole-goal {𝓁}
+receive-impl-Store-pop-returns-clause-whole known time start count is =
+    let whole = (known.whole-count.ensures.some known.in-Some-whole.field-0 known.in-Some-whole.is).2 in
+    grind (whole, is)
+
+pub receive-impl-Store-losses-returns {𝓁} : receive-impl-Store-losses-returns-goal {𝓁}
+receive-impl-Store-losses-returns known =
+    let it = known.args.self.now in
+    let sound = known.ranges.self-invariant.sound in
+    grind (runs_count it.start it.end it.lost sound.1, sound.3, sound.0, known.len.ensures.value)
+
+pub ring-impl-Ring-copy-returns {𝓁} : ring-impl-Ring-copy-returns-goal {𝓁}
+ring-impl-Ring-copy-returns known =
+    grind (take_of_length-le known.args.self.now.pages {i = known.at.at}, known.at.invariant, known.at-test, known.len.ensures.value)
