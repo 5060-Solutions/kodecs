@@ -31,7 +31,7 @@ MIR proof boundaries, `mir2rs` targets, and zero per-quantum heap allocations.
      gating (preventing background noise amplification during silence), and
      saturation protection operating on the reconstructed full-band signal
      after band synthesis and feeding directly into
-     `core-resampler-and-limiter.md`'s soft-knee limiter (matching
+     the core front-end quest's soft-knee limiter (matching
      `sonora 0.3.0`'s post-synthesis AGC2 placement).
 3. **Verification**:
    - Prove all `.rt` modules via `snek` on x86-64 or ARM64 Linux.
@@ -51,11 +51,7 @@ MIR proof boundaries, `mir2rs` targets, and zero per-quantum heap allocations.
 
 - linux - `just ci`, `kodecs-aec-harness`, and Rattle proof checks run on Linux
 
-## Required
-
-- [Scaffold kodecs-aec with 48/16 kHz resampler, soft-knee limiter, and telemetry](/quest/m2/kodecs-aec/core-resampler-and-limiter.md) - provides the crate scaffold, 10 ms planar frame contract, sub-band filterbank, and soft-knee limiter
-
 ## Related
 
 - [#582](https://github.com/moq-dev/kodecs/issues/582) - part 3 of 4 (closes in `eval.md`)
-- [Implement native Rattle AEC3 PBFDAF, shadow filter, RES, and delay alignment](/quest/m2/kodecs-aec/aec3-and-delay.md) - parallel sibling quest building on `core-resampler-and-limiter.md`
+- [Implement native Rattle AEC3 PBFDAF, shadow filter, RES, and delay alignment](/quest/m2/kodecs-aec/aec3-and-delay.md) - parallel sibling quest building on the core front end

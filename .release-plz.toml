@@ -26,6 +26,10 @@ name = "kodecs-aac"
 release = false
 
 [[package]]
+name = "kodecs-aec"
+release = false
+
+[[package]]
 name = "kodecs-flv"
 release = false
 

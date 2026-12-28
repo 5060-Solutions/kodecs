@@ -1,0 +1,13 @@
+//! Reach all exported kernels in the same program as the interpreter cases.
+#![total]
+#![never_panics]
+
+pub mod bank;
+pub mod limiter;
+pub mod resample;
+pub mod cases;
+mod taps;
+
+fn main() -> u8 {
+    if cases::quantum(&[0, 1, 2]) == 0 { 1 } else { 0 }
+}

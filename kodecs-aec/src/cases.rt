@@ -1,0 +1,49 @@
+//! Hash each sample's bits for differential execution of the translated code.
+//! Each byte is a frame. Its remainder by three picks the rate, and from 128 up
+//! its impulse is faint enough for the DC blockers to settle to zero.
+use crate::bank::{analyze, synthesize};
+use crate::limiter::limit;
+use crate::resample::resample;
+
+fn mix(hash: u64, samples: &[f32]) -> u64 {
+    let mut hash = hash;
+    for x in samples {
+        hash = (hash ^ x.to_bits() as u64).wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+pub fn quantum(bytes: &[u8]) -> u64 {
+    let mut input = [0.0_f32; 480];
+    let mut bands = [0.0_f32; 480];
+    let mut state = [0.0_f32; 193];
+    let mut tail = [0.0_f32; 189];
+    let mut delay = [0.0_f32; 98];
+    delay[96] = 1.0;
+    delay[97] = 1.0;
+    let mut render = [0.0_f32; 193];
+    let mut down = [0.0_f32; 193];
+    let mut up = [0.0_f32; 189];
+    let mut low = [0.0_f32; 160];
+    let mut wide = [0.0_f32; 480];
+    let mut hash = 7_u64;
+    for &byte in bytes {
+        let n = match byte % 3 { 0 => 160, 1 => 320, _ => 480 };
+        input[17] = if byte < 128 { 0.25 } else { 1e-19 };
+        if !analyze(&input[..n], &mut wide[..n], &mut render, false) { return 0; }
+        hash = mix(hash, &wide);
+        if !resample(&input[..n], &mut low, &mut down) { return 0; }
+        // At 16 kHz both directions take the identity path of the downsampler.
+        let history = if n == 160 { &mut down[..] } else { &mut up[..] };
+        if !resample(&low, &mut wide[..n], history) { return 0; }
+        hash = mix(mix(hash, &low), &wide);
+        if !analyze(&input[..n], &mut bands[..n], &mut state, true) { return 0; }
+        if !synthesize(&bands[..n], &mut input[..n], &mut tail) { return 0; }
+        let m = n / 10;
+        bands[1] = -2.0;
+        if !limit(&mut input[..m], &mut bands[..m], &mut delay) { return 0; }
+        limit(&mut input[..m], &mut bands[..m], &mut delay);
+        hash = mix(mix(mix(hash, &input), &bands), &state);
+    }
+    hash
+}

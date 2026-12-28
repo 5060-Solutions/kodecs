@@ -1,0 +1,69 @@
+//! One millisecond of linked lookahead. Each block sets an upper bound on
+//! both endpoints of its gain ramp, so even the first sample can be a peak.
+
+use std::num::MaybeNan;
+type F = MaybeNan<f32>;
+
+fn peak(plane: &[f32]) -> F {
+    let mut p = F::new(0.0);
+    for sample in plane {
+        let x = F::new(f32::from_bits(sample.to_bits() & 0x7fffffff));
+        if x > p { p = x; }
+    }
+    p
+}
+
+// The slope of the transfer curve is one at the knee. It tends to zero
+// as the output approaches 0.99, leaving headroom for f32 rounding.
+fn gain(p: F) -> F {
+    if p <= F::new(0.90) { return F::new(1.0); }
+    let excess = p - F::new(0.90);
+    (F::new(0.90) + F::new(0.09) * (excess / (excess + F::new(0.09)))) / p
+}
+
+fn ramp(plane: &mut [f32], delay: &mut [f32], start: F, end: F)
+    requires { length plane.old ≡ length delay.old }
+{
+    let step = match plane.len() {
+        16 => F::new(0.0625),
+        32 => F::new(0.03125),
+        _ => F::new(0.020833334),
+    };
+    let mut t = F::new(0.0);
+    for i in 0..plane.len() {
+        // Interpolate from the smaller endpoint to avoid cancellation.
+        let g = if start > end {
+            end + (start - end) * (F::new(1.0) - t)
+        } else {
+            start + (end - start) * t
+        };
+        let old = F::new(delay[i]);
+        delay[i] = plane[i];
+        plane[i] = f32::from_bits((old * g).to_bits());
+        t = t + step;
+    }
+}
+
+/// One block of 16, 32 or 48 samples. State is two delays, the boundary
+/// gain and the pending block's peak gain. Both gains start at one.
+pub fn limit(left: &mut [f32], right: &mut [f32], state: &mut [f32]) -> bool {
+    let n = left.len();
+    if (n != 16 && n != 32 && n != 48) || right.len() != n || state.len() != 98 {
+        return false;
+    }
+    let l = peak(left);
+    let r = peak(right);
+    let p = if l > r { l } else { r };
+    let next = gain(p);
+    let start = F::new(state[96]);
+    let pending = F::new(state[97]);
+    // A 50 ms release time constant, sampled once per millisecond.
+    let release = start + (F::new(1.0) - start) * F::new(0.019801326);
+    let bound = if pending < next { pending } else { next };
+    let end = if release < bound { release } else { bound };
+    ramp(left, &mut state[..n], start, end);
+    ramp(right, &mut state[48..48+n], start, end);
+    state[96] = f32::from_bits(end.to_bits());
+    state[97] = f32::from_bits(next.to_bits());
+    p > F::new(0.90)
+}

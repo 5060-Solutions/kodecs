@@ -281,6 +281,10 @@ clippy *crates:
 		if selected kodecs-h265; then
 			RUSTFLAGS="-D warnings" cargo check -p kodecs-h265 --target wasm32-unknown-unknown --locked
 		fi
+		if selected kodecs-aec; then
+			RUSTFLAGS="-D warnings" cargo check -p kodecs-aec --target wasm32-unknown-unknown --locked
+			RUSTFLAGS="-D warnings -C target-feature=+simd128" cargo check -p kodecs-aec --target wasm32-unknown-unknown --locked
+		fi
 		if selected kodecs-rtsp; then
 			RUSTFLAGS="-D warnings" cargo check -p kodecs-rtsp --target wasm32-unknown-unknown --locked
 		fi
@@ -373,6 +377,10 @@ test-sandboxed *crates:
 		targets=(--lib --bins --tests --benches --examples --all-features --locked)
 		if [ ${#sandboxed[@]} -gt 0 ]; then
 			swole test -- "${sandboxed[@]}" "${targets[@]}"
+		fi
+		# The scalar translation answers the interpreter's cases too, not just the host's vectors.
+		if [[ " ${crates[*]} " == *" kodecs-aec "* ]]; then
+			RUSTFLAGS="--cfg mir2rs_scalar -D warnings" swole test -- --package=kodecs-aec --lib --locked
 		fi
 		if [ ${#empty[@]} -gt 0 ]; then
 			cargo clippy "${empty[@]}" "${targets[@]}" -- -D warnings

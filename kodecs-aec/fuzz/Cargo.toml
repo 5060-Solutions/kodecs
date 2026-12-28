@@ -1,0 +1,28 @@
+[package]
+name = "kodecs-aec-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+kodecs-aec-harness = { path = "../../kodecs-aec-harness" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "aec_resample"
+path = "fuzz_targets/aec_resample.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aec_limiter"
+path = "fuzz_targets/aec_limiter.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

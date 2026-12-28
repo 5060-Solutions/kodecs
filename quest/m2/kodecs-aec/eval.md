@@ -28,6 +28,10 @@ maintainer keep verdict.
      non-linear speaker distortion, stereo capture/render, and delay jumps /
      clock skew across `host`, `asan`, `wasm32 +simd128`, and `simd` with zero
      external runtime or network dependencies.
+   - Gate the interpreter parity cases (`kodecs-aec/mir/cases.txt`) on an executed
+     `wasm32` build, scalar and `+simd128`. Until then the gate only compiles
+     both, and each kernel PR runs them by hand. Keep the WebAssembly runtime out
+     of the default dev shell (Wasmer adds 325 MiB to every host and CI runner).
    - Run non-intrusive AECMOS-48k scoring (external ONNX/Python scorer as used
      in `moq-dev/bench`) as a manual evaluation step rather than an offline
      `just ci` gate, recording the AECMOS-48k scores alongside the `moq`

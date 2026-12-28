@@ -1,0 +1,156 @@
+//! Critically sampled cosine-modulated FIR bank. Each step shifts by the number of bands.
+//! The same reversed analysis row serves as a forward synthesis impulse response.
+
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use std::simd::prelude::*;
+use std::num::MaybeNan;
+use crate::taps::*;
+
+type F = MaybeNan<f32>;
+
+/// End a decay at exact zero once it is below -300 dBFS. Rounding would otherwise
+/// hold a pole's output at a subnormal forever, which is slow on x86 and wasm.
+/// A frame shrinks each pole's memory by exp(-2π·0.6) = 0.023 at every rate, so the
+/// last nonzero frame stays near 1e-17. The bank then scales that by two taps, each
+/// at least 2e-7, and by the 1e-7 that its stopband leaves, for about 1e-32. That is
+/// well above the smallest normal f32, 1.2e-38. A limit of 1e-20 was not.
+fn settle(x: F) -> F {
+    let size = F::new(f32::from_bits(x.to_bits() & 0x7fffffff));
+    if size < F::new(1e-15) { F::new(0.0) } else { x }
+}
+
+/// Two cascaded normalized DC blockers, each with a pole at exp(-2π·60/Fs).
+/// Difference first so a constant input decays all the way to silence.
+fn high_pass(samples: &mut [f32], state: &mut [f32])
+    requires { length state.old ≡ 4 }
+    ensures { length samples.new ≡ length samples.old }
+{
+    let pole = match samples.len() {
+        160 => F::new(0.9767135),
+        320 => F::new(0.98828816),
+        _ => F::new(0.9921768),
+    };
+    let norm = (F::new(1.0) + pole) * F::new(0.5);
+    let (mut x, mut y) = (F::new(state[0]), F::new(state[1]));
+    let (mut u, mut v) = (F::new(state[2]), F::new(state[3]));
+    for it in samples.iter_mut() {
+        let sample = F::new(*it);
+        y = norm * (sample - x) + pole * y;
+        x = sample;
+        v = norm * (y - u) + pole * v;
+        u = y;
+        *it = f32::from_bits(v.to_bits());
+    }
+    state[0] = f32::from_bits(x.to_bits());
+    state[1] = f32::from_bits(settle(y).to_bits());
+    state[2] = f32::from_bits(settle(u).to_bits());
+    state[3] = f32::from_bits(settle(v).to_bits());
+}
+
+#[inline(always)]
+fn load(from: &[f32], at: usize) -> f32x8
+    requires { at + 8 ≤ length from.now }
+{
+    f32x8::from_array(copy_chunk_at::<f32, 8>(from, at))
+}
+
+#[inline]
+fn project(line: &[f32], filter: &[f32], stride: usize, band: &mut [f32])
+    requires {
+        (length band.old ≡ 160) × (length line.now ≡ 672)
+        × (stride ≤ 3) × (length filter.now ≤ 192) × (length filter.now % 8 ≡ 0)
+    }
+{
+    for slot in 0..160_usize {
+        let mut sum = f32x8::splat(0.0);
+        let mut i = 0;
+        'taps: while filter.len() - i >= 8 {
+            sum = sum + load(line, slot * stride + i) * load(filter, i);
+            i += 8;
+        }
+        let [a,b,c,d,e,f,g,h] = sum.to_array();
+        band[slot] = f32::from_bits((((F::new(a) + F::new(b)) + (F::new(c) + F::new(d)))
+            + ((F::new(e) + F::new(f)) + (F::new(g) + F::new(h)))).to_bits());
+    }
+}
+
+#[inline]
+fn add(line: &mut [f32], filter: &[f32], stride: usize, band: &[f32])
+    requires {
+        (length band.now ≡ 160) × (length line.old ≡ 672)
+        × (stride ≤ 3) × (length filter.now ≤ 192) × (length filter.now % 8 ≡ 0)
+    }
+    ensures { length line.new ≡ length line.old }
+{
+    let scale = if stride == 3 { 3.0_f32 } else { 2.0_f32 };
+    for slot in 0..160_usize {
+        let x = f32x8::splat(band[slot]) * f32x8::splat(scale);
+        let mut i = 0;
+        'taps: while filter.len() - i >= 8 {
+            let at = slot * stride + i;
+            let sum = load(line, at) + x * load(filter, i);
+            *chunk_at_mut::<f32, 8>(line, at) = sum.to_array();
+            i += 8;
+        }
+    }
+}
+
+/// A short destination selects the low band only for downsampling. Keep 63 groups of history
+/// followed by the four DC blocker registers, separate for every capture and render channel.
+pub fn analyze(input: &[f32], bands: &mut [f32], state: &mut [f32], capture: bool) -> bool {
+    let n = input.len();
+    if (n != 160 && n != 320 && n != 480) || (bands.len() != n && bands.len() != 160) || state.len() != 193 {
+        return false;
+    }
+    let past = if n == 480 { 189 } else if n == 320 { 126 } else { 0 };
+    let mut line = [0.0; 672];
+    line[..past].copy_from_slice(&state[..past]);
+    line[past..past+n].copy_from_slice(input);
+    if capture {
+        high_pass(&mut line[past..past+n], &mut state[189..]);
+    }
+    state[..past].copy_from_slice(&line[n..n+past]);
+    if n == 480 {
+        project(&line, &LOW48, 3, &mut bands[..160]);
+        if bands.len() == 480 {
+            project(&line, &MID48, 3, &mut bands[160..320]);
+            project(&line, &HIGH48, 3, &mut bands[320..]);
+        }
+    } else if n == 320 {
+        project(&line, &LOW32, 2, &mut bands[..160]);
+        if bands.len() == 320 {
+            project(&line, &HIGH32, 2, &mut bands[160..]);
+        }
+    } else {
+        bands.copy_from_slice(&line[..160]);
+    }
+    true
+}
+
+/// Overlap-add the transposed analysis bank. Absent high bands contribute zero.
+pub fn synthesize(bands: &[f32], output: &mut [f32], state: &mut [f32]) -> bool {
+    let n = output.len();
+    if (n != 160 && n != 320 && n != 480) || (bands.len() != n && bands.len() != 160) || state.len() != 189 {
+        return false;
+    }
+    let mut line = [0.0; 672];
+    line[..189].copy_from_slice(state);
+    if n == 480 {
+        add(&mut line, &LOW48, 3, &bands[..160]);
+        if bands.len() == 480 {
+            add(&mut line, &MID48, 3, &bands[160..320]);
+            add(&mut line, &HIGH48, 3, &bands[320..]);
+        }
+    } else if n == 320 {
+        add(&mut line, &LOW32, 2, &bands[..160]);
+        if bands.len() == 320 {
+            add(&mut line, &HIGH32, 2, &bands[160..]);
+        }
+    } else {
+        output.copy_from_slice(bands);
+        return true;
+    }
+    output.copy_from_slice(&line[..n]);
+    state.copy_from_slice(&line[n..n+189]);
+    true
+}

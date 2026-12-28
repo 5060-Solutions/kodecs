@@ -1,0 +1,21 @@
+[package]
+name = "kodecs-aec-harness"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+kodecs-aec = { path = "../kodecs-aec" }
+
+[dev-dependencies]
+swole = "0.3.0"
+
+[[bench]]
+name = "aec"
+harness = false
+
+[lints]
+workspace = true

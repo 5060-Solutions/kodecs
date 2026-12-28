@@ -33,7 +33,7 @@ MIR proof boundaries, `mir2rs` targets, and zero per-quantum heap allocations.
      filter.
    - Support mono and stereo/multichannel render references and per-channel
      echo cancellation for both mono and stereo capture (matching
-     `core-resampler-and-limiter.md`'s frame contract and `sonora`'s
+     the core front-end quest's frame contract and `sonora`'s
      `multi_channel_capture` default).
 3. **Residual echo suppression (RES) & comfort noise**:
    - Implement spectral residual echo power estimation (including non-linear
@@ -63,11 +63,7 @@ MIR proof boundaries, `mir2rs` targets, and zero per-quantum heap allocations.
 
 - linux - `just ci`, `kodecs-aec-harness`, and Rattle proof checks run on Linux
 
-## Required
-
-- [Scaffold kodecs-aec with 48/16 kHz resampler, soft-knee limiter, and telemetry](/quest/m2/kodecs-aec/core-resampler-and-limiter.md) - provides the crate scaffold, 10 ms planar frame/telemetry contract, and multi-band splitting filterbank
-
 ## Related
 
 - [#582](https://github.com/moq-dev/kodecs/issues/582) - part 2 of 4 (closes in `eval.md`)
-- [Implement native Rattle noise suppression (NS) and AGC2 in kodecs-aec](/quest/m2/kodecs-aec/ns-and-agc2.md) - parallel sibling quest building on `core-resampler-and-limiter.md`
+- [Implement native Rattle noise suppression (NS) and AGC2 in kodecs-aec](/quest/m2/kodecs-aec/ns-and-agc2.md) - parallel sibling quest building on the core front end

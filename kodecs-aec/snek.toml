@@ -1,0 +1,11 @@
+[rs]
+targets = ["host", "asan", "wasm32", "armv7", "simd"]
+avx2 = true
+exports = [
+  "kodecs_aec::bank::analyze",
+  "kodecs_aec::bank::synthesize",
+  "kodecs_aec::resample::resample",
+  "kodecs_aec::cases::quantum",
+  "kodecs_aec::limiter::limit",
+]
+interpreted = ["kodecs_aec::cases::quantum"]

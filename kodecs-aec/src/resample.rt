@@ -1,0 +1,13 @@
+//! A stream converts between the full rate and 16 kHz by retaining only
+//! the low band. Decimation and interpolation keep separate histories.
+use crate::bank::{analyze, synthesize};
+
+pub fn resample(input: &[f32], output: &mut [f32], history: &mut [f32]) -> bool {
+    if output.len() == 160 {
+        analyze(input, output, history, false)
+    } else if input.len() == 160 {
+        synthesize(input, output, history)
+    } else {
+        false
+    }
+}

@@ -3,6 +3,8 @@
 members = [
     "kodecs-aac",
     "kodecs-aac-harness",
+    "kodecs-aec",
+    "kodecs-aec-harness",
     "kodecs-alsa",
     "kodecs-flv",
     "kodecs-h264",
@@ -27,6 +29,8 @@ members = [
 default-members = [
     "kodecs-aac",
     "kodecs-aac-harness",
+    "kodecs-aec",
+    "kodecs-aec-harness",
     "kodecs-alsa",
     "kodecs-flv",
     "kodecs-h264",

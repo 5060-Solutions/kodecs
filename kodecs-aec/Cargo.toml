@@ -1,0 +1,25 @@
+[package]
+name = "kodecs-aec"
+version = "0.1.0"
+include = [
+    "/build.rs",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/mir/**",
+    "/proofs/**",
+    "/README.md",
+    "/snek.toml",
+    "/src/**",
+    "/tests/**",
+]
+edition.workspace = true
+license = "BSD-3-Clause"
+rust-version.workspace = true
+description = "Allocation-free audio front-end DSP with proven resampling and limiting"
+repository.workspace = true
+readme = "README.md"
+keywords = ["audio", "aec", "dsp", "resampler"]
+categories = ["multimedia::audio"]
+
+[lints]
+workspace = true
