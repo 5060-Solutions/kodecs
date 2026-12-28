@@ -10,6 +10,6 @@ SIMD pixel/color spike), pure-Rust feature, performance, API, and demo work
 running in parallel with each crate's Rattle port (H.264 encoder speed,
 opt-in Main/CABAC encoding, streaming slice headers, and API spike; H.264/H.265
 POC and AU-boundary unification; RTMP throughput; SRT zero-copy ring; browser
-WASM demo — migrated into Rattle as each port lands), `kodecs-v4l` `m2m`
-hardware verification, developer experience, and recurring upstream syncs,
+WASM demo — migrated into Rattle as each port lands), developer
+experience, and recurring upstream syncs,
 which run on their own schedule without waiting for `m1`.
