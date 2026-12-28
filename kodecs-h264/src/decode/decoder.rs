@@ -12,8 +12,8 @@ use super::transform::Scaling;
 use super::unescape::Unescaper;
 use super::{deblock, sei, slice};
 use crate::syntax::{
-	Error, Level, Limits, Marking, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, Pps, Profile, SliceHeader,
-	SliceType, Sps, Unit, unescape, unescape_prefix,
+	Error, Level, Limits, Marking, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, PictureId, Pps, Profile,
+	SliceHeader, SliceType, Sps, Unit, unescape, unescape_prefix,
 };
 
 /// The fallback NAL unit budget for a configured level that Table A-1 lacks: level 6.2's
@@ -146,6 +146,7 @@ pub struct Decoder {
 	free: Vec<Picture>,
 	mbs: Mbs,
 	order: Order,
+	poc: crate::syntax::PocTracker,
 	/// Whether a reference picture was lost, so every P and B picture is refused until an IDR
 	/// picture or a recovery point.
 	lost: bool,
@@ -271,102 +272,26 @@ struct Data {
 	lost: bool,
 }
 
-/// The state picture order counts and `frame_num` gaps carry from one picture to the next
-/// (8.2.1, 7.4.3).
+/// The frame-number state needed by the gap process (7.4.3).
 #[derive(Debug, Default, Clone, Copy)]
 struct Order {
-	/// `prevPicOrderCntMsb` and `prevPicOrderCntLsb`, for type 0.
-	prev_msb: i64,
-	prev_lsb: i64,
-	/// `prevFrameNumOffset` and `prevFrameNum`, for types 1 and 2.
-	prev_offset: i64,
-	prev_frame_num: u32,
 	/// `PrevRefFrameNum`.
 	prev_ref_frame_num: u32,
-}
-
-impl Order {
-	/// FrameNumOffset of a non-IDR frame, coded or inferred (8-6, 8-11).
-	fn frame_num_offset(&self, max_frame_num: u32, frame_num: u32) -> i64 {
-		if frame_num < self.prev_frame_num {
-			self.prev_offset + i64::from(max_frame_num)
-		} else {
-			self.prev_offset
-		}
-	}
 }
 
 /// `TopFieldOrderCnt` and `BottomFieldOrderCnt` of a frame under picture order count type 1
 /// (8.2.1.2) or 2 (8.2.1.3), given its `FrameNumOffset`, whether it is a reference, whether it is
 /// IDR, and its `delta_pic_order_cnt`; `None` under type 0.
-fn frame_order(
-	order: &PicOrderCnt,
-	offset: i64,
-	frame_num: u32,
-	reference: bool,
-	idr: bool,
-	delta: [i32; 2],
-) -> Option<(i64, i64)> {
-	let frame_num = i64::from(frame_num);
-	match order {
-		PicOrderCnt::Lsb { .. } => None,
-		PicOrderCnt::Cycle {
-			offset_for_non_ref_pic,
-			offset_for_top_to_bottom_field,
-			offset_for_ref_frame,
-			..
-		} => {
-			let cycle = offset_for_ref_frame.len() as i64;
-			let mut abs = if cycle != 0 { offset + frame_num } else { 0 };
-			if !reference && abs > 0 {
-				abs -= 1;
-			}
-			let mut expected = 0i64;
-			if abs > 0 {
-				let delta: i64 = offset_for_ref_frame.iter().map(|&o| i64::from(o)).sum();
-				let (count, in_cycle) = ((abs - 1) / cycle, (abs - 1) % cycle);
-				expected = count * delta;
-				for &o in &offset_for_ref_frame[..=in_cycle as usize] {
-					expected += i64::from(o);
-				}
-			}
-			if !reference {
-				expected += i64::from(*offset_for_non_ref_pic);
-			}
-			let top = expected + i64::from(delta[0]);
-			let bottom = top + i64::from(*offset_for_top_to_bottom_field) + i64::from(delta[1]);
-			Some((top, bottom))
-		}
-		PicOrderCnt::Decode => {
-			let temp = if idr {
-				0
-			} else if !reference {
-				2 * (offset + frame_num) - 1
-			} else {
-				2 * (offset + frame_num)
-			};
-			Some((temp, temp))
-		}
-	}
-}
-
 /// `PicOrderCnt` of the frame numbered `frame_num` that a `frame_num` gap implies (8.2.5.2),
 /// after the picture `order` describes: 0 under type 0, which gives it none.
 fn inferred_order(
 	pic_order_cnt: &PicOrderCnt,
-	order: &Order,
+	poc: &crate::syntax::PocTracker,
 	max_frame_num: u32,
 	frame_num: u32,
 ) -> Result<i32, Error> {
-	let offset = order.frame_num_offset(max_frame_num, frame_num);
-	match frame_order(pic_order_cnt, offset, frame_num, true, false, [0, 0]) {
-		// Both fields' counts are 32-bit (8.2.1), as for a coded frame.
-		Some((top, bottom)) => match (i32::try_from(top), i32::try_from(bottom)) {
-			(Ok(top), Ok(bottom)) => Ok(top.min(bottom)),
-			_ => Err(Error::Range),
-		},
-		None => Ok(0),
-	}
+	let offset = poc.frame_num_offset(max_frame_num, frame_num)?;
+	crate::syntax::PocTracker::inferred(pic_order_cnt, offset, frame_num)
 }
 
 /// Checks the field order counts of every frame the gap before `frame_num` implies, including
@@ -376,7 +301,13 @@ fn inferred_order(
 /// The gap's `absFrameNum`s are consecutive. Under type 2 a count grows with it; under type 1,
 /// at each place in the cycle a count is linear in the cycle number. Either way the counts'
 /// extremes lie among the gap's first and last cycle length of frames, so only those are checked.
-fn check_gap(pic_order_cnt: &PicOrderCnt, order: &Order, max_frame_num: u32, frame_num: u32) -> Result<(), Error> {
+fn check_gap(
+	pic_order_cnt: &PicOrderCnt,
+	poc: &crate::syntax::PocTracker,
+	prev_ref_frame_num: u32,
+	max_frame_num: u32,
+	frame_num: u32,
+) -> Result<(), Error> {
 	let period = match pic_order_cnt {
 		PicOrderCnt::Lsb { .. } => return Ok(()),
 		// One more for an absFrameNum of 0, which falls outside the cycle.
@@ -385,12 +316,12 @@ fn check_gap(pic_order_cnt: &PicOrderCnt, order: &Order, max_frame_num: u32, fra
 		} => offset_for_ref_frame.len() as u32 + 1,
 		PicOrderCnt::Decode => 1,
 	};
-	let first = (order.prev_ref_frame_num + 1) % max_frame_num;
+	let first = (prev_ref_frame_num + 1) % max_frame_num;
 	let steps = (frame_num + max_frame_num - first) % max_frame_num;
 	let head = period.min(steps);
 	let tail = steps.saturating_sub(period).max(head);
 	for k in (0..head).chain(tail..steps) {
-		inferred_order(pic_order_cnt, order, max_frame_num, (first + k) % max_frame_num)?;
+		inferred_order(pic_order_cnt, poc, max_frame_num, (first + k) % max_frame_num)?;
 	}
 	Ok(())
 }
@@ -432,8 +363,7 @@ struct Building {
 	nal: NaluHeader,
 	id: u64,
 	poc: i64,
-	/// `PicOrderCntMsb` (type 0) or `FrameNumOffset` (types 1 and 2), for the next picture.
-	msb_or_offset: i64,
+	poc_update: crate::syntax::PocUpdate,
 	/// The next macroblock in decoding order.
 	next_mb: usize,
 	/// The macroblock rows already deblocked.
@@ -489,6 +419,7 @@ impl Decoder {
 			free: Vec::new(),
 			mbs: Mbs::default(),
 			order: Order::default(),
+			poc: crate::syntax::PocTracker::default(),
 			lost: false,
 			recovery: false,
 			joined: None,
@@ -1037,26 +968,29 @@ impl Decoder {
 			self.dpb.clear();
 			self.active = Some(Arc::clone(sps));
 			self.joined = None;
-			self.order = if idr {
-				Order::default()
+			if idr {
+				self.order = Order::default();
+				self.poc.reset();
 			} else {
 				// Only differences between picture order counts matter, so they may start from
 				// any multiple of their period; one past 0 keeps absFrameNum positive.
-				Order {
-					prev_lsb: header.pic_order_cnt_lsb.into(),
-					prev_offset: max_frame_num.into(),
-					prev_frame_num: header.frame_num,
-					prev_ref_frame_num: (header.frame_num + max_frame_num - 1) % max_frame_num,
-					..Order::default()
-				}
-			};
+				self.order.prev_ref_frame_num = (header.frame_num + max_frame_num - 1) % max_frame_num;
+				self.poc
+					.seed_join(header.frame_num, i64::from(max_frame_num), header.pic_order_cnt_lsb);
+			}
 		}
 		if gap && !idr && !self.lost {
 			// Under types 1 and 2 the inferred frames take picture order counts, which order them
 			// in B slices' lists (8.2.5.2); type 0 leaves them none. Every one must be in range,
 			// checked before the buffer changes.
-			let order = self.order;
-			check_gap(&sps.pic_order_cnt, &order, max_frame_num, header.frame_num)?;
+			let poc = self.poc;
+			check_gap(
+				&sps.pic_order_cnt,
+				&poc,
+				self.order.prev_ref_frame_num,
+				max_frame_num,
+				header.frame_num,
+			)?;
 			let since = self.id;
 			let filled = self
 				.dpb
@@ -1065,19 +999,18 @@ impl Decoder {
 			self.out.extend(out.drain(..));
 			filled?;
 			self.dpb.order_inferred(since, |frame_num| {
-				inferred_order(&sps.pic_order_cnt, &order, max_frame_num, frame_num)
+				inferred_order(&sps.pic_order_cnt, &poc, max_frame_num, frame_num)
 			})?;
 			// The last inferred reference is also the previous picture for types 1 and 2
 			// (8.2.5.2). A full gap can wrap back to the same coded frame_num.
 			let last = (header.frame_num + max_frame_num - 1) % max_frame_num;
 			self.order.prev_ref_frame_num = last;
-			if !matches!(sps.pic_order_cnt, PicOrderCnt::Lsb { .. }) {
-				self.order.prev_offset = order.frame_num_offset(max_frame_num, last);
-				self.order.prev_frame_num = last;
-			}
+			let offset = poc.frame_num_offset(max_frame_num, last)?;
+			self.poc.advance_gap(last, offset);
 		}
 
-		let (poc, msb_or_offset) = self.poc(nal, header, sps)?;
+		let (poc, poc_update) = self.poc.derive(nal, header, sps)?;
+		let poc = poc.pic_order_cnt;
 		if join {
 			self.joined = Some(poc as i32);
 			// A command before the recovery point may have allowed any long-term index the stream
@@ -1110,7 +1043,7 @@ impl Decoder {
 			nal,
 			id: self.id,
 			poc,
-			msb_or_offset,
+			poc_update,
 			next_mb: 0,
 			deblocked: 0,
 			slices: Vec::new(),
@@ -1118,52 +1051,6 @@ impl Decoder {
 		});
 		self.lost &= !(idr || join);
 		Ok(())
-	}
-
-	/// `PicOrderCnt` of a frame (8.2.1), with the `PicOrderCntMsb` or `FrameNumOffset` the next
-	/// picture derives its own from.
-	fn poc(&self, nal: NaluHeader, header: &SliceHeader, sps: &Sps) -> Result<(i64, i64), Error> {
-		let idr = header.idr_pic_id.is_some();
-		let (top, bottom, carry) = match &sps.pic_order_cnt {
-			PicOrderCnt::Lsb { log2_max_lsb } => {
-				let max_lsb = 1i64 << log2_max_lsb;
-				let lsb = i64::from(header.pic_order_cnt_lsb);
-				let (prev_msb, prev_lsb) = (self.order.prev_msb, self.order.prev_lsb);
-				let msb = if lsb < prev_lsb && prev_lsb - lsb >= max_lsb / 2 {
-					prev_msb + max_lsb
-				} else if lsb > prev_lsb && lsb - prev_lsb > max_lsb / 2 {
-					prev_msb - max_lsb
-				} else {
-					prev_msb
-				};
-				let top = msb + lsb;
-				(top, top + i64::from(header.delta_pic_order_cnt_bottom), msb)
-			}
-			_ => {
-				let offset = if idr {
-					0
-				} else {
-					self.order
-						.frame_num_offset(1 << sps.log2_max_frame_num, header.frame_num)
-				};
-				let (top, bottom) = frame_order(
-					&sps.pic_order_cnt,
-					offset,
-					header.frame_num,
-					nal.ref_idc != 0,
-					idr,
-					header.delta_pic_order_cnt,
-				)
-				.ok_or(Error::Range)?;
-				(top, bottom, offset)
-			}
-		};
-		let poc = top.min(bottom);
-		// Picture order counts are 32-bit (8.2.1).
-		if i32::try_from(top).is_err() || i32::try_from(bottom).is_err() {
-			return Err(Error::Range);
-		}
-		Ok((poc, carry))
 	}
 
 	/// Finishes the picture once its last macroblock is decoded: the rest of the deblocking, its
@@ -1253,26 +1140,10 @@ impl Decoder {
 			self.joined = None;
 		}
 
-		let order = &mut self.order;
-		if matches!(b.sps.pic_order_cnt, PicOrderCnt::Lsb { .. }) {
-			if reference {
-				if mmco5 {
-					// prevPicOrderCntLsb is the frame's TopFieldOrderCnt after the reset (8-3).
-					let top = i64::from(b.header.pic_order_cnt_lsb) + b.msb_or_offset;
-					order.prev_msb = 0;
-					order.prev_lsb = top - b.poc;
-				} else {
-					order.prev_msb = b.msb_or_offset;
-					order.prev_lsb = b.header.pic_order_cnt_lsb.into();
-				}
-			}
-		} else {
-			order.prev_offset = if mmco5 { 0 } else { b.msb_or_offset };
-		}
-		order.prev_frame_num = frame_num;
 		if reference {
-			order.prev_ref_frame_num = frame_num;
+			self.order.prev_ref_frame_num = frame_num;
 		}
+		self.poc.commit(b.poc_update);
 		stored
 	}
 }
@@ -1348,14 +1219,8 @@ fn level_order(sps: &Sps) -> u16 {
 /// primary picture when it differs matches.
 fn same_picture(b: &Building, nal: NaluHeader, header: &SliceHeader, sps: &Arc<Sps>) -> bool {
 	Arc::ptr_eq(&b.sps, sps)
-		&& b.header.pps_id == header.pps_id
-		&& b.header.frame_num == header.frame_num
-		&& b.header.idr_pic_id == header.idr_pic_id
-		&& b.header.pic_order_cnt_lsb == header.pic_order_cnt_lsb
-		&& b.header.delta_pic_order_cnt == header.delta_pic_order_cnt
-		&& b.header.delta_pic_order_cnt_bottom == header.delta_pic_order_cnt_bottom
+		&& PictureId::new(b.nal, &b.header, &b.sps).same_picture(&PictureId::new(nal, header, sps))
 		&& b.header.marking == header.marking
-		&& (b.nal.ref_idc == 0) == (nal.ref_idc == 0)
 }
 
 /// Fails a slice outside the decoder's scope: anything but progressive 8-bit 4:2:0 with I, P,
@@ -1405,13 +1270,10 @@ mod tests {
 	}
 
 	/// The picture before a gap, a reference numbered `frame_num` with `FrameNumOffset` `offset`.
-	fn after(frame_num: u32, offset: i64) -> Order {
-		Order {
-			prev_offset: offset,
-			prev_frame_num: frame_num,
-			prev_ref_frame_num: frame_num,
-			..Order::default()
-		}
+	fn after(frame_num: u32, offset: i64) -> (crate::syntax::PocTracker, u32) {
+		let mut poc = crate::syntax::PocTracker::default();
+		poc.advance_gap(frame_num, offset);
+		(poc, frame_num)
 	}
 
 	/// A frame the gap implies may take any 32-bit field order count and no more, even one the
@@ -1420,7 +1282,10 @@ mod tests {
 	fn gap_order_edges() {
 		// From frame 0 to 3: implied frame 1 takes the cycle's first offset as its top count, and
 		// frame 2 a small one.
-		let check = |offsets: &[i32], bottom| check_gap(&cycle(offsets, bottom), &after(0, 0), 16, 3);
+		let check = |offsets: &[i32], bottom| {
+			let (poc, previous) = after(0, 0);
+			check_gap(&cycle(offsets, bottom), &poc, previous, 16, 3)
+		};
 		assert_eq!(check(&[i32::MAX, -2147483645, 2], 0), Ok(()));
 		assert_eq!(check(&[i32::MAX, -2147483645, 2], 1), Err(Error::Range));
 		assert_eq!(check(&[i32::MIN, 2147483645, 2], 0), Ok(()));
@@ -1428,14 +1293,17 @@ mod tests {
 
 		// Type 2 counts 2 * absFrameNum; the last of 59,999 implied frames sits at the edge.
 		let edge = (1i64 << 30) - 60_000;
-		assert_eq!(check_gap(&PicOrderCnt::Decode, &after(0, edge), 65536, 60_000), Ok(()));
+		let (poc, previous) = after(0, edge);
+		assert_eq!(check_gap(&PicOrderCnt::Decode, &poc, previous, 65536, 60_000), Ok(()));
+		let (poc, previous) = after(0, edge + 1);
 		assert_eq!(
-			check_gap(&PicOrderCnt::Decode, &after(0, edge + 1), 65536, 60_000),
+			check_gap(&PicOrderCnt::Decode, &poc, previous, 65536, 60_000),
 			Err(Error::Range)
 		);
 		// Type 0 gives implied frames no count.
+		let (poc, previous) = after(0, i64::MAX / 2);
 		assert_eq!(
-			check_gap(&PicOrderCnt::Lsb { log2_max_lsb: 4 }, &after(0, i64::MAX / 2), 16, 3),
+			check_gap(&PicOrderCnt::Lsb { log2_max_lsb: 4 }, &poc, previous, 16, 3),
 			Ok(())
 		);
 	}
@@ -1592,12 +1460,12 @@ mod tests {
 			} else {
 				i64::from(max) * next(3) as i64
 			};
-			let order = after(prev, offset);
+			let (poc, previous) = after(prev, offset);
 			let first = (prev + 1) % max;
 			let steps = (frame_num + max - first) % max;
 			let every =
-				(0..steps).try_for_each(|k| inferred_order(&pic_order_cnt, &order, max, (first + k) % max).map(drop));
-			let windowed = check_gap(&pic_order_cnt, &order, max, frame_num);
+				(0..steps).try_for_each(|k| inferred_order(&pic_order_cnt, &poc, max, (first + k) % max).map(drop));
+			let windowed = check_gap(&pic_order_cnt, &poc, previous, max, frame_num);
 			assert_eq!(
 				windowed, every,
 				"{pic_order_cnt:?} after {prev} up to {frame_num} of {max}, offset {offset}"

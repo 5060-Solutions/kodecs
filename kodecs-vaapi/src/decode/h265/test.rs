@@ -293,9 +293,7 @@ fn failed_mid_stream_cra_skips_its_rasl_pictures() {
 	let (mut decoder, mock) = decoder();
 	decoder.submit(&idr(), 0).unwrap();
 	decoder.submit(&p(2), 2).unwrap();
-	assert!(h265(&decoder).prev_tid0_pic.is_some());
 	refuse_picture(&mut decoder, &mock, &unit(STREAM, &[NaluType::Cra]));
-	assert!(h265(&decoder).prev_tid0_pic.is_none());
 	let mut rasl = p(4);
 	rasl[3] = NaluType::RaslR.value() << 1;
 	decoder.submit(&rasl, 4).expect("skip RASL with missing references");
@@ -352,7 +350,10 @@ fn only_a_cra_gets_no_rasl_output_from_eos() {
 			nalu: Nalu::new(&bytes, MAX_ACCESS_UNIT_BYTES).unwrap(),
 			header: SliceHeader::default(),
 		};
-		let pic = PictureData::new_from_slice(&slice, false, true, None, 256).unwrap();
-		assert_eq!(pic.no_rasl_output_flag, expected, "{kind:?}");
+		let poc = kodecs_h265::PocTracker::default()
+			.derive(slice.nalu.header, &slice.header, &Sps::default())
+			.unwrap()
+			.0;
+		assert_eq!(poc.no_rasl_output_flag, expected, "{kind:?}");
 	}
 }

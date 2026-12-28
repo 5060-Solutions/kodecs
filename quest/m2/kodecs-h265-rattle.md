@@ -55,11 +55,10 @@ Implementation steps:
      `kodecs-mpegts/src/video/timing.rs:350`,
      `kodecs-h264-reference/src/h265.rs`,
      `kodecs-h264-reference/tests/h265_differential.rs`, and `kodecs-h265/fuzz`.
-     If [unify-video-poc-and-au-framing-in-codec-crates.md](/quest/m2/unify-video-poc-and-au-framing-in-codec-crates.md)
-     lands in Rust ahead of this graduation, port its additive `kodecs-h265`
-     `PocTracker` and `au_boundary` helpers into native Rattle as well and
-     rebase `kodecs-mpegts/src/video/timing.rs` and
-     `kodecs-vaapi/src/decode/h265.rs` cleanly onto them.
+     If the shared `kodecs-h265` POC and `au_boundary` helpers land in Rust
+     ahead of this graduation, port them into native Rattle as well and rebase
+     `kodecs-mpegts/src/video/timing.rs` and `kodecs-vaapi/src/decode/h265.rs`
+     cleanly onto them.
      Update `kodecs-h265/README.md`, `kodecs-h265/MIGRATE.md`,
      and `quest/m2/upstream-sync.md` (retiring `cros-codecs` tracking for
      `kodecs-h265`).

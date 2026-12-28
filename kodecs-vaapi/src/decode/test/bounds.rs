@@ -80,7 +80,7 @@ fn caps_h265_pictures_started_in_one_access_unit() {
 	let crate::decode::Inner::H265(inner) = &decoder.inner else {
 		unreachable!()
 	};
-	assert!(inner.first_picture_in_bitstream && inner.first_picture_after_eos);
+	assert!(inner.poc_tracker.is_first_picture_in_bitstream() && inner.poc_tracker.is_first_picture_after_eos());
 	assert_eq!(mock.state().syncs, 0);
 	assert!(decoder.flush_frames().unwrap().is_empty());
 }
@@ -393,8 +393,8 @@ fn an_h265_slice_with_a_missing_reference_is_refused() {
 		let crate::decode::Inner::H265(inner) = &decoder.inner else {
 			unreachable!()
 		};
-		assert_eq!(inner.first_picture_in_bitstream, held.is_empty());
-		assert_eq!(inner.first_picture_after_eos, held.is_empty());
+		assert_eq!(inner.poc_tracker.is_first_picture_in_bitstream(), held.is_empty());
+		assert_eq!(inner.poc_tracker.is_first_picture_after_eos(), held.is_empty());
 		flushed(&mut decoder);
 
 		// The stream decodes whole from its next IDR picture.

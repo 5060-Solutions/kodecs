@@ -637,7 +637,12 @@ fn a_short_modified_list_matches_the_software_decoder() {
 	let weights = &mut header.weights.as_mut().unwrap().l0;
 	weights[0].luma_offset = 0;
 	weights.resize(3, weights[0]);
-	let pic = PictureData::new_from_slice(&header, nal, &sps.pic_order_cnt);
+	let poc = decoder
+		.poc_tracker
+		.derive(nal, &header, &sps)
+		.expect("test slice has a valid picture order count")
+		.0;
+	let pic = PictureData::new_from_poc(&header, nal, &sps, poc).expect("test picture has representable POC");
 	decoder.dpb.update_pic_nums(2, 16);
 	let lists = decoder.dpb.build_ref_pic_lists(&pic, &sps);
 	let (list, _) = decoder.create_ref_pic_lists(&pic, &header, &sps, &lists).unwrap();

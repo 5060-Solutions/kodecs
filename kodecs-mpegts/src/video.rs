@@ -5,7 +5,6 @@
 
 use std::collections::VecDeque;
 
-use crate::error::Context;
 use crate::pes::{Pes, Retained};
 use crate::work::work;
 use bytes::{Buf, Bytes, BytesMut};
@@ -138,44 +137,8 @@ impl Codec {
 	/// (H.264 7.4.1.2.3, H.265 7.4.2.4.4 and F.7.4.2.4.4), and whether it is a slice.
 	fn boundary(self, nal: &[u8]) -> Result<(bool, bool)> {
 		match self {
-			Self::Avc => {
-				let header = *nal.first().context("short video NAL")?;
-				if header & 0x80 != 0 {
-					return Err(malformed!("forbidden_zero_bit set"));
-				}
-				let kind = header & 31;
-				// Data partitions B and C open with slice_id, not first_mb_in_slice, and always
-				// follow the partition A that carries their slice header (7.4.1.2.4).
-				if matches!(kind, 3 | 4) {
-					return Ok((false, false));
-				}
-				let slice = matches!(kind, 1 | 2 | 5);
-				let first = if slice {
-					*nal.get(1).context("short video NAL")? & 0x80 != 0
-				} else {
-					matches!(kind, 6..=9 | 14..=18)
-				};
-				Ok((first, slice))
-			}
-			Self::Hevc => {
-				let header = *nal.first().context("short video NAL")?;
-				if header & 0x80 != 0 {
-					return Err(malformed!("forbidden_zero_bit set"));
-				}
-				let kind = (header >> 1) & 63;
-				let layer = layer_id(nal).context("short video NAL")?;
-				ensure!(nal[1] & 7 != 0, "HEVC nuh_temporal_id_plus1 must be nonzero");
-				// The slice types `h265::Split` frames: reserved VCL types (10..=15, 22..=31) open no picture.
-				let slice = matches!(kind, 0..=9 | 16..=21);
-				let first = if slice {
-					*nal.get(2).context("short video NAL")? & 0x80 != 0
-				} else {
-					matches!(kind, 32..=35 | 39 | 41..=44 | 48..=55)
-				};
-				// A layered stream (MV-HEVC, SHVC) carries each enhancement picture, and the
-				// non-VCL units before it, inside its base picture's access unit.
-				Ok((first && layer == 0, slice))
-			}
+			Self::Avc => kodecs_h264::au_boundary(nal).map_err(|err| malformed!("invalid AVC NAL boundary: {err}")),
+			Self::Hevc => kodecs_h265::au_boundary(nal).map_err(|err| malformed!("invalid HEVC NAL boundary: {err}")),
 		}
 	}
 }

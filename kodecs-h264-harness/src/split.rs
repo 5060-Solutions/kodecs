@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use kodecs_h264::{Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, SliceHeader, Sps, Unit, split_annex_b, unescape};
+use kodecs_h264::{Nalu, NaluType, Parser, PictureId, Unit, split_annex_b, unescape};
 
 use crate::Result;
 
@@ -63,7 +63,7 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 	let mut units = Vec::new();
 	let mut start = 0;
 	// The first slice of the current access unit's primary picture, once it has one.
-	let mut picture: Option<First> = None;
+	let mut picture: Option<PictureId> = None;
 	// Whether that picture has had its slice at macroblock 0.
 	let mut started = false;
 	// The output size of that picture.
@@ -136,14 +136,14 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 			next = None;
 			continue;
 		}
-		let this = First::new(nal, &header, &sps);
+		let this = PictureId::new(nal, &header, &sps);
 		// A primary picture has one slice starting at macroblock 0, even where arbitrary slice
 		// order sends it after the others, so a second one starts the next picture, as when an
 		// IDR repeats the last one's identity after a splice or loss (7.4.1.2.4 detects only a
 		// change).
 		let zero = header.first_mb_in_slice == 0;
 		match &picture {
-			Some(first) if (zero && started) || first.differs(&this) => {
+			Some(first) if (zero && started) || !first.same_picture(&this) => {
 				let at = next.take().unwrap_or(begin);
 				close(&mut units, &mut start, at, size.take());
 			}
@@ -179,62 +179,6 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 		});
 	}
 	Ok(AccessUnits(units))
-}
-
-/// What 7.4.1.2.4 compares between the first slice of a primary picture and a later one.
-struct First {
-	frame_num: u32,
-	pps_id: u8,
-	field_pic: bool,
-	bottom_field: bool,
-	reference: bool,
-	/// `pic_order_cnt_type` of the slice's SPS, which picks the POC fields compared.
-	pic_order_cnt_type: u8,
-	pic_order_cnt_lsb: u32,
-	delta_pic_order_cnt_bottom: i32,
-	delta_pic_order_cnt: [i32; 2],
-	idr: bool,
-	idr_pic_id: Option<u32>,
-}
-
-impl First {
-	fn new(nal: NaluHeader, header: &SliceHeader, sps: &Sps) -> Self {
-		Self {
-			frame_num: header.frame_num,
-			pps_id: header.pps_id,
-			field_pic: header.field_pic,
-			bottom_field: header.bottom_field,
-			reference: nal.ref_idc != 0,
-			pic_order_cnt_type: match sps.pic_order_cnt {
-				PicOrderCnt::Lsb { .. } => 0,
-				PicOrderCnt::Cycle { .. } => 1,
-				PicOrderCnt::Decode => 2,
-			},
-			pic_order_cnt_lsb: header.pic_order_cnt_lsb,
-			delta_pic_order_cnt_bottom: header.delta_pic_order_cnt_bottom,
-			delta_pic_order_cnt: header.delta_pic_order_cnt,
-			idr: nal.type_ == NaluType::SliceIdr,
-			idr_pic_id: header.idr_pic_id,
-		}
-	}
-
-	/// Whether `next` starts a new primary picture.
-	fn differs(&self, next: &Self) -> bool {
-		self.frame_num != next.frame_num
-			|| self.pps_id != next.pps_id
-			|| self.field_pic != next.field_pic
-			|| (self.field_pic && next.field_pic && self.bottom_field != next.bottom_field)
-			|| self.reference != next.reference
-			|| (self.pic_order_cnt_type == 0
-				&& next.pic_order_cnt_type == 0
-				&& (self.pic_order_cnt_lsb != next.pic_order_cnt_lsb
-					|| self.delta_pic_order_cnt_bottom != next.delta_pic_order_cnt_bottom))
-			|| (self.pic_order_cnt_type == 1
-				&& next.pic_order_cnt_type == 1
-				&& self.delta_pic_order_cnt != next.delta_pic_order_cnt)
-			|| self.idr != next.idr
-			|| (self.idr && next.idr && self.idr_pic_id != next.idr_pic_id)
-	}
 }
 
 #[cfg(test)]
@@ -359,7 +303,7 @@ mod tests {
 		};
 		// Appends the SPS, the PPS, and the IDR slice at each first macroblock, and returns
 		// where they start.
-		let picture = |stream: &mut Vec<u8>, sps: &Sps, mbs: &[u32]| {
+		let picture = |stream: &mut Vec<u8>, sps: &kodecs_h264::Sps, mbs: &[u32]| {
 			let at = stream.len();
 			sps.write(3, stream).unwrap();
 			pps.write(3, stream).unwrap();

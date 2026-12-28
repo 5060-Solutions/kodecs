@@ -44,10 +44,8 @@ pub(super) struct Decoder {
 	pub(super) bounds: Bounds,
 	parser: Parser,
 	dpb: Dpb<Handle>,
-	/// PrevTid0Pic of 8.3.1, which the next picture's order count derives from.
-	prev_tid0_pic: Option<PictureData>,
-	pub(super) first_picture_in_bitstream: bool,
-	pub(super) first_picture_after_eos: bool,
+	/// PrevTid0Pic and stream-start state of 8.3.1.
+	pub(crate) poc_tracker: kodecs_h265::PocTracker,
 	/// NoRaslOutputFlag of the last IRAP picture, which decides whether the
 	/// RASL pictures after it can be decoded at all.
 	irap_no_rasl_output_flag: bool,
@@ -84,6 +82,7 @@ enum Rollback {
 /// The picture being assembled, held across the slices that make it up.
 struct CurrentPicture<'a> {
 	pic: PictureData,
+	poc_update: kodecs_h265::PocUpdate,
 	/// The SPS the picture was begun with.
 	sps: Arc<Sps>,
 	/// The reference picture set derived for it (8.3.2).
@@ -181,9 +180,7 @@ impl Decoder {
 			bounds: Bounds::default(),
 			parser: Parser::new(MAX_ACCESS_UNIT_BYTES),
 			dpb: Dpb::default(),
-			prev_tid0_pic: None,
-			first_picture_in_bitstream: true,
-			first_picture_after_eos: true,
+			poc_tracker: kodecs_h265::PocTracker::default(),
 			irap_no_rasl_output_flag: false,
 			sequence: None,
 			ready: Vec::new(),
@@ -301,9 +298,9 @@ impl Decoder {
 					// so nothing before has to wait for it.
 					self.drain();
 					if kind == NaluType::Eos {
-						self.first_picture_after_eos = true;
+						self.poc_tracker.end_of_sequence();
 					} else {
-						self.first_picture_in_bitstream = true;
+						self.poc_tracker.end_of_bitstream();
 					}
 				}
 				_ => {}
@@ -323,8 +320,7 @@ impl Decoder {
 	/// would otherwise be derived against, so it starts the stream over.
 	pub(super) fn reset(&mut self) {
 		self.drain();
-		self.prev_tid0_pic = None;
-		self.first_picture_after_eos = true;
+		self.poc_tracker.reset();
 	}
 
 	/// Moves everything left in the DPB to the ready queue.
@@ -403,14 +399,11 @@ impl Decoder {
 		}
 
 		let max_pic_order_cnt_lsb = 1 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
-		let pic = PictureData::new_from_slice(
-			slice,
-			self.first_picture_in_bitstream,
-			self.first_picture_after_eos,
-			self.prev_tid0_pic.as_ref(),
-			max_pic_order_cnt_lsb,
-		)
-		.context("picture order count overflows")?;
+		let (poc, poc_update) = self
+			.poc_tracker
+			.derive(slice.nalu.header, &slice.header, &sps)
+			.context("picture order count overflows")?;
+		let pic = PictureData::new_from_poc(slice, poc);
 
 		let rps = self.derive_rps(slice, &sps, &pic, max_pic_order_cnt_lsb)?;
 		self.update_dpb_before_decoding(&pic, &sps);
@@ -444,6 +437,7 @@ impl Decoder {
 		tracing::trace!("starting picture POC {}", pic.pic_order_cnt_val);
 		Ok(Some(CurrentPicture {
 			pic,
+			poc_update,
 			sps,
 			rps,
 			references,
@@ -630,6 +624,7 @@ impl Decoder {
 	fn finish_picture(&mut self, current: CurrentPicture<'_>, rollback: &mut Rollback) -> anyhow::Result<()> {
 		let CurrentPicture {
 			pic,
+			poc_update,
 			handle,
 			mut picture,
 			last_slice,
@@ -651,19 +646,13 @@ impl Decoder {
 			return Err(error.into_anyhow());
 		}
 		tracing::trace!("decoded picture POC {}", pic.pic_order_cnt_val);
-
-		let prev_tid0_pic = pic.valid_for_prev_tid0_pic.then(|| pic.clone());
 		self.dpb
 			.store_picture(Rc::new(RefCell::new(pic)), handle)
 			.map_err(|e| anyhow!(DecodeErrorKind::Limit).context(format!("store picture in DPB: {e}")))?;
 
 		// Only a stored picture advances the order count (8.3.1) and consumes
 		// the stream start. A skipped RASL after a lost CRA does neither.
-		if let Some(pic) = prev_tid0_pic {
-			self.prev_tid0_pic = Some(pic);
-		}
-		self.first_picture_in_bitstream = false;
-		self.first_picture_after_eos = false;
+		self.poc_tracker.commit(poc_update);
 
 		while self.dpb.needs_additional_bumping(&current.sps) {
 			let Some(entry) = self.dpb.bump(false) else {
@@ -1237,10 +1226,15 @@ mod tests {
 			// TRAIL_R in the base layer at TemporalId 0.
 			nalu: Nalu::new(&[0x02, 0x01], MAX_ACCESS_UNIT_BYTES).unwrap(),
 		};
-		let mut prev = PictureData::default();
-		prev.pic_order_cnt_msb = prev_msb;
-		prev.slice_pic_order_cnt_lsb = prev_lsb;
-		PictureData::new_from_slice(&slice, false, false, Some(&prev), 256).map(|pic| pic.pic_order_cnt_val)
+		let tracker = kodecs_h265::PocTracker::seeded(false, false, Some((i64::from(prev_msb), i64::from(prev_lsb))));
+		let sps = Sps {
+			log2_max_pic_order_cnt_lsb_minus4: 4,
+			..Default::default()
+		};
+		tracker
+			.derive(slice.nalu.header, &slice.header, &sps)
+			.ok()
+			.and_then(|(poc, _)| i32::try_from(poc.pic_order_cnt).ok())
 	}
 
 	/// 8.3.1: the lsb wrapping either way moves the msb a whole cycle, and an

@@ -3,7 +3,8 @@
 use super::{flushed, mocked, poisoned, Synthetic, LSB};
 use crate::codec::h264::picture::PictureData;
 use crate::decode::{
-	gap_pictures, gap_steps, pic_order_count, DecodeErrorKind, Decoder, Inner, PrevPicInfo, PrevReferencePicInfo, H264,
+	derive_test_poc, gap_pictures as shared_gap_pictures, gap_steps, DecodeErrorKind, Decoder, Inner, PrevPicInfo,
+	PrevReferencePicInfo, H264,
 };
 use crate::mock::SurfaceStatus;
 use crate::{Codec, VAEntrypoint};
@@ -18,6 +19,28 @@ fn h264(decoder: &mut Decoder) -> &mut H264 {
 		unreachable!()
 	};
 	inner
+}
+
+fn gap_pictures(
+	prev_ref: &PrevReferencePicInfo,
+	prev: PrevPicInfo,
+	frame_num: u32,
+	sps: &kodecs_h264::Sps,
+) -> anyhow::Result<Vec<PictureData>> {
+	shared_gap_pictures(
+		&kodecs_h264::PocTracker::seeded_h264(
+			prev.frame_num,
+			i64::from(prev.frame_num_offset),
+			i64::from(prev_ref.pic_order_cnt_msb),
+			i64::from(prev_ref.pic_order_cnt_lsb),
+			i64::from(prev_ref.top_field_order_cnt),
+			prev.has_mmco_5 || prev_ref.has_mmco_5,
+		),
+		prev_ref.frame_num,
+		frame_num,
+		sps,
+	)
+	.map(|(pictures, _)| pictures)
 }
 
 fn marked(stream: &Synthetic, frame_num: u32, ops: Vec<Mmco>) -> Vec<u8> {
@@ -55,8 +78,7 @@ fn failed_sequence_changes_keep_the_old_references_and_reorder_tail() {
 	let inner = h264(&mut decoder);
 	assert_eq!(inner.sequence.as_ref().unwrap().format.coded, (64, 64));
 	assert_eq!(inner.max_long_term_frame_idx_plus1, 1);
-	assert_eq!(inner.prev_ref_pic_info.frame_num, 1);
-	assert_eq!(inner.prev_pic_info.frame_num, 1);
+	assert_eq!(inner.prev_ref_frame_num, 1);
 	decoder.submit(&old.parameter_sets(), 5).unwrap();
 	decoder.submit(&old.inter(P, 2), 6).unwrap();
 	assert_eq!(h264(&mut decoder).dpb.entries().last().unwrap().pic.pic_order_cnt, 16);
@@ -596,8 +618,7 @@ fn an_overflow_anywhere_in_the_gap_preserves_the_idr() {
 		let err = decoder.submit(&stream.inter(P, next), 1).unwrap_err();
 		assert!(format!("{err:#}").contains("picture order count overflows"), "{err:#}");
 		let inner = h264(&mut decoder);
-		assert_eq!(inner.prev_pic_info.frame_num, 0);
-		assert_eq!(inner.prev_ref_pic_info.frame_num, 0);
+		assert_eq!(inner.prev_ref_frame_num, 0);
 		assert_eq!(inner.dpb.len(), 1);
 		decoder.submit(&stream.inter(P, 1), 2).unwrap();
 		assert_eq!(flushed(&mut decoder), [0, 2]);
@@ -609,14 +630,13 @@ fn type_zero_gaps_never_invent_an_lsb() {
 	let (mut decoder, _mock) = mocked(Codec::H264);
 	let stream = Synthetic::new(64, true, LSB);
 	decoder.submit(&stream.idr(), 0).unwrap();
-	let prev = &mut h264(&mut decoder).prev_ref_pic_info;
-	prev.pic_order_cnt_msb = i32::MAX - 15;
-	prev.pic_order_cnt_lsb = 14;
+	h264(&mut decoder).poc_tracker = kodecs_h264::PocTracker::seeded_h264(0, 0, i64::from(i32::MAX - 15), 14, 0, false);
 	// An inferred LSB of 0 would wrap and overflow. The coded LSB of 8 fits.
 	decoder.submit(&stream.inter(I, 3), 1).unwrap();
 	let inner = h264(&mut decoder);
-	assert_eq!(inner.prev_ref_pic_info.pic_order_cnt_msb, i32::MAX - 15);
-	assert_eq!(inner.prev_ref_pic_info.pic_order_cnt_lsb, 8);
+	let pic = &inner.dpb.entries().last().unwrap().pic;
+	assert_eq!(pic.pic_order_cnt_msb, i32::MAX - 15);
+	assert_eq!(pic.pic_order_cnt_lsb, 8);
 }
 
 #[test]
@@ -751,7 +771,7 @@ fn walk_gap(
 	while frame_num != after {
 		let mut pic = PictureData::new_non_existing(frame_num);
 		if !matches!(sps.pic_order_cnt, PicOrderCnt::Lsb { .. }) {
-			pic_order_count(prev_ref, &mut prev, &mut pic, sps).ok()?;
+			derive_test_poc(prev_ref, &mut prev, &mut pic, sps).ok()?;
 			prev.fill(&pic);
 		}
 		all.push(count(&pic));

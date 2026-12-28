@@ -1,96 +1,7 @@
 use super::*;
 
-fn slice(frame: u32, lsb: u16, reference: bool, idr: bool) -> AvcSlice {
-	AvcSlice {
-		header: AvcHeader {
-			frame_num: frame,
-			pic_order_cnt_lsb: lsb.into(),
-			..Default::default()
-		},
-		idr,
-		reference,
-	}
-}
-
-/// POC type 0 with a four-bit LSB, the narrowest the syntax allows.
-fn lsb_sps() -> AvcSps {
-	AvcSps {
-		log2_max_frame_num: 4,
-		pic_order_cnt: kodecs_h264::PicOrderCnt::Lsb { log2_max_lsb: 4 },
-	}
-}
-
-#[test]
-fn sparse_reordered_pocs_and_wrap_use_the_previous_reference() {
-	let mut state = AvcPoc::default();
-	let sps = lsb_sps();
-	for (frame, lsb, reference, expected) in [
-		(0, 0, true, 0),
-		(1, 6, true, 6),
-		(2, 2, false, 2),
-		(2, 7, false, 7),
-		(2, 14, true, 14),
-		(3, 2, true, 18),
-		(4, 15, false, 15),
-		(4, 4, true, 20),
-	] {
-		assert_eq!(
-			state
-				.compute(&slice(frame, lsb, reference, frame == 0), &sps)
-				.unwrap()
-				.0,
-			expected
-		);
-	}
-}
-
-#[test]
-fn poc_types_one_and_two_keep_cycle_offsets_and_nonreference_pictures() {
-	let mut sps = AvcSps {
-		log2_max_frame_num: 4,
-		pic_order_cnt: kodecs_h264::PicOrderCnt::Cycle {
-			delta_always_zero: false,
-			offset_for_non_ref_pic: -1,
-			offset_for_top_to_bottom_field: 0,
-			offset_for_ref_frame: vec![2, 4],
-		},
-	};
-	let mut state = AvcPoc::default();
-	for (frame, reference, expected) in [(0, true, 0), (1, true, 2), (2, true, 6), (3, false, 5), (3, true, 8)] {
-		assert_eq!(
-			state.compute(&slice(frame, 0, reference, frame == 0), &sps).unwrap().0,
-			expected
-		);
-	}
-	sps.pic_order_cnt = kodecs_h264::PicOrderCnt::Decode;
-	let mut state = AvcPoc::default();
-	for (frame, reference, expected) in [
-		(0, true, 0),
-		(15, true, 30),
-		(0, false, 31),
-		(0, true, 32),
-		(1, true, 34),
-	] {
-		assert_eq!(
-			state
-				.compute(&slice(frame, 0, reference, frame == 0 && expected == 0), &sps)
-				.unwrap()
-				.0,
-			expected
-		);
-	}
-}
-
-#[test]
-fn mmco_five_renumbers_future_pictures_without_reusing_the_old_clock() {
-	let sps = lsb_sps();
-	let mut state = AvcPoc::default();
-	state.compute(&slice(0, 0, true, true), &sps).unwrap();
-	let mut reset = slice(1, 6, true, false);
-	reset.header.mmco5 = true;
-	assert_eq!(state.compute(&reset, &sps).unwrap(), (6, true));
-	assert_eq!(state.compute(&slice(1, 2, true, false), &sps).unwrap().0, 2);
-}
+use bytes::Bytes;
+use std::sync::Arc;
 
 /// A time before the media clock's zero is refused, even one under a microsecond that integer
 /// division would truncate to 0.
@@ -130,47 +41,6 @@ fn inferred_clock_rounds_only_after_combining_anchor_and_signed_poc_distance() {
 		clock.stamp(None, 1, None, false),
 		Err(Error::MissingTimestampAnchor)
 	));
-}
-
-/// Each field of a pair takes its own count: the top field's, or the bottom's past
-/// `offset_for_top_to_bottom_field`.
-#[test]
-fn fields_take_their_own_parity_count() {
-	let field = |frame, lsb, bottom, idr| {
-		let mut slice = slice(frame, lsb, true, idr);
-		slice.header.field_pic = true;
-		slice.header.bottom_field = bottom;
-		slice
-	};
-	let mut state = AvcPoc::default();
-	for (frame, lsb, bottom, expected) in [(0, 0, false, 0), (0, 1, true, 1), (1, 4, false, 4), (1, 5, true, 5)] {
-		assert_eq!(
-			state
-				.compute(&field(frame, lsb, bottom, expected == 0), &lsb_sps())
-				.unwrap()
-				.0,
-			expected
-		);
-	}
-	let sps = AvcSps {
-		log2_max_frame_num: 4,
-		pic_order_cnt: kodecs_h264::PicOrderCnt::Cycle {
-			delta_always_zero: true,
-			offset_for_non_ref_pic: 0,
-			offset_for_top_to_bottom_field: 1,
-			offset_for_ref_frame: vec![2],
-		},
-	};
-	let mut state = AvcPoc::default();
-	for (frame, bottom, expected) in [(0, false, 0), (0, true, 1), (1, false, 2), (1, true, 3)] {
-		assert_eq!(
-			state
-				.compute(&field(frame, 0, bottom, frame == 0 && !bottom), &sps)
-				.unwrap()
-				.0,
-			expected
-		);
-	}
 }
 
 // libx264's Constrained Baseline 64x64 stream: its SPS, PPS, and the start of its IDR slice.
@@ -282,7 +152,8 @@ fn hevc_times_only_a_first_slice_segment() {
 	assert_eq!(
 		hevc_picture(&mut ctx, kodecs_h265::Nalu::new(&first, usize::MAX).unwrap())
 			.unwrap()
-			.0,
+			.0
+			.pic_order_cnt_lsb,
 		0
 	);
 
