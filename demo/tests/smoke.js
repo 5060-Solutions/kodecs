@@ -63,6 +63,21 @@ try {
   await wait("progress",/27 pushes/);
   await wait("inspector-status",/4 frames/);
   await exact();
+
+  // Every slider change starts a fresh Worker and WASM instance. The displayed
+  // total covers its first four decoder calls, including any lazy compilation.
+  const timings = new Map([[1200,[]],[64,[]]]);
+  for (let trial=0; trial<5; trial++) {
+    for (const [chunk,times] of timings) {
+      await page.fill("#chunk-slider",String(chunk));
+      await wait("inspector-status",/4 frames · fixture.h264/);
+      await exact();
+      assert.match(await get("progress"),chunk === 1200 ? /^2 pushes/ : /^27 pushes/);
+      const elapsed = (await get("inspector-status")).match(/ · (\d+\.\d+) ms decoding$/);
+      assert.ok(elapsed);
+      times.push(Number(elapsed[1]));
+    }
+  }
   await page.click("[data-sample=h265]");
   await wait("inspector-status",/H.265 · syntax only/);
   assert.match(await get("syntax-tree"),/VPS[\s\S]+SPS[\s\S]+PPS[\s\S]+slice/);
@@ -160,11 +175,17 @@ try {
   const sizes = await Bun.file(root+"/bundle-size.json").json();
   assert.ok(sizes.raw > sizes.brotli && sizes.brotli > 0);
   const wasm = Buffer.from(await Bun.file(root+"/pkg/kodecs_demo_wasm_bg.wasm").arrayBuffer());
+  assert.equal(sizes.raw,wasm.byteLength);
   for (const path of [process.env.HOME,process.cwd()]) assert.ok(!wasm.includes(path),"WASM leaks "+path);
   const fixtures = [root+"/assets/fixture.h264",root+"/assets/fixture.h265","demo/tests/sample.mp4"];
   const bytes = fixtures.reduce((sum,path)=>sum+Bun.file(path).size,0);
   assert.ok(bytes<500*1024);
   assert.deepEqual(errors,[]);
+  console.log("Chromium",browser.version(),"· WASM bytes",sizes.raw,"raw,",sizes.brotli,"Brotli");
+  for (const [chunk,times] of timings) {
+    times.sort((a,b) => a-b);
+    console.log(chunk,"B chunks · 4/4 identical · ms/clip median",times[2],"range",times[0],"-",times[4]);
+  }
   console.log("3 tabs, WebGL2, exact WebCodecs with B frames and mismatch, CSP, MP4, HEVC, Opus ranges, DTX, PLC, mic, QP/VBR/CBR, PSNR "+psnr+" dB, "+bytes+" fixture bytes, zero errors");
 } catch (error) {
   console.error(errors,await page?.locator("section:visible").innerText());

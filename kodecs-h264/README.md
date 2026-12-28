@@ -1,7 +1,7 @@
 # kodecs-h264
 
 Clean-room H.264 in Rust under MIT or Apache-2.0. Decode progressive 8-bit
-4:2:0 through High profile, encode Constrained Baseline I and P pictures,
+4:2:0 through High profile, encode Constrained Baseline or Main I and P pictures,
 or parse and write bitstreams without enabling either codec. The decoder
 matches [99/99 in-scope ITU-T H.264.1 streams](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264-harness)
 bit for bit. Verus checks parser bounds, reference management and motion

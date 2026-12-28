@@ -4,7 +4,8 @@
 
 ## Software codecs
 
-- [kodecs-h264](kodecs-h264/README.md) — AVC syntax, High-profile decode, Constrained Baseline encode. [Streaming I420 example](kodecs-h264/examples/roundtrip.rs).
+- [kodecs-h264](kodecs-h264/README.md) — AVC syntax, decode through High, encode Constrained Baseline (default) or Main (`encode::Profile::Main`). [Streaming I420 example](kodecs-h264/examples/roundtrip.rs).
+  - Disable default features for syntax only. Add `decode` for decoding. The default `encode` feature includes `decode`.
   - `Encoder::encode` appends Annex B. Clear the buffer per frame. Use `split_annex_b` on complete input, then give `Decoder::unit` one raw NAL without its start code. Push pieces through the handle and finish it.
   - Drain `next_picture()` as you go and after `flush()`, even on `Err(Error::Incomplete)`. If the VUI omits reorder depth, use `decode::Config::reorder = Some(0)` only for known output-order streams.
   - Decoded `PlaneRef.data` spans `(height - 1) * stride + width` bytes. Copy only the visible width per row.
@@ -13,9 +14,15 @@
   - Slice interleaved PCM to `samples * channels`. For PLC pass `&[]` with exactly the missing output length (up to 120 ms). A single-stream packet covers `samples_per_frame * frame_sizes.len()` samples per channel.
   - Trim `lookahead()?` once per recording. Gain is Q7.8 dB (256 = +1 dB). Received audio is soft-clipped for `decode` (i16), unclipped for `decode_float` (f32).
 
+## WebAssembly and measurements
+
+- `nix develop --command just clippy kodecs-h264 kodecs-h265 kodecs-opus` checks these codecs on `wasm32-unknown-unknown`, including all three H.264 feature sets.
+- [Browser lab](demo/README.md) — isolated [Rust bindings](demo/wasm/src/lib.rs). On Linux, run `nix develop .#demo --command just demo-test` for Chromium timings, WebCodecs pixel comparisons and the full module size.
+- [Benchmark report](BENCHMARKS.md) — native speed, quality, stripped sizes and a decoder-only H.264 WASM size probe. Check the measured commit before applying results to current code. Regenerate on Linux with `nix develop --command just bench-report`.
+
 ## Sans-IO
 
-- [kodecs-mpegts](kodecs-mpegts/README.md) — read complete packets after each push, then call `Demux::drain()` to release consumed bytes.
+- [kodecs-mpegts](kodecs-mpegts/README.md) — supply a monotonic `std::time::Instant` for arrival, read complete packets after each push, then call `Demux::drain()` to release consumed bytes.
 - [kodecs-srt](kodecs-srt/README.md) — live mode. Use `Instant::from_elapsed` from one monotonic origin and drive the connection through `close(now)` and shutdown.
 - [kodecs-rtmp](kodecs-rtmp/README.md) — server/client, publish/play. Audio and video carry raw FLV tag bodies.
 

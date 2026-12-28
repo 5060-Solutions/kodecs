@@ -11,7 +11,8 @@ See [llms.txt](llms.txt) for API conventions and tested entry points.
 
 ## Try the codecs
 
-From the workspace, run either example with Cargo. Both generate their own inputs.
+In your own project, run `cargo add kodecs-h264` for video or `cargo add kodecs-opus` for audio.
+Both build with Rust alone. The workspace examples generate their own inputs.
 
 ```sh
 cargo run -p kodecs-h264 --example roundtrip
@@ -95,12 +96,27 @@ The table describes the workspace. Releases on crates.io are versioned independe
 
 ## Browser lab
 
-Try the static [kodecs browser lab](demo/README.md) to inspect H.264/H.265 syntax, compare H.264 with WebCodecs, exercise safe-Rust Opus PLC and `final_range`, and run a live H.264 round-trip. It runs entirely in the browser with no backend.
+The [browser lab](demo/README.md) runs locally. Inspect H.264 or H.265 syntax, compare decoded H.264
+pixels with WebCodecs, listen to Opus with simulated packet loss, or tune a live H.264 encoder.
+On Linux, build the site from the workspace and open <http://127.0.0.1:8000> after starting the server.
+
+```sh
+nix develop .#demo --command just demo-build
+python3 -m http.server --bind 127.0.0.1 --directory demo/dist
+```
+
+In the Nix shell, `just clippy` checks the WebAssembly target `wasm32-unknown-unknown` for
+`kodecs-opus`, `kodecs-h265` (syntax only), and three `kodecs-h264` configurations. Disable default
+features for syntax alone, add `decode` for the decoder, or keep the defaults to encode and decode.
+The lab's [Rust bindings](demo/wasm/src/lib.rs) live in a separate Cargo workspace.
 
 ## Development
 
-The reproducible, on-demand performance, quality, and binary-size measurements are in
-[`BENCHMARKS.md`](BENCHMARKS.md). Regenerate them with `nix develop --command just bench-report`.
+For native timing, compression quality, and binary sizes including a decode-only WASM probe, see
+[`BENCHMARKS.md`](BENCHMARKS.md). The snapshot at `894d2e3f` predates H.264 screen-content search
+and Main profile encoding. Regenerate it on Linux with `nix develop --command just bench-report`.
+For [browser timings, pixel comparisons and the full WASM module size](demo/README.md#browser-measurements),
+run `nix develop .#demo --command just demo-test`.
 
 Three workspace members are for testing and benchmarking only. [`kodecs-h264-harness`](kodecs-h264-harness) checks H.264 conformance and encoder reconstructions, and benchmarks kodecs-h264's decoder kernels.
 [`kodecs-h264-reference`](kodecs-h264-reference) compares H.264 codecs with OpenH264, FFmpeg and x264, scores video quality with libvmaf, and checks H.265 parsing against FFmpeg.

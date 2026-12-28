@@ -101,7 +101,7 @@ function inspect(file) {
         show("pixel-match","Incomplete comparison");
         return fail("inspector",data.count+" frames · "+data.problem);
       }
-      show("inspector-status","H.264 · "+data.count+" frames · "+file.name);
+      show("inspector-status","H.264 · "+data.count+" frames · "+file.name+" · "+data.decodeMs.toFixed(2)+" ms decoding");
       return;
     }
     const {frame, count, diff, unavailable, ms} = data;

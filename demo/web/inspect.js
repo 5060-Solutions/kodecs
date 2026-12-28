@@ -167,7 +167,7 @@ async function inspect({file,chunk}) {
   if (!pictures.length) throw Error("No AVC pictures");
   const decoder = new Decoder();
   const refs = reference(codec,pictures,bytes);
-  let unavailable, problem, count = 0;
+  let unavailable, problem, count = 0, decodeMs = 0;
   async function drain() {
     for (let output; (output = decoder.next());) {
       const frame = frameData(output);
@@ -196,6 +196,7 @@ async function inspect({file,chunk}) {
       try {
         const counts = decoder.decode(bytes.subarray(info.start,info.end),tag,chunk);
         info.ms = performance.now()-started;
+        decodeMs += info.ms;
         // The binding reports reconstruction relative to the start of each slice.
         const progress = info.progress = [];
         let offset = 0, base = 0;
@@ -220,7 +221,7 @@ async function inspect({file,chunk}) {
         problem = "Extra WebCodecs picture";
       }
     }
-    self.postMessage({done:true,count,problem});
+    self.postMessage({done:true,count,problem,decodeMs});
   } finally {
     decoder.free();
     await refs.return();
