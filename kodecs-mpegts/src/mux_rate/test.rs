@@ -80,10 +80,31 @@ fn upward_noise_republishes_only_at_a_new_high() {
 #[test]
 fn vbr_never_publishes() {
 	let mut meter = Meter::default();
+	assert_eq!(meter.verdict(), Verdict::Unmeasured);
 	// A file-paced source: the clock is a grid but the packets come in bursts.
-	let intervals = (0..PER_WINDOW as u64 * 3).map(|i| (if (i / 7) % 2 == 0 { 10 } else { 60 }, 714_701));
-	assert!(feed(&mut meter, intervals).is_empty());
-	assert_eq!(meter.published(), None);
+	let vbr =
+		|windows: u64| (0..PER_WINDOW as u64 * windows).map(|i| (if (i / 7) % 2 == 0 { 10 } else { 60 }, 714_701));
+	assert!(feed(&mut meter, vbr(1).skip(1)).is_empty());
+	assert_eq!(meter.verdict(), Verdict::Unmeasured, "no window has completed");
+	assert!(feed(&mut meter, vbr(2)).is_empty());
+	assert_eq!((meter.verdict(), meter.published()), (Verdict::Variable, None));
+	// A break keeps the verdict, as it keeps a rate.
+	meter.discontinuity();
+	assert_eq!(meter.verdict(), Verdict::Variable);
+
+	// A meter restarted on what was recorded takes the verdict up.
+	let mut reused = Meter::judged(meter.verdict());
+	assert_eq!((reused.verdict(), reused.published()), (Verdict::Variable, None));
+	assert!(feed(&mut reused, vbr(1)).is_empty());
+	assert_eq!(
+		feed(&mut reused, std::iter::repeat_n(CBR, PER_WINDOW)),
+		vec![Some(2_499_999)]
+	);
+	assert_eq!(reused.verdict(), Verdict::Constant(2_499_999));
+
+	// Zero is no rate that was measured.
+	assert_eq!(Meter::measured(Some(0)).verdict(), Verdict::Unmeasured);
+	assert_eq!(Meter::judged(Verdict::Constant(0)).verdict(), Verdict::Unmeasured);
 }
 
 #[test]
@@ -119,6 +140,7 @@ fn instability_clears_and_a_fresh_window_republishes() {
 	// A full window with nothing at the published rate clears it once.
 	let vbr = (0..PER_WINDOW as u64).map(|i| (if (i / 7) % 2 == 0 { 10 } else { 30 }, 714_701));
 	assert_eq!(feed(&mut meter, vbr), vec![None]);
+	assert_eq!(meter.verdict(), Verdict::Variable);
 
 	// The stream settles again: published after one fresh stable window, not before.
 	let changes = feed(&mut meter, std::iter::repeat_n(CBR, PER_WINDOW - 1));
@@ -178,6 +200,7 @@ fn all_intra_vbr_does_not_lock_to_the_average() {
 			.map(|packets| (packets, PCR_HZ / 60));
 		let mut meter = Meter::default();
 		assert!(feed(&mut meter, intervals).is_empty(), "{cadence:?}");
+		assert_eq!(meter.verdict(), Verdict::Variable, "{cadence:?}");
 	}
 }
 
@@ -198,5 +221,15 @@ fn a_lost_datagram_keeps_a_constant_rate() {
 		"published from the window that lost it"
 	);
 	assert_eq!(feed(&mut meter, window(&[])), vec![Some(rate(166 * 80, WINDOW))]);
-	assert!(feed(&mut meter, window(&[3, 30, 50])).is_empty(), "held");
+	assert!(feed(&mut meter, window(&[30])).is_empty(), "held through one loss");
+	assert!(
+		feed(&mut meter, window(&[3, 30, 50])).is_empty(),
+		"held while a sample is clean"
+	);
+
+	// One that turns variable at the same average still loses it, though it only dips.
+	let vbr = [168, 168, 168, 168, 158].into_iter().cycle().take(80);
+	let vbr = vbr.map(|packets| (packets, PCR.1));
+	assert_eq!(feed(&mut meter, vbr), vec![None]);
+	assert_eq!(meter.verdict(), Verdict::Variable);
 }

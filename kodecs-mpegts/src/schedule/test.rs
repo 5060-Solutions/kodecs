@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use proptest::prelude::*;
+
 use super::*;
 
 /// A unit of `count` packets on PID `pid`.
@@ -4144,4 +4146,634 @@ fn a_blocked_pid_leaves_the_others_running() {
 		assert!(sent > 1_900, "{rate:?}, far {far}: {sent} packets of the other stream");
 		assert!(most < 100, "{rate:?}, far {far}: {most} units queued");
 	}
+}
+
+/// How far ahead of its placement the PTS of a PES can read: half of the 33-bit wrap.
+const FAR: Duration = Duration::from_secs(47_721);
+
+/// Every slot laid until nothing is left: its index, whether it flags a jump, and the PIDs in it.
+fn lay_all(schedule: &mut Schedule) -> Vec<(u128, bool, Vec<Pid>)> {
+	let mut slots = Vec::new();
+	while let Some(settled) = schedule.settled(None, false) {
+		let slot = schedule.next(None).unwrap().expect("a settled slot is laid");
+		assert_eq!(slot.index, settled);
+		let packets = slot.packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0;
+		slots.push((
+			slot.index,
+			slot.discontinuity,
+			packets.iter().map(|packet| pid(packet)).collect(),
+		));
+		assert!(slots.len() < 500, "the clock runs on through what the sender declared");
+	}
+	assert!(schedule.next(None).unwrap().is_none());
+	slots
+}
+
+/// However far off a sender puts a decode time or a placement, the slots laid follow the media: with
+/// nothing left to send, and with a unit behind it on its PID, behind the tables that lead it, or
+/// waiting for its decoder buffer. The clock skips what is left out, and flags the jump.
+#[test]
+fn a_time_hours_off_lays_no_slots_up_to_it() {
+	let near = Duration::from_secs(5);
+	let second = Duration::from_secs(1);
+	let placed = |pid: u8, at, decode, count| Unit::placed(Pid(pid.into()), at, decode, unit(pid, count));
+	type Case = (&'static str, bool, Vec<(Unit, bool)>);
+	let cases: [Case; 5] = [
+		("nothing", false, vec![(placed(7, near, near + FAR, 2), false)]),
+		(
+			"nothing, timed ahead",
+			false,
+			vec![(
+				Unit::new(
+					Pid(7),
+					Timing {
+						by: near,
+						decode: near + FAR,
+					},
+					unit(7, 2),
+				),
+				false,
+			)],
+		),
+		(
+			"its PID",
+			false,
+			vec![
+				(placed(7, near + FAR, near + FAR, 2), true),
+				(placed(7, near + second, near + second, 2), false),
+			],
+		),
+		(
+			"tables",
+			true,
+			vec![
+				(placed(7, near + FAR, near + FAR, 2), true),
+				(placed(8, near + second, near + second, 2), true),
+			],
+		),
+		(
+			"its decoder buffer",
+			false,
+			vec![
+				(placed(9, near, near + FAR, 20), false),
+				(placed(9, near + second, near + second + FAR, 20), false),
+			],
+		),
+	];
+	for rate in [None, Some(RATE)] {
+		for (name, led, units) in &cases {
+			let case = format!("{name} at {rate:?}");
+			let mut schedule = Schedule::<()>::new(Duration::from_secs(1));
+			schedule.set_rate(rate).unwrap();
+			schedule.set_clock(Pid(1));
+			schedule
+				.set_buffer(Pid(9), Buffer::new(2_000_000).with_decoder(5_696, ms(23)))
+				.unwrap();
+			// The clock starts on a unit of its own.
+			let start = Timing { by: near, decode: near };
+			schedule.push(Unit::new(Pid(1), start, unit(1, 1))).unwrap();
+			if *led {
+				schedule.lead(adding(rate, 8));
+			}
+			let mut sends = BTreeMap::new();
+			for (unit, taken) in units {
+				assert_eq!(schedule.push(unit.clone()).is_ok(), *taken, "{case}");
+				if *taken {
+					*sends.entry(unit.pid).or_insert(0) += unit.packets.len() / crate::packet::PACKET_SIZE;
+				}
+			}
+			let slots = lay_all(&mut schedule);
+			for (on, count) in sends {
+				let sent = slots
+					.iter()
+					.flat_map(|(.., pids)| pids)
+					.filter(|&&pid| pid == on)
+					.count();
+				assert_eq!(sent, count, "{case}: every packet goes out on PID {on}");
+			}
+			for pair in slots.windows(2) {
+				assert_eq!(pair[1].1, pair[1].0 != pair[0].0 + 1, "{case}: a jump is flagged");
+			}
+		}
+	}
+}
+
+/// A receiver may hold AVC for ten seconds before it decodes, so a clock running to a decode time that
+/// far off skips nothing.
+#[test]
+fn a_ten_second_decoder_delay_skips_nothing() {
+	for rate in [None, Some(RATE)] {
+		let mut schedule = Schedule::<()>::new(Duration::ZERO);
+		schedule.set_rate(rate).unwrap();
+		schedule.lead(Tables {
+			rate,
+			..listing(&[(7, 0x1b)])
+		});
+		let decode = ms(11_000);
+		schedule
+			.push(Unit::placed(Pid(7), ms(1_000), decode, unit(7, 2)))
+			.unwrap();
+		let slots = lay_all(&mut schedule);
+		assert_eq!(slots.last().unwrap().0, slot(decode));
+		assert!(slots.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1), "{rate:?}");
+	}
+}
+
+/// A rate with no room for the tables beside the clock is refused wherever it comes from, as what is
+/// queued would never go out. At the lowest taken, a tail that goes out late still drains.
+#[test]
+fn the_lowest_rate_drains_what_is_queued() {
+	const COUNT: usize = 20;
+	assert_eq!(MIN_MUX_RATE, 66_176);
+	for rate in [PACKET + 1, MIN_MUX_RATE - 1] {
+		let mut schedule = Schedule::<()>::new(ms(500));
+		assert!(matches!(schedule.set_rate(Some(rate)), Err(Error::MuxRate(refused)) if refused == rate));
+		assert!(schedule.raise_rate(rate).is_err());
+		schedule.lead(tables(Some(rate)));
+		assert!(matches!(
+			schedule.push(Unit::new(Pid(1), timing(3_000), unit(1, 1))),
+			Err(Error::MuxRate(_))
+		));
+	}
+	let mut schedule = Schedule::<()>::new(ms(500));
+	schedule.set_rate(Some(MIN_MUX_RATE)).unwrap();
+	schedule.set_clock(Pid(2));
+	schedule.lead(tables(Some(MIN_MUX_RATE)));
+	schedule.push(Unit::new(Pid(1), timing(3_000), unit(1, COUNT))).unwrap();
+	schedule.set_ended(true);
+	let slots = lay_all(&mut schedule);
+	let sent = slots
+		.iter()
+		.flat_map(|(.., pids)| pids)
+		.filter(|&&pid| pid == Pid(1))
+		.count();
+	assert_eq!(sent, COUNT);
+	// Four packets a second beside the clock: the two that lead it, and at most as many again of the
+	// grid's own.
+	assert!(slots.len() <= 10 * (COUNT + 4), "{} slots", slots.len());
+}
+
+/// Units due at once take along the tables that hold them back, however many lead them, and the SI on
+/// the grid goes whole.
+#[test]
+fn a_burst_due_at_once_takes_its_tables_along() {
+	const UNITS: usize = 20_000;
+	const SI: u8 = 0x12;
+	let mut schedule = Schedule::<()>::new(Duration::ZERO);
+	schedule.set_clock(Pid(1));
+	let mut section = unit(SI, 20);
+	section[1] |= 0x40;
+	schedule
+		.set_si((Pid(SI.into()), 0x42), Si::new(section, ms(50)), Duration::ZERO)
+		.unwrap();
+	// Two versions in turn, so no copy covers the next.
+	let versions = [1, 2].map(|version| psi(marked_tables(version, 1), 1));
+	for index in 0..UNITS {
+		schedule.lead(Tables::new(versions[index % 2].clone(), None));
+		schedule.push(Unit::new(Pid(1), timing(1_600), unit(1, 1))).unwrap();
+	}
+	let mut laid = Vec::new();
+	let mut last = None;
+	while let Some(slot) = schedule.next(None).unwrap() {
+		last = slot.tables.or(last);
+		let packets = slot.packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0;
+		laid.extend(packets.iter().map(|packet| pid(packet)));
+	}
+	let count = |on: u16| laid.iter().filter(|&&pid| pid == Pid(on)).count();
+	assert_eq!(count(1), UNITS);
+	assert_eq!(count(SI.into()) % 20, 0, "whole sections");
+	assert_eq!(last, Some(versions[1].clone()), "the last version led is in force");
+	let first = |on: u16| laid.iter().position(|&pid| pid == Pid(on)).unwrap();
+	assert!(first(100) < first(1), "the tables lead the media they hold back");
+}
+
+/// Placed units go out in the order they were pushed though a later one presents sooner, as
+/// synchronous metadata's do beside reordered pictures, padded or not.
+#[test]
+fn placed_units_keep_their_order_whatever_they_present_at() {
+	for rate in [None, Some(RATE)] {
+		let mut schedule = Schedule::<()>::new(ms(500));
+		schedule.set_rate(rate).unwrap();
+		for (index, decode) in [120, 280, 200, 160, 240, 440, 360, 320, 400].into_iter().enumerate() {
+			let mut packet = unit(7, 1);
+			packet[1] |= 0x40;
+			packet[4] = index as u8;
+			schedule
+				.push(Unit::placed(Pid(7), ms(40 + 40 * index as u64), ms(decode), packet))
+				.unwrap();
+		}
+		let mut sent = Vec::new();
+		while let Some(slot) = schedule.next(None).unwrap() {
+			let packets = slot.packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0;
+			let ours = packets.iter().filter(|packet| pid(*packet) == Pid(7));
+			sent.extend(ours.map(|packet| packet[4]));
+		}
+		assert_eq!(sent, (0..9).collect::<Vec<_>>(), "{rate:?}");
+	}
+}
+
+/// The PES header [`audio`] writes.
+const HEADER: usize = 14;
+
+/// An audio track: the slots each PES has to go out in, a frame's bytes and milliseconds, the
+/// frames each PES carries over and over, and when the first decodes.
+#[derive(Clone, Debug)]
+struct Audio {
+	slots: u128,
+	frame: usize,
+	ms: u64,
+	frames: Vec<u64>,
+	phase: u64,
+	/// The rate its transport buffer drains at.
+	drain: u64,
+	/// The rate its payload leaves MB at, if it is video.
+	leak: Option<u64>,
+}
+
+fn tracks() -> impl Strategy<Value = Audio> {
+	let frames = proptest::collection::vec(1..6_u64, 1..5);
+	(
+		prop_oneof![1..5_u128, 5..16_u128],
+		100..1_200_usize,
+		prop_oneof![Just(24), Just(32), Just(36), 100..500_u64],
+		frames,
+		0..160_u64,
+		prop_oneof![Just(2_000_000), 1_000_000..8_000_000_u64],
+		proptest::option::of(1_000_000..8_000_000_u64),
+	)
+		.prop_map(|(slots, frame, ms, frames, phase, drain, leak)| Audio {
+			slots,
+			frame,
+			ms,
+			frames,
+			phase,
+			drain,
+			leak,
+		})
+}
+
+/// An SI table's packets and how many slots apart its copies go.
+type Repeated = Option<(usize, u32)>;
+
+/// A schedule repeating `si`, its tables led with the first unit.
+fn audio_schedule(si: Repeated) -> Schedule {
+	let mut schedule = Schedule::<()>::new(Duration::from_secs(1));
+	if let Some((count, period)) = si {
+		let si = Si::new(unit(0x11, count), PCR_INTERVAL * period);
+		schedule.set_si((Pid(0x11), 0x42), si, Duration::ZERO).unwrap();
+	}
+	schedule
+}
+
+fn audio_buffer(track: &Audio) -> Buffer {
+	let reach = PCR_INTERVAL * (track.slots - 1) as u32;
+	Buffer {
+		leak: track.leak,
+		..Buffer::new(track.drain).with_decoder(1_000_000, reach)
+	}
+}
+
+/// Lay four seconds of `tracks` out at `rate`, failing on a missed decode time.
+fn lay_audio(rate: u64, tracks: &[Audio], si: Repeated) -> Result<()> {
+	let mut schedule = audio_schedule(si);
+	schedule.set_rate(Some(rate)).unwrap();
+	let mut units = Vec::new();
+	for (pid, track) in (1..).zip(tracks) {
+		let buffer = audio_buffer(track);
+		schedule.set_buffer(Pid(pid), buffer).unwrap();
+		let mut at = 2_000 + track.phase;
+		for &frames in track.frames.iter().cycle() {
+			if at > 6_000 {
+				break;
+			}
+			units.push((at, pid, frames as usize * track.frame, buffer));
+			at += frames * track.ms;
+		}
+	}
+	units.sort_by_key(|&(at, ..)| at);
+	let psi = tables(None).psi;
+	let mut led = None;
+	for (at, pid, bytes, buffer) in units {
+		// The media leads the tables with the first unit of each half second.
+		if led.replace(at / 500) != Some(at / 500) {
+			schedule.lead(Tables::new(psi.clone(), Some(rate)));
+		}
+		let mut packets = audio(bytes);
+		for packet in packets.as_chunks_mut::<{ crate::packet::PACKET_SIZE }>().0 {
+			packet[2] = pid as u8;
+		}
+		let timing = Timing {
+			by: ms(at) - buffer.drain(),
+			decode: ms(at),
+		};
+		schedule.push(Unit::new(Pid(pid), timing, packets))?;
+	}
+	while schedule.queued() {
+		schedule.next(Some(u128::MAX))?;
+	}
+	Ok(())
+}
+
+fn fits(rate: u64, tracks: &[Audio], si: Repeated) -> bool {
+	let mut schedule = audio_schedule(si);
+	schedule.lead(tables(None));
+	let clocked = tracks.len() == 1;
+	let demands: Vec<_> = (1..)
+		.zip(tracks)
+		.map(|(pid, track)| {
+			schedule.set_buffer(Pid(pid), audio_buffer(track)).unwrap();
+			let pcrs = if clocked { 8 * track.slots as usize } else { 0 };
+			let packets = |frames: u64| (HEADER + frames as usize * track.frame + pcrs).div_ceil(PAYLOAD);
+			Demand {
+				pid: Pid(pid),
+				slots: track.slots,
+				cycle: (track.frames.iter())
+					.map(|&frames| (packets(frames), ms(frames * track.ms)))
+					.collect(),
+			}
+		})
+		.collect();
+	schedule.fits(rate, &demands, clocked)
+}
+
+proptest! {
+	#![proptest_config(ProptestConfig::with_cases(256))]
+
+	/// At the lowest rate that fits, which leaves the least to spare, every PES the schedule lays
+	/// is out by its decode time.
+	#[test]
+	fn a_rate_that_fits_misses_no_deadline(
+		tracks in proptest::collection::vec(tracks(), 1..7),
+		si in proptest::option::of((1..60_usize, 1..40_u32)),
+	) {
+		let rate = (2..200).map(|packets| packets * PACKET / 2).find(|&rate| fits(rate, &tracks, si));
+		if let Some(rate) = rate {
+			let laid = lay_audio(rate, &tracks, si);
+			prop_assert!(laid.is_ok(), "{rate} b/s: {laid:?}");
+		}
+	}
+}
+
+/// One PES in two slots takes the room of both, less what the tables may.
+#[test]
+fn a_rate_fits_by_what_the_slots_of_a_pes_hold() {
+	let track = |bytes| {
+		[Audio {
+			slots: 2,
+			frame: bytes,
+			ms: 160,
+			frames: vec![1],
+			phase: 0,
+			drain: 2_000_000,
+			leak: None,
+		}]
+	};
+	// Ten positions: two copies of two table packets, and the end of one before them, leave five
+	// for the PES and its PCRs.
+	let most = 5 * PAYLOAD - HEADER - 16;
+	assert!(fits(5 * PACKET, &track(most), None));
+	assert!(!fits(5 * PACKET, &track(most + 1), None));
+	// Two copies of an SI packet, one from the period before, take two more.
+	assert!(!fits(5 * PACKET, &track(most), Some((1, 40))));
+	assert!(fits(6 * PACKET, &track(most), Some((1, 40))));
+}
+
+/// Tables that outnumber the positions of a run too short for a PES to be both released and due in it
+/// make none late, at a low rate or beside a large SI table.
+#[test]
+fn a_rate_fits_past_runs_only_tables_overfill() {
+	let track = |slots, frame| {
+		[Audio {
+			slots,
+			frame,
+			ms: 160,
+			frames: vec![1],
+			phase: 0,
+			drain: 2_000_000,
+			leak: None,
+		}]
+	};
+	for (packets, track, si) in [(3, track(4, 300), None), (20, track(8, 4_000), Some((30, 40)))] {
+		let rate = packets * PACKET;
+		assert!(fits(rate, &track, si), "{packets} packets a slot");
+		let laid = lay_audio(rate, &track, si);
+		assert!(laid.is_ok(), "{packets} packets a slot: {laid:?}");
+	}
+}
+
+/// A PES that fills its slot at the pace its transport buffer drains does not fit a rate a little
+/// past that, which leaves positions no packet of it may take.
+#[test]
+fn a_rate_fits_by_what_a_transport_buffer_passes() {
+	let track = |slots, frame, ms, frames| Audio {
+		slots,
+		frame,
+		ms,
+		frames,
+		phase: 0,
+		drain: 2_000_000,
+		leak: None,
+	};
+	let tracks = |phase| {
+		[
+			Audio {
+				phase,
+				..track(1, 1_139, 36, vec![5])
+			},
+			Audio {
+				phase: 1,
+				..track(2, 100, 24, vec![1])
+			},
+		]
+	};
+	assert!(lay_audio(36 * PACKET, &tracks(121), None).is_err());
+	assert!(!fits(36 * PACKET, &tracks(121), None));
+	let rate = (37..)
+		.map(|packets| packets * PACKET)
+		.find(|&rate| fits(rate, &tracks(0), None));
+	let laid = (0..180).try_for_each(|phase| lay_audio(rate.unwrap(), &tracks(phase), None));
+	assert!(laid.is_ok(), "{rate:?}: {laid:?}");
+}
+
+/// Video's payload leaves MB no faster than Rbx, however fast its transport buffer drains, so a
+/// keyframe that takes longer than its slots at that pace fits no rate.
+#[test]
+fn a_rate_fits_by_what_a_video_buffer_leaks() {
+	// Decoding a millisecond past a slot, with 126 ms to go out in: at 20 Mb/s, 315 kB.
+	let keyframe = |frame| {
+		[Audio {
+			slots: 5,
+			frame,
+			ms: 500,
+			frames: vec![1],
+			phase: 126,
+			drain: 24_000_000,
+			leak: Some(20_000_000),
+		}]
+	};
+	for rate in [40_000_000, 200_000_000] {
+		assert!(lay_audio(rate, &keyframe(322_000), None).is_err());
+		assert!(!fits(rate, &keyframe(322_000), None));
+		assert!(fits(rate, &keyframe(300_000), None));
+		let laid = lay_audio(rate, &keyframe(300_000), None);
+		assert!(laid.is_ok(), "{rate} b/s: {laid:?}");
+	}
+}
+
+/// Transport buffers drain side by side, so tracks that each wait for their own still fit together.
+#[test]
+fn a_rate_fits_tracks_that_wait_for_their_buffers_at_once() {
+	let track = Audio {
+		slots: 1,
+		frame: 576,
+		ms: 24,
+		frames: vec![1],
+		phase: 0,
+		drain: 2_000_000,
+		leak: None,
+	};
+	let tracks = vec![track; 5];
+	for packets in [60, 166, 1_000] {
+		let rate = packets * PACKET;
+		assert!(fits(rate, &tracks, None), "{packets} packets a slot");
+		let laid = lay_audio(rate, &tracks, None);
+		assert!(laid.is_ok(), "{packets} packets a slot: {laid:?}");
+	}
+}
+
+/// Tables led that say nothing else, on a schedule with room for any PES to wait.
+fn led_tables() -> Schedule {
+	let mut schedule = Schedule::<()>::new(ms(200));
+	schedule.lead(tables(None));
+	schedule
+}
+
+fn demand(slots: u128, cycle: Vec<(usize, Duration)>) -> Demand {
+	Demand {
+		pid: Pid(1),
+		slots,
+		cycle,
+	}
+}
+
+/// A slot whose clock rides no packet of a sparse track still takes a packet for it.
+#[test]
+fn a_rate_fits_only_with_a_clock_in_every_slot() {
+	let schedule = led_tables();
+	let sparse = [demand(10, vec![(1, ms(500))])];
+	// Ten slots: the PES, a clock in the nine it does not open, and the tables' six copies of two.
+	assert!(!schedule.fits(2 * PACKET, &sparse, true));
+	assert!(schedule.fits(3 * PACKET, &sparse, true));
+	// One that opens each slot needs no other clock: three slots take two copies of the tables, and
+	// the end of one before.
+	let dense = |count| [demand(3, vec![(count, ms(500))])];
+	assert!(schedule.fits(4 * PACKET, &dense(7), true));
+	assert!(!schedule.fits(4 * PACKET, &dense(8), true));
+	assert!(schedule.fits(4 * PACKET, &dense(4), false));
+	assert!(!schedule.fits(4 * PACKET, &dense(5), false));
+}
+
+/// A track of fewer packets than slots leaves most clocks to go out alone, which this one misses its
+/// decode time over.
+#[test]
+fn a_rate_fits_a_sparse_track_only_past_its_clocks() {
+	let track = [Audio {
+		slots: 12,
+		frame: 107,
+		ms: 32,
+		frames: vec![5],
+		phase: 126,
+		drain: 2_000_000,
+		leak: None,
+	}];
+	let si = Some((7, 38));
+	let rate = 5 * PACKET / 2;
+	assert!(lay_audio(rate, &track, si).is_err());
+	assert!(!fits(rate, &track, si));
+	assert!(fits(5 * PACKET, &track, si));
+}
+
+/// Past 40 Mb/s, Bsys drains faster and its tables may go out closer together.
+#[test]
+fn a_rate_fits_the_tables_a_faster_system_buffer_takes() {
+	let schedule = led_tables();
+	let rate = 200_000_000;
+	// A slot takes two copies each of the grid's and those led, two packets apiece.
+	let most = (rate / PACKET) as usize - 8;
+	assert!(schedule.fits(rate, &[demand(1, vec![(most, ms(500))])], true));
+	assert!(!schedule.fits(rate, &[demand(1, vec![(most + 1, ms(500))])], true));
+}
+
+/// PESs that decode at once, or nearly, are told apart from ones that fit without stepping through
+/// each.
+#[test]
+fn a_demand_without_end_is_refused_at_once() {
+	let schedule = led_tables();
+	for until in [Duration::ZERO, Duration::from_nanos(1)] {
+		for slots in [1, 40] {
+			let demand = demand(slots, vec![(1, until); 1_000]);
+			assert!(!schedule.fits(MAX_MUX_RATE, &[demand], true), "{until:?} {slots}");
+		}
+		let huge = demand(1, vec![(usize::MAX, until); 64]);
+		assert!(!schedule.fits(MAX_MUX_RATE, &[huge], true));
+	}
+}
+
+proptest! {
+	/// A demand counts what stepping through its PESs from each of them does.
+	#[test]
+	fn a_demand_counts_as_its_pess_one_by_one(
+		cycle in proptest::collection::vec((0..50_usize, 0..90_u64), 0..6),
+		count in 1..=BACKFILL,
+		slots in 1..=BACKFILL,
+		most in 0..2_000_u128,
+	) {
+		let demand = demand(slots, cycle.iter().map(|&(packets, until)| (packets, ms(until))).collect());
+		let span = PCR_INTERVAL.as_nanos() * (count + 1).saturating_sub(slots);
+		let from = |from| {
+			let (mut packets, mut at) = (0, 0);
+			for &(pes, until) in demand.cycle.iter().cycle().skip(from) {
+				if at >= span || packets > most {
+					break;
+				}
+				packets += pes.max(1) as u128;
+				at += until.as_nanos();
+			}
+			packets.min(most + 1)
+		};
+		let stepped = (0..cycle.len()).map(from).max().unwrap_or(0);
+		prop_assert_eq!(demand.within(count, slots, most), stepped);
+	}
+}
+
+/// A PES with no whole slot to go out in cannot be promised one, though a PID that sends none asks
+/// for nothing.
+#[test]
+fn a_pes_without_a_slot_does_not_fit() {
+	let schedule = led_tables();
+	assert!(!schedule.fits(RATE, &[demand(0, vec![(1, ms(500))])], true));
+	assert!(schedule.fits(RATE, &[demand(0, Vec::new())], true));
+}
+
+/// What a schedule cannot tell fits does not: a rate it would refuse, before any tables are led, SI
+/// sent once a version, or PESs without end.
+#[test]
+fn an_unknown_demand_does_not_fit() {
+	let mut schedule = Schedule::<()>::new(ms(200));
+	let demand = |until| Demand {
+		pid: Pid(1),
+		slots: 1,
+		cycle: vec![(1, until)],
+	};
+	let fits = |schedule: &Schedule, rate, until| schedule.fits(rate, &[demand(until)], true);
+	assert!(!fits(&schedule, RATE, ms(100)));
+	schedule.lead(tables(None));
+	assert!(fits(&schedule, RATE, ms(100)));
+	assert!(!fits(&schedule, RATE, Duration::ZERO));
+	assert!(!fits(&schedule, MIN_MUX_RATE - 1, ms(100)));
+	assert!(!fits(&schedule, MAX_MUX_RATE + 1, ms(100)));
+	schedule
+		.set_si((Pid(0x14), 0x70), Si::once(unit(0x14, 1)), Duration::ZERO)
+		.unwrap();
+	assert!(!fits(&schedule, RATE, ms(100)));
 }

@@ -14,6 +14,7 @@ use rustc_hash::FxHashMap;
 use super::health::{At, Continuation, Errors, Lookahead, Multiplex};
 use super::psi::{PatUpdate, Pmt};
 use crate::clock::{Pcr, ProgramClock};
+use crate::mux_rate::{Meter, Verdict};
 use crate::packet::{Framer, PatReader, PmtReader, SectionReassembler};
 use crate::si::SI_PIDS;
 use programs::Programs;
@@ -146,9 +147,15 @@ impl Demux {
 	}
 
 	/// Start every clock from `rate`, measured on this multiplex before, which stands until a window
-	/// of its PCRs confirms, replaces or clears it.
-	pub fn with_rate(mut self, rate: Option<u64>) -> Self {
-		self.programs.rate = rate;
+	/// of its PCRs confirms or replaces it. `None` or zero is not measured yet.
+	pub fn with_rate(self, rate: Option<u64>) -> Self {
+		self.with_verdict(Meter::measured(rate).verdict())
+	}
+
+	/// Start every clock from `verdict`, reached on this multiplex before
+	/// ([`ProgramClock::verdict`]), which stands until a window of its PCRs confirms or replaces it.
+	pub fn with_verdict(mut self, verdict: Verdict) -> Self {
+		self.programs.verdict = verdict;
 		self
 	}
 

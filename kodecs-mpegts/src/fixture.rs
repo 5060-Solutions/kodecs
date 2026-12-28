@@ -1,4 +1,8 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use tracing::{Event, Metadata, Subscriber, field::Field, span};
+
 /// Builds a transport stream packet by packet.
 #[derive(Default)]
 pub struct Mux {
@@ -59,4 +63,39 @@ impl Mux {
 		self.out.extend_from_slice(&pkt);
 		self
 	}
+}
+
+#[derive(Default)]
+struct Warnings(Mutex<Vec<String>>);
+
+impl Subscriber for Warnings {
+	fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+		*metadata.level() == tracing::Level::WARN
+	}
+
+	fn event(&self, event: &Event<'_>) {
+		let mut message = String::new();
+		let mut counts = String::new();
+		event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| match field.name() {
+			"message" => message = format!("{value:?}"),
+			name @ ("count" | "errors" | "suppressed") => counts += &format!(" {name}={value:?}"),
+			_ => {}
+		});
+		self.0.lock().unwrap().push(message + &counts);
+	}
+
+	fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+		span::Id::from_u64(1)
+	}
+	fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+	fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+	fn enter(&self, _: &span::Id) {}
+	fn exit(&self, _: &span::Id) {}
+}
+
+/// Each warning `run` logs: its message, then its counts.
+pub fn warnings(run: impl FnOnce()) -> Vec<String> {
+	let warnings = Arc::new(Warnings::default());
+	tracing::subscriber::with_default(warnings.clone(), run);
+	std::mem::take(&mut *warnings.0.lock().unwrap())
 }

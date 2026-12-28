@@ -1,12 +1,14 @@
 //! The programs a multiplex carries, with their clocks and the TR 101 290 checks timed on them.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap;
 
 use crate::Pid;
 use crate::clock::{Pcr, ProgramClock};
 use crate::health::{At, Continuation, Errors, Intervals};
+use crate::mux_rate::Verdict;
 use crate::packet::{self, PatReader, PmtReader, TsPacket, adaptation_valid, discontinuity_indicator};
 use crate::psi::{Pat, PatUpdate, Pmt};
 
@@ -28,11 +30,43 @@ pub(super) struct Programs {
 	clocked: Uses,
 	/// PSI sections dropped for a bad CRC, by PID.
 	crc_errors: BTreeMap<Pid, u64>,
+	/// The warnings of them, for the PAT and for every PMT together, so a PAT that keeps moving its
+	/// PMTs to other PIDs starts no burst of its own.
+	pat_warnings: WarnLimit,
+	pmt_warnings: WarnLimit,
+	/// When the last packet arrived.
+	arrival: Option<Instant>,
 	/// The clock of each PID that has carried a PCR, so a program whose PMT comes later starts from
 	/// what it has counted, and of each a PMT named. The 13-bit PID namespace bounds it.
 	clocks: FxHashMap<Pid, ProgramClock>,
-	/// The multiplex rate each clock starts from.
-	pub rate: Option<u64>,
+	/// What was known of the multiplex rate before, which each clock starts from.
+	pub verdict: Verdict,
+}
+
+/// How often damage of one kind is logged at most.
+const WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Holds a warning a sender can set off with every packet to one a minute.
+#[derive(Default)]
+struct WarnLimit {
+	last: Option<Instant>,
+	suppressed: u64,
+}
+
+impl WarnLimit {
+	/// Count `events` at `now`. Returns how many before them went unlogged since the last warning if it
+	/// is time for another, which logs one of them and leaves the rest to the next.
+	fn record(&mut self, events: u64, now: Instant) -> Option<u64> {
+		if self
+			.last
+			.is_some_and(|last| now.saturating_duration_since(last) < WARN_INTERVAL)
+		{
+			self.suppressed = self.suppressed.saturating_add(events);
+			return None;
+		}
+		self.last = Some(now);
+		Some(std::mem::replace(&mut self.suppressed, events.saturating_sub(1)))
+	}
 }
 
 /// A PID that carries PMTs.
@@ -87,6 +121,7 @@ impl Programs {
 	/// The input reached the packet at `at`.
 	pub fn advance(&mut self, at: At) {
 		self.count = at.count;
+		self.arrival = Some(at.arrival);
 		self.intervals.advance(at);
 	}
 
@@ -225,16 +260,31 @@ impl Programs {
 	fn start(&self, pid: Pid) -> ProgramClock {
 		let reference = self.intervals.reference().and_then(|pid| self.clocks.get(&pid));
 		let elapsed = reference.map_or(0, |clock| clock.at(self.count));
-		let rate = reference.map_or(self.rate, ProgramClock::rate);
-		ProgramClock::new(pid, elapsed, rate)
+		let verdict = reference.map_or(self.verdict, ProgramClock::verdict);
+		ProgramClock::new(pid, elapsed, verdict)
 	}
 
 	/// Count `sections` dropped on `pid` for a bad CRC.
 	fn corrupt(&mut self, pid: Pid, sections: u64) {
-		if sections > 0 {
-			let errors = self.crc_errors.entry(pid).or_default();
-			*errors = errors.saturating_add(sections);
-			tracing::warn!(pid = pid.as_u16(), "dropped a PSI section with a bad CRC");
+		if sections == 0 {
+			return;
+		}
+		let errors = self.crc_errors.entry(pid).or_default();
+		*errors = errors.saturating_add(sections);
+		let errors = *errors;
+		let warnings = match pid {
+			Pid::PAT => &mut self.pat_warnings,
+			_ => &mut self.pmt_warnings,
+		};
+		if let Some(arrival) = self.arrival
+			&& let Some(suppressed) = warnings.record(sections, arrival)
+		{
+			tracing::warn!(
+				pid = pid.as_u16(),
+				errors,
+				suppressed,
+				"dropped a PSI section with a bad CRC"
+			);
 		}
 	}
 

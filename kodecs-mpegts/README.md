@@ -45,6 +45,10 @@ TR 101 290 errors. Take the program's `clock::ProgramClock` from `demux::Packet:
 a PES in time, says how long the program has run and measures the multiplex rate. Report each PTS with
 `demux::Demux::pts` and read the counts from `demux::Demux::errors`.
 
+Keep the clock's `mux_rate::Verdict` rather than its rate alone, which can't tell one measured to vary
+from one not measured yet, and start a later session on the same multiplex from it with
+`demux::Demux::with_verdict`.
+
 Use one shared `pes::Staging` budget per program for `pes::Header`,
 `pes::Pes` and `pes::Sections`. A `video::Assembly` takes ownership of PES reservations.
 Time one access unit at a time with `video::Clock`, supplying retained
@@ -77,6 +81,16 @@ refused unit and the export goes on. Once
 `schedule::Schedule::advance` fails, though, the export has ended: the multiplex rate
 is too low for the media, or left a unit `schedule::Unit::placed` at a time waiting
 to begin for longer than both the window and a second.
+
+`schedule::Schedule::set_rate` pads the output to a constant rate. Ask
+`schedule::Schedule::fits` whether one carries what each PID may send, as a
+`schedule::Demand`. Raise a rate that a sender declares to two packets a slot
+(`2 * schedule::PACKET`): `schedule::MIN_MUX_RATE` is the lowest taken, and leaves other
+media next to nothing.
+
+A sender's times decide how many slots there are to lay out, not how much it sends. Lay
+one as the output is read, while `schedule::Schedule::settled` names one, rather than
+queueing them all.
 
 A schedule counts time from `schedule::Schedule::origin` before the media's zero, so
 frames decoding up to `schedule::LEAD` before it still go out in time. Add the

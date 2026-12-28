@@ -273,6 +273,33 @@ fn pmt_repeated_pid_keeps_the_last_entry() {
 	assert_eq!(pmt.streams[0].descriptors[0].tag, 0x0a);
 }
 
+/// A PMT section holds at most 1,021 bytes past its length field, as a PAT's does.
+#[test]
+fn pmt_refuses_a_section_past_the_length_limit() {
+	// Whole and with a good CRC, so nothing but its length refuses it.
+	let streams = |body: usize| {
+		let mut out = vec![0xe1, 0, 0xf0, 0];
+		let entries = (body - 4) / 5;
+		for pid in 0..entries as u16 - 1 {
+			out.extend([0x06, 0xe0 | (pid >> 8) as u8, pid as u8, 0xf0, 0]);
+		}
+		// The last stream's descriptor takes up what is left.
+		let rest = body - out.len() - 5;
+		out.extend([0x06, 0xff, 0xf0, 0xf0, rest as u8]);
+		if rest > 0 {
+			out.extend([0x05, rest as u8 - 2]);
+			out.resize(body, 0);
+		}
+		section(PMT_TABLE_ID, 1, 0, 0, 0, &out)
+	};
+	let longest = streams(SECTION_LENGTH_MAX - 9);
+	assert_eq!(longest.len(), SECTION_HEADER + SECTION_LENGTH_MAX);
+	assert!(Pmt::parse(&longest).is_some());
+	for body in [SECTION_LENGTH_MAX - 8, 4_002] {
+		assert_eq!(Pmt::parse(&streams(body)), None);
+	}
+}
+
 #[test]
 fn pmt_refuses_an_overrun() {
 	let body = [0xff, 0xff, 0xf0, 0x00, 0x1b, 0xe1, 0x00, 0xf0, 0x09, 0x0a];

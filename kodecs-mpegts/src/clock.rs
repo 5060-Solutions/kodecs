@@ -1,6 +1,6 @@
 //! The program clock, and what is timed on it.
 use crate::Pid;
-use crate::mux_rate::{MAX_INTERVAL, Meter, PCR_WRAP};
+use crate::mux_rate::{MAX_INTERVAL, Meter, PCR_WRAP, Verdict};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime};
 /// The PCR clock, in Hz.
@@ -198,12 +198,12 @@ pub struct ProgramClock {
 	reason = "PCR steps fit 42 bits, packet counts only grow, and products are widened to u128"
 )]
 impl ProgramClock {
-	/// The clock on `pid`, reading `elapsed` before its first PCR, on a multiplex already measured
-	/// at `rate`. Its generations are its own among the clocks of other PIDs.
-	pub(crate) fn new(pid: Pid, elapsed: u64, rate: Option<u64>) -> Self {
+	/// The clock on `pid`, reading `elapsed` before its first PCR, on a multiplex whose rate already
+	/// has a `verdict`. Its generations are its own among the clocks of other PIDs.
+	pub(crate) fn new(pid: Pid, elapsed: u64, verdict: Verdict) -> Self {
 		Self {
 			elapsed,
-			meter: Meter::measured(rate),
+			meter: Meter::judged(verdict),
 			timebase: Timebase {
 				generation: u64::from(pid.as_u16()) << 48,
 				..Default::default()
@@ -215,7 +215,7 @@ impl ProgramClock {
 	/// This clock moved to `pid`, whose first PCR reads as one after a break.
 	pub(crate) fn moved(&self, pid: Pid) -> Self {
 		let mut to = Self {
-			timebase: Self::new(pid, 0, None).timebase,
+			timebase: Self::new(pid, 0, Verdict::Unmeasured).timebase,
 			ended: None,
 			..self.clone()
 		};
@@ -346,6 +346,12 @@ impl ProgramClock {
 	/// [`mux_rate`](crate::mux_rate).
 	pub fn rate(&self) -> Option<u64> {
 		self.meter.published()
+	}
+
+	/// What is known of that rate: whether a multiplex without one is variable, or has yet to be
+	/// measured.
+	pub fn verdict(&self) -> Verdict {
+		self.meter.verdict()
 	}
 
 	/// Which timebase is running. No two of one [`Demux`](crate::demux::Demux)'s clocks share a

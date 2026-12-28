@@ -212,7 +212,7 @@ fn a_span_is_settled_where_its_timebase_ends() {
 	span.place(&feed.clock);
 	assert_eq!(span.ticks(), None);
 	// Nor does another PID's clock.
-	let other = ProgramClock::new(Pid(9), 0, None);
+	let other = ProgramClock::new(Pid(9), 0, crate::mux_rate::Verdict::Unmeasured);
 	span.settle(&other);
 	assert_eq!(span.ticks(), None);
 }

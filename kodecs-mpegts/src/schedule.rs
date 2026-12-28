@@ -24,7 +24,8 @@ pub enum Error {
 	Skip,
 	/// A transport packet is truncated, out of sync, on another PID or has an invalid adaptation field.
 	Packets,
-	/// The mux rate would leave no room for media or exceed the supported output rate.
+	/// The mux rate would leave no room for tables or media, or exceed the supported output rate:
+	/// [`MIN_MUX_RATE`] to [`MAX_MUX_RATE`] are taken.
 	MuxRate(u64),
 	/// A receiver buffer cannot accept a transport packet or drain its contents.
 	Buffer(Pid),
@@ -166,12 +167,21 @@ const REPEAT_FREE: u128 = 3 * REPEAT_SLOTS;
 /// `index * rate / PACKET` packets since the start of the timeline, so no slot rounds on
 /// its own.
 pub const PACKET: u64 = crate::packet::PACKET_SIZE as u64 * 8 * SLOTS_PER_SECOND;
+/// The lowest multiplex rate a schedule pads to: a clock packet a slot, and a PAT and a PMT of one
+/// packet each every 500 ms, the longest TR 101 290 allows. At a little over the clock alone, what is
+/// queued would go out a packet at a time behind hours of padding.
+///
+/// It leaves other media next to nothing. Raise a rate that a sender declares to two packets a slot
+/// (2 * [`PACKET`]), so each has room for one beside the clock.
+pub const MIN_MUX_RATE: u64 = PACKET + 2 * PACKET * TABLE_LIMIT_PER_SECOND / SLOTS_PER_SECOND;
+/// How many times a second [`TABLE_LIMIT`] comes round.
+const TABLE_LIMIT_PER_SECOND: u64 = (Duration::from_secs(1).as_nanos() / TABLE_LIMIT.as_nanos()) as u64;
 /// Maximum output bitrate supported by the multiplex scheduler.
 pub const MAX_MUX_RATE: u64 = 1_000_000_000;
 
 fn check_rate(rate: Option<u64>) -> Result<()> {
 	if let Some(rate) = rate
-		&& !(PACKET + 1..=MAX_MUX_RATE).contains(&rate)
+		&& !(MIN_MUX_RATE..=MAX_MUX_RATE).contains(&rate)
 	{
 		return Err(Error::MuxRate(rate));
 	}
@@ -455,6 +465,14 @@ impl Buffer {
 			.map_or(transport, |leak| transport.max(through(PAYLOAD, leak)))
 	}
 
+	/// The rate whole packets pass on at, in bits per second: Rx, or for video less where Rbx passes
+	/// their payload on slower.
+	fn pace(&self) -> u128 {
+		let leak = |leak| u128::from(leak) * crate::packet::PACKET_SIZE as u128 / PAYLOAD as u128;
+		self.leak
+			.map_or(self.rate.into(), |rate| leak(rate).min(self.rate.into()))
+	}
+
 	/// How long the transport buffer takes to pass one packet on at Rx, in nanoseconds.
 	fn passes(&self) -> u128 {
 		(BITS * 1_000_000_000).div_ceil(u128::from(self.rate))
@@ -503,6 +521,63 @@ pub struct Timing {
 	pub by: Duration,
 	/// When the decoder removes this unit.
 	pub decode: Duration,
+}
+
+/// The most the PESs of one PID ask of a padded multiplex ([`Schedule::fits`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Demand {
+	/// The PID, whose [`Buffer`] bounds how fast they go out.
+	pub pid: Pid,
+	/// The whole slots each has to go out in, from its release to its decode time: at least one, or
+	/// none can be promised to fit.
+	///
+	/// Its decoder buffer must have room for it all that while, beside the PESs released before it: a
+	/// PES that waits for one to decode has fewer.
+	pub slots: u128,
+	/// The packets each takes and the time until the next decodes, over and over.
+	pub cycle: Vec<(usize, Duration)>,
+}
+
+impl Demand {
+	/// The most packets of PESs that are both released and due within some `count` slots, where
+	/// each has `slots` to go out in, or one more than `most` if they pass it.
+	#[expect(
+		clippy::arithmetic_side_effects,
+		clippy::indexing_slicing,
+		reason = "the count is at most a second of slots, sums of a cycle in memory fit 128 bits, its time \
+			divides once checked, and indices wrap at its length"
+	)]
+	fn within(&self, count: u128, slots: u128, most: u128) -> u128 {
+		// PESs due in as many slots decode less than one more slot apart.
+		let span = (count + 1).saturating_sub(slots) * PCR_INTERVAL.as_nanos();
+		if span == 0 || self.cycle.is_empty() {
+			return 0;
+		}
+		let pes = |index: usize| {
+			let (packets, until) = self.cycle[index % self.cycle.len()];
+			((packets as u128).max(1), until.as_nanos())
+		};
+		let (total, period) = (0..self.cycle.len())
+			.map(pes)
+			.fold((0, 0), |(packets, time), pes| (packets + pes.0, time + pes.1));
+		if period == 0 {
+			return most + 1;
+		}
+		// Whole cycles, then the most any part of one adds, as a window slides over where it starts.
+		let cycles = (span - 1) / period;
+		let rest = span - cycles * period;
+		let (mut part, mut packets, mut time, mut end) = (0, 0, 0, 0);
+		for from in 0..self.cycle.len() {
+			while time < rest {
+				let pes = pes(end);
+				(packets, time, end) = (packets + pes.0, time + pes.1, end + 1);
+			}
+			part = part.max(packets);
+			let pes = pes(from);
+			(packets, time) = (packets - pes.0, time - pes.1);
+		}
+		cycles.saturating_mul(total).saturating_add(part).min(most + 1)
+	}
 }
 
 /// A frame of a PES that packs several, which leaves the decoder buffer on its own.
@@ -665,7 +740,8 @@ impl Psi {
 pub struct Tables {
 	/// The version to send.
 	pub psi: Arc<Psi>,
-	/// The multiplex rate from the slot after the one they finish in.
+	/// The multiplex rate from the slot after the one they finish in, [`MIN_MUX_RATE`] to
+	/// [`MAX_MUX_RATE`].
 	pub rate: Option<u64>,
 	/// The PIDs they list that the tables before them did not. Their units wait for them, and
 	/// so does the unit they lead.
@@ -993,6 +1069,50 @@ struct Head {
 	/// What the lane's packets are held to, and the transport buffer they enter.
 	buffer: Option<Buffer>,
 	transport: Pid,
+}
+
+/// The PIDs the program tables still to go out hold back, each with where those that do stand, by
+/// `seq`, the first first: a unit on one, pushed after those tables, waits for them.
+#[derive(Default)]
+struct Holding(FxHashMap<Pid, VecDeque<u64>>);
+
+impl Holding {
+	fn new<'a, T: 'a>(copies: impl Iterator<Item = &'a Queued<T>>) -> Self {
+		let mut held: FxHashMap<Pid, VecDeque<u64>> = FxHashMap::default();
+		for copy in copies.filter(|copy| copy.remaining() > 0) {
+			for &pid in copy.led().into_iter().flat_map(|led| &led.holds) {
+				held.entry(pid).or_default().push_back(copy.seq);
+			}
+		}
+		// A copy led later may stand ahead of an earlier one.
+		for copies in held.values_mut() {
+			if !copies.iter().is_sorted() {
+				copies.make_contiguous().sort_unstable();
+			}
+		}
+		Self(held)
+	}
+
+	/// Whether tables still to go out hold `unit` back.
+	fn holds<T>(&self, unit: &Queued<T>) -> bool {
+		(self.0.get(&unit.pid))
+			.and_then(VecDeque::front)
+			.is_some_and(|&seq| seq < unit.seq)
+	}
+
+	/// Release `pids`, which the tables that stood at `seq` held back.
+	fn release(&mut self, seq: u64, pids: &[Pid]) {
+		for pid in pids {
+			let Some(held) = self.0.get_mut(pid) else {
+				continue;
+			};
+			// Tables mostly go out in order, so theirs is the front.
+			match held.front() {
+				Some(&front) if front == seq => drop(held.pop_front()),
+				_ => held.retain(|&other| other != seq),
+			}
+		}
+	}
 }
 
 /// Have the last of `earlier` on, back to front, go out in time for what waits for them, which may go
@@ -1510,8 +1630,9 @@ impl<T> Schedule<T> {
 		self.ended
 	}
 
-	/// Pad to `rate` bits per second from the next slot on, or stop padding. A rate that takes
-	/// over from another once slots have gone out counts on from its last byte ([`Pace`]).
+	/// Pad to `rate` bits per second, [`MIN_MUX_RATE`] to [`MAX_MUX_RATE`], from the next slot on, or
+	/// stop padding. A rate that takes over from another once slots have gone out counts on from its
+	/// last byte ([`Pace`]).
 	pub fn set_rate(&mut self, rate: Option<u64>) -> Result<()> {
 		check_rate(rate)?;
 		self.apply_rate(rate);
@@ -1762,6 +1883,11 @@ impl<T> Schedule<T> {
 			holds,
 			from,
 		};
+		for &pid in &psi.pids {
+			if !self.psi.pids.contains(&pid) {
+				self.psi.pids.push(pid);
+			}
+		}
 		self.psi.led = Some(psi);
 		let mut copy = self.stage(Pid::PAT, timing, packets);
 		// Another copy of the same tables may pass one that waits for a later unit.
@@ -1780,10 +1906,9 @@ impl<T> Schedule<T> {
 		copy.behind = soonest(lane.range(at..));
 		hurry(lane.iter_mut().take(at), from, timing.by.min(copy.behind));
 		lane.insert(at, copy);
-		self.remap();
 	}
 
-	/// Find the program tables' PIDs again.
+	/// Find the program tables' PIDs again, once some have gone out or been dropped.
 	fn remap(&mut self) {
 		let queued = self.lanes.get(&Pid::PAT).into_iter().flatten().filter_map(Queued::psi);
 		let versions = self.psi.wire.iter().chain(queued);
@@ -2054,19 +2179,6 @@ impl<T> Schedule<T> {
 		}
 	}
 
-	/// The PIDs the program tables still to go out hold back, each with the first of them that
-	/// does: a unit on one, pushed after those tables, waits for them.
-	fn holding(&self) -> FxHashMap<Pid, u64> {
-		let mut held = FxHashMap::default();
-		for copy in self.copies().filter(|copy| copy.remaining() > 0) {
-			for &pid in copy.led().into_iter().flat_map(|led| &led.holds) {
-				let first = held.entry(pid).or_insert(copy.seq);
-				*first = copy.seq.min(*first);
-			}
-		}
-		held
-	}
-
 	/// Whether a unit, or tables a caller led, are still to go out.
 	pub fn queued(&self) -> bool {
 		!self.units().all(Queued::idle)
@@ -2199,6 +2311,16 @@ impl<T> Schedule<T> {
 		}
 	}
 
+	/// The slot [`Self::advance`] lays out next, `None` if none is settled yet. How many are follows
+	/// the times a sender declares, not the media it sent, so lay them as the output is read.
+	pub fn settled(&self, known: Option<u128>, continuous: bool) -> Option<u128> {
+		if known.is_none() && self.is_empty() {
+			return None;
+		}
+		let index = self.next.filter(|_| continuous).or_else(|| self.index(known))?;
+		known.is_none_or(|known| index < known).then_some(index)
+	}
+
 	/// The next slot to lay out, and the first slot a unit still to be pushed could go out in
 	/// once every unit that may ride it is known: the `known` that settles it. A running
 	/// clock can settle the very next slot before one with queued media comes due.
@@ -2289,17 +2411,11 @@ impl<T> Schedule<T> {
 	/// Lay out the next slot for [`Self::advance`], whose error leaves it part-way.
 	#[expect(clippy::arithmetic_side_effects, reason = "slot indices fit the Duration timeline")]
 	fn lay(&mut self, known: Option<u128>, continuous: bool) -> Result<Option<Slot<T>>> {
-		if known.is_none() && self.is_empty() {
-			return Ok(None);
-		}
-		let Some(index) = self.next.filter(|_| continuous).or_else(|| self.index(known)) else {
+		let Some(index) = self.settled(known, continuous) else {
 			return Ok(None);
 		};
 		if index > slot(Duration::MAX) {
 			return Err(Error::Skip);
-		}
-		if known.is_some_and(|known| index >= known) {
-			return Ok(None);
 		}
 		work(self.lanes.len());
 		// The first tables finish in the first slot unless their buffers hold them back, and a
@@ -2307,7 +2423,7 @@ impl<T> Schedule<T> {
 		if self.opening && self.next.is_none() {
 			self.clocked = index + OPENING;
 		}
-		self.supersede(index);
+		let mut left = self.supersede(index);
 		self.repeat(index);
 		self.repeat_si(index);
 		let mut out = Slot {
@@ -2338,11 +2454,12 @@ impl<T> Schedule<T> {
 		for lane in self.lanes.values_mut() {
 			let sent = lane.iter().take_while(|unit| unit.remaining() == 0).count();
 			for unit in lane.drain(..sent) {
+				left |= unit.psi().is_some();
 				self.decoding.extend(unit.leaving());
 			}
 		}
 		self.lanes.retain(|_, lane| !lane.is_empty());
-		if out.tables.is_some() {
+		if left {
 			self.remap();
 		}
 		if let Some(rate) = self.changed.take() {
@@ -2354,15 +2471,16 @@ impl<T> Schedule<T> {
 	/// Fold each version of the program tables not begun by slot `index` into the next, where that is
 	/// due too: they come faster than Bsys passes them on, and only the last tells a reader anything.
 	/// What waited for either waits for that one. One that flags a break goes out unless the next
-	/// flags one too, so at most two ever wait past their slot.
+	/// flags one too, so at most two ever wait past their slot. Returns whether it dropped any.
 	#[expect(
 		clippy::arithmetic_side_effects,
 		reason = "the position runs from one to the lane's length"
 	)]
-	fn supersede(&mut self, index: u128) {
+	fn supersede(&mut self, index: u128) -> bool {
 		let Some(lane) = self.lanes.get_mut(&Pid::PAT) else {
-			return;
+			return false;
 		};
+		let count = lane.len();
 		let due = |unit: &Queued<T>| unit.sent == 0 && unit.needed() <= index;
 		let mut at = 1;
 		while let Some([before, unit]) = lane.make_contiguous().get_mut(at - 1..=at) {
@@ -2384,6 +2502,7 @@ impl<T> Schedule<T> {
 				at += 1;
 			}
 		}
+		lane.len() < count
 	}
 
 	/// Queue a copy of the tables in force as slot `index` opens a [`TABLE_REPEAT`] period, unless
@@ -2576,12 +2695,12 @@ impl<T> Schedule<T> {
 
 	/// Move `head` past its unit, all sent, or tables the receiver already holds. Led tables put
 	/// themselves in force from the next slot on, and the receiver holds a copy sent whole `until`
-	/// then. Returns whether units may have waited for them.
+	/// then. They no longer count in `holding`. Returns whether units may have waited for them.
 	#[expect(
 		clippy::arithmetic_side_effects,
 		reason = "a head moves no further than its lane's length and slot indices fit the timeline"
 	)]
-	fn finish(&mut self, head: &mut Head, until: Option<i128>, out: &mut Slot<T>) -> bool {
+	fn finish(&mut self, head: &mut Head, until: Option<i128>, holding: &mut Holding, out: &mut Slot<T>) -> bool {
 		let Some(unit) = self.lanes.get_mut(&head.pid).and_then(|lane| lane.get_mut(head.at)) else {
 			return false;
 		};
@@ -2589,6 +2708,9 @@ impl<T> Schedule<T> {
 		let Some(psi) = unit.psi().cloned() else {
 			return false;
 		};
+		if let Some(led) = unit.led() {
+			holding.release(unit.seq, &led.holds);
+		}
 		let led = unit.led().map(|led| (led.rate, led.flagged));
 		// Done where it stands, if covered.
 		unit.sent = unit.count();
@@ -2658,7 +2780,7 @@ impl<T> Schedule<T> {
 		let until = Some(opens + PCR_INTERVAL.as_nanos() as i128);
 		let mut occupancy = self.occupancy(opens);
 		let mut carried: FxHashMap<Pid, usize> = FxHashMap::default();
-		let mut holding = self.holding();
+		let mut holding = Holding::new(self.copies());
 		let mut heads = self.heads();
 		let mut laid = Vec::new();
 		let turn = |unit: &Queued<T>, lane| {
@@ -2679,7 +2801,7 @@ impl<T> Schedule<T> {
 			if self.release(unit) > index {
 				continue;
 			}
-			if holding.get(&unit.pid).is_some_and(|&seq| seq < unit.seq) {
+			if holding.holds(unit) {
 				passed.push(turn(unit, lane));
 				continue;
 			}
@@ -2714,8 +2836,7 @@ impl<T> Schedule<T> {
 				}
 				held = until;
 			}
-			if self.finish(&mut heads[lane], held, out) {
-				holding = self.holding();
+			if self.finish(&mut heads[lane], held, &mut holding, out) {
 				// What they held back may go now.
 				ready.extend(passed.drain(..));
 			}
@@ -2761,7 +2882,7 @@ impl<T> Schedule<T> {
 					laid.extend(self.take(head, unit.remaining(), out));
 					held = until;
 				}
-				self.finish(head, held, out);
+				self.finish(head, held, &mut holding, out);
 			}
 		}
 
@@ -2799,7 +2920,7 @@ impl<T> Schedule<T> {
 		out.nulls = count - 1;
 		let mut positions = Vec::new();
 		let clock = out.clock.and_then(|pid| Some((pid, *self.buffer(pid)?)));
-		let mut holding = self.holding();
+		let mut holding = Holding::new(self.copies());
 		// A new multiplex rate changes Rsys from this slot on, and Bsys keeps the bytes it holds.
 		let rsys = system_rate(rate);
 		if let Some((empty, before)) = self.system
@@ -2896,16 +3017,14 @@ impl<T> Schedule<T> {
 				let unit = self.head(head).ok_or(Error::Packets)?;
 				// First tables that finish past the first slot hold back what was released beside
 				// them.
-				if holding.get(&unit.pid).is_some_and(|&seq| seq < unit.seq) || self.release(unit) > index {
+				if holding.holds(unit) || self.release(unit) > index {
 					passed.push(Reverse((by, lane)));
 					continue;
 				}
 				// A copy of tables the receiver still holds in Bsys is done where it stands, so copies of
 				// one version go out at least a Bsys drain apart.
 				if self.covered(unit, now) {
-					if self.finish(head, None, out) {
-						holding = self.holding();
-					}
+					self.finish(head, None, &mut holding, out);
 					if let Some(unit) = self.head(head)
 						&& self.release(unit) <= index
 					{
@@ -3084,8 +3203,8 @@ impl<T> Schedule<T> {
 					unit.held += bytes;
 					*occupancy.entry(unit.pid).or_default() += bytes;
 				}
-				if unit.remaining() == 0 && self.finish(head, self.system.map(|(empty, _)| empty), out) {
-					holding = self.holding();
+				if unit.remaining() == 0 {
+					self.finish(head, self.system.map(|(empty, _)| empty), &mut holding, out);
 				}
 				if let Some(unit) = self.head(head)
 					&& self.release(unit) <= index
@@ -3147,6 +3266,88 @@ impl<T> Schedule<T> {
 		self.busy_slots = if out.nulls > 0 { 0 } else { self.busy_slots + 1 };
 		out.positions = Some(positions);
 		Ok(())
+	}
+
+	/// Whether a multiplex padded to `rate` carries every PES of `demands` by its decode time beside
+	/// the clock, which opens as many slots on their packets as it can if `clocked`, and the tables as
+	/// last led or set. The program tables count a copy each period of the grid and one led each 500
+	/// ms, and SI only its repeats. `false` too where that says too little: before any tables are led,
+	/// with SI sent [once](Si::once) a version, or at a rate [`Self::set_rate`] refuses.
+	///
+	/// The earliest deadline goes first, so a PES is late only if, within some run of full slots,
+	/// the packets due outnumber the positions, less those that pass while a PID's buffers drain. A
+	/// run ends once all that is released in it has gone out, so only runs up to the shortest that must
+	/// have are checked, for a second at most.
+	///
+	/// Only the longest wait for a PID's buffers counts. PIDs whose large PESs nearly fill windows of
+	/// different lengths at the pace theirs drain may wait in turn, so the lowest rate that fits those
+	/// can still miss a deadline.
+	#[expect(
+		clippy::arithmetic_side_effects,
+		reason = "the count is at most a second of slots, the rate is checked and periods are at least a slot"
+	)]
+	pub fn fits(&self, rate: u64, demands: &[Demand], clocked: bool) -> bool {
+		let slotless = |demand: &Demand| demand.slots == 0 && !demand.cycle.is_empty();
+		if check_rate(Some(rate)).is_err() || demands.iter().any(slotless) {
+			return false;
+		}
+		let packets = |packets: &[u8]| (packets.len() / crate::packet::PACKET_SIZE) as u128;
+		let versions = [
+			self.lead.as_ref().map(|tables| &tables.psi),
+			self.psi.led.as_ref(),
+			self.psi.wire.as_ref(),
+		];
+		let Some(psi) = versions.into_iter().flatten().map(|psi| packets(&psi.packets)).max() else {
+			return false;
+		};
+		let mut si = Vec::with_capacity(self.si.len());
+		for table in self.si.values() {
+			let Some(period) = table.period else {
+				return false;
+			};
+			let versions = table.wire.iter().chain(table.next.iter().map(|(_, version)| version));
+			si.push((versions.map(|version| packets(version)).max().unwrap_or(0), period));
+		}
+		// One copy may trail from the period before.
+		let copies = |period: u128, count: u128| 1 + count.div_ceil(period);
+		// A copy the receiver still holds in Bsys is not sent again ([`Self::covered`]).
+		let hold = (psi * BITS * 1_000_000_000 / system_rate(rate)).max(1);
+		for count in 1..=BACKFILL {
+			// Bsys spaces the starts of the grid's copies and those led, though the rest of a copy
+			// started before may still follow.
+			let started = (count * PCR_INTERVAL.as_nanos()).div_ceil(hold);
+			let tables = (psi * (copies(REPEAT_SLOTS, count) + copies(period(TABLE_LIMIT), count)))
+				.min(psi * started + psi.saturating_sub(1));
+			let si = si.iter().map(|&(packets, period)| packets * copies(period, count));
+			let system = tables + si.sum::<u128>();
+			let positions = count * u128::from(rate) / u128::from(PACKET);
+			// The packets of the PESs, and all the positions they take with their clocks and waits.
+			let media = |slots: fn(&Demand) -> u128| -> (u128, u128) {
+				let (mut packets, mut wait) = (0, 0);
+				for demand in demands {
+					let sent = demand.within(count, slots(demand), positions);
+					packets += sent;
+					// Its own packets go no faster than its buffers pass them on, while others' may.
+					let drain = (self.buffer(demand.pid))
+						.map_or(rate.into(), Buffer::pace)
+						.min(rate.into());
+					wait = wait.max((sent * (u128::from(rate) - drain)).div_ceil(drain));
+				}
+				// A packet opens one slot at most, and every other needs a clock of its own.
+				let clocks = if clocked { count.saturating_sub(packets) } else { count };
+				(packets, packets + wait + clocks)
+			};
+			let (due, taken) = media(|demand| demand.slots);
+			// Where nothing is due, tables that outnumber the positions only trail.
+			if due > 0 && taken + system > positions {
+				return false;
+			}
+			let (_, taken) = media(|_| 1);
+			if taken + system <= positions {
+				return true;
+			}
+		}
+		false
 	}
 
 	/// The error for `unit`, which misses its deadline at `rate`, naming what would carry it: the

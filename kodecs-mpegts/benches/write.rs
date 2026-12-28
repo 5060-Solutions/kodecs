@@ -1,5 +1,5 @@
 //! What laying a stream onto its PCR grid costs a packet: placing it against the receiver's
-//! buffers and repeating the tables around it.
+//! buffers and repeating the tables around it, and what a burst due at once costs.
 //!
 //! Run with `cargo bench -p kodecs-mpegts --bench write`.
 
@@ -135,6 +135,68 @@ fn export(program: Program) -> usize {
 		schedule.push(unit).expect("a unit its buffer holds");
 	}
 	lay(&mut schedule, None);
+	bytes
+}
+
+/// Units that all fall due in one slot, each behind tables of its own.
+struct Burst {
+	rate: Option<u64>,
+	/// Two versions of the tables, which alternate, so each unit leads a change.
+	tables: [Arc<Psi>; 2],
+	units: Vec<Unit>,
+}
+
+/// How many units a burst holds, and whether nulls pad the output.
+#[derive(Clone, Copy)]
+struct Backlog(usize, Output);
+
+impl fmt::Display for Backlog {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(f, "{}/{}", self.1, self.0)
+	}
+}
+
+/// Sizes far enough apart to tell a cost per unit from one per unit queued before it.
+const BACKLOGS: [Backlog; 4] = [
+	Backlog(500, Output::Padded),
+	Backlog(4_000, Output::Padded),
+	Backlog(500, Output::Unpadded),
+	Backlog(4_000, Output::Unpadded),
+];
+
+fn backlog(Backlog(count, output): Backlog) -> Burst {
+	let pid = |value| Pid::new(value).expect("13 bits");
+	let at = Schedule::<()>::new(WINDOW).origin() + WINDOW;
+	let packets = table(pid(SDT), 0x42, 80);
+	let unit = Unit::new(pid(SDT), Timing { by: at, decode: at }, packets);
+	Burst {
+		rate: match output {
+			Output::Padded => Some(12_000_000),
+			Output::Unpadded => None,
+		},
+		tables: [60, 80].map(|len| {
+			let tables = [table(Pid::PAT, 0, 16), table(pid(PMT), 2, len)].concat();
+			Arc::new(Psi::new(tables, pid(VIDEO)).expect("whole packets"))
+		}),
+		units: vec![unit; count],
+	}
+}
+
+/// Queue the backlog, then lay it.
+#[bench(args = BACKLOGS, setup = backlog, items = |Backlog(count, _)| count as u64)]
+fn burst(burst: Burst) -> usize {
+	let mut schedule = Schedule::<()>::new(WINDOW);
+	schedule.set_rate(burst.rate).expect("a rate with room for media");
+	for (unit, tables) in burst.units.into_iter().zip(burst.tables.iter().cycle()) {
+		schedule.lead(Tables::new(tables.clone(), burst.rate));
+		schedule.push(unit).expect("a unit its buffer holds");
+	}
+	// What an ended source left goes out as the rate carries it, however late.
+	schedule.set_ended(true);
+	let mut bytes = 0;
+	while let Some(slot) = schedule.advance(None, false).expect("a rate that carries it") {
+		bytes += slot.packets.len();
+	}
 	bytes
 }
 

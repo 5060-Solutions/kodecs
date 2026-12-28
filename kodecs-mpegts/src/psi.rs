@@ -392,13 +392,17 @@ impl Pmt {
 	}
 
 	/// Parse one CRC-protected PMT section. `None` for a table not yet in force, one that
-	/// claims more than one section (a PMT never does), or one whose lengths overrun it.
+	/// claims more than one section (a PMT never does), one longer than a PMT section may be
+	/// (1,024 bytes), or one whose lengths overrun it.
 	#[expect(
 		clippy::arithmetic_side_effects,
 		clippy::indexing_slicing,
 		reason = "program and stream headers are checked before reading, loops are length-checked and indices refer to inserted streams"
 	)]
 	pub fn parse(section: &[u8]) -> Option<Self> {
+		if section.len() > SECTION_HEADER + SECTION_LENGTH_MAX {
+			return None;
+		}
 		let header = Header::parse(section)?;
 		if section[0] != PMT_TABLE_ID || !header.current || header.number != 0 || header.last != 0 {
 			return None;

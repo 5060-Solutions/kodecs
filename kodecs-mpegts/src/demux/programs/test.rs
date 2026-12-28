@@ -5,7 +5,9 @@ use proptest::prelude::*;
 
 use crate::Pid;
 use crate::demux::Demux;
+use crate::fixture::warnings;
 use crate::health::{Errors, PidErrors};
+use crate::mux_rate::Verdict;
 use crate::packet::{TsPacket, VersionNumber};
 use crate::psi::{Association, Es, Pat, Pmt, encode_pat, encode_pmt};
 use crate::write::{NULL_PACKET, adaptation_packet, section_packets};
@@ -492,7 +494,82 @@ fn a_seeded_rate_disproved_stays_gone() {
 	}
 	assert_eq!(feed.demux.clock(CLOCK).unwrap().rate(), None);
 	feed.pcr(Pid(0x1fe), 0);
-	assert_eq!(feed.demux.clock(Pid(0x1fe)).unwrap().rate(), None);
+	let clock = feed.demux.clock(Pid(0x1fe)).unwrap();
+	assert_eq!((clock.rate(), clock.verdict()), (None, Verdict::Variable));
+}
+
+/// A window that measures a variable rate leaves the checks on arrival, as before it: packets alone
+/// time nothing, and a PCR that stops is counted.
+#[test]
+fn a_measured_variable_rate_stays_on_arrival_timing() {
+	let mut feed = Feed::new();
+	feed.pat(&[(1, PMT)]);
+	feed.pmt(PMT, 1, CLOCK, &[]);
+	for i in 0..=60 {
+		feed.now = i * 50;
+		for _ in 0..if i % 2 == 0 { 10 } else { 60 } {
+			feed.packet(NULL_PACKET);
+		}
+		feed.pcr(CLOCK, i * 50);
+	}
+	assert_eq!(feed.demux.clock(CLOCK).unwrap().verdict(), Verdict::Variable);
+	for _ in 0..10_000 {
+		feed.packet(NULL_PACKET);
+	}
+	feed.now = 3_010;
+	feed.packet(NULL_PACKET);
+	assert_eq!(feed.error(CLOCK).pcr_repetition_error, 0);
+	feed.now = 3_200;
+	feed.packet(NULL_PACKET);
+	assert_eq!(feed.error(CLOCK).pcr_repetition_error, 1);
+}
+
+/// Every damaged section is counted, but the PAT's and the PMTs' each warn once a minute, though a
+/// sender moves the PMT to another PID each time.
+#[test]
+fn damaged_tables_warn_once_a_minute() {
+	let mut feed = Feed::new();
+	let lines = warnings(|| {
+		for round in 0..3 {
+			feed.now = round * 59_999;
+			for index in 0..100 {
+				let on = Pid(0x1000 + index);
+				feed.pat(&[(1, on)]);
+				let mut bad = pmt(1, CLOCK, &[], VersionNumber::default());
+				*bad.last_mut().unwrap() ^= 1;
+				feed.table(on, &bad);
+				if index == 0 {
+					let bad = [0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xf0, 0, 0, 0, 0, 0];
+					feed.table(Pid::PAT, &bad);
+				}
+			}
+		}
+	});
+	let line =
+		|errors, suppressed| format!("dropped a PSI section with a bad CRC errors={errors} suppressed={suppressed}");
+	// The second round comes a millisecond short of the minute.
+	assert_eq!(lines, [line(1, 0), line(1, 0), line(3, 199), line(3, 1)]);
+	assert_eq!(feed.demux.crc_errors().values().sum::<u64>(), 303);
+}
+
+/// Sections damaged in the packet that warns count as left out of the next warning, all but the one
+/// it logged.
+#[test]
+fn damaged_tables_of_one_packet_are_all_accounted_for() {
+	let mut feed = Feed::new();
+	let bad = [0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xf0, 0, 0, 0, 0, 0];
+	// Three sections past the header and its pointer, then stuffing.
+	let mut packet = [0xff; crate::packet::PACKET_SIZE];
+	packet[..5].copy_from_slice(&[0x47, 0x40, 0, 0x10, 0]);
+	packet[5..5 + 3 * bad.len()].copy_from_slice(&bad.repeat(3));
+	let lines = warnings(|| {
+		feed.packet(packet);
+		feed.now = 60_000;
+		feed.table(Pid::PAT, &bad);
+	});
+	let line =
+		|errors, suppressed| format!("dropped a PSI section with a bad CRC errors={errors} suppressed={suppressed}");
+	assert_eq!(lines, [line(3, 0), line(4, 2)]);
 }
 
 /// A PMT on the PID of one program is that program's, whatever number it states.

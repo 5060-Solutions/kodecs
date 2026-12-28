@@ -3,7 +3,7 @@
 
 use super::usage::{Cap, measure};
 use super::{Input, Rng};
-use crate::mux_rate::{MAX_INTERVAL, Meter, PACKET_BITS, PCR_WRAP};
+use crate::mux_rate::{MAX_INTERVAL, Meter, PACKET_BITS, PCR_WRAP, Verdict};
 use crate::schedule::MAX_MUX_RATE;
 
 const HZ: u64 = 27_000_000;
@@ -51,7 +51,7 @@ fn run(input: &[u8]) -> bool {
 	let mut meter = Meter::measured(Some(published.into()));
 	let (mut pcr, mut packets, mut runs) = (0u64, 0u64, 0);
 	while let Some(kind) = input.u8() {
-		let before = meter.published();
+		let (before, verdict) = (meter.published(), meter.verdict());
 		if kind % 2 == 1 && runs < RUNS {
 			let Some([a, b, c, d]) = input.array() else { break };
 			let rate = (50_000 + u64::from(u32::from_le_bytes([a, b, c, 0])) * 64).min(MAX_MUX_RATE);
@@ -64,7 +64,7 @@ fn run(input: &[u8]) -> bool {
 		match kind >> 1 & 7 {
 			0 => {
 				meter.discontinuity();
-				assert_eq!(meter.published(), before, "a break changed the rate");
+				assert_eq!(meter.verdict(), verdict, "a break changed the verdict");
 				assert!(!meter.started());
 			}
 			// Backwards, or far past a gap.
@@ -78,7 +78,11 @@ fn run(input: &[u8]) -> bool {
 		}
 		let changed = meter.pcr(pcr, packets);
 		assert_eq!(changed, meter.published() != before, "a change went unreported");
-		assert_ne!(meter.published(), Some(0), "a multiplex of no rate");
+		assert_ne!(meter.verdict(), Verdict::Constant(0), "a multiplex of no rate");
+		assert!(
+			verdict == Verdict::Unmeasured || meter.verdict() != Verdict::Unmeasured,
+			"a verdict was forgotten"
+		);
 	}
 	true
 }
