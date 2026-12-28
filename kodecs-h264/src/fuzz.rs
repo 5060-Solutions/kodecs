@@ -3,12 +3,12 @@
 
 pub use crate::decode::{Memory, kernels};
 use crate::{
-	Decoder, Nalu, NaluHeader, NaluType, Parser, Picture, Pps, SliceHeader, Sps, SpsMetadata, Unit, escape,
+	Decoder, Error, Nalu, NaluHeader, NaluType, Parser, Picture, Pps, SliceHeader, Sps, SpsMetadata, Unit, escape,
 	split_annex_b, unescape,
 };
 #[cfg(feature = "encode")]
 use crate::{
-	Encoder, Error, PlaneRef,
+	Encoder, PlaneRef,
 	encode::{Config, Profile, Rate},
 };
 
@@ -30,7 +30,14 @@ pub fn stream(data: &[u8]) {
 		if nal.header.type_ == NaluType::Sps {
 			let _ = SpsMetadata::parse(&raw, MAX_BYTES);
 		}
-		match parser.parse(&raw) {
+		let parsed = parser.parse(&raw);
+		if matches!(
+			nal.header.type_,
+			NaluType::Slice | NaluType::SliceIdr | NaluType::SliceDpa
+		) {
+			header(&parser, nal, &parsed);
+		}
+		match parsed {
 			Ok(Unit::Sps(sps)) => {
 				assert_eq!(parser.sps(sps.id), Some(&sps), "the SPS is stored");
 				self::sps(&sps)
@@ -61,6 +68,29 @@ pub fn stream(data: &[u8]) {
 			}
 			Ok(Unit::Other(_)) | Err(_) => {}
 		}
+	}
+}
+
+/// Checks that a slice `parser` read straight from its payload gives the header, or the error,
+/// that unescaping the whole payload first does.
+fn header(parser: &Parser, nal: Nalu, parsed: &Result<Unit, Error>) {
+	let Ok(rbsp) = unescape(nal.payload, MAX_BYTES) else {
+		return;
+	};
+	let expected = SliceHeader::pps_id(&rbsp).and_then(|id| {
+		let pps = parser.pps(id).ok_or(Error::Missing)?;
+		let sps = parser.sps(pps.sps_id).ok_or(Error::Missing)?;
+		SliceHeader::parse(&rbsp, nal.header, sps, pps)
+	});
+	match parsed {
+		Ok(Unit::Slice { header, .. }) => assert_eq!(Ok(header), expected.as_ref(), "the slice header"),
+		// The unit is over the level of the SPS it names, whatever its header.
+		Err(Error::Budget) => {}
+		other => assert_eq!(
+			other.as_ref().err(),
+			expected.as_ref().err(),
+			"the slice header's error"
+		),
 	}
 }
 

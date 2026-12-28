@@ -50,7 +50,7 @@ fn residual_blocks_round_trip() {
 		};
 		let bits = w.len();
 		let data = reader(w);
-		let mut r = BitReader::rbsp(&data, false).unwrap();
+		let mut r = BitReader::rbsp(&data).unwrap();
 		let mut back = [0i32; 16];
 		assert_eq!(
 			cavlc::residual_block(&mut r, nc, kind, false, &mut back),
@@ -160,7 +160,7 @@ fn macroblocks_round_trip() {
 		}
 		write(&mut w, &ctx, &mb).unwrap();
 		let data = reader(w);
-		let mut r = BitReader::rbsp(&data, false).unwrap();
+		let mut r = BitReader::rbsp(&data).unwrap();
 		r.skip_bits(n % 8).unwrap();
 		let mut back = Mb::new();
 		parse(&mut r, &ctx, &mut back).unwrap();

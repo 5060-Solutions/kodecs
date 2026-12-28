@@ -6,6 +6,7 @@ macro_rules! proof {
 }
 
 mod bits;
+mod header;
 mod nal;
 mod parser;
 mod pps;

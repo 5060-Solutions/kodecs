@@ -943,7 +943,7 @@ mod tests {
 			w.se(v).unwrap();
 		}
 		let bytes = w.trailing();
-		let mut r = BitReader::rbsp(&bytes, false).unwrap();
+		let mut r = BitReader::rbsp(&bytes).unwrap();
 		for v in unsigned {
 			assert_eq!(r.read_ue(), Ok(v));
 		}

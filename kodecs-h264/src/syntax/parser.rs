@@ -6,6 +6,7 @@ use std::sync::Arc;
 use vstd::prelude::*;
 
 use super::bits::{BitReader, Error, unescape, unescape_prefix};
+use super::header::HeaderReader;
 use super::nal::{Nalu, NaluHeader, NaluType, split_annex_b};
 use super::pps::Pps;
 use super::slice::SliceHeader;
@@ -141,7 +142,8 @@ impl Parser {
 		}
 	}
 
-	/// Parses one NAL unit, without its start code, storing any parameter set it holds.
+	/// Parses one NAL unit, without its start code, storing any parameter set it holds. See
+	/// [`parse_unit`](Self::parse_unit).
 	#[cfg_attr(verus_keep_ghost, verus_spec(res =>
 		requires
 			old(self).wf(),
@@ -153,8 +155,19 @@ impl Parser {
 		self.parse_unit(unit, nal.len())
 	}
 
-	#[cfg_attr(verus_keep_ghost, verus_spec(requires old(self).wf(), nal.payload.len() < old(self).max_bytes, ensures final(self).wf(),))]
-	fn parse_unit(&mut self, nal: Nalu, raw_bytes: usize) -> Result<Unit, Error> {
+	/// Parses a NAL unit the caller already framed, storing any parameter set it holds.
+	///
+	/// `raw_bytes` counts what the unit took in its stream, transport padding included, toward
+	/// the budget.
+	///
+	/// A slice is read only as far as its header, so damage in the slice data, including a byte
+	/// sequence 7.4.1 forbids, is left for the decoder to find. The bytes of a [`Unit::Other`]
+	/// aren't checked at all.
+	#[cfg_attr(verus_keep_ghost, verus_spec(requires old(self).wf(), ensures final(self).wf(),))]
+	pub fn parse_unit(&mut self, nal: Nalu, raw_bytes: usize) -> Result<Unit, Error> {
+		if raw_bytes > self.max_bytes || nal.payload.len() >= self.max_bytes {
+			return Err(Error::Budget);
+		}
 		match nal.header.type_ {
 			// A parameter set that fails to parse takes out the one of its id, so the units
 			// naming it fail instead of using what the stream replaced.
@@ -181,13 +194,12 @@ impl Parser {
 			// Data partitions B and C (Extended profile) and the MVC and SVC extensions, whose
 			// headers start differently: refused before reading a PPS id they don't hold there.
 			NaluType::SliceDpb | NaluType::SliceDpc | NaluType::SliceExt | NaluType::SliceDepth => {
-				unescape(nal.payload, self.max_bytes)?;
 				Err(Error::Unsupported)
 			}
 			// Partition A starts with the slice header.
 			NaluType::Slice | NaluType::SliceIdr | NaluType::SliceDpa => {
-				let rbsp = unescape(nal.payload, self.max_bytes)?;
-				let pps_id = SliceHeader::pps_id(rbsp.as_slice())?;
+				let reader = HeaderReader::ebsp(nal.payload)?;
+				let pps_id = SliceHeader::read_pps_id(reader)?;
 				let pps = match &self.pps[pps_id as usize] {
 					Some(StoredPps { parsed: Some(pps), .. }) => pps,
 					_ => return Err(Error::Missing),
@@ -196,17 +208,14 @@ impl Parser {
 					Some(sps) if raw_bytes > sps.limits.max_nal_bytes => Err(Error::Budget),
 					Some(sps) => Ok(Unit::Slice {
 						nal: nal.header,
-						header: SliceHeader::parse(rbsp.as_slice(), nal.header, sps, pps)?,
+						header: SliceHeader::read(reader, nal.header, sps, pps)?,
 						sps: Arc::clone(sps),
 						pps: Arc::clone(pps),
 					}),
 					None => Err(Error::Missing),
 				}
 			}
-			other => {
-				unescape(nal.payload, self.max_bytes)?;
-				Ok(Unit::Other(other))
-			}
+			other => Ok(Unit::Other(other)),
 		}
 	}
 
@@ -559,5 +568,68 @@ mod tests {
 			assert_eq!(parser.sps(0).map(|s| &**s), Some(&sps));
 			assert_eq!(parser.pps(0).map(|p| &**p), Some(&pps));
 		}
+	}
+
+	/// A slice is read only as far as its header: a sequence 7.4.1 forbids there fails, and one
+	/// in the slice data is the decoder's to find.
+	#[test]
+	fn slice_data_is_left_to_the_decoder() {
+		let (mut parser, sps, pps) = active();
+		let intact = slice(&sps, &pps);
+		let expected = parser.parse(&intact).unwrap();
+		for data in [
+			&[0, 0, 0, 1][..],
+			&[0, 0, 1],
+			&[0, 0, 2, 0x80],
+			&[0, 0, 3, 4],
+			&[0, 0, 3, 0, 0, 3],
+		] {
+			assert_eq!(parser.parse(&[&intact[..], data].concat()).as_ref(), Ok(&expected));
+		}
+		for bad in [&[0, 0, 0, 0x80][..], &[0, 0, 1], &[0, 0, 2, 0x80], &[0, 0, 3, 4]] {
+			for at in 1..3 {
+				assert_eq!(parser.parse(&[&intact[..at], bad].concat()), Err(Error::Range));
+			}
+		}
+		// Units the parser doesn't read are not checked.
+		for (type_, expected) in [
+			(NaluType::Sei, Ok(Unit::Other(NaluType::Sei))),
+			(NaluType::SliceExt, Err(Error::Unsupported)),
+		] {
+			assert_eq!(parser.parse(&[type_.value(), 0, 0, 2]), expected);
+		}
+	}
+
+	/// A unit framed elsewhere is charged for its padding, against the parser's budget and then
+	/// against the level of the SPS its slice uses.
+	#[test]
+	fn a_framed_unit_is_charged_its_raw_size() {
+		let mut parser = Parser::new(1 << 24);
+		// Two sequences whose levels bound their slices differently.
+		let [low, high] = [(0, Level::L1), (1, Level::L4)].map(|(id, level)| {
+			let sps = SpsBuilder::new(Profile::High, level)
+				.id(id)
+				.resolution(64, 64)
+				.build()
+				.unwrap();
+			let pps = PpsBuilder::new(&sps).id(id).build().unwrap();
+			assert_eq!(stored(parser.parse(&nal(|out| sps.write(3, out).unwrap()))), Some(id));
+			assert_eq!(stored(parser.parse(&nal(|out| pps.write(3, out).unwrap()))), Some(id));
+			(sps.limits.max_nal_bytes, slice(&sps, &pps))
+		});
+		assert!(low.0 < high.0);
+		assert_eq!(parser.max_nal_bytes(), high.0);
+		for (budget, written) in [low, high] {
+			let nal = Nalu::new(&written, usize::MAX).unwrap();
+			assert!(matches!(parser.parse_unit(nal, budget), Ok(Unit::Slice { .. })));
+			assert_eq!(parser.parse_unit(nal, budget + 1), Err(Error::Budget));
+		}
+		// Understating the size doesn't lift the budget.
+		let long = vec![0x80; parser.max_nal_bytes()];
+		let long = Nalu {
+			header: IDR,
+			payload: &long,
+		};
+		assert_eq!(parser.parse_unit(long, 0), Err(Error::Budget));
 	}
 }

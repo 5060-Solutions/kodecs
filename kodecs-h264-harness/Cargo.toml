@@ -25,5 +25,9 @@ swole = "0.3.0"
 name = "kernels"
 harness = false
 
+[[bench]]
+name = "parser"
+harness = false
+
 [lints]
 workspace = true

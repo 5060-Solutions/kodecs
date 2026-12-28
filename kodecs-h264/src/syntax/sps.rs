@@ -709,7 +709,7 @@ impl SpsMetadata {
 		}
 		let (rbsp, status) = super::bits::unescape_prefix(unit.payload);
 		let reader = match status {
-			Ok(()) => BitReader::rbsp(&rbsp, false),
+			Ok(()) => BitReader::rbsp(&rbsp),
 			Err(err) => Err(err),
 		};
 		let (mut r, tail) = match reader {
@@ -865,7 +865,7 @@ impl Sps {
 			res matches Ok(sps) ==> sps.wf(),
 	))]
 	pub(super) fn from_rbsp(rbsp: &[u8]) -> Result<Sps, Error> {
-		let mut reader = BitReader::rbsp(rbsp, false)?;
+		let mut reader = BitReader::rbsp(rbsp)?;
 		let (profile, constraint_flags, level) = profile_level(&mut reader)?;
 		let limits = match Limits::new(profile, constraint_flags & 0x10 != 0, level) {
 			Ok(limits) => limits,

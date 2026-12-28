@@ -614,7 +614,7 @@ fn skip_and_pan() {
 		panic!("missing slice");
 	};
 	fn data((rbsp, offset): &(Vec<u8>, usize)) -> BitReader<'_> {
-		let mut bits = BitReader::rbsp(rbsp, true).unwrap();
+		let mut bits = BitReader::rbsp(rbsp).unwrap();
 		bits.skip_bits(*offset).unwrap();
 		bits
 	}

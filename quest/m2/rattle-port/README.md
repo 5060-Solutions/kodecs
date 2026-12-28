@@ -77,7 +77,7 @@ Decided 2026-12-27 (maintainer, `/quest-plan` first-principles strategic audit):
   `rattle-port/*`**: unblock the seven non-H.265 quests
   ([kodecs-h264-api-spike.md](/quest/m2/kodecs-h264-api-spike.md),
   [kodecs-h264-encoder-speed.md](/quest/m2/kodecs-h264-encoder-speed.md),
-  [h264-streaming-slice-header.md](/quest/m2/h264-streaming-slice-header.md),
+  h264-streaming-slice-header.md,
   [kodecs-rtmp-throughput.md](/quest/m2/kodecs-rtmp-throughput.md),
   kodecs-srt-zero-copy-ring.md,
   [unify-video-poc-and-au-framing-in-codec-crates.md](/quest/m2/unify-video-poc-and-au-framing-in-codec-crates.md),

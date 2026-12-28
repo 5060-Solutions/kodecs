@@ -117,32 +117,23 @@ impl<'a> BitReader<'a> {
 		Ok(())
 	}
 
-	/// Reads `rbsp`, refusing one without a stop bit. Only a slice's RBSP may end in zero
-	/// bytes, its `cabac_zero_word`s (7.3.2.10).
+	/// Reads `rbsp`, refusing one without a stop bit. Only a slice's RBSP, which
+	/// `HeaderReader` reads, may end in zero bytes.
 	#[cfg_attr(verus_keep_ghost, verus_spec(r =>
 		ensures
 			r matches Ok(reader) ==> reader.wf(),
 	))]
-	pub(crate) fn rbsp(rbsp: &'a [u8], slice: bool) -> Result<Self, Error> {
+	pub(crate) fn rbsp(rbsp: &'a [u8]) -> Result<Self, Error> {
 		if rbsp.len() > usize::MAX / 8 {
 			return Err(Error::Range);
 		}
-		if !slice && !rbsp.is_empty() && rbsp[rbsp.len() - 1] == 0 {
-			return Err(Error::Range);
-		}
-		let mut n = rbsp.len();
-		#[cfg_attr(verus_keep_ghost, verus_spec(
-			invariant
-				n <= rbsp.len(),
-			decreases n,
-		))]
-		while n > 0 && rbsp[n - 1] == 0 {
-			n -= 1;
-		}
-		if n == 0 {
+		if rbsp.is_empty() {
 			return Err(Error::NoStopBit);
 		}
-		let last = rbsp[n - 1];
+		let last = rbsp[rbsp.len() - 1];
+		if last == 0 {
+			return Err(Error::Range);
+		}
 		let mut zeros: u8 = 0;
 		#[cfg_attr(verus_keep_ghost, verus_spec(
 			invariant
@@ -155,7 +146,7 @@ impl<'a> BitReader<'a> {
 		Ok(BitReader {
 			data: rbsp,
 			pos: 0,
-			end: (n - 1) * 8 + (7 - zeros as usize),
+			end: (rbsp.len() - 1) * 8 + (7 - zeros as usize),
 		})
 	}
 
@@ -514,9 +505,9 @@ fn cavlc_lookahead_at_every_alignment_and_stop_bit() {
 		let mut bytes = [0x97, 0x2e, 0x45, 0xc3, 0xa4, 0x5b];
 		let stop = 0x80 >> (end % 8);
 		bytes[end / 8] = (bytes[end / 8] & !(stop - 1)) | stop;
-		let mut reader = BitReader::rbsp(&bytes[..=end / 8], false).unwrap();
+		let mut reader = BitReader::rbsp(&bytes[..=end / 8]).unwrap();
 		for pos in 0..=end {
-			let mut reference = BitReader::rbsp(&bytes[..=end / 8], false).unwrap();
+			let mut reference = BitReader::rbsp(&bytes[..=end / 8]).unwrap();
 			reference.skip_bits(pos).unwrap();
 			let expected = (0..16).fold(0u32, |value, _| {
 				(value << 1) | u32::from(reference.read_bit().unwrap_or(false))

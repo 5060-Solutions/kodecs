@@ -3,7 +3,8 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use super::bits::{BitReader, Error};
+use super::bits::Error;
+use super::header::HeaderReader;
 use super::nal::{NaluHeader, NaluType};
 use super::pps::Pps;
 use super::sps::{PicOrderCnt, Sps};
@@ -189,7 +190,12 @@ impl SliceHeader {
 impl SliceHeader {
 	/// Reads the PPS id, to find the parameter sets a slice header needs before parsing the rest.
 	pub fn pps_id(rbsp: &[u8]) -> Result<u8, Error> {
-		let mut reader = BitReader::rbsp(rbsp, true)?;
+		Self::read_pps_id(HeaderReader::rbsp(rbsp)?)
+	}
+
+	/// Reads the PPS id as [`pps_id`](Self::pps_id) does, from the start of a slice.
+	#[cfg_attr(verus_keep_ghost, verus_spec(requires reader.wf(),))]
+	pub(super) fn read_pps_id(mut reader: HeaderReader) -> Result<u8, Error> {
 		reader.read_ue()?;
 		reader.read_ue_max(9)?;
 		Ok(reader.read_ue_max(255)? as u8)
@@ -205,13 +211,26 @@ impl SliceHeader {
 			res matches Ok(h) ==> h.wf(sps),
 	))]
 	pub(crate) fn parse(rbsp: &[u8], nal: NaluHeader, sps: &Sps, pps: &Pps) -> Result<SliceHeader, Error> {
+		Self::read(HeaderReader::rbsp(rbsp)?, nal, sps, pps)
+	}
+
+	/// Parses a slice header as [`parse`](Self::parse) does, from the start of a slice, leaving
+	/// the slice data unread.
+	#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+		requires
+			reader.wf(),
+			sps.wf(),
+			pps.wf(),
+		ensures
+			res matches Ok(h) ==> h.wf(sps),
+	))]
+	pub(super) fn read(mut reader: HeaderReader, nal: NaluHeader, sps: &Sps, pps: &Pps) -> Result<SliceHeader, Error> {
 		let idr = match nal.type_ {
 			NaluType::Slice | NaluType::SliceDpa => false,
 			NaluType::SliceIdr => true,
 			// Partitions B and C, which hold no header, and the MVC and SVC extensions.
 			_ => return Err(Error::Unsupported),
 		};
-		let mut reader = BitReader::rbsp(rbsp, true)?;
 		let r = &mut reader;
 		proof! {
 			sps.lemma_dpb_bounded();
@@ -418,7 +437,7 @@ impl SliceHeader {
 		final(r).wf(),
 		res matches Ok(Some(m)) ==> m.len() <= active,
 ))]
-fn modifications(r: &mut BitReader, active: u8, max_pic_num: u32) -> Result<Option<Vec<Modification>>, Error> {
+fn modifications(r: &mut HeaderReader, active: u8, max_pic_num: u32) -> Result<Option<Vec<Modification>>, Error> {
 	if !r.flag()? {
 		return Ok(None);
 	}
@@ -458,7 +477,7 @@ fn modifications(r: &mut BitReader, active: u8, max_pic_num: u32) -> Result<Opti
 	ensures
 		final(r).wf(),
 ))]
-fn weight(r: &mut BitReader, luma_log2_denom: u8, chroma_log2_denom: u8, chroma: bool) -> Result<Weight, Error> {
+fn weight(r: &mut HeaderReader, luma_log2_denom: u8, chroma_log2_denom: u8, chroma: bool) -> Result<Weight, Error> {
 	let mut w = Weight {
 		luma_weight: 1i32 << luma_log2_denom,
 		luma_offset: 0,
@@ -492,7 +511,7 @@ fn weight(r: &mut BitReader, luma_log2_denom: u8, chroma_log2_denom: u8, chroma:
 		res matches Ok(v) ==> v.len() == count,
 ))]
 fn weights(
-	r: &mut BitReader,
+	r: &mut HeaderReader,
 	count: u8,
 	luma_log2_denom: u8,
 	chroma_log2_denom: u8,
@@ -525,7 +544,7 @@ fn weights(
 		final(r).wf(),
 		res matches Ok(t) ==> t.l0.len() == l0 && t.l1.len() <= l1,
 ))]
-fn weight_table(r: &mut BitReader, l0: u8, l1: u8, chroma: bool) -> Result<WeightTable, Error> {
+fn weight_table(r: &mut HeaderReader, l0: u8, l1: u8, chroma: bool) -> Result<WeightTable, Error> {
 	let luma_log2_denom = r.read_ue_max(7)? as u8;
 	let chroma_log2_denom = if chroma { r.read_ue_max(7)? as u8 } else { 0 };
 	let l0 = weights(r, l0, luma_log2_denom, chroma_log2_denom, chroma)?;
@@ -547,7 +566,7 @@ fn weight_table(r: &mut BitReader, l0: u8, l1: u8, chroma: bool) -> Result<Weigh
 		final(r).wf(),
 		res matches Ok(Marking::Adaptive(ops)) ==> ops.len() <= 4 * max_num_ref_frames + 3,
 ))]
-fn marking(r: &mut BitReader, idr: bool, max_num_ref_frames: u8, field: bool) -> Result<Marking, Error> {
+fn marking(r: &mut HeaderReader, idr: bool, max_num_ref_frames: u8, field: bool) -> Result<Marking, Error> {
 	if idr {
 		let no_output_of_prior_pics = r.flag()?;
 		return Ok(Marking::Idr(no_output_of_prior_pics, r.flag()?));
@@ -607,7 +626,7 @@ fn marking(r: &mut BitReader, idr: bool, max_num_ref_frames: u8, field: bool) ->
 	ensures
 		final(r).wf(),
 ))]
-fn long_term_frame_idx(r: &mut BitReader, max_num_ref_frames: u8) -> Result<u32, Error> {
+fn long_term_frame_idx(r: &mut HeaderReader, max_num_ref_frames: u8) -> Result<u32, Error> {
 	let idx = r.read_ue()?;
 	if idx >= max_num_ref_frames as u32 {
 		return Err(Error::Range);

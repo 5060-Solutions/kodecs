@@ -941,11 +941,10 @@ impl H264 {
 
 	fn next_slice<'a>(&mut self, stream: &mut &'a [u8]) -> anyhow::Result<Option<Slice<'a>>> {
 		loop {
-			let before = *stream;
-			let Some(nalu) = next_nalu(stream, self.parser.max_nal_bytes())? else {
+			let Some(framed) = next_nalu(stream, self.parser.max_nal_bytes())? else {
 				return Ok(None);
 			};
-			let nal = nalu.header;
+			let nal = framed.nalu.header;
 			match nal.type_ {
 				NaluType::Sps | NaluType::Pps | NaluType::Slice | NaluType::SliceIdr => {}
 				NaluType::SliceDpa => {
@@ -960,13 +959,12 @@ impl H264 {
 				}
 			}
 
-			// The parser frames the unit as sent again, charging its whole Annex B length,
-			// padding and leading zeros included, against the SPS it refers to. It stores every
-			// SPS it reads, in scope or not, so its budget follows the stream; a malformed SPS or
-			// PPS evicts the stored set of its id, so the slices meant for its replacement fail.
-			let mut sent = &before[..before.len() - stream.len()];
-			let unit = match self.parser.next(&mut sent) {
-				Ok(unit) => unit.expect("the unit framed above"),
+			// The parser charges the unit's whole Annex B length, padding and leading zeros
+			// included, against the SPS it refers to. It stores every SPS it reads, in scope or
+			// not, so its budget follows the stream; a malformed SPS or PPS evicts the stored set
+			// of its id, so the slices meant for its replacement fail.
+			let unit = match self.parser.parse_unit(framed.nalu, framed.raw_bytes) {
+				Ok(unit) => unit,
 				Err(e) => {
 					if nal.type_ == NaluType::SliceIdr {
 						self.abandon_idr(None);
@@ -988,14 +986,12 @@ impl H264 {
 			if header.redundant_pic_cnt > 0 {
 				continue;
 			}
-			// The NAL unit from its header byte, before the padding.
-			let start = nalu.payload.as_ptr() as usize - before.as_ptr() as usize - 1;
 			return Ok(Some(Slice {
 				header,
 				sps,
 				pps,
 				nal,
-				data: &before[start..start + 1 + nalu.payload.len()],
+				data: framed.data,
 			}));
 		}
 	}
@@ -2645,15 +2641,29 @@ fn build_slice_param(
 	}
 }
 
+/// A NAL unit split off an Annex B stream.
+struct Framed<'a> {
+	nalu: Nalu<'a>,
+	/// The unit from its header byte, before the padding.
+	data: &'a [u8],
+	/// What the unit took in the stream less its start code: leading zeros, `data`, and padding.
+	raw_bytes: usize,
+}
+
 /// Takes the next non-empty Annex B unit. Unlike `Nalu::next`, a header that breaks the spec is
 /// an error rather than skipped, since it may have been a replacement parameter set.
-fn next_nalu<'a>(stream: &mut &'a [u8], max_bytes: usize) -> anyhow::Result<Option<Nalu<'a>>> {
+fn next_nalu<'a>(stream: &mut &'a [u8], max_bytes: usize) -> anyhow::Result<Option<Framed<'a>>> {
 	loop {
-		let Some(raw) = kodecs_h264::split_annex_b(stream, max_bytes).context("frame a NAL unit")? else {
+		let before = stream.len();
+		let Some(data) = kodecs_h264::split_annex_b(stream, max_bytes).context("frame a NAL unit")? else {
 			return Ok(None);
 		};
-		if !raw.is_empty() {
-			return Ok(Some(Nalu::new(raw, max_bytes).context("parse a NAL unit header")?));
+		if !data.is_empty() {
+			return Ok(Some(Framed {
+				nalu: Nalu::new(data, max_bytes).context("parse a NAL unit header")?,
+				data,
+				raw_bytes: before - stream.len() - 3,
+			}));
 		}
 	}
 }
@@ -2674,11 +2684,13 @@ mod tests {
 	/// the last unit, where no later unit would trip the parser.
 	#[test]
 	fn a_malformed_header_is_an_error() {
-		// An empty unit, an access unit delimiter, then an SPS with nal_ref_idc 0 (7.4.1).
+		// An empty unit, an access unit delimiter with a zero byte of padding, then an SPS with
+		// nal_ref_idc 0 (7.4.1).
 		let bytes = [0, 0, 1, 0, 0, 0, 1, 0x09, 0x10, 0, 0, 0, 1, 0x07, 0x42, 0x00, 0x1e];
 		let mut stream = &bytes[..];
-		let nalu = next_nalu(&mut stream, usize::MAX).unwrap().expect("a unit");
-		assert_eq!(nalu.header.type_, NaluType::AuDelimiter);
+		let framed = next_nalu(&mut stream, usize::MAX).unwrap().expect("a unit");
+		assert_eq!(framed.nalu.header.type_, NaluType::AuDelimiter);
+		assert_eq!((framed.data, framed.raw_bytes), (&[0x09, 0x10][..], 3));
 		assert!(next_nalu(&mut stream, usize::MAX).is_err());
 		assert!(next_nalu(&mut stream, usize::MAX).unwrap().is_none());
 	}

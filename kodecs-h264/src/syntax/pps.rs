@@ -73,7 +73,7 @@ impl Pps {
 			res matches Ok((_, sps_id)) ==> sps_id <= 31,
 	))]
 	pub fn ids(rbsp: &[u8]) -> Result<(u8, u8), Error> {
-		let mut reader = BitReader::rbsp(rbsp, false)?;
+		let mut reader = BitReader::rbsp(rbsp)?;
 		let id = reader.read_ue_max(255)? as u8;
 		let sps_id = reader.read_ue_max(31)? as u8;
 		Ok((id, sps_id))
@@ -87,7 +87,7 @@ impl Pps {
 			res matches Ok(pps) ==> pps.wf() && pps.sps_id == sps.id,
 	))]
 	pub(super) fn parse(rbsp: &[u8], sps: &Sps) -> Result<Pps, Error> {
-		let mut reader = BitReader::rbsp(rbsp, false)?;
+		let mut reader = BitReader::rbsp(rbsp)?;
 		let r = &mut reader;
 		let id = r.read_ue_max(255)? as u8;
 		let sps_id = r.read_ue_max(31)? as u8;
