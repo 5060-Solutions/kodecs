@@ -1,0 +1,158 @@
+//! Suppresses steady noise in each 16 kHz band, by a gain for each bin of 100 Hz.
+//!
+//! Blocks of five milliseconds overlap by half under the square root of a Hann window, both before the
+//! transform and after its inverse. That adds a block of delay, and equal gains reconstruct the input.
+//!
+//! The noise estimate moves by how unlikely speech is in a bin (Gerkmann and Hendriks, "Unbiased MMSE-based
+//! noise power estimation with low complexity and low tracking delay", 2012), so it needs no pause and
+//! follows noise that gets louder. The gain is a Wiener filter over a decision-directed ratio of speech to
+//! noise (Ephraim and Malah, 1984), which keeps lone bins from flickering as musical noise.
+
+use crate::bank::settle;
+use crate::fft::{SILENT, Spectrum, forward, inverse};
+use crate::lanes::{VECTORS, load, real, sample, splat, store, total};
+use crate::turns::WINDOW;
+use std::simd::{num::*, prelude::*};
+
+/// The logarithm of the gain that full strength may go down to, which is -24 dB.
+const DEPTH: f32 = 2.763;
+/// How much of the last output counts for the ratio of speech to noise.
+const MEMORY: f32 = 0.98;
+/// A share of its two neighbors in the power of a bin steadies the decision on speech.
+const NEAR: f32 = 0.25;
+/// Speech is as likely as not to be there, and is 15 dB above the noise when it is. These are the odds
+/// against it in a bin that is silent, and how much of the ratio to the noise counts.
+const ODDS: f32 = 32.62;
+const RISE: f32 = 0.9693;
+/// Nothing is certain about a ratio beyond this, and larger ones could overflow.
+const MOST: f32 = 64.0;
+/// A bin that has been speech for about a second is steady, and then the noise estimate takes at least
+/// `DOUBT` of it for noise.
+const PATIENCE: f32 = 0.98;
+const CERTAIN: f32 = 0.99;
+const DOUBT: f32 = 0.02;
+/// How much of the noise estimate a block keeps.
+const KEEP: f32 = 0.95;
+/// A block with less energy than this is muted, far below the rounding of 16-bit samples (5e-7).
+const MUTED: f32 = 1e-8;
+/// Keeps powers from decaying to subnormals.
+const LEAST: f32 = 1e-20;
+
+#[derive(Clone, Copy, Drop)]
+struct Band {
+    /// The last block of input, and the second half of the last output.
+    last: [f32; 80],
+    tail: [f32; 80],
+    /// The power of the noise, how likely speech has been, and the power of the last output.
+    noise: [f32; 88],
+    likely: [f32; 88],
+    clean: [f32; 88],
+}
+
+const START: Band = Band {
+    last: [0.0; 80], tail: [0.0; 80], noise: [0.0; 88], likely: [0.0; 88], clean: [0.0; 88],
+};
+
+/// exp(-x) for x from 0 to 64, as (1 + y + y²/2)^-64 for y = x/64. Within 0.1% up to 3, and it goes down
+/// all the way, which is all that the likelihood needs.
+#[inline(always)]
+fn fade(x: f32x8) -> f32x8 {
+    let y = x * splat(0.015625);
+    let mut power = splat(1.0) + y + y * y * splat(0.5);
+    for _ in 0..6_usize { power = power * power; }
+    splat(1.0) / power
+}
+
+impl Band {
+    /// Follow the noise with the powers of a block.
+    fn listen(&mut self, power: &[f32; 88]) {
+        // Real signals have mirrored spectra, so the first and last bin have the same neighbor twice.
+        let mut padded = [0.0; 104];
+        padded[8..96].copy_from_slice(power);
+        padded[7] = power[1];
+        padded[89] = power[79];
+        for i in 0..VECTORS {
+            let own = load(power, 8 * i);
+            let near = load(&padded, 8 * i + 7) + load(&padded, 8 * i + 9);
+            let old = load(&self.noise, 8 * i) + splat(LEAST);
+            let ratio = ((own * splat(1.0 - 2.0 * NEAR) + near * splat(NEAR)) / old).simd_min(splat(MOST));
+            let speech = splat(1.0) / (splat(1.0) + splat(ODDS) * fade(ratio * splat(RISE)));
+            let likely = load(&self.likely, 8 * i) * splat(PATIENCE) + speech * splat(1.0 - PATIENCE);
+            store(&mut self.likely, 8 * i, likely);
+            let doubt = ((likely - splat(CERTAIN)) * splat(4.0)).simd_max(splat(0.0)).simd_min(splat(DOUBT));
+            let speech = speech.simd_min(splat(1.0) - doubt);
+            let heard = own + (old - own) * speech;
+            store(&mut self.noise, 8 * i, old * splat(KEEP) + heard * splat(1.0 - KEEP));
+        }
+    }
+
+    /// Replace a block by the one before it, without its noise. No gain is below `least`.
+    fn suppress(&mut self, block: &mut [f32; 80], least: f32x8) {
+        let mut samples = [0.0; 160];
+        for i in 0..10_usize {
+            store(&mut samples, 8 * i, load(&self.last, 8 * i) * load(&WINDOW, 8 * i));
+            store(&mut samples, 80 + 8 * i, load(block, 8 * i) * load(&WINDOW, 80 + 8 * i));
+        }
+        self.last = *block;
+        let spectrum = forward(&samples);
+        let mut power = [0.0; 88];
+        let mut sum = splat(0.0);
+        for i in 0..VECTORS {
+            let (re, im) = (load(&spectrum.re, 8 * i), load(&spectrum.im, 8 * i));
+            let own = re * re + im * im;
+            store(&mut power, 8 * i, own);
+            sum = sum + own;
+        }
+        // The noise is still there once a microphone is no longer muted.
+        if total(sum) > MUTED { self.listen(&power); }
+
+        let mut output = SILENT;
+        for i in 0..VECTORS {
+            let own = load(&power, 8 * i);
+            let noise = load(&self.noise, 8 * i) + splat(LEAST);
+            let excess = (own / noise - splat(1.0)).simd_max(splat(0.0));
+            let ratio = load(&self.clean, 8 * i) / noise * splat(MEMORY) + excess * splat(1.0 - MEMORY);
+            // One minus the noise's share is exactly one without noise.
+            let gain = (splat(1.0) - splat(1.0) / (ratio + splat(1.0))).simd_max(least);
+            store(&mut self.clean, 8 * i, gain * gain * own);
+            store(&mut output.re, 8 * i, load(&spectrum.re, 8 * i) * gain);
+            store(&mut output.im, 8 * i, load(&spectrum.im, 8 * i) * gain);
+        }
+        let samples = inverse(&output);
+        for i in 0..10_usize {
+            store(block, 8 * i, load(&self.tail, 8 * i) + load(&samples, 8 * i) * load(&WINDOW, 8 * i));
+            store(&mut self.tail, 8 * i, load(&samples, 80 + 8 * i) * load(&WINDOW, 80 + 8 * i));
+        }
+        // The transforms leave specks of rounding, which synthesis would scale to subnormals.
+        for i in 0..80_usize { block[i] = sample(settle(real(block[i]))); }
+    }
+}
+
+/// What one channel remembers.
+#[derive(Clone, Copy, Drop)]
+pub struct Suppressor {
+    bands: [Band; 3],
+}
+
+impl Suppressor {
+    /// Start with silence, and with no noise.
+    pub fn new() -> Suppressor { Suppressor { bands: [START; 3] } }
+
+    /// Suppress noise in the bands of ten milliseconds, 160 samples each, by up to 24 dB times `strength`.
+    /// The output is five milliseconds late, whatever the strength.
+    pub fn suppress(&mut self, bands: &mut [f32], strength: f32) -> bool {
+        let n = bands.len();
+        if n != 160 && n != 320 && n != 480 { return false; }
+        let least = fade(splat(strength) * splat(DEPTH));
+        for i in 0..6_usize {
+            let at = 80 * i;
+            if at + 80 <= n {
+                let mut block = [0.0; 80];
+                block.copy_from_slice(&bands[at..at + 80]);
+                self.bands[i / 2].suppress(&mut block, least);
+                bands[at..at + 80].copy_from_slice(&block);
+            }
+        }
+        true
+    }
+}

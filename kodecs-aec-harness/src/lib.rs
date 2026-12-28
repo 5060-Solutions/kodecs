@@ -3,7 +3,7 @@
 
 pub mod scene;
 
-use kodecs_aec::{AudioProcessor, BandSplitter, Error, FrameRate, Limiter, Resampler, Stream};
+use kodecs_aec::{Agc2, AudioProcessor, BandSplitter, Error, FrameRate, Limiter, NoiseSuppressor, Resampler, Stream};
 
 fn samples(data: &[u8]) -> (FrameRate, [f32; 480]) {
 	let rate = match data.first().copied().unwrap_or(0) % 3 {
@@ -140,5 +140,49 @@ pub fn aec_cancel(data: &[u8]) {
 				assert_eq!(a.to_bits(), b.to_bits());
 			}
 		}
+	}
+}
+
+/// Run noise suppression and AGC2 over a second. After the rate and one frame of raw samples, each byte
+/// scales that frame once, so that levels, speech and silence alternate.
+pub fn aec_ns_agc2(data: &[u8]) {
+	let (rate, input) = samples(data);
+	let n = rate.frame_samples();
+	let input = &input[..n];
+	let mut suppressor = NoiseSuppressor::new();
+	let mut agc = Agc2::new();
+	let mut bands = input.to_vec();
+	let mut left = input.to_vec();
+	let result = suppressor.process(&mut bands);
+	assert_eq!(result, agc.process(&mut [&mut left]));
+	if let Some(sample) = input.iter().find(|x| !x.is_finite() || x.abs() > 65536.0) {
+		let error = if sample.is_finite() {
+			Error::OutOfRange
+		} else {
+			Error::NonFinite
+		};
+		assert_eq!(result, Err(error));
+		// Neither may have touched its input. NaN differs from itself, so compare bits.
+		for output in [&bands, &left] {
+			assert!(output.iter().zip(input).all(|(a, b)| a.to_bits() == b.to_bits()));
+		}
+		return;
+	}
+	result.unwrap();
+	let scales = data.get(1 + 4 * n..).unwrap_or_default();
+	for i in 0..100 {
+		let scale = scales
+			.get(i % scales.len().max(1))
+			.map_or(1.0, |byte| f32::from(*byte) / 255.0);
+		for ((x, y), z) in bands.iter_mut().zip(&mut left).zip(input) {
+			*x = z * scale;
+			*y = *x;
+		}
+		suppressor.process(&mut bands).unwrap();
+		// Gains between neighboring bins add up to little more than the input.
+		assert!(bands.iter().all(|x| x.abs() <= 4.0 * 65536.0));
+		let mut right = bands.iter().map(|x| x.clamp(-65536.0, 65536.0)).collect::<Vec<_>>();
+		agc.process(&mut [&mut left, &mut right]).unwrap();
+		assert!(left.iter().chain(&right).all(|x| x.abs() <= 4.001 * 65536.0));
 	}
 }

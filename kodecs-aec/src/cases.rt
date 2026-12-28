@@ -1,10 +1,12 @@
 //! Hash each sample's bits for differential execution of the translated code.
 use crate::adapt::Path;
+use crate::agc2::Controller;
 use crate::align::Aligner;
 use crate::bank::{analyze, synthesize};
 use crate::echo::{Canceller, clips};
 use crate::limiter::limit;
 use crate::lanes::{real, sample};
+use crate::ns::Suppressor;
 use crate::render::Render;
 use crate::resample::resample;
 
@@ -92,6 +94,32 @@ pub fn echo(bytes: &[u8]) -> u64 {
         if !canceller.cancel(&mut paths, &renders, &mut bands[..n], byte & 8 != 0 || clips(&lows[0])) { return 0; }
         let levels = canceller.levels();
         hash = mix(mix(hash, &bands), &[levels.capture, levels.residual, levels.echo, levels.render]);
+    }
+    hash
+}
+
+/// Each byte is a frame of noise, whose two low bits pick the number of bands. The others make it loud
+/// (4), silent (8), as loud as the suppressor takes (16) or as good as silent (32), take away one channel
+/// (64), or turn off suppression (128).
+pub fn voice(bytes: &[u8]) -> u64 {
+    let mut suppressor = Suppressor::new();
+    let mut controller = Controller::new();
+    let mut seed = 1_u32;
+    let mut hash = 7_u64;
+    for &byte in bytes {
+        let n = match byte & 3 { 0 => 160, 1 => 320, _ => 480 };
+        let size = if byte & 8 != 0 { 0.0_f32 } else if byte & 16 != 0 { 65536.0 } else if byte & 32 != 0 { 1e-19 }
+            else if byte & 4 != 0 { 0.25 } else { 0.001 };
+        let mut bands = [0.0_f32; 480];
+        for x in bands.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *x = sample((real(f32::from_bits(seed >> 9 | 0x4000_0000)) - 3.0) * real(size));
+        }
+        let mut other = bands;
+        if !suppressor.suppress(&mut bands[..n], if byte & 128 != 0 { 0.0 } else { 0.75 }) { return 0; }
+        let m = if byte & 64 != 0 { 0 } else { n };
+        if !controller.level(&mut bands[..n], &mut other[..m], 0.125) { return 0; }
+        hash = mix(mix(hash, &bands), &other);
     }
     hash
 }

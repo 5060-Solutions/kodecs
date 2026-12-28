@@ -3,6 +3,7 @@
 #![never_panics]
 
 pub mod adapt;
+pub mod agc2;
 pub mod align;
 pub mod bank;
 pub mod cases;
@@ -10,6 +11,7 @@ pub mod echo;
 mod fft;
 mod lanes;
 pub mod limiter;
+pub mod ns;
 pub mod render;
 pub mod resample;
 mod suppress;
@@ -17,5 +19,5 @@ mod taps;
 mod turns;
 
 fn main() -> u8 {
-    if cases::quantum(&[0, 1, 2]) == 0 || cases::echo(&[0, 1, 2]) == 0 { 1 } else { 0 }
+    if cases::quantum(&[0, 1, 2]) == 0 || cases::echo(&[0, 1, 2]) == 0 || cases::voice(&[0, 1, 2]) == 0 { 1 } else { 0 }
 }

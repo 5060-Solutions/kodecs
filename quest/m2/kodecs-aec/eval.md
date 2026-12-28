@@ -81,10 +81,6 @@ maintainer keep verdict.
 
 - linux - `just ci`, `kodecs-aec-harness`, and `wasm32` evaluation run on Linux
 
-## Required
-
-- [Implement native Rattle noise suppression (NS) and AGC2 in kodecs-aec](/quest/m2/kodecs-aec/ns-and-agc2.md) - provides noise suppression and adaptive gain control
-
 ## Closes
 
 - [#582](https://github.com/moq-dev/kodecs/issues/582)

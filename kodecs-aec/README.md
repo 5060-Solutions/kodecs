@@ -1,11 +1,12 @@
 # kodecs-aec
 
-Acoustic echo cancellation for ten-millisecond planar `f32` frames, without allocations
-after construction.
+Acoustic echo cancellation, noise suppression and gain control for ten-millisecond planar
+`f32` frames, without allocations after construction.
 
 Give `AudioProcessor::process_render` what is about to play and
 `AudioProcessor::process_capture` what the microphone heard, and capture comes back
-without the echo. The crate also supports 16, 32, and 48 kHz planes, one or two channels, DC blocking,
+without the echo and with less noise, and with speech at an even level. The crate also
+supports 16, 32, and 48 kHz planes, one or two channels, DC blocking,
 near-perfect two- and three-band splitting and synthesis, 16/32/48 kHz frame
 resampling, and a continuous soft-knee limiter with bounded look-ahead. Render and
 capture each have their own rate and channel count. Every processing method uses
@@ -47,16 +48,36 @@ enhancement using a minimum mean-square error short-time spectral amplitude esti
 (1984) for the decision-directed gain, and Martin, "Noise power spectral density
 estimation based on optimal smoothing and minimum statistics" (2001).
 
+## Noise suppression
+
+Each 16 kHz band goes through half-overlapping windows of 10 ms, and each 100 Hz bin gets
+its own gain, down to -18 dB by default and -24 dB at most. A steady noise is learned in
+two to three seconds, during speech too, and followed when it gets louder. So a held note
+fades after about a second, and music needs an aggressiveness of zero, which keeps the
+noise, and the delay. The estimator is that of Gerkmann and
+Hendriks, "Unbiased MMSE-based noise power estimation with low complexity and low tracking
+delay" (2012).
+
+## Gain control
+
+AGC2 brings speech to an RMS of 0.125 with one gain for all channels, from -12 to 12 dB.
+The gain rises by up to 6 dB a second, holds within 1 dB through silence, and ignores
+clicks. It never raises steady background noise beyond -50 dBFS, nor takes anything
+quieter than that for speech, such as what is left of an echo. A sound that hardly changes
+for a second and a half counts as background, even a held vowel. Until a new sound dips as
+speech does, it can lower the gain but not raise it. A target of zero turns it off.
+
 ## Latency and response
 
-`AudioProcessor::process_capture` delays its input by the filter bank, the
-canceller's overlapping windows, and the limiter's one-millisecond look-ahead:
+`AudioProcessor::process_capture` delays its input by the filter bank, the overlapping
+windows of the canceller and of noise suppression, and the limiter's one-millisecond
+look-ahead:
 
-| Capture rate | Filter bank | Canceller | Limiter | Total |
-| --- | --- | --- | --- | --- |
-| 16 kHz | none | 5 ms | 1 ms | 6 ms |
-| 32 kHz | 3.94 ms (126 samples) | 5 ms | 1 ms | 9.94 ms |
-| 48 kHz | 3.94 ms (189 samples) | 5 ms | 1 ms | 9.94 ms |
+| Capture rate | Filter bank | Canceller | Noise suppression | Limiter | Total |
+| --- | --- | --- | --- | --- | --- |
+| 16 kHz | none | 5 ms | 5 ms | 1 ms | 11 ms |
+| 32 kHz | 3.94 ms (126 samples) | 5 ms | 5 ms | 1 ms | 14.94 ms |
+| 48 kHz | 3.94 ms (189 samples) | 5 ms | 5 ms | 1 ms | 14.94 ms |
 
 Splitting then synthesizing reproduces a full-scale signal, delayed, to within one
 16-bit PCM step rather than exactly. The DC blocker is two 60 Hz one-pole high-pass
@@ -68,8 +89,8 @@ and rolls off until about 9 kHz. What a downsampler passes between 8 and 9 kHz f
 into 7 to 8 kHz. The bank cancels that alias when it synthesizes all bands, but a
 resampler alone can't, so it is not transparent in the top 1 kHz of a 16 kHz stream.
 
-`AudioProcessor` rejects samples above 65536 with `Error::OutOfRange`, as the canceller
-multiplies energies. `BandSplitter` and `Resampler` reject samples above
+`AudioProcessor`, `NoiseSuppressor` and `Agc2` reject samples above 65536 with
+`Error::OutOfRange`, as they multiply energies. `BandSplitter` and `Resampler` reject samples above
 `f32::MAX / 2048`, which leaves their filters room to sum without overflow.
 
 ## Verification
@@ -81,9 +102,11 @@ that a float is finite. The Rust shell has no `unsafe` code. It checks the frame
 contract and finite inputs, and changes nothing on an error.
 
 What the canceller achieves is tested instead, in synthetic rooms: convergence, double
-talk, stereo, distortion and clipping, delays that jump, and clocks that drift. Fuzzing
+talk, stereo, distortion and clipping, delays that jump, and clocks that drift. Noise
+suppression and AGC2 run over 10 to 30 seconds of fan, pink noise, babble, speech in each of
+them, and knocks. Fuzzing
 looks for calls that make the output or the telemetry not finite. A test counts
 allocations.
 
-This crate is unreleased while the NS, AGC2, and evaluation quests land.
+This crate is unreleased while its evaluation quest lands.
 It is BSD-3-Clause licensed. See `LICENSE`.

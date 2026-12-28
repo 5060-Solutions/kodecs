@@ -1,6 +1,6 @@
 //! Measure the whole public path, including state across 10 ms boundaries.
 #![forbid(unsafe_code)]
-use kodecs_aec::{AudioProcessor, BandSplitter, Error, FrameRate, Limiter, Resampler, Stream};
+use kodecs_aec::{AudioProcessor, BandSplitter, Error, FrameRate, Limiter, NoiseSuppressor, Resampler, Stream};
 use std::f64::consts::TAU;
 
 const RATES: [FrameRate; 3] = [FrameRate::Khz16, FrameRate::Khz32, FrameRate::Khz48];
@@ -95,8 +95,10 @@ fn capture_blocks_dc_and_rumble_but_render_preserves_dc() {
 		}
 		assert!(reference[..160].iter().all(|x| (*x - 0.5).abs() < 0.001));
 		assert!(mic.iter().all(|x| x.abs() < 1.0 / 32768.0));
-		// Without render, so that nothing is suppressed.
+		// Without render, so that nothing is suppressed, and with noise suppression and AGC2 off.
 		let mut dsp = AudioProcessor::new(Stream::new(rate, 1), Stream::new(rate, 1)).unwrap();
+		dsp.set_noise_suppression_aggressiveness(0.0).unwrap();
+		dsp.set_agc_target_level(0.0).unwrap();
 		for hz in [10, 1000] {
 			let mut out = Vec::new();
 			for frame in 0..20 {
@@ -166,6 +168,9 @@ fn invalid_second_plane_is_transactional() {
 		let mut dsp = AudioProcessor::new(Stream::new(rate, 2), Stream::new(rate, 2)).unwrap();
 		let mut a = [0.4; 480];
 		let mut b = [3.0; 480];
+		// The overload is louder in the second frame, as the first starts with the latency.
+		dsp.process_capture(&mut [&mut a, &mut b]).unwrap();
+		(a, b) = ([0.4; 480], [3.0; 480]);
 		assert!(dsp.process_capture(&mut [&mut a, &mut b]).unwrap().saturated);
 		let mut control = dsp.clone();
 		let last = dsp.telemetry();
@@ -246,18 +251,26 @@ fn directions_keep_their_own_rate_and_layout() {
 }
 
 #[test]
-fn capture_latency_is_the_bank_the_canceller_and_the_lookahead() {
-	// Samples at each rate, so 6 ms at 16 kHz and 9.94 ms at 32 and 48 kHz.
-	for (rate, expected) in RATES.into_iter().zip([96, 318, 477]) {
+fn capture_latency_is_the_bank_both_suppressors_and_the_lookahead() {
+	// Samples at each rate, so 11 ms at 16 kHz and 14.94 ms at 32 and 48 kHz.
+	for (rate, expected) in RATES.into_iter().zip([176, 478, 717]) {
 		let n = rate.frame_samples();
 		let stream = Stream::new(rate, 1);
 		let mut dsp = AudioProcessor::new(stream, stream).unwrap();
-		let mut mic = vec![0.0; n];
+		let mut mic = vec![0.0; 2 * n];
 		mic[0] = 0.5;
-		dsp.process_capture(&mut [&mut mic]).unwrap();
-		let peak = (0..n).max_by(|&a, &b| mic[a].abs().total_cmp(&mic[b].abs())).unwrap();
+		for frame in mic.chunks_exact_mut(n) {
+			dsp.process_capture(&mut [frame]).unwrap();
+		}
+		let peak = (0..2 * n)
+			.max_by(|&a, &b| mic[a].abs().total_cmp(&mic[b].abs()))
+			.unwrap();
 		assert_eq!(peak, expected, "{rate:?}");
-		assert_eq!(rate.bank_delay() + n / 2 + n / 10, expected);
+		let canceller = n / 2;
+		assert_eq!(
+			rate.bank_delay() + canceller + NoiseSuppressor::DELAY * n / 160 + n / 10,
+			expected
+		);
 	}
 }
 

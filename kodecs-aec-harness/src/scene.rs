@@ -13,10 +13,24 @@ pub struct Call {
 }
 
 /// Cancel the echo of `render` in `capture`, one plane for each channel, both at this rate. Before each
-/// capture frame come as many render frames as `paced` says, for as long as there are any.
+/// capture frame come as many render frames as `paced` says, for as long as there are any. Noise
+/// suppression and AGC2 are off, to show what the canceller does.
 pub fn call(rate: FrameRate, render: &[&[f32]], capture: &[&[f32]], paced: impl Fn(usize) -> usize) -> Call {
-	let n = rate.frame_samples();
 	let mut dsp = AudioProcessor::new(Stream::new(rate, render.len()), Stream::new(rate, capture.len())).unwrap();
+	dsp.set_noise_suppression_aggressiveness(0.0).unwrap();
+	dsp.set_agc_target_level(0.0).unwrap();
+	call_with(dsp, rate, render, capture, paced)
+}
+
+/// The same with a processor that is set up already.
+pub fn call_with(
+	mut dsp: AudioProcessor,
+	rate: FrameRate,
+	render: &[&[f32]],
+	capture: &[&[f32]],
+	paced: impl Fn(usize) -> usize,
+) -> Call {
+	let n = rate.frame_samples();
 	let mut output = vec![Vec::with_capacity(capture[0].len()); capture.len()];
 	let mut telemetry = Vec::new();
 	let mut played = 0;
@@ -75,6 +89,66 @@ impl Random {
 pub fn noise(seed: u64, len: usize, rms: f64) -> Vec<f32> {
 	let mut random = Random::new(seed);
 	(0..len).map(|_| (rms * random.normal()) as f32).collect()
+}
+
+/// Scale a signal to this RMS.
+pub fn scaled(signal: &[f32], rms: f64) -> Vec<f32> {
+	let scale = rms / power(signal).sqrt();
+	signal.iter().map(|x| (f64::from(*x) * scale) as f32).collect()
+}
+
+/// Steady noise whose neighboring samples correlate by this much. At 16 kHz, 0.97 is the rumble of a fan.
+pub fn colored(seed: u64, len: usize, correlation: f64, rms: f64) -> Vec<f32> {
+	let mut random = Random::new(seed);
+	let size = rms * (1.0 - correlation * correlation).sqrt();
+	let mut last = 0.0;
+	(0..len)
+		.map(|_| {
+			last = correlation * last + size * random.normal();
+			last as f32
+		})
+		.collect()
+}
+
+/// Pink noise, which loses 3 dB for each octave: one-pole filters an octave or two apart, each with as
+/// much power as the others.
+pub fn pink(seed: u64, rate: usize, len: usize, rms: f64) -> Vec<f32> {
+	let mut random = Random::new(seed);
+	let poles: Vec<f64> = (0..7)
+		.map(|k| (-TAU * 30.0 * 3.0_f64.powi(k) / rate as f64).exp())
+		.collect();
+	let mut state = [0.0; 7];
+	let signal: Vec<f32> = (0..len)
+		.map(|_| {
+			for (z, pole) in state.iter_mut().zip(&poles) {
+				*z = pole * *z + (1.0 - pole * pole).sqrt() * random.normal();
+			}
+			state.iter().sum::<f64>() as f32
+		})
+		.collect();
+	scaled(&signal, rms)
+}
+
+/// Many people who talk at once.
+pub fn babble(seed: u64, rate: usize, len: usize, talkers: u64, rms: f64) -> Vec<f32> {
+	let mut sum = vec![0.0; len];
+	for talker in 0..talkers {
+		sum = mix(&[&sum, &speech(1000 * seed + talker, rate, len, 0.1)]);
+	}
+	scaled(&sum, rms)
+}
+
+/// Mains hum, with harmonics.
+pub fn hum(rate: usize, len: usize, rms: f64) -> Vec<f32> {
+	let signal: Vec<f32> = (0..len)
+		.map(|i| {
+			let t = i as f64 / rate as f64;
+			(1..12)
+				.map(|k| (TAU * 120.0 * f64::from(k) * t).sin() / f64::from(k))
+				.sum::<f64>() as f32
+		})
+		.collect();
+	scaled(&signal, rms)
 }
 
 /// A talker: syllables of a glottal pulse train or of a hiss through three moving formants, with pauses

@@ -1,7 +1,7 @@
 //! The shell validates every plane before the first update to stream state.
 #![forbid(unsafe_code)]
 
-use crate::api::{self, Aligner, Canceller, Path, Render};
+use crate::api::{self, Aligner, Canceller, Controller, Path, Render, Suppressor};
 
 #[cfg(test)]
 mod test;
@@ -111,9 +111,9 @@ fn length(frame: &[f32], n: usize) -> Result<(), Error> {
 /// Each DC blocker's absolute impulse sum is <2, each analysis row's <4 and
 /// the summed synthesis rows' <3*3*4. Leave another bit for rounding.
 const FILTER_LIMIT: f32 = f32::MAX / 2048.0;
-/// The echo canceller multiplies energies. Even 16-bit samples that nobody scaled
-/// to one fit, and the square of what 65536 gives a spectrum is far from overflow.
-const ECHO_LIMIT: f32 = 65536.0;
+/// The echo canceller, noise suppression and AGC2 multiply energies. Even 16-bit samples that nobody
+/// scaled to one fit, and the square of what 65536 gives a spectrum is far from overflow.
+const POWER_LIMIT: f32 = 65536.0;
 
 fn validate(frame: &[f32], n: usize, limit: f32) -> Result<(), Error> {
 	length(frame, n)?;
@@ -142,6 +142,145 @@ pub struct BandSplitter {
 	rate: FrameRate,
 	analysis: [f32; 193],
 	synthesis: [f32; 189],
+}
+
+/// Suppresses steady noise in the bands of one channel. Keep one instance for each channel.
+///
+/// The noise estimate of each 100 Hz bin adapts all the time, also during speech, and takes two to three
+/// seconds to learn a new noise. The output is always [`NoiseSuppressor::DELAY`] samples of a band late.
+#[derive(Clone)]
+pub struct NoiseSuppressor {
+	aggressiveness: f32,
+	state: Suppressor,
+}
+
+impl Default for NoiseSuppressor {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
+impl NoiseSuppressor {
+	/// Delay in samples of a 16 kHz band, which is five milliseconds.
+	pub const DELAY: usize = 80;
+
+	/// Start with silence and an aggressiveness of 0.75.
+	pub fn new() -> Self {
+		Self {
+			aggressiveness: 0.75,
+			state: Suppressor::new(),
+		}
+	}
+
+	/// Start with silence and this aggressiveness, from zero to one.
+	pub fn with_aggressiveness(aggressiveness: f32) -> Result<Self, Error> {
+		let mut result = Self::new();
+		result.set_aggressiveness(aggressiveness)?;
+		Ok(result)
+	}
+
+	/// Suppress noise by up to 24 dB times this, from zero to one. Zero keeps the noise, and the delay.
+	pub fn set_aggressiveness(&mut self, aggressiveness: f32) -> Result<(), Error> {
+		if !aggressiveness.is_finite() {
+			return Err(Error::NonFinite);
+		}
+		if !(0.0..=1.0).contains(&aggressiveness) {
+			return Err(Error::OutOfRange);
+		}
+		self.aggressiveness = aggressiveness;
+		Ok(())
+	}
+
+	/// How strongly noise is suppressed, from zero to one.
+	pub const fn aggressiveness(&self) -> f32 {
+		self.aggressiveness
+	}
+
+	/// Suppress noise in ten milliseconds of contiguous 16 kHz bands, as [`BandSplitter`] splits them.
+	/// Rejects samples above 65536.
+	pub fn process(&mut self, bands: &mut [f32]) -> Result<(), Error> {
+		if !matches!(bands.len(), 160 | 320 | 480) {
+			return Err(Error::InvalidFrameLength);
+		}
+		validate(bands, bands.len(), POWER_LIMIT)?;
+		self.apply(bands);
+		Ok(())
+	}
+
+	fn apply(&mut self, bands: &mut [f32]) {
+		assert!(self.state.suppress(bands, self.aggressiveness));
+	}
+}
+
+/// Levels speech to a target RMS by one slow gain, from -12 to 12 dB, for all channels.
+///
+/// It never amplifies steady background noise beyond -50 dBFS, holds its gain through silence, and ignores
+/// clicks and knocks. Loud peaks need a [`Limiter`] after it.
+#[derive(Clone)]
+pub struct Agc2 {
+	target_level: f32,
+	state: Controller,
+}
+
+impl Default for Agc2 {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
+impl Agc2 {
+	/// Start with a gain of one and a target of 0.125, which is -18 dBFS.
+	pub fn new() -> Self {
+		Self {
+			target_level: 0.125,
+			state: Controller::new(),
+		}
+	}
+
+	/// Start with a gain of one and this target, from zero to one.
+	pub fn with_target_level(target_level: f32) -> Result<Self, Error> {
+		let mut result = Self::new();
+		result.set_target_level(target_level)?;
+		Ok(result)
+	}
+
+	/// Set the RMS of speech to aim for, up to one. Zero lets the gain return to one and stay there.
+	pub fn set_target_level(&mut self, target_level: f32) -> Result<(), Error> {
+		if !target_level.is_finite() {
+			return Err(Error::NonFinite);
+		}
+		if !(0.0..=1.0).contains(&target_level) {
+			return Err(Error::OutOfRange);
+		}
+		self.target_level = target_level;
+		Ok(())
+	}
+
+	/// The RMS of speech to aim for.
+	pub const fn target_level(&self) -> f32 {
+		self.target_level
+	}
+
+	/// Level ten milliseconds of one or two channels in place. The louder one counts. Rejects samples
+	/// above 65536.
+	pub fn process(&mut self, planes: &mut [&mut [f32]]) -> Result<(), Error> {
+		count(planes.len())?;
+		let n = planes[0].len();
+		if !matches!(n, 160 | 320 | 480) {
+			return Err(Error::InvalidFrameLength);
+		}
+		for plane in planes.iter() {
+			validate(plane, n, POWER_LIMIT)?;
+		}
+		self.apply(planes);
+		Ok(())
+	}
+
+	fn apply(&mut self, planes: &mut [&mut [f32]]) {
+		let (left, rest) = planes.split_first_mut().unwrap();
+		let right = rest.first_mut().map_or(&mut [][..], |x| &mut **x);
+		assert!(self.state.level(left, right, self.target_level));
+	}
 }
 
 impl BandSplitter {
@@ -270,6 +409,8 @@ pub struct AudioProcessor {
 	/// One for each capture channel, and for each of those one path from each render channel.
 	cancellers: Vec<Canceller>,
 	paths: Vec<Path>,
+	suppressors: [NoiseSuppressor; 2],
+	agc: Agc2,
 	limiter: Limiter,
 	telemetry: Telemetry,
 }
@@ -288,9 +429,24 @@ impl AudioProcessor {
 			aligner: Box::new(Aligner::new()),
 			cancellers: vec![Canceller::new(); capture.channels],
 			paths: vec![Path::new(); render.channels * capture.channels],
+			suppressors: std::array::from_fn(|_| NoiseSuppressor::new()),
+			agc: Agc2::new(),
 			limiter,
 			telemetry: Telemetry::default(),
 		})
+	}
+
+	/// Set how strongly every capture channel suppresses noise, as [`NoiseSuppressor::set_aggressiveness`].
+	pub fn set_noise_suppression_aggressiveness(&mut self, aggressiveness: f32) -> Result<(), Error> {
+		for suppressor in &mut self.suppressors {
+			suppressor.set_aggressiveness(aggressiveness)?;
+		}
+		Ok(())
+	}
+
+	/// Set the speech level of capture to aim for, as [`Agc2::set_target_level`].
+	pub fn set_agc_target_level(&mut self, target_level: f32) -> Result<(), Error> {
+		self.agc.set_target_level(target_level)
 	}
 
 	/// Take ten milliseconds that are about to play, and split each plane into
@@ -303,7 +459,7 @@ impl AudioProcessor {
 		}
 		let n = self.render.rate.frame_samples();
 		for (plane, dest) in input.iter().zip(bands.iter()) {
-			validate(plane, n, ECHO_LIMIT)?;
+			validate(plane, n, POWER_LIMIT)?;
 			length(dest, n)?;
 		}
 		let banks = self.render_banks.iter_mut().zip(&mut self.renders);
@@ -314,9 +470,9 @@ impl AudioProcessor {
 		Ok(())
 	}
 
-	/// Remove DC and echo, and limit in place.
+	/// Remove DC, echo and noise, level speech, and limit, in place.
 	pub fn process_capture(&mut self, planes: &mut [&mut [f32]]) -> Result<Telemetry, Error> {
-		self.limiter.validate(planes, ECHO_LIMIT)?;
+		self.limiter.validate(planes, POWER_LIMIT)?;
 		let n = self.limiter.rate.frame_samples();
 		let mut scratch = [0.0; 960];
 		let bands = &mut scratch[..n * planes.len()];
@@ -343,9 +499,11 @@ impl AudioProcessor {
 			}
 			let bands = &mut bands[n * i..][..n];
 			assert!(canceller.cancel(paths, &self.renders, bands, clipped[i]));
+			self.suppressors[i].apply(bands);
 			assert!(api::synthesize(bands, planes[i], &mut self.capture_banks[i].synthesis));
 		}
 		self.measure();
+		self.agc.apply(planes);
 		self.telemetry.saturated = self.limiter.apply(planes);
 		Ok(self.telemetry)
 	}

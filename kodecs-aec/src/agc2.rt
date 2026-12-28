@@ -1,0 +1,261 @@
+//! Levels speech to a target, by one slow gain for all channels.
+//!
+//! Only the level of each ten milliseconds counts and never its spectrum, so all rates act alike. What
+//! hardly varies for a second and a half is background noise, whatever it sounds like. Speech is what rises
+//! well above that for longer than a click or a knock, and then dips. Before it does, it may be a fan that
+//! was just switched on, so it can lower the gain but not raise it. The limiter that follows takes peaks.
+
+use crate::lanes::{F, load, real, sample, splat, store, total};
+use std::simd::{num::*, prelude::*};
+
+/// Frames to judge whether the level is steady, and the power ratio within which it is (7 dB).
+const WINDOW: u32 = 150;
+const STEADY: f32 = 5.0;
+/// The floor of noise that isn't steady may rise by 1 dB for each window.
+const CREEP: f32 = 1.26;
+/// The floor falls by 9 dB each second while a gate closes between words. After a second the microphone
+/// is muted instead, and will come back with the noise it had.
+const SINK: f32 = 0.98;
+const LONG: u32 = 100;
+/// Frames that don't count when sound starts, as filters before this one fade it in.
+const START: u32 = 5;
+/// Speech is 9 dB above the floor, for 120 ms. WebRTC's AGC2 waits as long.
+const ABOVE: f32 = 8.0;
+const RUN: u32 = 12;
+/// Frames at the start of a run whose power may still rise. The rest of it is longer than a knock.
+const ONSET: u32 = 3;
+/// Frames in which speech dips. Noise suppression fades a noise by at most 5 dB meanwhile, and speech
+/// falls by 15 dB or more.
+const FRESH: u32 = 16;
+/// How fast the speech level follows, with ratios beyond `FAR` cut off.
+const LOUDER: f32 = 0.015;
+const SOFTER: f32 = 0.007;
+const FAR: f32 = 4.0;
+/// How fast the speech peak follows, up and down.
+const REACH: f32 = 0.05;
+const FORGET: f32 = 0.99;
+/// The gain changes by up to 6 dB a second upward and 20 dB downward.
+const UP: f32 = 1.00693;
+const DOWN: f32 = 0.977;
+/// The gain's limits (12 dB each).
+const WEAKEST: f32 = 0.25;
+const STRONGEST: f32 = 4.0;
+/// Speech peaks stay below the limiter's knee.
+const KNEE: f32 = 0.9;
+/// The power of -50 dBFS. Noise is never amplified beyond it, as in WebRTC's AGC2. Nor is anything below
+/// it speech, such as what a canceller leaves of an echo.
+const HUSH: f32 = 1e-5;
+/// The power below which a frame is muted (-100 dBFS).
+const MUTED: f32 = 1e-10;
+
+/// Mean power and peak of speech.
+#[derive(Clone, Copy, Drop)]
+struct Level {
+    power: f32,
+    peak: f32,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Controller {
+    /// The frame's power, smoothed over 50 ms, with its least and most in this window.
+    smooth: f32,
+    least: f32,
+    most: f32,
+    frames: u32,
+    /// The power of the background noise, and what it was before the last silence.
+    floor: f32,
+    held: f32,
+    /// Frames of silence so far, and frames to skip after it.
+    silent: u32,
+    skip: u32,
+    /// The speech level, what it becomes if what sounds now is speech, and that with a run that may yet be a
+    /// knock.
+    speech: Level,
+    next: Level,
+    trial: Level,
+    /// Frames in a row that sounded, and the least power of the last of them.
+    run: u32,
+    hold: f32,
+    /// The power that a run held lately, which no knock raises, and the frames since. Zero without one.
+    crest: f32,
+    age: u32,
+    /// The power that is compared with it, smoothed over 20 ms.
+    brisk: f32,
+    gain: f32,
+}
+
+/// The energy and peak of a plane, whose length is a multiple of eight up to 480.
+fn measure(plane: &[f32]) -> (F, F) {
+    let (mut sum, mut peak) = (splat(0.0), splat(0.0));
+    for i in 0..60_usize {
+        if 8 * i + 8 <= plane.len() {
+            let x = load(plane, 8 * i);
+            sum = sum + x * x;
+            peak = peak.simd_max(x).simd_max(splat(0.0) - x);
+        }
+    }
+    let [a, b, c, d, e, f, g, h] = peak.to_array();
+    let peak = real(a).max(real(b)).max(real(c)).max(real(d)).max(real(e)).max(real(f)).max(real(g)).max(real(h));
+    (real(total(sum)), peak)
+}
+
+/// Apply a gain that changes evenly from the end of the last frame to the end of this one.
+fn ramp(plane: &mut [f32], from: F, step: F) {
+    let eight = splat(sample(step * 8.0));
+    let mut gain = splat(sample(from)) + splat(sample(step)) * f32x8::from_array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    for i in 0..60_usize {
+        if 8 * i + 8 <= plane.len() {
+            let x = load(plane, 8 * i) * gain;
+            store(plane, 8 * i, x);
+            gain = gain + eight;
+        }
+    }
+}
+
+impl Controller {
+    /// Start with a gain of one, and with no idea of the speech level.
+    pub fn new() -> Controller {
+        let none = Level { power: 0.0, peak: 0.0 };
+        Controller {
+            smooth: 0.0, least: 0.0, most: 0.0, frames: 0, floor: 1e9, held: 1e9, silent: LONG, skip: 0,
+            speech: none, next: none, trial: none, run: 0, hold: 0.0, crest: 0.0, age: 0, brisk: 0.0, gain: 1.0,
+        }
+    }
+
+    /// Go back to the speech level before what sounds now.
+    fn forget(&mut self) {
+        self.next = self.speech;
+        self.trial = self.speech;
+        self.run = 0;
+        self.crest = 0.0;
+    }
+
+    /// Follow the background noise with one more frame.
+    fn listen(&mut self, power: F) {
+        let old = real(self.smooth);
+        let smooth = if old > real(0.0) { old * 0.8 + power * 0.2 } else { power };
+        self.smooth = sample(smooth);
+        if self.frames == 0 {
+            self.least = self.smooth;
+            self.most = self.smooth;
+        }
+        self.least = sample(real(self.least).min(smooth));
+        self.most = sample(real(self.most).max(smooth));
+        self.frames = self.frames.saturating_add(1);
+        if self.frames >= WINDOW {
+            self.frames = 0;
+            let least = real(self.least);
+            let steady = real(self.most) < least * real(STEADY);
+            // Whatever sounded was noise.
+            if steady { self.forget(); }
+            let floor = if steady { least } else { (real(self.floor) * real(CREEP)).min(least) };
+            self.floor = sample(floor);
+        }
+        self.floor = sample(real(self.floor).min(smooth));
+    }
+
+    /// Take a frame with sound. Returns whether it is speech.
+    fn hear(&mut self, power: F) -> bool {
+        if self.silent >= LONG {
+            self.forget();
+            self.skip = START;
+            self.smooth = 0.0;
+            self.frames = 0;
+        }
+        self.silent = 0;
+        if self.skip > 0 {
+            self.skip -= 1;
+            return false;
+        }
+        self.listen(power);
+        power > (real(self.floor) * real(ABOVE)).max(real(HUSH))
+    }
+
+    /// Take a frame of silence.
+    fn rest(&mut self) {
+        if self.silent == 0 { self.held = self.floor; }
+        self.silent = self.silent.saturating_add(1);
+        self.floor = if self.silent < LONG { sample((real(self.floor) * real(SINK)).max(real(1e-20))) } else { self.held };
+    }
+
+    /// Follow the speech level with one more frame of speech.
+    fn learn(&mut self, power: F, peak: F, target: F) {
+        if real(self.trial.power) <= real(0.0) {
+            // The first speech moves the gain from one.
+            self.trial = Level { power: sample((target * target).max(real(MUTED))), peak: 0.0 };
+        }
+        let old = real(self.trial.power);
+        let level = if power > old {
+            old * (real(1.0) + ((power / old).min(real(FAR)) - 1.0) * real(LOUDER))
+        } else {
+            old / (real(1.0) + ((old / power).min(real(FAR)) - 1.0) * real(SOFTER))
+        };
+        let top = real(self.trial.peak);
+        let top = if peak > top { top + (peak - top).min(top.max(real(0.01))) * real(REACH) } else { top * real(FORGET) };
+        self.trial = Level { power: sample(level), peak: sample(top) };
+        self.hold = if self.run < ONSET || self.run % RUN == 0 { sample(power) } else { sample(real(self.hold).min(power)) };
+        self.run = self.run.saturating_add(1);
+        if self.run >= RUN { self.next = self.trial; }
+        if self.run % RUN == 0 {
+            self.crest = self.hold;
+            self.age = 0;
+        }
+    }
+
+    /// Settle that what sounds is speech, once it dips by more than steady noise does, and faster than
+    /// noise suppression fades what it learns.
+    fn settle(&mut self, power: F) {
+        let brisk = real(self.brisk) * 0.5 + power * 0.5;
+        self.brisk = sample(if brisk > real(MUTED) { brisk } else { real(0.0) });
+        self.age = self.age.saturating_add(1);
+        if self.age > FRESH { self.crest = 0.0; }
+        if brisk * real(STEADY) < real(self.crest) {
+            self.speech = self.next;
+            self.forget();
+        }
+    }
+
+    /// The gain that the speech level asks for, within what the noise allows.
+    fn want(&self, target: F) -> F {
+        if target <= real(0.0) { return real(1.0); }
+        let known = real(self.speech.power);
+        let known = if known > real(0.0) { known } else { target * target };
+        let level = known.max(real(self.next.power));
+        let peak = real(self.speech.peak).max(real(self.next.peak));
+        let gain = (target / level.sqrt()).min(real(KNEE) / peak.max(real(1e-3)));
+        let quiet = (real(HUSH) / real(self.floor).max(real(1e-20))).sqrt().max(real(1.0));
+        gain.min(quiet).max(real(WEAKEST)).min(real(STRONGEST))
+    }
+
+    /// Level ten milliseconds of one channel, or of two with the same length. The target is the RMS of speech.
+    /// Zero lets the gain return to one.
+    pub fn level(&mut self, left: &mut [f32], right: &mut [f32], target: f32) -> bool {
+        let n = left.len();
+        if (n != 160 && n != 320 && n != 480) || (right.len() != n && right.len() != 0) { return false; }
+        let share = match n {
+            160 => real(1.0 / 160.0),
+            320 => real(1.0 / 320.0),
+            _ => real(1.0 / 480.0),
+        };
+        let target = real(target);
+        let (a, b) = (measure(left), measure(right));
+        let power = a.0.max(b.0) * share;
+        let speaks = if power > real(MUTED) { self.hear(power) } else { self.rest(); false };
+        if target <= real(0.0) {
+            self.forget();
+        } else if speaks {
+            self.learn(power, a.1.max(b.1), target);
+        } else {
+            self.run = 0;
+            self.trial = self.next;
+        }
+        self.settle(power);
+        let old = real(self.gain);
+        let gain = self.want(target).max(old * real(DOWN)).min(old * real(UP));
+        let step = (gain - old) * share;
+        ramp(left, old, step);
+        ramp(right, old, step);
+        self.gain = sample(gain);
+        true
+    }
+}

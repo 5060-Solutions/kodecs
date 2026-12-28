@@ -1,12 +1,13 @@
 //! Replay the fuzzers on stable with fixed edge cases and saved regressions.
 #![forbid(unsafe_code)]
-use kodecs_aec_harness::{aec_cancel, aec_limiter, aec_resample};
+use kodecs_aec_harness::{aec_cancel, aec_limiter, aec_ns_agc2, aec_resample};
 
 #[test]
 fn replay() {
 	for (name, run) in [
 		("aec_limiter", aec_limiter as fn(&[u8])),
 		("aec_resample", aec_resample),
+		("aec_ns_agc2", aec_ns_agc2),
 	] {
 		run(&[]);
 		for rate in 0..3 {

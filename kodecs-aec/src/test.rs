@@ -8,6 +8,7 @@ fn check_cases() {
 		let run = match words.next() {
 			Some("quantum") => api::quantum,
 			Some("echo") => api::echo,
+			Some("voice") => api::voice,
 			other => panic!("no such case {other:?}"),
 		};
 		let hex = words.next().unwrap();
@@ -19,7 +20,46 @@ fn check_cases() {
 		assert_ne!(expected, 0);
 		assert_eq!(run(&input), expected, "{line}");
 	}
-	assert_eq!(whole_call(), 10_099_519_162_621_660_796);
+	assert_eq!(
+		(whole_call(), long_capture()),
+		(4_248_428_738_856_341_446, 9_816_795_458_754_322_507)
+	);
+}
+
+/// The interpreter's cases are too short for noise to be learned or for speech to be leveled. This capture
+/// has both, and every build gives the same bits.
+fn long_capture() -> u64 {
+	let mut seed = 1_u32;
+	let mut random = || {
+		seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+		seed as i32 as f32 / 2_147_483_648.0
+	};
+	let stream = Stream::new(FrameRate::Khz48, 2);
+	let mut dsp = AudioProcessor::new(stream, stream).unwrap();
+	let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+	let mut energies = [0.0_f32; 700];
+	for (frame, energy) in energies.iter_mut().enumerate() {
+		// Syllables of 200 ms after almost four seconds, over steady noise.
+		let speaks = frame >= 390 && frame % 30 < 20;
+		let mut planes = [[0.0; 480]; 2];
+		for x in planes.as_flattened_mut() {
+			*x = 0.005 * random() + if speaks { 0.05 * random() } else { 0.0 };
+		}
+		let [l, r] = &mut planes;
+		dsp.process_capture(&mut [l, r]).unwrap();
+		for x in planes.as_flattened() {
+			*energy += x * x;
+			hash = (hash ^ u64::from(x.to_bits())).wrapping_mul(0x100_0000_01b3);
+		}
+	}
+	// Noise went down by 18 dB of its 8e-3 for each frame, and speech went up from 0.8.
+	assert!(
+		energies[340..390].iter().all(|x| *x < 3e-4),
+		"{:?}",
+		&energies[340..390]
+	);
+	assert!(energies[662..678].iter().all(|x| *x > 2.0), "{:?}", &energies[662..678]);
+	hash
 }
 
 #[test]
@@ -47,9 +87,12 @@ fn frame_contract() {
 		Err(Error::InvalidFrameLength)
 	);
 	assert_eq!(dsp.process_capture(&mut [&mut mic]).unwrap(), Telemetry::default());
-	// The limiter's millisecond comes after the canceller's five.
-	assert!(mic[95].abs() < 1e-6);
-	assert!(mic[96] > 0.0);
+	// Five milliseconds for the canceller, as many for noise suppression, and one for the limiter.
+	assert!(mic.iter().all(|x| x.abs() < 1e-6));
+	mic.fill(0.25);
+	dsp.process_capture(&mut [&mut mic]).unwrap();
+	assert!(mic[15].abs() < 1e-6);
+	assert!(mic[16] > 0.0);
 }
 
 /// The interpreter's cases are too short for a delay to be found. This call has that, adaptation,

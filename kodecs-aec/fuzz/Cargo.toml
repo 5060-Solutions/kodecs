@@ -32,4 +32,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "aec_ns_agc2"
+path = "fuzz_targets/aec_ns_agc2.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

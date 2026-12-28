@@ -7,6 +7,7 @@ exports = [
   "kodecs_aec::resample::resample",
   "kodecs_aec::cases::quantum",
   "kodecs_aec::cases::echo",
+  "kodecs_aec::cases::voice",
   "kodecs_aec::limiter::limit",
   "kodecs_aec::render::impl-Render::new",
   "kodecs_aec::render::impl-Render::push",
@@ -22,5 +23,9 @@ exports = [
   "kodecs_aec::echo::impl-Canceller::healthy",
   "kodecs_aec::echo::impl-Canceller::levels",
   "kodecs_aec::echo::impl-Canceller::restart",
+  "kodecs_aec::ns::impl-Suppressor::new",
+  "kodecs_aec::ns::impl-Suppressor::suppress",
+  "kodecs_aec::agc2::impl-Controller::new",
+  "kodecs_aec::agc2::impl-Controller::level",
 ]
-interpreted = ["kodecs_aec::cases::quantum", "kodecs_aec::cases::echo"]
+interpreted = ["kodecs_aec::cases::quantum", "kodecs_aec::cases::echo", "kodecs_aec::cases::voice"]

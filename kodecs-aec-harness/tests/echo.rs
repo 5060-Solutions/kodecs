@@ -5,8 +5,8 @@ use kodecs_aec::{AudioProcessor, Error, FrameRate, Stream};
 use kodecs_aec_harness::scene::*;
 
 const S: usize = 16000;
-/// What the canceller and the limiter delay 16 kHz capture by.
-const LATENCY: usize = 96;
+/// What the canceller, noise suppression and the limiter delay 16 kHz capture by.
+const LATENCY: usize = 176;
 
 fn seconds(range: std::ops::Range<f64>) -> std::ops::Range<usize> {
 	(range.start * S as f64) as usize..(range.end * S as f64) as usize
@@ -326,6 +326,8 @@ fn works_at_every_rate_and_mutes_the_high_bands() {
 		let rate = 100 * capture.frame_samples();
 		let step = 100 * render.frame_samples();
 		let mut dsp = AudioProcessor::new(Stream::new(render, 1), Stream::new(capture, 1)).unwrap();
+		dsp.set_noise_suppression_aggressiveness(0.0).unwrap();
+		dsp.set_agc_target_level(0.0).unwrap();
 		// The same tones at both rates, one in each band, and an echo at once.
 		let tone = |i: usize, rate: usize| -> f32 {
 			let t = i as f64 / rate as f64;
@@ -396,6 +398,8 @@ fn recovers_from_the_loudest_samples() {
 	let far = speech(1, S, 6 * S, 0.1);
 	let echo = convolve(&far, &room(4, S, 320, 0.2, 0.5));
 	let mut dsp = AudioProcessor::new(Stream::new(FrameRate::Khz16, 1), Stream::new(FrameRate::Khz16, 1)).unwrap();
+	dsp.set_noise_suppression_aggressiveness(0.0).unwrap();
+	dsp.set_agc_target_level(0.0).unwrap();
 	let mut left = 0.0;
 	for (i, (x, y)) in far
 		.as_chunks::<160>()
