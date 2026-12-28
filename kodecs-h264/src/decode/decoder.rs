@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use super::mc::Kernels;
 use super::picture::{Format, Picture};
-use super::refs::{self, Current, Dpb, Frame, Ref};
-use super::slice::{Progress, Weighting};
+use super::slice::{Progress, Ref, Weighting};
 use super::state::{Mbs, SliceParams};
 use super::transform::Scaling;
 use super::unescape::Unescaper;
 use super::{deblock, sei, slice};
+use crate::dpb::{self, Dpb, Late, Mark};
 use crate::syntax::{
 	Error, Level, Limits, Marking, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, PictureId, Pps, Profile,
 	SliceHeader, SliceType, Sps, Unit, unescape, unescape_prefix,
@@ -132,7 +132,7 @@ pub struct Decoder {
 	config: Config,
 	parser: Parser,
 	kernels: Kernels,
-	dpb: Dpb,
+	dpb: Dpb<Decoded>,
 	/// The picture being decoded, until its last macroblock.
 	building: Option<Building>,
 	/// The SPS of the pictures decoded since the last IDR picture, and whether it passed the
@@ -272,6 +272,14 @@ struct Data {
 	lost: bool,
 }
 
+/// A decoded picture, as the buffer holds it.
+#[derive(Clone)]
+struct Decoded {
+	pic: Arc<Picture>,
+	/// A number no other picture of the stream shares.
+	id: u64,
+}
+
 /// The frame-number state needed by the gap process (7.4.3).
 #[derive(Debug, Default, Clone, Copy)]
 struct Order {
@@ -295,7 +303,7 @@ fn inferred_order(
 }
 
 /// Checks the field order counts of every frame the gap before `frame_num` implies, including
-/// those the sliding window evicts or [`Dpb::fill_gap`] skips, without visiting each of up to
+/// those the sliding window evicts or [`dpb::Limits::gap`] skips, without visiting each of up to
 /// `MaxFrameNum` frames.
 ///
 /// The gap's `absFrameNum`s are consecutive. Under type 2 a count grows with it; under type 1,
@@ -411,7 +419,7 @@ impl Decoder {
 			parser: Parser::new(max_nal_bytes_for_level(config.max_level)),
 			config,
 			kernels,
-			dpb: Dpb::new(),
+			dpb: Dpb::new(Late::Refuse),
 			building: None,
 			active: None,
 			out: VecDeque::new(),
@@ -447,7 +455,7 @@ impl Decoder {
 		self.abandon();
 		let mut out = Vec::new();
 		self.dpb.flush(&mut out);
-		self.out.extend(out);
+		self.output(out);
 		self.dpb.clear();
 		self.active = None;
 		self.order = Order::default();
@@ -777,37 +785,27 @@ impl Decoder {
 		if building.role != Role::Whole && header.slice_type != SliceType::I {
 			return Err(Error::Reference);
 		}
-		let cur = Current::new(&building.sps, header.frame_num)?;
-		let active = [
-			usize::from(header.num_ref_idx_l0_active),
-			usize::from(header.num_ref_idx_l1_active),
-		];
-		let (list0, list1) = match header.slice_type {
-			SliceType::P => (
-				self.dpb.list0(&cur, active[0], header.modification_l0.as_deref())?,
-				Vec::new(),
-			),
-			SliceType::B => self.dpb.lists_b(
-				&cur,
-				building.poc as i32,
-				matches!(building.sps.pic_order_cnt, PicOrderCnt::Lsb { .. }),
-				active[0],
-				active[1],
-				header.modification_l0.as_deref(),
-				header.modification_l1.as_deref(),
-			)?,
-			_ => (Vec::new(), Vec::new()),
-		};
-		let resolve = |list: Vec<Option<usize>>| {
-			list.into_iter()
-				.map(|i| i.and_then(|i| self.dpb.get(i)))
-				.collect::<Vec<Option<Ref>>>()
-		};
-		let mut refs = [resolve(list0), resolve(list1)];
+		let mut refs = self.dpb.lists(&header, building.poc as i32)?.map(|list| {
+			let resolve = |entry: Option<dpb::Frame<'_, Decoded>>| {
+				let frame = entry?;
+				let Decoded { pic, id } = frame.handle?;
+				Some(Ref {
+					pic: Arc::clone(pic),
+					id: *id,
+					poc: frame.poc,
+					long_term: matches!(frame.mark, Mark::Long(_)),
+				})
+			};
+			list.into_iter().map(resolve).collect::<Vec<_>>()
+		});
 		if let Some(point) = self.joined {
 			let explicit = [&header.modification_l0, &header.modification_l1].map(|m| m.as_ref().map_or(0, Vec::len));
 			let bidirectional = header.slice_type == SliceType::B;
 			let poc = building.poc as i32;
+			// With one short-term frame, a B slice's lists would differ if the encoder held another
+			// (8.2.4.2.3).
+			let short = |frame: &dpb::Frame<'_, Decoded>| frame.mark == Mark::Short && frame.handle.is_some();
+			let single = self.dpb.frames().filter(short).count() < 2;
 			let ahead = refs[1].iter().flatten().any(|r| !r.long_term && r.poc > poc);
 			for (list, refs) in refs.iter_mut().enumerate() {
 				for (i, entry) in refs.iter_mut().enumerate() {
@@ -818,7 +816,7 @@ impl Decoder {
 					let unknown = |r: &Ref| {
 						let shifted = match list {
 							0 => r.poc > poc,
-							_ => !ahead && self.dpb.single(),
+							_ => !ahead && single,
 						};
 						r.poc < point || i >= explicit[list] && (r.long_term || bidirectional && shifted)
 					};
@@ -940,9 +938,9 @@ impl Decoder {
 			.active
 			.as_ref()
 			.is_none_or(|a| a.width_mbs != sps.width_mbs || a.height_mbs != sps.height_mbs);
-		let cur = Current::new(sps, header.frame_num)?;
-		let size = refs::size(sps)?;
-		let max_frame_num = cur.max_frame_num();
+		let limits = dpb::Limits::new(sps)?;
+		let limits = limits.with_reorder(reorder(sps, self.config.reorder).unwrap_or(limits.size()));
+		let max_frame_num = limits.max_frame_num();
 		let intra = header.slice_type == SliceType::I;
 		// A sequence starts with an IDR picture, and its SPS holds until the next (7.4.1.2.1).
 		let other = self
@@ -957,15 +955,16 @@ impl Decoder {
 		if self.lost && !idr && !join && (other || !intra) {
 			return Err(Error::Reference);
 		}
-		let mut out = Vec::new();
 		if idr || join {
 			// Prior pictures go out, unless no_output_of_prior_pics_flag discards them, then
 			// nothing stays for reference (C.4.4).
 			if !matches!(header.marking, Some(Marking::Idr(true, _))) {
+				let mut out = Vec::new();
 				self.dpb.flush(&mut out);
-				self.out.extend(out.drain(..));
+				self.output(out);
 			}
 			self.dpb.clear();
+			self.dpb.configure(&limits);
 			self.active = Some(Arc::clone(sps));
 			self.joined = None;
 			if idr {
@@ -984,23 +983,16 @@ impl Decoder {
 			// in B slices' lists (8.2.5.2); type 0 leaves them none. Every one must be in range,
 			// checked before the buffer changes.
 			let poc = self.poc;
-			check_gap(
-				&sps.pic_order_cnt,
-				&poc,
-				self.order.prev_ref_frame_num,
-				max_frame_num,
-				header.frame_num,
-			)?;
-			let since = self.id;
-			let filled = self
-				.dpb
-				.fill_gap(self.order.prev_ref_frame_num, &cur, size, &mut self.id, &mut out);
+			let previous = self.order.prev_ref_frame_num;
+			check_gap(&sps.pic_order_cnt, &poc, previous, max_frame_num, header.frame_num)?;
+			let mut out = Vec::new();
+			let filled = limits.gap(previous, header.frame_num).try_for_each(|frame_num| {
+				let count = inferred_order(&sps.pic_order_cnt, &poc, max_frame_num, frame_num)?;
+				self.dpb.infer(frame_num, count, &mut out)
+			});
 			// Pictures the gap bumped out are output even when a later step fails.
-			self.out.extend(out.drain(..));
+			self.output(out);
 			filled?;
-			self.dpb.order_inferred(since, |frame_num| {
-				inferred_order(&sps.pic_order_cnt, &poc, max_frame_num, frame_num)
-			})?;
 			// The last inferred reference is also the previous picture for types 1 and 2
 			// (8.2.5.2). A full gap can wrap back to the same coded frame_num.
 			let last = (header.frame_num + max_frame_num - 1) % max_frame_num;
@@ -1016,7 +1008,7 @@ impl Decoder {
 			// A command before the recovery point may have allowed any long-term index the stream
 			// has room for.
 			let most = Mmco::MaxLong(sps.max_num_ref_frames.into());
-			self.dpb.mark(&cur, None, Some(&[most]))?;
+			self.dpb.mark(header.frame_num, &Marking::Adaptive(vec![most]))?;
 		}
 		let role = if self.lost && !idr && !join {
 			Role::Alone
@@ -1071,72 +1063,60 @@ impl Decoder {
 		self.store(b, true)
 	}
 
+	/// Queues what the buffer put out.
+	fn output(&mut self, out: Vec<Decoded>) {
+		self.out.extend(out.into_iter().map(|decoded| decoded.pic));
+	}
+
 	/// Marks a picture and gives it its place in the buffer, holding its samples only when it
 	/// `decoded`; otherwise it is a reference no slice may predict from.
 	fn store(&mut self, b: Building, decoded: bool) -> Result<(), Error> {
-		let idr = b.header.idr_pic_id.is_some();
 		let reference = b.nal.ref_idc != 0;
-		let cur = Current::new(&b.sps, b.header.frame_num)?;
 		let mut out = Vec::new();
-		let mut long_term = None;
+		let mut mark = Mark::Unused;
 		let mut mmco5 = false;
 		if reference {
-			let (idr_long, ops): (Option<bool>, Option<&[Mmco]>) = match &b.header.marking {
-				Some(Marking::Idr(_, long)) => (Some(*long), None),
-				Some(Marking::Adaptive(ops)) => (None, Some(ops)),
-				_ => (None, None),
-			};
-			mmco5 = ops.is_some_and(|ops| ops.contains(&Mmco::ForgetAll));
-			if let (Some(_), Some(ops), true) = (self.joined, ops, b.role != Role::Alone) {
-				long_term = self.dpb.mark_joined(&cur, ops)?;
-			} else if b.role != Role::Alone {
-				long_term = self.dpb.mark(&cur, idr.then_some(idr_long.unwrap_or(false)), ops)?;
+			let marking = b.header.marking.as_ref().unwrap_or(&Marking::Sliding);
+			mmco5 = matches!(marking, Marking::Adaptive(ops) if ops.contains(&Mmco::ForgetAll));
+			if b.role != Role::Alone {
+				mark = if self.joined.is_some() {
+					self.dpb.mark_joined(b.header.frame_num, marking)?
+				} else {
+					self.dpb.mark(b.header.frame_num, marking)?
+				};
 			}
 			if mmco5 {
 				// As after an IDR picture, prior pictures go out before this one (C.4.4).
 				self.dpb.flush(&mut out);
 				self.joined = None;
 			}
-			if b.role != Role::Alone {
-				self.dpb.check_references(&cur, true)?;
-			}
 		}
 
 		// After memory_management_control_operation 5 the picture counts as frame_num 0 at
 		// picture order count 0 (8.2.1).
 		let (frame_num, poc) = if mmco5 { (0, 0) } else { (b.header.frame_num, b.poc) };
-		let frame = Frame {
-			pic: decoded.then(|| Arc::new(b.pic)),
-			id: b.id,
+		let picture = dpb::Picture {
 			frame_num,
-			long_term,
-			reference: reference && b.role != Role::Alone,
-			output: decoded,
 			poc: poc as i32,
+			mark,
 		};
-		let stored = self.dpb.store(frame, refs::size(&b.sps)?, &mut out);
-		// Frames go out once more wait than the stream reorders, not only when the buffer fills
-		// (C.4.5.3): a stream that never reorders outputs each picture as it finishes. The
-		// picture was stored first, so one out of order was already refused rather than bumped.
-		if (stored.is_ok() || stored == Err(Error::Order))
-			&& let Some(reorder) = reorder(&b.sps, self.config.reorder)
-		{
-			while self.dpb.waiting() > reorder {
-				match self.dpb.bump() {
-					Some(pic) => out.push(pic),
-					None => break,
-				}
-			}
-		}
+		let decoded = decoded.then(|| Decoded {
+			pic: Arc::new(b.pic),
+			id: b.id,
+		});
+		let stored = self.dpb.store(picture, decoded, &mut out);
 		// The pictures out before an error still go out.
-		self.out.extend(out);
+		self.output(out);
 		// A picture refused for its order still counts to what follows, so a stream that
 		// continues past the error finds the numbering unbroken.
 		if stored.is_err() && stored != Err(Error::Order) {
 			return stored;
 		}
 
-		if self.dpb.full(&cur) {
+		// With as many decoded references as the stream may have, no frame from before the recovery
+		// point is left.
+		let decoded = |frame: &dpb::Frame<'_, Decoded>| frame.mark != Mark::Unused && frame.handle.is_some();
+		if self.dpb.frames().filter(decoded).count() >= usize::from(b.sps.max_num_ref_frames).max(1) {
 			self.joined = None;
 		}
 

@@ -30,7 +30,9 @@
 //! [`encode::Config::threads`] codes the same stream sooner on more threads.
 //!
 //! The decoder and encoder sit behind the default `decode` and `encode` features; without them
-//! the crate is the syntax alone.
+//! the crate is the syntax alone. A decoder that leaves the samples to hardware can take its
+//! reference marking, reference lists and output order from the `dpb` module, whose feature of
+//! that name `decode` brings.
 //!
 //! ```
 //! // libx264's Constrained Baseline SPS for 64x64 pictures at 30 fps.
@@ -46,6 +48,10 @@
 //! # Ok::<(), kodecs_h264::Error>(())
 //! ```
 
+// The generated runtime and its unsafe code stay private. Only safe wrappers call them.
+#[cfg(feature = "dpb")]
+include!(concat!(env!("OUT_DIR"), "/modules.rs"));
+
 #[cfg(all(doctest, feature = "encode"))]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
@@ -53,6 +59,9 @@ struct ReadmeDoctests;
 #[cfg(feature = "decode")]
 #[cfg_attr(docsrs, doc(cfg(feature = "decode")))]
 pub mod decode;
+#[cfg(feature = "dpb")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dpb")))]
+pub mod dpb;
 #[cfg(all(feature = "encode", not(verus_keep_ghost)))]
 #[cfg_attr(docsrs, doc(cfg(feature = "encode")))]
 pub mod encode;

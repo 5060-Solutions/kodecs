@@ -10,9 +10,8 @@
 //!
 //! The mirror of [`crate::encode`]. It parses H.264 parameter sets and slices
 //! with kodecs-h264 and H.265 parameter sets and slices with kodecs-h265, and
-//! reuses the backend-agnostic layers (`codec::h264`, `codec::h265`) from
-//! discord/cros-codecs (BSD-3-Clause) for reference marking and DPB bumping,
-//! then drives libva directly rather than vendoring cros-codecs's generic
+//! marks references and orders output with [`kodecs_h264::dpb`] and, for H.265,
+//! `codec::h265` from discord/cros-codecs (BSD-3-Clause), then drives libva directly rather than vendoring cros-codecs's generic
 //! multi-backend decoder framework. The per-picture and per-slice VA buffer
 //! population is ported from cros-codecs's `decoder/stateless/h264/vaapi.rs`
 //! and, in `h265.rs`, from `decoder/stateless/h265.rs` and
@@ -49,8 +48,6 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Context as _};
 
-use crate::codec::h264::dpb::{Dpb, DpbEntry, DpbPicRefList, MmcoError, ReferencePicLists};
-use crate::codec::h264::picture::{PictureData, Reference};
 use crate::codec::Codec;
 use crate::pool::{PooledSurface, SurfacePool};
 use crate::{
@@ -59,9 +56,10 @@ use crate::{
 	VAProfile, VaError, VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID, VA_PICTURE_H264_LONG_TERM_REFERENCE,
 	VA_PICTURE_H264_SHORT_TERM_REFERENCE, VA_RT_FORMAT_YUV420, VA_SLICE_DATA_FLAG_ALL,
 };
+use kodecs_h264::dpb::{self, Dpb, Late, Mark};
 use kodecs_h264::{
-	Level, Limits, Marking, Matrix, Mmco, Modification, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, PictureId,
-	PocTracker, PocUpdate, Pps, Profile, SliceHeader, SliceType, Sps, Unit,
+	Level, Limits, Marking, Matrix, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, PictureId, PocTracker,
+	PocUpdate, Pps, Profile, SliceHeader, SliceType, Sps, Unit,
 };
 
 mod h265;
@@ -326,13 +324,6 @@ impl DecodeError {
 				Hevc::Level | Hevc::Budget => Limit,
 				_ => Malformed,
 			}
-		} else if error.is::<crate::codec::h264::dpb::StorePictureError>() {
-			Limit
-		} else if let Some(error) = error.downcast_ref::<MmcoError>() {
-			match error {
-				MmcoError::LongTermIndexOutOfRange => Malformed,
-				_ => MissingReference,
-			}
 		} else {
 			Malformed
 		};
@@ -536,13 +527,11 @@ struct H264 {
 	parser: Parser,
 	/// SPS of the current coded sequence. The parser may already have received a replacement.
 	active: Option<Arc<Sps>>,
-	dpb: Dpb<Handle>,
+	dpb: Dpb<Held>,
 	/// H.264 8.2.1 picture-order state, committed after a picture is stored.
 	poc_tracker: PocTracker,
 	/// Frame number of the previous reference picture for gap detection.
 	prev_ref_frame_num: u32,
-	/// `MaxLongTermFrameIdx + 1`, zero for "no long-term frame indices".
-	max_long_term_frame_idx_plus1: u32,
 	/// VA state for the active sequence, rebuilt when the SPS changes something
 	/// the config, context, or surface pool depends on.
 	sequence: Option<Rc<Sequence>>,
@@ -777,10 +766,9 @@ impl H264 {
 					.max_nal_bytes,
 			),
 			active: None,
-			dpb: Dpb::default(),
+			dpb: Dpb::new(Late::Tolerate),
 			poc_tracker: PocTracker::default(),
 			prev_ref_frame_num: 0,
-			max_long_term_frame_idx_plus1: 0,
 			sequence: None,
 			ready: Vec::new(),
 			radeonsi: display
@@ -856,7 +844,7 @@ impl H264 {
 		let frame_num = first.header.frame_num;
 		let has_gap = !start
 			&& frame_num != (self.prev_ref_frame_num + 1) % max_frame_num(sps)
-			&& (frame_num != self.prev_ref_frame_num || self.dpb.num_ref_frames() != 0);
+			&& (frame_num != self.prev_ref_frame_num || self.dpb.frames().any(|frame| frame.mark != Mark::Unused));
 		if has_gap {
 			self.try_update(|decoder| {
 				decoder.apply_sps(sps)?;
@@ -872,7 +860,8 @@ impl H264 {
 				decoder.restart();
 				decoder.active = Some(Arc::clone(sps));
 				// An MMCO 4 before a non-IDR join may have allowed any index the SPS admits.
-				decoder.max_long_term_frame_idx_plus1 = u32::from(sps.max_num_ref_frames);
+				let most = Mmco::MaxLong(sps.max_num_ref_frames.into());
+				decoder.dpb.mark(frame_num, &Marking::Adaptive(vec![most]))?;
 				// Nothing before the join is known to be missing, and order counts may start anywhere.
 				// A non-reference picture leaves both for the next one, which may repeat its
 				// frame_num (7.4.3).
@@ -894,7 +883,6 @@ impl H264 {
 		let active = self.active.clone();
 		let poc_tracker = self.poc_tracker;
 		let prev_ref_frame_num = self.prev_ref_frame_num;
-		let max_long = self.max_long_term_frame_idx_plus1;
 		self.rebuilt_context = false;
 		if let Err(error) = update(self) {
 			let keep_sequence = self.rebuilt_context;
@@ -914,7 +902,6 @@ impl H264 {
 			self.active = active;
 			self.poc_tracker = poc_tracker;
 			self.prev_ref_frame_num = prev_ref_frame_num;
-			self.max_long_term_frame_idx_plus1 = max_long;
 			return Err(error);
 		}
 		self.rebuilt_context = false;
@@ -933,7 +920,7 @@ impl H264 {
 			}
 			self.decode_slice(&mut picture, &slice)?;
 		}
-		self.finish_picture(picture, &first.sps)
+		self.finish_picture(picture)
 	}
 
 	fn next_slice<'a>(&mut self, stream: &mut &'a [u8]) -> anyhow::Result<Option<Slice<'a>>> {
@@ -997,17 +984,17 @@ impl H264 {
 	/// otherwise inherit.
 	fn reset(&mut self) {
 		self.restart();
-		self.dpb.reset_reorder_shortfall();
+		self.dpb = Dpb::new(Late::Tolerate);
 	}
 
 	/// Moves the DPB to the ready queue and forgets the state the next sequence
 	/// must not inherit. The same encoder wrote it, so the reorder shortfall stays.
 	fn restart(&mut self) {
 		self.drain();
+		self.dpb.clear();
 		self.active = None;
 		self.poc_tracker.reset();
 		self.prev_ref_frame_num = 0;
-		self.max_long_term_frame_idx_plus1 = 0;
 	}
 
 	/// Applies the boundary of an IDR that cannot be submitted, so that no later
@@ -1022,14 +1009,26 @@ impl H264 {
 
 	/// Moves everything left in the DPB to the ready queue.
 	fn drain(&mut self) {
-		self.ready.extend(self.dpb.drain().into_iter().flatten());
+		let mut out = Vec::new();
+		self.dpb.flush(&mut out);
+		self.output(out);
+	}
+
+	/// Queues what the DPB put out.
+	fn output(&mut self, out: Vec<Held>) {
+		self.ready.extend(out.into_iter().map(|held| held.target));
+	}
+
+	/// The pictures the DPB holds, for reference or output.
+	fn held(&self) -> impl Iterator<Item = &Handle> {
+		self.dpb.frames().filter_map(|frame| Some(&frame.handle?.target))
 	}
 
 	/// Applies `sps` to the DPB limits, rebuilding the VA config, context, and
 	/// surface pool if it changes anything they depend on.
 	fn apply_sps(&mut self, sps: &Sps) -> anyhow::Result<()> {
 		let format = h264_format(sps)?;
-		let frames = format.max_dpb_frames;
+		let limits = dpb::Limits::new(sps)?;
 		if self.sequence.as_ref().map(|sequence| &sequence.format) != Some(&format) {
 			self.sequence = Some(Sequence::new_with_health(
 				&self.display,
@@ -1041,18 +1040,17 @@ impl H264 {
 
 		// C.4.5.3: the DPB limits follow the active SPS whether or not the VA
 		// state has to be rebuilt.
-		self.dpb.set_limits(frames, reorder_limit(sps, frames));
+		self.dpb.configure(&limits);
 		Ok(())
 	}
 
-	/// Starts a picture: computes its order count, updates the DPB's picture
-	/// numbers, and hands the driver the picture parameters.
+	/// Starts a picture: computes its order count, and hands the driver the
+	/// picture parameters.
 	fn begin_picture(&mut self, slice: &Slice, timestamp: u64) -> anyhow::Result<CurrentPicture> {
 		let (sps, pps) = (&*slice.sps, &*slice.pps);
 		let (pic, poc_update) = self.init_current_pic(slice, sps)?;
 		// What that or a gap before it discarded may have failed to sync.
 		self.health.check()?;
-		let ref_pic_lists = self.dpb.build_ref_pic_lists(&pic, sps);
 
 		// `submit` applies the SPS before beginning the picture.
 		let sequence = self.sequence.as_ref().expect("sequence built by apply_sps");
@@ -1073,13 +1071,12 @@ impl H264 {
 		let iq = build_iq_matrix(sps, pps);
 		picture.add_param(&iq)?;
 
-		tracing::trace!("starting picture POC {}", pic.pic_order_cnt);
+		tracing::trace!("starting picture POC {}", pic.poc());
 		Ok(CurrentPicture {
 			pic,
 			poc_update,
 			handle,
 			picture,
-			ref_pic_lists,
 		})
 	}
 
@@ -1102,27 +1099,27 @@ impl H264 {
 			)));
 		}
 
-		let (list0, list1) =
-			self.create_ref_pic_lists(&current.pic, &slice.header, &slice.sps, &current.ref_pic_lists)?;
-		for target in list0.iter().chain(&list1).filter_map(|entry| entry.reference.as_ref()) {
-			target.check_reference()?;
+		let lists = self
+			.dpb
+			.lists(&slice.header, current.pic.poc())
+			.context("build the reference picture lists")?;
+		for held in lists.iter().flatten().flatten().filter_map(|frame| frame.handle) {
+			held.target.check_reference()?;
 		}
-		let real = |list: &DpbPicRefList<'_, Handle>| {
-			list.iter()
-				.any(|entry| entry.reference.is_some() && !entry.pic.nonexisting)
-		};
+		let [list0, list1] = &lists;
+		let real = |list: &dpb::List<'_, Held>| list.iter().flatten().any(|frame| frame.handle.is_some());
 		match slice.header.slice_type {
-			SliceType::P if !real(&list0) => {
+			SliceType::P if !real(list0) => {
 				return Err(anyhow!(DecodeErrorKind::MissingReference).context("P slice has no real reference picture"))
 			}
-			SliceType::B if !real(&list0) || !real(&list1) => {
+			SliceType::B if !real(list0) || !real(list1) => {
 				return Err(anyhow!(DecodeErrorKind::MissingReference)
 					.context("B slice has no real reference picture in both lists"))
 			}
 			_ => {}
 		}
 
-		let slice_param = build_slice_param(&slice.header, slice.data.len(), &list0, &list1, &slice.pps);
+		let slice_param = build_slice_param(&slice.header, slice.data.len(), list0, list1, &slice.pps);
 		current.picture.add_param(&slice_param)?;
 		current
 			.picture
@@ -1135,37 +1132,51 @@ impl H264 {
 	/// specification calls for once a picture is decoded.
 	///
 	/// Both run on a copy of the DPB first, so the driver never sees a picture they refuse.
-	fn finish_picture(&mut self, current: CurrentPicture, sps: &Sps) -> anyhow::Result<()> {
+	fn finish_picture(&mut self, current: CurrentPicture) -> anyhow::Result<()> {
 		let CurrentPicture {
 			mut pic,
 			poc_update,
 			handle,
 			picture,
-			..
 		} = current;
 
 		let mut dpb = self.dpb.clone();
-		let mut max_long = self.max_long_term_frame_idx_plus1;
 		let mut output = Vec::new();
-		if pic.is_ref() {
-			reference_pic_marking(&mut dpb, &mut max_long, &mut pic, sps)?;
+		let mut mark = Mark::Unused;
+		if pic.reference {
+			let marking = pic.marking.take().unwrap_or(Marking::Sliding);
+			mark = dpb.mark(pic.frame_num, &marking).context("mark the references")?;
+			if matches!(marking, Marking::Adaptive(ops) if ops.contains(&Mmco::ForgetAll)) {
+				// C.4.5.3 clause 3: a picture with memory_management_control_operation
+				// equal to 5 empties the DPB.
+				dpb.flush(&mut output);
+				pic.start_over();
+			}
 		}
-
-		// C.4.5.3 clause 3: a picture with memory_management_control_operation
-		// equal to 5 empties the DPB.
-		if pic.has_mmco_5 {
-			output.extend(dpb.drain().into_iter().flatten());
-		}
-		let next_prev_ref_frame_num = pic.is_ref().then_some(pic.frame_num);
 
 		// C.4.4 and C.4.5: free what the marking released, then store or output.
-		dpb.finish_picture(pic, Rc::clone(&handle), &mut output)
+		let stored = dpb::Picture {
+			frame_num: pic.frame_num,
+			poc: pic.poc(),
+			mark,
+		};
+		let held = Held {
+			target: Rc::clone(&handle),
+			field_order_cnt: pic.field_order_cnt,
+		};
+		// The marking left no room for it among the references.
+		dpb.store(stored, Some(held), &mut output)
+			.context(DecodeErrorKind::Limit)
 			.context("store picture in DPB")?;
+		if dpb.shortfall() > self.dpb.shortfall() {
+			tracing::warn!(
+				poc = pic.poc(),
+				more = dpb.shortfall(),
+				"H.264 stream reorders more than its SPS declares, so more pictures wait for output"
+			);
+		}
 
-		if let Err(error) = run(
-			picture,
-			self.dpb.entries().iter().filter_map(|entry| entry.reference.as_ref()),
-		) {
+		if let Err(error) = run(picture, self.held()) {
 			if error.is_mid() {
 				self.rebuild_context(handle)?;
 				self.rebuilt_context = true;
@@ -1174,20 +1185,12 @@ impl H264 {
 		}
 
 		self.dpb = dpb;
-		self.ready.extend(output);
-		self.max_long_term_frame_idx_plus1 = max_long;
-		if let Some(frame_num) = next_prev_ref_frame_num {
-			self.prev_ref_frame_num = frame_num;
+		self.output(output);
+		if pic.reference {
+			self.prev_ref_frame_num = pic.frame_num;
 		}
 		self.poc_tracker.commit(poc_update);
-		retire(
-			&self.ready,
-			self.dpb
-				.entries()
-				.iter()
-				.flat_map(|entry| [entry.reference.as_ref(), entry.decoded_frame.as_ref()]),
-			self.bounds.depth,
-		);
+		retire(&self.ready, self.held(), self.bounds.depth);
 		self.health.check()
 	}
 
@@ -1201,11 +1204,7 @@ impl H264 {
 			.ready
 			.iter()
 			.cloned()
-			.chain(self.dpb.entries().iter().flat_map(|entry| {
-				[entry.reference.clone(), entry.decoded_frame.clone()]
-					.into_iter()
-					.flatten()
-			}))
+			.chain(self.held().cloned())
 			.chain([failed])
 			.collect();
 		for handle in handles {
@@ -1222,8 +1221,8 @@ impl H264 {
 		Ok(())
 	}
 
-	/// Builds the picture for `slice` and makes room for it in the DPB.
-	fn init_current_pic(&mut self, slice: &Slice, sps: &Sps) -> anyhow::Result<(PictureData, PocUpdate)> {
+	/// Builds the picture for `slice`, emptying the DPB for an IDR.
+	fn init_current_pic(&mut self, slice: &Slice, sps: &Sps) -> anyhow::Result<(Coded, PocUpdate)> {
 		if slice.nal.type_ == NaluType::SliceIdr {
 			// C.4.5.3 clause 2: an IDR bumps the whole DPB, unless
 			// no_output_of_prior_pics_flag says to discard it instead (C.4.4).
@@ -1234,16 +1233,21 @@ impl H264 {
 			}
 			self.poc_tracker.reset();
 			self.prev_ref_frame_num = 0;
-			self.max_long_term_frame_idx_plus1 = 0;
 		}
-		let (poc, poc_update) = self
+		let (poc, update) = self
 			.poc_tracker
 			.derive(slice.nal, &slice.header, sps)
-			.map_err(|error| anyhow!(error).context("picture order count overflows"))?;
-		let pic = PictureData::new_from_poc(&slice.header, slice.nal, sps, poc)?;
-		self.dpb.update_pic_nums(slice.header.frame_num, max_frame_num(sps));
-
-		Ok((pic, poc_update))
+			.context("picture order count overflows")?;
+		let pic = Coded {
+			frame_num: slice.header.frame_num,
+			reference: slice.nal.ref_idc != 0,
+			marking: slice.header.marking.clone(),
+			field_order_cnt: [
+				i32::try_from(poc.top_field_order_cnt)?,
+				i32::try_from(poc.bottom_field_order_cnt)?,
+			],
+		};
+		Ok((pic, update))
 	}
 
 	/// 8.2.5.2: invents the pictures for the frame numbers a lossy stream skipped,
@@ -1260,259 +1264,21 @@ impl H264 {
 		}
 		tracing::debug!("frame_num gap up to {frame_num}");
 
-		let max_frame_num = max_frame_num(sps);
 		let (inferred, tracker) = gap_pictures(&self.poc_tracker, self.prev_ref_frame_num, frame_num, sps)?;
-		for pic in inferred {
-			self.dpb.update_pic_nums(pic.frame_num, max_frame_num);
-			self.dpb.sliding_window_marking(sps);
-			self.ready.extend(self.dpb.bump_as_needed(&pic).into_iter().flatten());
+		let mut out = Vec::new();
+		for (frame_num, poc) in inferred {
 			self.dpb
-				.store_picture(pic, None)
+				.infer(frame_num, poc, &mut out)
 				.context("store non-existing picture in DPB")?;
 		}
+		self.output(out);
 		// The invented pictures are references, the last numbered just below this one (7.4.3). A
 		// non-reference picture leaves it there, so the next must not find the same gap again.
-		self.prev_ref_frame_num = (frame_num + max_frame_num - 1) % max_frame_num;
+		self.prev_ref_frame_num = (frame_num + max_frame_num(sps) - 1) % max_frame_num(sps);
 		self.poc_tracker = tracker;
 
 		Ok(())
 	}
-
-	/// 8.2.4: derives RefPicList0 and RefPicList1 for one slice, from the
-	/// per-picture lists the DPB built.
-	fn create_ref_pic_lists<'a>(
-		&'a self,
-		pic: &PictureData,
-		hdr: &SliceHeader,
-		sps: &Sps,
-		lists: &ReferencePicLists,
-	) -> anyhow::Result<(DpbPicRefList<'a, Handle>, DpbPicRefList<'a, Handle>)> {
-		// MaxPicNum, which for a frame is MaxFrameNum.
-		let max_pic_num = max_frame_num(sps) as i32;
-		// `submit` refused SP and SI slices.
-		let list0 = match hdr.slice_type {
-			SliceType::P => self.modify_ref_pic_list(pic, hdr, false, &lists.ref_pic_list_p0, max_pic_num)?,
-			SliceType::B => self.modify_ref_pic_list(pic, hdr, false, &lists.ref_pic_list_b0, max_pic_num)?,
-			SliceType::I | SliceType::Sp | SliceType::Si => Vec::new(),
-		};
-
-		let list1 = match hdr.slice_type {
-			SliceType::B => self.modify_ref_pic_list(pic, hdr, true, &lists.ref_pic_list_b1, max_pic_num)?,
-			SliceType::P | SliceType::I | SliceType::Sp | SliceType::Si => Vec::new(),
-		};
-
-		Ok((list0, list1))
-	}
-
-	/// 8.2.4.3: applies the slice header's reference picture list modifications.
-	fn modify_ref_pic_list<'a>(
-		&'a self,
-		pic: &PictureData,
-		hdr: &SliceHeader,
-		list1: bool,
-		indices: &[usize],
-		max_pic_num: i32,
-	) -> anyhow::Result<DpbPicRefList<'a, Handle>> {
-		let (active, modifications) = match list1 {
-			true => (hdr.num_ref_idx_l1_active, &hdr.modification_l1),
-			false => (hdr.num_ref_idx_l0_active, &hdr.modification_l0),
-		};
-		let active = usize::from(active);
-
-		let mut list: DpbPicRefList<'a, Handle> =
-			indices.iter().map(|&i| &self.dpb.entries()[i]).take(active).collect();
-
-		let Some(modifications) = modifications else {
-			return Ok(list);
-		};
-
-		let mut pic_num_pred = pic.pic_num;
-		let mut ref_idx = 0;
-
-		for modification in modifications {
-			match modification.idc {
-				idc @ (0 | 1) => self.short_term_modification(
-					pic,
-					&mut list,
-					active,
-					max_pic_num,
-					idc,
-					modification,
-					&mut pic_num_pred,
-					&mut ref_idx,
-				)?,
-				2 => self.long_term_modification(&mut list, active, modification, &mut ref_idx)?,
-				other => bail!("unexpected modification_of_pic_nums_idc {other}"),
-			}
-		}
-
-		Ok(list)
-	}
-
-	/// 8.2.4.3.1: modification for short-term reference pictures.
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "the list being modified and the spec's predictor state"
-	)]
-	fn short_term_modification<'a>(
-		&'a self,
-		pic: &PictureData,
-		list: &mut DpbPicRefList<'a, Handle>,
-		active: usize,
-		max_pic_num: i32,
-		idc: u8,
-		modification: &Modification,
-		pic_num_pred: &mut i32,
-		ref_idx: &mut usize,
-	) -> anyhow::Result<()> {
-		// The parser bounds abs_diff_pic_num_minus1 below MaxPicNum.
-		let abs_diff_pic_num = modification.value as i32 + 1;
-
-		let pic_num_no_wrap = if idc == 0 {
-			if *pic_num_pred - abs_diff_pic_num < 0 {
-				*pic_num_pred - abs_diff_pic_num + max_pic_num
-			} else {
-				*pic_num_pred - abs_diff_pic_num
-			}
-		} else if *pic_num_pred + abs_diff_pic_num >= max_pic_num {
-			*pic_num_pred + abs_diff_pic_num - max_pic_num
-		} else {
-			*pic_num_pred + abs_diff_pic_num
-		};
-
-		*pic_num_pred = pic_num_no_wrap;
-
-		let pic_num = if pic_num_no_wrap > pic.pic_num {
-			pic_num_no_wrap - max_pic_num
-		} else {
-			pic_num_no_wrap
-		};
-
-		let entry = self
-			.dpb
-			.find_short_term_with_pic_num(pic_num)
-			.context(DecodeErrorKind::MissingReference)
-			.with_context(|| format!("no short-term reference with pic_num {pic_num}"))?;
-		// 8.2.5.2: a modification may not name a picture inferred from a frame_num gap.
-		if entry.pic.nonexisting {
-			return Err(anyhow!(DecodeErrorKind::MissingReference)
-				.context(format!("short-term reference with pic_num {pic_num} is non-existing")));
-		}
-
-		Self::insert_modification(list, entry, active, ref_idx, |target| {
-			target.pic_num_f(max_pic_num) != pic_num
-		});
-
-		Ok(())
-	}
-
-	/// 8.2.4.3.2: modification for long-term reference pictures.
-	fn long_term_modification<'a>(
-		&'a self,
-		list: &mut DpbPicRefList<'a, Handle>,
-		active: usize,
-		modification: &Modification,
-		ref_idx: &mut usize,
-	) -> anyhow::Result<()> {
-		let long_term_pic_num = modification.value;
-		let max_long_term_frame_idx_plus1 = self.max_long_term_frame_idx_plus1;
-
-		let entry = self
-			.dpb
-			.find_long_term_with_long_term_pic_num(long_term_pic_num)
-			.context(DecodeErrorKind::MissingReference)
-			.with_context(|| format!("no long-term reference with long_term_pic_num {long_term_pic_num}"))?;
-
-		Self::insert_modification(list, entry, active, ref_idx, |target| {
-			target.long_term_pic_num_f(max_long_term_frame_idx_plus1) != u64::from(long_term_pic_num)
-		});
-
-		Ok(())
-	}
-
-	/// The shared tail of 8.2.4.3.1 and 8.2.4.3.2: insert `entry` at `ref_idx`,
-	/// then shuffle out the duplicate `keep` identifies and re-truncate the list
-	/// to its `active` entries.
-	fn insert_modification<'a>(
-		list: &mut DpbPicRefList<'a, Handle>,
-		entry: &'a DpbEntry<Handle>,
-		active: usize,
-		ref_idx: &mut usize,
-		keep: impl Fn(&PictureData) -> bool,
-	) {
-		// A modification past the end of the list is a stream error; the spec
-		// only defines indices within num_ref_idx_lX_active_minus1 + 1.
-		let at = (*ref_idx).min(list.len());
-		list.insert(at, entry);
-		*ref_idx = at + 1;
-
-		let mut next = *ref_idx;
-		for current in *ref_idx..=active {
-			if current >= list.len() {
-				break;
-			}
-
-			if keep(&list[current].pic) {
-				list[next] = list[current];
-				next += 1;
-			}
-		}
-
-		list.truncate(next.min(active));
-	}
-}
-
-/// 8.2.5.1: marks the decoded picture as used or unused for reference in `dpb`, whose
-/// `MaxLongTermFrameIdx + 1` is `max_long`.
-fn reference_pic_marking(
-	dpb: &mut Dpb<Handle>,
-	max_long: &mut u32,
-	pic: &mut PictureData,
-	sps: &Sps,
-) -> Result<(), MmcoError> {
-	if pic.idr {
-		dpb.mark_all_as_unused_for_ref();
-
-		if matches!(pic.marking, Some(Marking::Idr(_, true))) {
-			pic.set_reference(Reference::LongTerm);
-			pic.long_term_frame_idx = 0;
-			*max_long = 1;
-		} else {
-			pic.set_reference(Reference::ShortTerm);
-			*max_long = 0;
-		}
-
-		return Ok(());
-	}
-
-	match pic.marking.take() {
-		Some(Marking::Adaptive(mmcos)) => handle_memory_management_ops(dpb, max_long, pic, &mmcos),
-		_ => {
-			dpb.sliding_window_marking(sps);
-			Ok(())
-		}
-	}
-}
-
-/// 8.2.5.4: runs the picture's adaptive memory management control operations.
-fn handle_memory_management_ops(
-	dpb: &mut Dpb<Handle>,
-	max_long: &mut u32,
-	pic: &mut PictureData,
-	mmcos: &[Mmco],
-) -> Result<(), MmcoError> {
-	for &mmco in mmcos {
-		match mmco {
-			Mmco::ForgetShort(difference) => dpb.mmco_op_1(pic, difference)?,
-			Mmco::ForgetLong(long_term_pic_num) => dpb.mmco_op_2(long_term_pic_num)?,
-			Mmco::ShortToLong(difference, idx) => dpb.mmco_op_3(pic, difference, idx, *max_long)?,
-			Mmco::MaxLong(plus1) => *max_long = dpb.mmco_op_4(plus1),
-			Mmco::ForgetAll => *max_long = dpb.mmco_op_5(pic),
-			Mmco::CurrentToLong(idx) => dpb.mmco_op_6(pic, idx, *max_long)?,
-		}
-	}
-
-	Ok(())
 }
 
 /// A slice the parser read, with the parameter sets it parsed against and the NAL unit that
@@ -1532,23 +1298,58 @@ impl Slice<'_> {
 	fn same_picture(&self, other: &Self) -> bool {
 		Arc::ptr_eq(&self.sps, &other.sps)
 			&& self.pps == other.pps
+			&& self.header.marking == other.header.marking
 			&& PictureId::new(self.nal, &self.header, &self.sps).same_picture(&PictureId::new(
 				other.nal,
 				&other.header,
 				&other.sps,
-			)) && self.header.marking == other.header.marking
+			))
 	}
 }
 
 /// The picture currently being assembled, held across the slices that make it up.
 struct CurrentPicture {
-	pic: PictureData,
+	pic: Coded,
 	poc_update: PocUpdate,
 	/// Handle to the surface the driver renders into.
 	handle: Handle,
 	picture: Picture<crate::PictureNew, Handle>,
-	/// Per-picture reference lists, modified per slice.
-	ref_pic_lists: ReferencePicLists,
+}
+
+/// A coded frame's numbering and marking.
+struct Coded {
+	frame_num: u32,
+	/// `nal_ref_idc` is not 0.
+	reference: bool,
+	/// The slice header's reference marking, or `None` for a picture that is no reference.
+	marking: Option<Marking>,
+	/// `TopFieldOrderCnt` and `BottomFieldOrderCnt`.
+	field_order_cnt: [i32; 2],
+}
+
+impl Coded {
+	/// `PicOrderCnt` (8-1).
+	fn poc(&self) -> i32 {
+		let [top, bottom] = self.field_order_cnt;
+		top.min(bottom)
+	}
+
+	/// After `memory_management_control_operation` 5 the picture counts as `frame_num` 0 (7.4.3),
+	/// and its fields' order counts only relative to each other (8.2.1). They saturate for a
+	/// stream whose fields are further apart than an `i32` holds, which no conforming one is.
+	fn start_over(&mut self) {
+		let poc = self.poc();
+		self.frame_num = 0;
+		self.field_order_cnt = self.field_order_cnt.map(|count| count.saturating_sub(poc));
+	}
+}
+
+/// What the DPB keeps of a decoded picture.
+#[derive(Clone)]
+struct Held {
+	target: Handle,
+	/// `TopFieldOrderCnt` and `BottomFieldOrderCnt`, which the driver wants of each reference.
+	field_order_cnt: [i32; 2],
 }
 
 /// A decoded picture: the surface holding it plus what the caller needs to read
@@ -1693,7 +1494,7 @@ fn h264_format(sps: &Sps) -> anyhow::Result<Format> {
 		profile: va_profile(sps.profile)?,
 		coded,
 		visible: (coded.0 - right, coded.1 - bottom),
-		max_dpb_frames: max_dpb_frames(sps),
+		max_dpb_frames: dpb::Limits::new(sps)?.size(),
 	})
 }
 
@@ -1893,10 +1694,10 @@ fn run<'a>(
 /// receipt, making the number of live surfaces grow quadratically on a hostile stream.
 ///
 /// Stops at an ambiguous sync, which the caller finds in the session's [`Health`].
-fn retire<'a>(ready: &'a [Handle], dpb: impl Iterator<Item = Option<&'a Handle>>, depth: NonZeroUsize) {
+fn retire<'a>(ready: &'a [Handle], dpb: impl Iterator<Item = &'a Handle>, depth: NonZeroUsize) {
 	use std::collections::HashSet;
 
-	let held: Vec<&Handle> = ready.iter().chain(dpb.flatten()).collect();
+	let held: Vec<&Handle> = ready.iter().chain(dpb).collect();
 	let own: HashSet<_> = held.iter().map(|handle| handle.surface.id()).collect();
 	for oldest in &held {
 		let mut extra = HashSet::new();
@@ -1913,36 +1714,6 @@ fn retire<'a>(ready: &'a [Handle], dpb: impl Iterator<Item = Option<&'a Handle>>
 			return;
 		}
 	}
-}
-
-/// Returns how many frames the DPB holds: the VUI's `max_dec_frame_buffering`
-/// when the SPS carries it, else the level's `MaxDpbFrames`.
-fn max_dpb_frames(sps: &Sps) -> usize {
-	match sps.vui.as_ref().and_then(|vui| vui.restriction) {
-		Some(restriction) => usize::from(restriction.max_dec_frame_buffering.max(1)),
-		None => usize::from(sps.max_dpb_frames),
-	}
-}
-
-/// Returns how many H.264 frames may wait for output before the one with the
-/// lowest order count is due.
-///
-/// The VUI's `max_num_reorder_frames` when the SPS carries it, else the
-/// inference E.2.1 makes from the profile, which is the DPB size for most
-/// streams. An order count derived from `frame_num` (8.2.1.3) makes output
-/// order decoding order, so such a stream reorders nothing whatever its VUI
-/// says. A limit past the DPB size is out of range, and the DPB size bounds it.
-fn reorder_limit(sps: &Sps, max_dpb_frames: usize) -> usize {
-	if matches!(sps.pic_order_cnt, PicOrderCnt::Decode) {
-		return 0;
-	}
-	let declared = match sps.vui.as_ref().and_then(|vui| vui.restriction) {
-		Some(restriction) => usize::from(restriction.max_num_reorder_frames),
-		// E.2.1: the intra profiles with constraint_set3_flag reorder nothing.
-		None if matches!(sps.profile.value(), 44 | 86 | 100 | 110 | 122 | 244) && sps.constraint_flags & 0x10 != 0 => 0,
-		None => max_dpb_frames,
-	};
-	declared.min(max_dpb_frames)
 }
 
 /// Returns `MaxFrameNum`.
@@ -2131,53 +1902,48 @@ fn va_profile(profile: Profile) -> anyhow::Result<VAProfile::Type> {
 	})
 }
 
-/// 8.2.5.2: validate both field counts throughout the gap before changing the
-/// DPB, materializing only the references the sliding window can keep.
+/// 8.2.5.2: the `frame_num` and order count of each frame to infer for the gap before `frame_num`,
+/// once the field order counts of every frame in it are known to be in range, and the picture-order
+/// state after it.
 ///
-/// The frames in between are neither visited nor needed: a gap wraps `frame_num`
-/// at most once, so `prev` still finds the wrap from either side of them.
+/// Each count follows from `previous` alone: a gap wraps `frame_num` at most once, so `previous`
+/// finds the wrap from either side of it.
 fn gap_pictures(
 	previous: &PocTracker,
 	prev_ref_frame_num: u32,
 	frame_num: u32,
 	sps: &Sps,
-) -> anyhow::Result<(Vec<PictureData>, PocTracker)> {
+) -> anyhow::Result<(Vec<(u32, i32)>, PocTracker)> {
 	let modulus = max_frame_num(sps);
+	let infer = |frame_num| {
+		let offset = previous.frame_num_offset(modulus, frame_num)?;
+		let poc = PocTracker::inferred(&sps.pic_order_cnt, offset, frame_num)?;
+		Ok((frame_num, poc))
+	};
+	let overflow = |error: kodecs_h264::Error| anyhow!(error).context("picture order count overflows");
 	let first = (prev_ref_frame_num + 1) % modulus;
 	let missing = (frame_num + modulus - first) % modulus;
-	// Sliding-window marking keeps one reference even when the SPS declares none.
-	let skipped = missing.saturating_sub(u32::from(sps.max_num_ref_frames).max(1));
-	let mut pictures = Vec::with_capacity((missing - skipped) as usize);
-	let mut tracker = *previous;
-	for step in gap_steps(&sps.pic_order_cnt, missing, skipped) {
-		let mut pic = PictureData::new_non_existing((first + step) % modulus);
-		if !matches!(sps.pic_order_cnt, PicOrderCnt::Lsb { .. }) {
-			let offset = tracker
-				.frame_num_offset(modulus, pic.frame_num)
-				.map_err(|error| anyhow!(error).context("FrameNumOffset overflows"))?;
-			let (top, bottom) = PocTracker::inferred_fields(&sps.pic_order_cnt, offset, pic.frame_num)
-				.map_err(|error| anyhow!(error).context("picture order count overflows"))?;
-			pic.top_field_order_cnt = top;
-			pic.bottom_field_order_cnt = bottom;
-			pic.pic_order_cnt = top.min(bottom);
-			pic.frame_num_offset = u32::try_from(offset).map_err(|_| anyhow!("FrameNumOffset overflows"))?;
-			tracker.advance_gap(pic.frame_num, offset);
-		}
-		if step >= skipped {
-			pictures.push(pic);
-		}
+	for step in gap_extremes(&sps.pic_order_cnt, missing) {
+		infer((first + step) % modulus).map_err(overflow)?;
 	}
+	let pictures = dpb::Limits::new(sps)?
+		.gap(prev_ref_frame_num, frame_num)
+		.map(infer)
+		.collect::<Result<_, _>>()
+		.map_err(overflow)?;
+	let last = (frame_num + modulus - 1) % modulus;
+	let mut tracker = *previous;
+	tracker.advance_gap(last, previous.frame_num_offset(modulus, last).map_err(overflow)?);
 	Ok((pictures, tracker))
 }
 
-/// The frames to visit of a gap `missing` long: every one past the first `skipped`,
-/// and enough of the others to bound the order counts of them all, rather than each
-/// of up to `MaxFrameNum`.
+/// Enough frames of a gap `missing` long to bound the order counts of them all, rather than each of
+/// up to `MaxFrameNum`.
 ///
 /// The gap's absFrameNums are consecutive. Under type 2 a count grows with it; under
 /// type 1, at each place in the cycle a count is linear in the cycle number. Either
 /// way the extremes lie among the gap's first and last cycle length of frames.
-fn gap_steps(pic_order_cnt: &PicOrderCnt, missing: u32, skipped: u32) -> impl Iterator<Item = u32> {
+fn gap_extremes(pic_order_cnt: &PicOrderCnt, missing: u32) -> impl Iterator<Item = u32> {
 	let period = match pic_order_cnt {
 		// Inferred frames have no order count.
 		PicOrderCnt::Lsb { .. } => 0,
@@ -2188,42 +1954,40 @@ fn gap_steps(pic_order_cnt: &PicOrderCnt, missing: u32, skipped: u32) -> impl It
 		PicOrderCnt::Decode => 1,
 	};
 	let head = period.min(missing);
-	let tail = skipped.min(missing.saturating_sub(period)).max(head);
+	let tail = missing.saturating_sub(period).max(head);
 	(0..head).chain(tail..missing)
 }
 
-/// The surface a DPB entry decoded into, or `VA_INVALID_ID` for the non-existing
-/// pictures invented for a frame_num gap.
-fn va_surface_id(handle: &Option<Handle>) -> bindings::VASurfaceID {
-	match handle {
-		Some(handle) => handle.surface.id(),
-		None => VA_INVALID_ID,
+/// `picture_id` is `VA_INVALID_ID` for a frame inferred from a gap in `frame_num`.
+fn va_picture(
+	picture_id: bindings::VASurfaceID,
+	frame_num: u32,
+	mark: Mark,
+	field_order_cnt: [i32; 2],
+) -> bindings::VAPictureH264 {
+	let (flags, frame_idx) = match mark {
+		Mark::Long(index) => (VA_PICTURE_H264_LONG_TERM_REFERENCE, index),
+		Mark::Short => (VA_PICTURE_H264_SHORT_TERM_REFERENCE, frame_num),
+		Mark::Unused => (0, frame_num),
+	};
+	let [top, bottom] = field_order_cnt;
+	bindings::VAPictureH264 {
+		picture_id,
+		frame_idx,
+		flags,
+		TopFieldOrderCnt: top,
+		BottomFieldOrderCnt: bottom,
+		va_reserved: Default::default(),
 	}
 }
 
-/// Ported from cros-codecs `fill_va_h264_pic` (BSD-3-Clause), for frames.
-fn fill_va_h264_pic(pic: &PictureData, surface_id: bindings::VASurfaceID) -> bindings::VAPictureH264 {
-	let mut flags = 0;
-	let frame_idx = match pic.reference() {
-		Reference::LongTerm => {
-			flags |= VA_PICTURE_H264_LONG_TERM_REFERENCE;
-			pic.long_term_frame_idx
-		}
-		Reference::ShortTerm => {
-			flags |= VA_PICTURE_H264_SHORT_TERM_REFERENCE;
-			pic.frame_num
-		}
-		Reference::None => pic.frame_num,
+/// The driver's view of a reference frame.
+fn va_reference(frame: &dpb::Frame<'_, Held>) -> bindings::VAPictureH264 {
+	let (surface, field_order_cnt) = match frame.handle {
+		Some(held) => (held.target.surface.id(), held.field_order_cnt),
+		None => (VA_INVALID_ID, [frame.poc; 2]),
 	};
-
-	bindings::VAPictureH264 {
-		picture_id: surface_id,
-		frame_idx,
-		flags,
-		TopFieldOrderCnt: pic.top_field_order_cnt,
-		BottomFieldOrderCnt: pic.bottom_field_order_cnt,
-		va_reserved: Default::default(),
-	}
+	va_picture(surface, frame.frame_num, frame.mark, field_order_cnt)
 }
 
 /// Builds the picture used to fill the array slots there is no reference for.
@@ -2292,19 +2056,22 @@ fn declared_references(sps: &Sps, radeonsi: bool) -> u8 {
 /// Ported from cros-codecs `build_pic_param` (BSD-3-Clause).
 fn build_pic_param(
 	hdr: &SliceHeader,
-	pic: &PictureData,
+	pic: &Coded,
 	surface_id: bindings::VASurfaceID,
-	dpb: &Dpb<Handle>,
+	dpb: &Dpb<Held>,
 	sps: &Sps,
 	pps: &Pps,
 	references: u8,
 ) -> bindings::VAPictureParameterBufferH264 {
-	let curr_pic = fill_va_h264_pic(pic, surface_id);
+	let mark = if pic.reference { Mark::Short } else { Mark::Unused };
+	let curr_pic = va_picture(surface_id, pic.frame_num, mark, pic.field_order_cnt);
 
-	let short_term = dpb.short_term_refs_iter().filter(|entry| !entry.pic.nonexisting);
+	let real = || dpb.frames().filter(|frame| frame.handle.is_some());
+	let short_term = real().filter(|frame| frame.mark == Mark::Short);
+	let long_term = real().filter(|frame| matches!(frame.mark, Mark::Long(_)));
 	let mut refs = [build_invalid_va_h264_pic(); 16];
-	for (slot, entry) in refs.iter_mut().zip(short_term.chain(dpb.long_term_refs_iter())) {
-		*slot = fill_va_h264_pic(&entry.pic, va_surface_id(&entry.reference));
+	for (slot, frame) in refs.iter_mut().zip(short_term.chain(long_term)) {
+		*slot = va_reference(&frame);
 	}
 
 	let (pic_order_cnt_type, log2_max_lsb, delta_always_zero) = match sps.pic_order_cnt {
@@ -2340,7 +2107,7 @@ fn build_pic_param(
 		bits.set_pic_order_present_flag(pps.bottom_field_pic_order_in_frame_present as u32);
 		bits.set_deblocking_filter_control_present_flag(pps.deblocking_filter_control_present as u32);
 		bits.set_redundant_pic_cnt_present_flag(pps.redundant_pic_cnt_present as u32);
-		bits.set_reference_pic_flag((pic.nal_ref_idc != 0) as u32);
+		bits.set_reference_pic_flag(pic.reference as u32);
 		bindings::_VAPictureParameterBufferH264__bindgen_ty_2 { bits }
 	};
 
@@ -2369,11 +2136,12 @@ fn build_pic_param(
 	}
 }
 
-/// Ported from cros-codecs `fill_ref_pic_list` (BSD-3-Clause).
-fn fill_ref_pic_list(list: &[&DpbEntry<Handle>]) -> [bindings::VAPictureH264; 32] {
+fn fill_ref_pic_list(list: &dpb::List<'_, Held>) -> [bindings::VAPictureH264; 32] {
 	let mut pics = [build_invalid_va_h264_pic(); 32];
-	for (slot, entry) in pics.iter_mut().zip(list) {
-		*slot = fill_va_h264_pic(&entry.pic, va_surface_id(&entry.reference));
+	for (slot, frame) in pics.iter_mut().zip(list) {
+		if let Some(frame) = frame {
+			*slot = va_reference(frame);
+		}
 	}
 	pics
 }
@@ -2382,8 +2150,8 @@ fn fill_ref_pic_list(list: &[&DpbEntry<Handle>]) -> [bindings::VAPictureH264; 32
 fn build_slice_param(
 	hdr: &SliceHeader,
 	slice_size: usize,
-	list0: &[&DpbEntry<Handle>],
-	list1: &[&DpbEntry<Handle>],
+	list0: &dpb::List<'_, Held>,
+	list1: &dpb::List<'_, Held>,
 	pps: &Pps,
 ) -> bindings::VASliceParameterBufferH264 {
 	let mut luma_weight_l0 = [0i16; 32];
@@ -2502,102 +2270,6 @@ mod conformance;
 mod test;
 
 #[cfg(test)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct PrevReferencePicInfo {
-	pub(crate) frame_num: u32,
-	pub(crate) has_mmco_5: bool,
-	pub(crate) top_field_order_cnt: i32,
-	pub(crate) pic_order_cnt_msb: i32,
-	pub(crate) pic_order_cnt_lsb: i32,
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct PrevPicInfo {
-	pub(crate) frame_num: u32,
-	pub(crate) frame_num_offset: u32,
-	pub(crate) has_mmco_5: bool,
-}
-
-#[cfg(test)]
-impl PrevPicInfo {
-	fn fill(&mut self, pic: &PictureData) {
-		self.frame_num = pic.frame_num;
-		self.frame_num_offset = pic.frame_num_offset;
-		self.has_mmco_5 = pic.has_mmco_5;
-	}
-}
-
-/// Test-only adapter that exercises the shared tracker with picture-shaped fixtures.
-#[cfg(test)]
-pub(crate) fn derive_test_poc(
-	prev_ref: &PrevReferencePicInfo,
-	prev: &mut PrevPicInfo,
-	pic: &mut PictureData,
-	sps: &Sps,
-) -> anyhow::Result<()> {
-	let tracker = PocTracker::seeded_h264(
-		prev.frame_num,
-		i64::from(prev.frame_num_offset),
-		i64::from(prev_ref.pic_order_cnt_msb),
-		i64::from(prev_ref.pic_order_cnt_lsb),
-		i64::from(prev_ref.top_field_order_cnt),
-		prev.has_mmco_5 || prev_ref.has_mmco_5,
-	);
-	let header = SliceHeader {
-		header_bit_size: 0,
-		first_mb_in_slice: 0,
-		slice_type_raw: 0,
-		slice_type: SliceType::P,
-		pps_id: 0,
-		colour_plane_id: 0,
-		frame_num: pic.frame_num,
-		field_pic: false,
-		bottom_field: false,
-		idr_pic_id: pic.idr.then_some(0),
-		pic_order_cnt_lsb: u32::try_from(pic.pic_order_cnt_lsb).map_err(|_| anyhow!("invalid test LSB"))?,
-		delta_pic_order_cnt_bottom: pic.delta_pic_order_cnt_bottom,
-		delta_pic_order_cnt: [pic.delta_pic_order_cnt0, pic.delta_pic_order_cnt1],
-		redundant_pic_cnt: 0,
-		direct_spatial_mv_pred: false,
-		num_ref_idx_l0_active: 1,
-		num_ref_idx_l1_active: 1,
-		modification_l0: None,
-		modification_l1: None,
-		weights: None,
-		marking: pic.has_mmco_5.then(|| Marking::Adaptive(vec![Mmco::ForgetAll])),
-		cabac_init_idc: 0,
-		slice_qp: 0,
-		sp_for_switch: false,
-		slice_qs: 0,
-		disable_deblocking_filter_idc: 0,
-		slice_alpha_c0_offset_div2: 0,
-		slice_beta_offset_div2: 0,
-	};
-	let nal = NaluHeader {
-		ref_idc: pic.nal_ref_idc,
-		type_: if pic.idr { NaluType::SliceIdr } else { NaluType::Slice },
-	};
-	let (output, _update) = tracker
-		.derive(nal, &header, sps)
-		.map_err(|error| anyhow!(error).context("picture order count overflows"))?;
-	pic.top_field_order_cnt = i32::try_from(output.top_field_order_cnt)?;
-	pic.bottom_field_order_cnt = i32::try_from(output.bottom_field_order_cnt)?;
-	pic.pic_order_cnt = i32::try_from(output.pic_order_cnt)?;
-	pic.pic_order_cnt_msb = if matches!(sps.pic_order_cnt, PicOrderCnt::Lsb { .. }) {
-		i32::try_from(output.msb_or_offset)?
-	} else {
-		0
-	};
-	pic.frame_num_offset = if matches!(sps.pic_order_cnt, PicOrderCnt::Lsb { .. }) {
-		0
-	} else {
-		u32::try_from(output.msb_or_offset)?
-	};
-	Ok(())
-}
-
-#[cfg(test)]
 mod tests {
 	use std::process::Command;
 
@@ -2627,68 +2299,41 @@ mod tests {
 			.unwrap()
 	}
 
-	/// A frame_num gap invents pictures only for the last max_num_ref_frames of
-	/// the missing frame numbers, however many a stream skips, wrap included.
-	#[test]
-	fn a_frame_num_gap_invents_only_the_reference_window() {
-		let first_invented = |frame_num, next, sps: &Sps| {
-			let prev_ref = PrevReferencePicInfo {
-				frame_num,
-				..Default::default()
-			};
-			let prev = PrevPicInfo {
-				frame_num,
-				..Default::default()
-			};
-			gap_pictures(
-				&PocTracker::seeded_h264(prev.frame_num, i64::from(prev.frame_num_offset), 0, 0, 0, false),
-				prev_ref.frame_num,
-				next,
-				sps,
-			)
-			.unwrap()
-			.0
-			.first()
-			.map_or(next, |pic| pic.frame_num)
+	/// The field order counts of a non-IDR frame after `tracker`, once `edit` has changed its header.
+	fn order_count(
+		tracker: PocTracker,
+		sps: &Sps,
+		reference: bool,
+		edit: impl FnOnce(&mut SliceHeader),
+	) -> Result<[i64; 2], kodecs_h264::Error> {
+		let nal = NaluHeader {
+			ref_idc: u8::from(reference),
+			type_: NaluType::Slice,
 		};
-		// MaxFrameNum 16, two reference frames.
-		let mut sps = progressive_sps();
-		sps.max_num_ref_frames = 2;
-		// No gap: nothing to invent.
-		assert_eq!(first_invented(3, 4, &sps), 4);
-		// One missing frame number, within the window.
-		assert_eq!(first_invented(3, 5, &sps), 4);
-		// Six missing, 4..=9: only 8 and 9 are invented.
-		assert_eq!(first_invented(3, 10, &sps), 8);
-		// Four missing across the wrap, 15, 0, 1, 2: only 1 and 2.
-		assert_eq!(first_invented(14, 3, &sps), 1);
-		// The largest gap MaxFrameNum allows costs no more than the window.
-		assert_eq!(first_invented(4, 3, &sps), 1);
-
-		// Marking keeps one reference even when the SPS declares none, so the
-		// gap still invents the picture that replaces it.
-		sps.max_num_ref_frames = 0;
-		assert_eq!(first_invented(0, 3, &sps), 2);
+		let pps = kodecs_h264::PpsBuilder::new(sps).build().unwrap();
+		let mut header = kodecs_h264::SliceHeaderBuilder::new(sps, &pps, SliceType::P)
+			.build(nal)
+			.unwrap();
+		edit(&mut header);
+		let (poc, _) = tracker.derive(nal, &header, sps)?;
+		assert_eq!(
+			poc.pic_order_cnt,
+			poc.top_field_order_cnt.min(poc.bottom_field_order_cnt)
+		);
+		Ok([poc.top_field_order_cnt, poc.bottom_field_order_cnt])
 	}
 
-	/// A non-IDR frame of `pic_order_cnt_type` 0 with `lsb`, after a reference
-	/// picture at `prev_msb` and `prev_lsb`, with MaxPicOrderCntLsb 256.
-	fn type0_poc(prev: PrevReferencePicInfo, lsb: i32) -> anyhow::Result<i32> {
+	/// A reference frame of `pic_order_cnt_type` 0 with `lsb` after `tracker`, with
+	/// MaxPicOrderCntLsb 256.
+	fn type0_poc(tracker: PocTracker, lsb: u32) -> Result<i64, kodecs_h264::Error> {
 		let mut sps = progressive_sps();
 		sps.pic_order_cnt = PicOrderCnt::Lsb { log2_max_lsb: 8 };
-		let mut pic = PictureData::default();
-		pic.pic_order_cnt_lsb = lsb;
-		pic.nal_ref_idc = 1;
-		derive_test_poc(&prev, &mut PrevPicInfo::default(), &mut pic, &sps)?;
-		Ok(pic.pic_order_cnt)
+		order_count(tracker, &sps, true, |header| header.pic_order_cnt_lsb = lsb).map(|[top, _]| top)
 	}
 
-	fn prev_ref(msb: i32, lsb: i32) -> PrevReferencePicInfo {
-		PrevReferencePicInfo {
-			pic_order_cnt_msb: msb,
-			pic_order_cnt_lsb: lsb,
-			..Default::default()
-		}
+	/// The state after a reference picture at `msb` and `lsb`.
+	fn prev_ref(msb: i32, lsb: i32) -> PocTracker {
+		PocTracker::seeded_h264(0, 0, msb.into(), lsb.into(), 0, false)
 	}
 
 	/// 8.2.1.1: the lsb wrapping either way moves the msb a whole cycle, and an
@@ -2704,36 +2349,26 @@ mod tests {
 
 		// After a memory_management_control_operation 5 the previous lsb is a
 		// top field order count, any `i32`, which the lsb comparison takes too.
-		let after_mmco5 = PrevReferencePicInfo {
-			has_mmco_5: true,
-			top_field_order_cnt: i32::MIN,
-			..Default::default()
-		};
+		let after_mmco5 = PocTracker::seeded_h264(0, 0, 0, 0, i32::MIN.into(), true);
 		assert_eq!(type0_poc(after_mmco5, 2).unwrap(), -256 + 2);
 	}
 
-	/// 8.2.1.3: FrameNumOffset grows by MaxFrameNum each time frame_num wraps,
-	/// and fails the picture instead of overflowing.
+	/// 8.2.1.3: FrameNumOffset grows by MaxFrameNum each time frame_num wraps, and an order count
+	/// it pushes out of range fails the picture instead of overflowing.
 	#[test]
 	fn the_frame_num_offset_never_overflows() {
 		let mut sps = progressive_sps();
 		sps.pic_order_cnt = PicOrderCnt::Decode;
-		let order_count = |frame_num_offset| {
-			let mut prev = PrevPicInfo {
-				frame_num: 5,
-				frame_num_offset,
-				has_mmco_5: false,
-			};
-			let mut pic = PictureData::default();
-			pic.frame_num = 1;
-			pic.nal_ref_idc = 1;
-			derive_test_poc(&prev_ref(0, 0), &mut prev, &mut pic, &sps).map(|()| pic.pic_order_cnt)
+		let count = |offset| {
+			let tracker = PocTracker::seeded_h264(5, offset, 0, 0, 0, false);
+			order_count(tracker, &sps, true, |header| header.frame_num = 1).map(|[top, _]| top)
 		};
 		// MaxFrameNum is 16, so the wrap adds 16 to the offset.
-		assert_eq!(order_count(0).unwrap(), 2 * (16 + 1));
-		assert!(order_count(u32::MAX - 3).is_err());
+		assert_eq!(count(0).unwrap(), 2 * (16 + 1));
+		assert!(count(i64::from(u32::MAX) - 3).is_err());
+		assert!(count(i64::MAX - 3).is_err());
 		// The offset fits but twice the absolute frame number does not.
-		assert!(order_count(i32::MAX as u32 / 2).is_err());
+		assert!(count(i64::from(i32::MAX) / 2).is_err());
 	}
 
 	/// 8.2.1.3: only the final order count must fit, so a non-reference picture
@@ -2742,20 +2377,13 @@ mod tests {
 	fn the_type2_order_count_is_checked_whole() {
 		let mut sps = progressive_sps();
 		sps.pic_order_cnt = PicOrderCnt::Decode;
-		let order_count = |nal_ref_idc| {
+		let count = |reference| {
 			// The wrap from frame_num 5 to 1 makes the absolute frame number 2^30.
-			let mut prev = PrevPicInfo {
-				frame_num: 5,
-				frame_num_offset: (1 << 30) - 17,
-				has_mmco_5: false,
-			};
-			let mut pic = PictureData::default();
-			pic.frame_num = 1;
-			pic.nal_ref_idc = nal_ref_idc;
-			derive_test_poc(&prev_ref(0, 0), &mut prev, &mut pic, &sps).map(|()| pic.pic_order_cnt)
+			let tracker = PocTracker::seeded_h264(5, (1 << 30) - 17, 0, 0, 0, false);
+			order_count(tracker, &sps, reference, |header| header.frame_num = 1).map(|[top, _]| top)
 		};
-		assert_eq!(order_count(0).unwrap(), i32::MAX);
-		assert!(order_count(1).is_err());
+		assert_eq!(count(false).unwrap(), i64::from(i32::MAX));
+		assert!(count(true).is_err());
 	}
 
 	/// 8.2.1.2: only the final bottom field order count must fit, not the sum
@@ -2769,16 +2397,12 @@ mod tests {
 			offset_for_top_to_bottom_field: i32::MAX,
 			offset_for_ref_frame: Vec::new(),
 		};
-		let bottom = |delta0, delta1| {
-			let mut pic = PictureData::default();
-			pic.nal_ref_idc = 1;
-			pic.delta_pic_order_cnt0 = delta0;
-			pic.delta_pic_order_cnt1 = delta1;
-			derive_test_poc(&prev_ref(0, 0), &mut PrevPicInfo::default(), &mut pic, &sps)
-				.map(|()| pic.bottom_field_order_cnt)
+		let bottom = |deltas| {
+			order_count(prev_ref(0, 0), &sps, true, |header| header.delta_pic_order_cnt = deltas)
+				.map(|[_, bottom]| bottom)
 		};
-		assert_eq!(bottom(2, -i32::MAX).unwrap(), 2);
-		assert!(bottom(2, 0).is_err());
+		assert_eq!(bottom([2, -i32::MAX]).unwrap(), 2);
+		assert!(bottom([2, 0]).is_err());
 	}
 
 	#[test]
@@ -3006,76 +2630,6 @@ mod tests {
 			}
 			assert!(decoder.flush_frames().expect("flush the decoder").is_empty());
 		}
-	}
-
-	/// The reorder limit comes from the VUI, is bounded by the DPB size, and is
-	/// zero whenever the order count follows `frame_num`.
-	#[test]
-	fn the_reorder_limit_follows_the_sps() {
-		// 8100 macroblocks over 300 per picture, capped at 16.
-		let sps = progressive_sps();
-		assert_eq!(sps.max_dpb_frames, 16);
-		assert_eq!(max_dpb_frames(&sps), 16);
-		assert_eq!(
-			reorder_limit(&sps, 16),
-			16,
-			"without a VUI, the inference is the DPB size"
-		);
-
-		let mut intra = progressive_sps();
-		intra.profile = Profile::High;
-		intra.constraint_flags = 0x10;
-		assert_eq!(
-			reorder_limit(&intra, 16),
-			0,
-			"without a VUI, a High intra profile reorders nothing"
-		);
-
-		let restriction = |max_num_reorder_frames, max_dec_frame_buffering| kodecs_h264::Restriction {
-			motion_vectors_over_pic_boundaries: true,
-			max_bytes_per_pic_denom: 2,
-			max_bits_per_mb_denom: 1,
-			log2_max_mv_length_horizontal: 16,
-			log2_max_mv_length_vertical: 16,
-			max_num_reorder_frames,
-			max_dec_frame_buffering,
-		};
-		let mut declared = progressive_sps();
-		declared.vui = Some(kodecs_h264::Vui {
-			aspect_ratio: None,
-			overscan_appropriate: None,
-			video_signal: None,
-			chroma_loc: None,
-			timing: None,
-			nal_hrd: None,
-			vcl_hrd: None,
-			low_delay_hrd: false,
-			pic_struct_present: false,
-			restriction: Some(restriction(0, 1)),
-		});
-		assert_eq!(max_dpb_frames(&declared), 1, "the VUI's buffering is the DPB size");
-		assert_eq!(
-			reorder_limit(&declared, max_dpb_frames(&declared)),
-			0,
-			"the VUI's limit applies"
-		);
-
-		if let Some(vui) = declared.vui.as_mut() {
-			vui.restriction = Some(restriction(5, 2));
-		}
-		assert_eq!(
-			reorder_limit(&declared, max_dpb_frames(&declared)),
-			2,
-			"the DPB size bounds the VUI's limit"
-		);
-
-		let mut derived = progressive_sps();
-		derived.pic_order_cnt = PicOrderCnt::Decode;
-		assert_eq!(
-			reorder_limit(&derived, 16),
-			0,
-			"an order count from frame_num reorders nothing"
-		);
 	}
 
 	/// A picture the consumer has let go of is decoded into again rather than

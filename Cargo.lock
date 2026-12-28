@@ -314,6 +314,9 @@ dependencies = [
 [[package]]
 name = "kodecs-h264"
 version = "0.6.2"
+dependencies = [
+ "klaw",
+]
 
 [[package]]
 name = "kodecs-h264-harness"

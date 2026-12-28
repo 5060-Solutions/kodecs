@@ -1,0 +1,130 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use None, length, false, true, drop, pos, take, ⊤, ◌+◌, ◌-◌, ◌<ℤ◌, ◌≡◌, ◌≤◌, ◌≤ℤ◌
+from native.List use get_elem?
+from std.List use [], ◌++◌
+use Rattle.kodecs_h264.crate.given as given
+use Rattle.kodecs_h264.specs as specs
+
+abbrev pub dpb-remark {𝓁} : given.dpb-remark-given {𝓁, _}
+dpb-remark = record {
+  frames = λ now. now.all ++ specs.remark now.which now.to now.frames-iterator ≡ specs.remark now.which now.to now.args.frames.now;
+}
+
+abbrev pub dpb-pruned {𝓁} : given.dpb-pruned-given {𝓁, _}
+dpb-pruned = record {
+  frames = λ now. now.all ++ specs.pruned now.frames-iterator ≡ specs.pruned now.args.frames.now;
+}
+
+abbrev pub dpb-shown {𝓁} : given.dpb-shown-given {𝓁, _}
+dpb-shown = record {
+  frames = λ now. now.all ++ specs.shown now.slot now.frames-iterator ≡ specs.shown now.slot now.args.frames.now;
+}
+
+abbrev pub dpb-references {𝓁} : given.dpb-references-given {𝓁, _}
+dpb-references = record {
+  frames = λ now. (now.count + specs.references now.frames-iterator ≡ specs.references now.args.frames.now)
+    × (now.count + length now.frames-iterator ≤ length now.args.frames.now);
+}
+
+abbrev pub dpb-waiting {𝓁} : given.dpb-waiting-given {𝓁, _}
+dpb-waiting = record {
+  frames = λ now. (now.count + specs.waiting now.frames-iterator ≡ specs.waiting now.args.frames.now)
+    × (now.count + length now.frames-iterator ≤ length now.args.frames.now);
+}
+
+abbrev pub dpb-holds {𝓁} : given.dpb-holds-given {𝓁, _}
+dpb-holds = record {
+  frames = λ now. specs.holds now.slot now.frames-iterator ≡ specs.holds now.slot now.args.frames.now;
+}
+
+abbrev pub dpb-earliest {𝓁} : given.dpb-earliest-given {𝓁, _}
+dpb-earliest = record {
+  frames = λ now. specs.earliest now.best now.frames-iterator ≡ specs.earliest None now.args.frames.now;
+}
+
+abbrev pub dpb-oldest {𝓁} : given.dpb-oldest-given {𝓁, _}
+dpb-oldest = record {
+  frames = λ now. specs.oldest now.current now.max_frame_num now.best now.frames-iterator
+    ≡ specs.oldest now.current now.max_frame_num None now.args.frames.now;
+}
+
+abbrev pub dpb-find_short {𝓁} : given.dpb-find_short-given {𝓁, _}
+dpb-find_short = record {
+  frames = λ now. specs.find_short now.pic_num now.current now.max_frame_num now.frames-iterator
+    ≡ specs.find_short now.pic_num now.current now.max_frame_num now.args.frames.now;
+}
+
+abbrev pub dpb-find_long {𝓁} : given.dpb-find_long-given {𝓁, _}
+dpb-find_long = record {
+  frames = λ now. specs.find_long now.index now.frames-iterator ≡ specs.find_long now.index now.args.frames.now;
+}
+
+abbrev pub dpb-vacant {𝓁} : given.dpb-vacant-given {𝓁, _}
+dpb-vacant = record {
+  slot = λ now. (now.slot ≤ specs.below now.slot now.args.frames.now) × (now.slot ≤ 16);
+  slot-measure = λ now. 17 - now.slot;
+}
+
+abbrev pub dpb-impl-Core-slide {𝓁} : given.dpb-impl-Core-slide-given {𝓁, _}
+dpb-impl-Core-slide = record {
+  full = λ now. specs.Sound now.self.old × (length now.self.old.frames ≡ length now.args.self.old.frames);
+  full-measure = λ now. specs.references now.self.frames;
+}
+
+abbrev pub dpb-impl-Core-flush {𝓁} : given.dpb-impl-Core-flush-given {𝓁, _}
+dpb-impl-Core-flush = record {
+  waiting = λ now. specs.Sound now.self.old;
+  waiting-measure = λ now. specs.waiting now.self.frames;
+}
+
+abbrev pub dpb-impl-Core-room {𝓁} : given.dpb-impl-Core-room-given {𝓁, _}
+dpb-impl-Core-room = record {
+  room = λ now. specs.Sound now.self.old × specs.Within now.self.old.frames now.args.self.old.frames
+    × (now.self.old.long_limit ≡ now.args.self.old.long_limit)
+    × (now.referenced ≡ false → now.self.old.tolerant ≡ false → specs.is_late now.poc now.self.old.last ≡ false);
+  room-measure = λ now. specs.waiting now.self.frames;
+}
+
+abbrev pub dpb-impl-Core-settle {𝓁} : given.dpb-impl-Core-settle-given {𝓁, _}
+dpb-impl-Core-settle = record {
+  over = λ now. specs.Sound now.self.old × (length now.self.old.frames ≤ length now.args.self.old.frames)
+    × (now.self.old.size ≡ now.args.self.old.size);
+  over-measure = λ now. specs.waiting now.self.frames;
+}
+
+abbrev pub dpb-place {𝓁} : given.dpb-place-given {𝓁, _}
+dpb-place = record {
+  at = λ now. (now.at ≤ length now.args.list.old) × (now.list.old ≡ now.args.list.old)
+    × (take now.at now.args.list.old ++ specs.place now.entry (drop now.at now.args.list.old) ≡ specs.place now.entry now.args.list.old);
+  at-measure = λ now. length now.list - now.at;
+}
+
+abbrev pub dpb-ranked {𝓁} : given.dpb-ranked-given {𝓁, _}
+dpb-ranked = record {
+  frames = λ now. (length now.list + length now.frames-iterator ≤ length now.args.frames.now)
+    × (specs.ranked now.kind now.current now.max_frame_num now.list now.frames-iterator
+      ≡ specs.ranked now.kind now.current now.max_frame_num [] now.args.frames.now);
+  list = λ now. now.slots ++ specs.slots_of now.list-iterator ≡ specs.slots_of now.list;
+}
+
+abbrev pub dpb-is_same {𝓁} : given.dpb-is_same-given {𝓁, _}
+dpb-is_same = record {
+  at = λ now. (now.at ≤ length now.args.one.now)
+    × (specs.same (drop now.at now.args.one.now) (drop now.at now.args.other.now) ≡ specs.same now.args.one.now now.args.other.now);
+  at-measure = λ now. length now.one - now.at;
+}
+
+abbrev pub dpb-moved {𝓁} : given.dpb-moved-given {𝓁, _}
+dpb-moved = record {
+  rest = λ now. now.all ++ specs.without now.slot now.rest-iterator ≡ specs.moved now.index now.slot now.args.list.now;
+}
+
+abbrev pub dpb-impl-Core-list {𝓁} : given.dpb-impl-Core-list-given {𝓁, _}
+dpb-impl-Core-list = record {
+  commands = λ now. (length now.list ≤ now.active) × (now.index ≤ length now.list) × specs.Refer now.list now.args.self.now.frames
+    × (now.index ≤ length now.modifications.now)
+    × (pos 0 ≤ℤ now.number) × (now.number <ℤ pos 4294967296);
+  commands-measure = λ now. length now.modifications - now.index;
+}

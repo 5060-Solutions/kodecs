@@ -4,21 +4,36 @@ version = "0.6.2"
 description = "H.264 bitstream parsing and writing (NAL units, SPS with VUI and HRD, PPS, and slice headers), a High profile decoder, and a Constrained Baseline and Main encoder"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 readme = "README.md"
-exclude = ["fuzz", "verify"]
 keywords = ["h264", "avc", "bitstream", "parser", "sps"]
 categories = ["multimedia::video", "parser-implementations", "encoding"]
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+include = [
+    "/build.rs",
+    "/CHANGELOG.md",
+    "/LICENSE*",
+    "/MIGRATE.md",
+    "/README.md",
+    "/mir/rpkg.sha256",
+    "/proofs/**",
+    "/snek.toml",
+    "/specs/**",
+    "/src/**",
+    "/tests/**",
+    "/examples/**",
+]
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["decode", "encode"]
-# The decoder; without it the crate is the syntax alone.
-decode = []
+# The decoded picture buffer, for decoders of all kinds, such as kodecs-vaapi's.
+dpb = []
+# The decoder; without it and `dpb` the crate is the syntax alone.
+decode = ["dpb"]
 # The encoder, which predicts and reconstructs with the decoder's kernels.
 encode = ["decode"]
 # Names the decoder's kernels, for kodecs-h264-harness's conformance tests and kernel benchmarks:
@@ -28,8 +43,19 @@ internals = ["encode"]
 
 [dependencies]
 
+[dev-dependencies]
+klaw = "0.8"
+
+[[test]]
+name = "config"
+required-features = ["decode"]
+
 [[test]]
 name = "order"
+required-features = ["decode"]
+
+[[test]]
+name = "recovery"
 required-features = ["decode"]
 
 [lints]

@@ -555,55 +555,6 @@ fn an_exported_frame_lends_its_layout() {
 	objects[0].try_clone_fd().expect("duplicate the descriptor");
 }
 
-#[test]
-fn successive_modifications_keep_a_short_list_short() {
-	use super::{Dpb, PictureData, Reference, H264};
-
-	let mut dpb = Dpb::default();
-	dpb.set_limits(3, 0);
-	for num in 0..3 {
-		let mut pic = PictureData::default();
-		pic.pic_num = num;
-		pic.set_reference(Reference::ShortTerm);
-		dpb.store_picture(pic, None).unwrap();
-	}
-	let [a, b, c] = &dpb.entries()[..] else { unreachable!() };
-	let mut list = vec![a, b];
-	let mut index = 0;
-	H264::insert_modification(&mut list, b, 3, &mut index, |pic| pic.pic_num != 1);
-	assert_eq!(list.iter().map(|e| e.pic.pic_num).collect::<Vec<_>>(), [1, 0]);
-
-	let mut list = vec![a, b, c];
-	let mut index = 0;
-	for entry in [c, b] {
-		H264::insert_modification(&mut list, entry, 4, &mut index, |pic| pic.pic_num != entry.pic.pic_num);
-	}
-	assert_eq!(list.iter().map(|e| e.pic.pic_num).collect::<Vec<_>>(), [2, 1, 0]);
-}
-
-#[test]
-fn a_modification_cannot_name_a_frame_num_gap() {
-	use super::{Modification, PictureData, H264};
-	use crate::mock::{Mock, State};
-
-	let (display, _mock) = Mock::open(State::default());
-	let mut decoder = H264::new(display);
-	decoder.dpb.set_limits(2, 0);
-	decoder
-		.dpb
-		.store_picture(PictureData::new_non_existing(1), None)
-		.unwrap();
-	let mut pic = PictureData::default();
-	pic.pic_num = 2;
-	let mut list = Vec::new();
-	let modification = Modification { idc: 0, value: 0 };
-	let error = decoder
-		.short_term_modification(&pic, &mut list, 1, 16, 0, &modification, &mut 2, &mut 0)
-		.unwrap_err();
-	assert!(error.to_string().contains("non-existing"), "{error}");
-	assert!(list.is_empty());
-}
-
 /// Read the software decoder's private DPB through prediction. The first sample identifies
 /// the reference, and predicting from an empty slot returns Error::Reference.
 #[test]
@@ -612,8 +563,9 @@ fn a_modification_cannot_name_a_frame_num_gap() {
 	ignore = "runs kodecs-h264's NEON kernels, whose intrinsics Miri lacks"
 )]
 fn a_short_modified_list_matches_the_software_decoder() {
-	use super::{Modification, PictureData, Unit, H264};
+	use super::{Unit, H264};
 	use crate::mock::{Mock, State};
+	use kodecs_h264::Modification;
 
 	let units = gap_before_a_non_reference();
 	let (display, _mock) = Mock::open(State::default());
@@ -637,15 +589,7 @@ fn a_short_modified_list_matches_the_software_decoder() {
 	let weights = &mut header.weights.as_mut().unwrap().l0;
 	weights[0].luma_offset = 0;
 	weights.resize(3, weights[0]);
-	let poc = decoder
-		.poc_tracker
-		.derive(nal, &header, &sps)
-		.expect("test slice has a valid picture order count")
-		.0;
-	let pic = PictureData::new_from_poc(&header, nal, &sps, poc).expect("test picture has representable POC");
-	decoder.dpb.update_pic_nums(2, 16);
-	let lists = decoder.dpb.build_ref_pic_lists(&pic, &sps);
-	let (list, _) = decoder.create_ref_pic_lists(&pic, &header, &sps, &lists).unwrap();
+	let [list, _] = decoder.dpb.lists(&header, 0).unwrap();
 
 	for (i, index_bits) in ["1", "010", "011"].into_iter().enumerate() {
 		let mut unit = Vec::new();
@@ -659,7 +603,7 @@ fn a_short_modified_list_matches_the_software_decoder() {
 				let result = software.unit(0).finish_with(nal);
 				if i == 2 && bytes == &unit {
 					assert_eq!(result.unwrap_err(), kodecs_h264::Error::Reference);
-					assert!(list.get(i).is_none());
+					assert!(list[i].is_none());
 				} else {
 					result.unwrap();
 				}
@@ -671,15 +615,17 @@ fn a_short_modified_list_matches_the_software_decoder() {
 			while let Some(frame) = software.next_picture() {
 				luma.push(frame.plane(0).data[0]);
 			}
-			assert_eq!(list[i].reference.as_ref().unwrap().timestamp, u64::from(luma[2]));
+			let held = list[i].unwrap().handle.unwrap();
+			assert_eq!(held.target.timestamp, u64::from(luma[2]));
 		}
 	}
 }
 
 #[test]
 fn reset_forgets_the_previous_streams_reorder_shortfall() {
-	use super::{PictureData, H264};
+	use super::{Held, H264};
 	use crate::mock::{Mock, State};
+	use kodecs_h264::dpb;
 
 	let (display, _mock) = Mock::open(State::default());
 	let mut decoder = H264::new(display);
@@ -688,12 +634,21 @@ fn reset_forgets_the_previous_streams_reorder_shortfall() {
 		.pic_order_cnt(kodecs_h264::PicOrderCnt::Decode)
 		.build()
 		.unwrap();
-	let finish = |decoder: &mut H264, poc| {
+	let finish = |decoder: &mut H264, poc: i32| {
 		decoder.apply_sps(&sps).unwrap();
-		let handle = decoder.sequence.as_ref().unwrap().handle(poc).unwrap();
-		let mut pic = PictureData::default();
-		pic.pic_order_cnt = poc as i32;
-		decoder.dpb.finish_picture(pic, handle, &mut decoder.ready).unwrap();
+		let handle = decoder.sequence.as_ref().unwrap().handle(0).unwrap();
+		let picture = dpb::Picture {
+			frame_num: 0,
+			poc,
+			mark: dpb::Mark::Unused,
+		};
+		let held = Held {
+			target: handle,
+			field_order_cnt: [poc; 2],
+		};
+		let mut out = Vec::new();
+		decoder.dpb.store(picture, Some(held), &mut out).unwrap();
+		decoder.output(out);
 	};
 	finish(&mut decoder, 4);
 	finish(&mut decoder, 2);

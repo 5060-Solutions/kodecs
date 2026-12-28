@@ -662,7 +662,7 @@ impl Decoder {
 		}
 		super::retire(
 			&self.ready,
-			self.dpb.entries().iter().map(|entry| Some(&entry.1)),
+			self.dpb.entries().iter().map(|entry| &entry.1),
 			self.bounds.depth,
 		);
 		self.health.check()

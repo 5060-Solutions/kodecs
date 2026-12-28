@@ -4,7 +4,7 @@
 
 Replace `kodecs-h264`'s `Arith` CABAC engine and luma/chroma motion-compensation SIMD and assembly kernels with proven native Rattle crates graduated from `kixel-ai/rattle2`, retiring `mc.rs`'s Verus memory-contract proofs once Rattle contracts cover those calls while keeping crates.io tarballs building offline with plain `cargo` and no `snek`.
 
-Non-goals: porting intra prediction, transforms, deblocking, or reconstruction; retiring Verus proofs on CAVLC, reference pictures (`refs.rs`), picture sizes (`picture.rs`), or syntax parsers (`syntax/*`).
+Non-goals: porting intra prediction, transforms, deblocking, or reconstruction; retiring Verus proofs on CAVLC, picture sizes (`picture.rs`), or syntax parsers (`syntax/*`).
 
 ## Plan
 
@@ -23,7 +23,7 @@ Implementation:
    - Replace the luma and dual-plane chroma kernels (including handwritten `unsafe` intrinsics and assembly) with the graduated Rattle motion-compensation crate (starting from `rattle/h264_mc_spike` with fused `pack_u8`/`avg_u8` and dual-plane `chroma_pair`).
    - Port weighted prediction and picture-edge clamping or keep them behind a safe Rust wrapper matching ITU-T H.264 8.4.2.2 bit for bit.
 3. **Retire MC Verus proofs & update trust-boundary docs**:
-   - Retire `kodecs-h264/src/decode/mc.rs`'s Verus raw-pointer memory-contract proofs once Rattle contracts cover those calls, keeping CAVLC, `refs.rs`, `picture.rs`, and `syntax/*` Verus proofs intact.
+   - Retire `kodecs-h264/src/decode/mc.rs`'s Verus raw-pointer memory-contract proofs once Rattle contracts cover those calls, keeping CAVLC, `picture.rs`, and `syntax/*` Verus proofs intact.
    - Update `kodecs-h264/README.md` and `kodecs-h264/src/decode/mod.rs` to state clearly what Rattle proves about MIR, what Verus proves, and what is tested only (including `mir2rs` codegen and its isolated generated runtime).
 4. **Toolchain, packaging & verification**:
    - Reuse the shared snek, HTTPS MIR fetch, and crates.io `.rs` materialization integration from rattle-workspace-plumbing and rattle-snek-pin-bump.

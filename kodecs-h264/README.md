@@ -4,8 +4,8 @@ Clean-room H.264 in Rust under MIT or Apache-2.0. Decode progressive 8-bit
 4:2:0 through High profile, encode Constrained Baseline or Main I and P pictures,
 or parse and write bitstreams without enabling either codec. The decoder
 matches [99/99 in-scope ITU-T H.264.1 streams](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264-harness)
-bit for bit. Verus checks parser bounds, reference management and motion
-compensation kernel contracts.
+bit for bit. Rattle proves the decoded picture buffer, and Verus checks parser
+bounds and motion compensation kernel contracts.
 
 ## Quick start
 
@@ -35,7 +35,7 @@ fn main() -> Result<(), kodecs_h264::Error> {
 ```
 
 For a continuous stream, follow the [round trip](https://github.com/moq-dev/kodecs/blob/main/kodecs-h264/examples/roundtrip.rs)
-(`cargo run -p kodecs-h264 --example roundtrip` in the workspace).
+(`nix develop --command cargo run -p kodecs-h264 --example roundtrip` in the workspace).
 
 - `encode` appends. Call `out.clear()` before each frame to reuse one buffer.
   `set_rate` cannot exceed the original SPS level's `MaxBR`.
@@ -115,16 +115,33 @@ is progressive 8-bit 4:2:0 within its level.
   1080p camera video encoded 1.9 times as fast on 2 threads, 3.4 on 4, and
   5.8 on 8.
 
+- `dpb::Dpb<H>` is the decoded picture buffer alone, for a decoder that leaves
+  the samples to hardware, as `kodecs-vaapi` does. It marks references (8.2.5),
+  builds reference picture lists (8.2.4), and orders output (C.4) for frames,
+  each with a handle of any type `H`.
+
 `Decoder` and `Encoder` sit behind the default `decode` and `encode` features;
 `default-features = false` leaves the syntax alone, as `kodecs-h265` takes it.
+The `dpb` feature, which `decode` brings, adds only the buffer.
 
 The parsers refuse malformed input, frames larger than their level allows, slice
 groups, data partitions B and C, and the SVC and MVC extensions with an `Error`.
 Verus proves they stay within the bounds the largest level sets, and that the
-decoder's CAVLC macroblock parsers, reference picture management, and picture
-sizing do too. Verus also proves that luma `filter` and `blend` calls through
-`mc::interpolate` meet their memory contracts. Conformance streams and fuzzing
-check CABAC. The
+decoder's CAVLC macroblock parsers and picture sizing do too. Verus also proves
+that luma `filter` and `blend` calls through `mc::interpolate` meet their memory
+contracts. Conformance streams and fuzzing check CABAC.
+
+The state behind `dpb` is written in Rattle, whose proofs cover the Rattle MIR:
+it never panics or loops, holds at most 16 frames and never grows past its
+limits, names only reference frames it holds in each list, gives each
+`LongTermFrameIdx` to one frame, and outputs the least picture order count first.
+The proofs do not cover the translation from MIR to Rust, or the safe Rust that
+moves the handles. Unit tests, `klaw` models, and the conformance streams test
+those. On 64-bit targets the translation leaves out the bounds and overflow
+checks that the proofs make redundant.
+
+The translation supports little-endian 64-bit targets, wasm32, and 32-bit Arm,
+so `dpb` and the codecs build only there. The syntax builds anywhere. The
 [fuzz targets](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264/fuzz)
 check that every SPS, PPS, and slice header that parses writes back to the same
 values, and that a stream decodes the same pushed in random pieces as whole.

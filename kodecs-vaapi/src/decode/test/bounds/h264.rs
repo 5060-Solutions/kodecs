@@ -1,15 +1,12 @@
 //! Sequence and picture boundaries on the asynchronous mock driver.
 
-use super::{flushed, mocked, poisoned, Synthetic, LSB};
-use crate::codec::h264::picture::PictureData;
-use crate::decode::{
-	derive_test_poc, gap_pictures as shared_gap_pictures, gap_steps, DecodeErrorKind, Decoder, Inner, PrevPicInfo,
-	PrevReferencePicInfo, H264,
-};
+use super::{flushed, long_term_limit, mocked, poisoned, Synthetic, LSB};
+use crate::decode::{gap_extremes, gap_pictures, DecodeErrorKind, Decoder, Inner, H264};
 use crate::mock::SurfaceStatus;
 use crate::{Codec, VAEntrypoint};
+use kodecs_h264::dpb::Mark;
 use kodecs_h264::{
-	Marking, Mmco, PicOrderCnt, Restriction,
+	Marking, Mmco, PicOrderCnt, PocTracker, Restriction,
 	SliceType::{Si, I, P},
 	Vui,
 };
@@ -21,26 +18,10 @@ fn h264(decoder: &mut Decoder) -> &mut H264 {
 	inner
 }
 
-fn gap_pictures(
-	prev_ref: &PrevReferencePicInfo,
-	prev: PrevPicInfo,
-	frame_num: u32,
-	sps: &kodecs_h264::Sps,
-) -> anyhow::Result<Vec<PictureData>> {
-	shared_gap_pictures(
-		&kodecs_h264::PocTracker::seeded_h264(
-			prev.frame_num,
-			i64::from(prev.frame_num_offset),
-			i64::from(prev_ref.pic_order_cnt_msb),
-			i64::from(prev_ref.pic_order_cnt_lsb),
-			i64::from(prev_ref.top_field_order_cnt),
-			prev.has_mmco_5 || prev_ref.has_mmco_5,
-		),
-		prev_ref.frame_num,
-		frame_num,
-		sps,
-	)
-	.map(|(pictures, _)| pictures)
+/// How many long-term references the DPB holds.
+fn long_term(decoder: &mut Decoder) -> usize {
+	let frames = h264(decoder).dpb.frames();
+	frames.filter(|frame| matches!(frame.mark, Mark::Long(_))).count()
 }
 
 fn marked(stream: &Synthetic, frame_num: u32, ops: Vec<Mmco>) -> Vec<u8> {
@@ -77,11 +58,11 @@ fn failed_sequence_changes_keep_the_old_references_and_reorder_tail() {
 	assert!(decoder.receive(&mut Vec::new()).unwrap().is_none());
 	let inner = h264(&mut decoder);
 	assert_eq!(inner.sequence.as_ref().unwrap().format.coded, (64, 64));
-	assert_eq!(inner.max_long_term_frame_idx_plus1, 1);
+	assert_eq!(long_term_limit(inner), 1);
 	assert_eq!(inner.prev_ref_frame_num, 1);
 	decoder.submit(&old.parameter_sets(), 5).unwrap();
 	decoder.submit(&old.inter(P, 2), 6).unwrap();
-	assert_eq!(h264(&mut decoder).dpb.entries().last().unwrap().pic.pic_order_cnt, 16);
+	assert_eq!(h264(&mut decoder).dpb.frames().last().unwrap().poc, 16);
 	assert_eq!(flushed(&mut decoder), [0, 1, 6]);
 }
 
@@ -132,8 +113,7 @@ fn leaks_ambiguous_h264_rebuild_sync_retains_the_failed_target() {
 	let (mut decoder, mock) = mocked(Codec::H264);
 	let stream = Synthetic::new(64, false, LSB);
 	decoder.submit(&stream.idr(), 0).unwrap();
-	let earlier = h264(&mut decoder).dpb.entries()[0].reference.as_ref().unwrap();
-	let earlier = earlier.surface.id();
+	let earlier = h264(&mut decoder).held().next().unwrap().surface.id();
 	mock.take_calls();
 	{
 		let mut state = mock.state();
@@ -416,7 +396,7 @@ fn a_failed_mmco_list_rolls_back_both_marking_and_the_limit() {
 		DecodeErrorKind::MissingReference
 	);
 	assert_eq!(mock.state().syncs, 0, "the driver never saw the picture");
-	assert_eq!(h264(&mut decoder).max_long_term_frame_idx_plus1, 0);
+	assert_eq!(long_term_limit(h264(&mut decoder)), 0);
 	decoder
 		.submit(&stream.inter(P, 1), 2)
 		.expect("the IDR is still a short-term reference");
@@ -458,10 +438,12 @@ fn joining_at_a_non_reference_picture_leaves_no_gap() {
 			let mut header = stream.header(I, frame_num);
 			header.pic_order_cnt_lsb += 2;
 			decoder.submit(&stream.unit(&header, 3), 1).unwrap();
-			let mut references = h264(&mut decoder).dpb.short_term_refs_iter();
-			assert!(references.next().is_some_and(|entry| !entry.pic.nonexisting));
-			assert!(references.next().is_none(), "no picture was invented");
-			drop(references);
+			let references = h264(&mut decoder)
+				.dpb
+				.frames()
+				.filter(|frame| frame.mark == Mark::Short);
+			let real: Vec<_> = references.map(|frame| frame.handle.is_some()).collect();
+			assert_eq!(real, [true], "no picture was invented");
 			decoder.submit(&stream.inter(P, frame_num + 1), 2).unwrap();
 			assert_eq!(flushed(&mut decoder), [0, 1, 2]);
 		}
@@ -476,14 +458,14 @@ fn mmco_three_and_six_obey_the_latest_limit_including_zero() {
 		decoder.submit(&stream.idr(), 0).unwrap();
 		let fail = |decoder: &mut Decoder, frame_num, ops| {
 			let err = decoder.submit(&marked(&stream, frame_num, ops), 10).unwrap_err();
-			assert!(format!("{err:#}").contains("MaxLongTermFrameIdx"), "{err:#}");
+			assert_eq!(err.kind, DecodeErrorKind::Malformed, "{err:#}");
 		};
 		fail(&mut decoder, 1, vec![promote]);
 		fail(&mut decoder, 1, vec![Mmco::MaxLong(1), Mmco::CurrentToLong(1)]);
 		decoder
 			.submit(&marked(&stream, 1, vec![Mmco::MaxLong(1), promote]), 1)
 			.unwrap();
-		assert_eq!(h264(&mut decoder).dpb.long_term_refs_iter().count(), 1);
+		assert_eq!(long_term(&mut decoder), 1);
 		decoder.submit(&marked(&stream, 2, vec![Mmco::MaxLong(0)]), 2).unwrap();
 		fail(&mut decoder, 3, vec![promote]);
 		assert_eq!(flushed(&mut decoder), [0, 1, 2]);
@@ -499,7 +481,7 @@ fn non_idr_joins_allow_a_prior_mmco_four() {
 		decoder
 			.submit(&marked(&stream, 1, vec![Mmco::CurrentToLong(0)]), 1)
 			.unwrap();
-		assert_eq!(h264(&mut decoder).dpb.long_term_refs_iter().count(), 1);
+		assert_eq!(long_term(&mut decoder), 1);
 		assert_eq!(flushed(&mut decoder), [0, 1]);
 	}
 }
@@ -599,10 +581,11 @@ fn a_repeated_frame_num_advances_past_the_whole_gap() {
 		let inner = h264(&mut decoder);
 		let refs: Vec<_> = inner
 			.dpb
-			.short_term_refs_iter()
-			.map(|entry| (entry.pic.frame_num, entry.pic.frame_num_offset, entry.pic.pic_order_cnt))
+			.frames()
+			.filter(|frame| frame.mark == Mark::Short)
+			.map(|frame| (frame.frame_num, frame.poc))
 			.collect();
-		assert_eq!(refs, [(13, 16, 58), (14, 16, 60)]);
+		assert_eq!(refs, [(13, 58), (14, 60)]);
 		assert_eq!(flushed(&mut decoder), [0, 1]);
 	}
 }
@@ -630,13 +613,11 @@ fn type_zero_gaps_never_invent_an_lsb() {
 	let (mut decoder, _mock) = mocked(Codec::H264);
 	let stream = Synthetic::new(64, true, LSB);
 	decoder.submit(&stream.idr(), 0).unwrap();
-	h264(&mut decoder).poc_tracker = kodecs_h264::PocTracker::seeded_h264(0, 0, i64::from(i32::MAX - 15), 14, 0, false);
+	h264(&mut decoder).poc_tracker = PocTracker::seeded_h264(0, 0, i64::from(i32::MAX - 15), 14, 0, false);
 	// An inferred LSB of 0 would wrap and overflow. The coded LSB of 8 fits.
 	decoder.submit(&stream.inter(I, 3), 1).unwrap();
 	let inner = h264(&mut decoder);
-	let pic = &inner.dpb.entries().last().unwrap().pic;
-	assert_eq!(pic.pic_order_cnt_msb, i32::MAX - 15);
-	assert_eq!(pic.pic_order_cnt_lsb, 8);
+	assert_eq!(inner.dpb.frames().last().unwrap().poc, i32::MAX - 15 + 8);
 }
 
 #[test]
@@ -645,15 +626,7 @@ fn bounded_gap_calculation_matches_counting_every_frame() {
 	let sps = Synthetic::new(64, true, cycle(offsets.to_vec())).sps;
 	for before in 0..16 {
 		for after in 0..16 {
-			let prev_ref = PrevReferencePicInfo {
-				frame_num: before,
-				..Default::default()
-			};
-			let prev = PrevPicInfo {
-				frame_num: before,
-				..Default::default()
-			};
-			let inferred = gap_pictures(&prev_ref, prev, after, &sps).unwrap();
+			let (inferred, _) = gap_pictures(&after_frame(before, 0), before, after, &sps).unwrap();
 			let mut all = Vec::new();
 			let mut poc = 0;
 			for n in 1..=before + 15 {
@@ -665,8 +638,7 @@ fn bounded_gap_calculation_matches_counting_every_frame() {
 					all.push((n % 16, poc));
 				}
 			}
-			let kept: Vec<_> = inferred.iter().map(|pic| (pic.frame_num, pic.pic_order_cnt)).collect();
-			assert_eq!(kept, all[all.len().saturating_sub(2)..], "{before} to {after}");
+			assert_eq!(inferred, ends(all), "{before} to {after}");
 		}
 	}
 }
@@ -705,7 +677,7 @@ fn a_bounded_gap_walk_matches_the_full_walk() {
 			] {
 				// The start of the stream, midway through type 2's range, and its last wrap.
 				for frame_num_offset in [0, 1 << 29, (1 << 30) - modulus] {
-					outcomes[usize::from(check_gap_walk(&sps, before, after, frame_num_offset))] += 1;
+					outcomes[usize::from(check_gap_walk(&sps, before, after, frame_num_offset.into()))] += 1;
 				}
 			}
 		}
@@ -726,21 +698,17 @@ fn a_bounded_gap_walk_finds_an_overflow_only_the_last_cycle_has() {
 	}
 }
 
+/// The state after a reference picture `frame_num`.
+fn after_frame(frame_num: u32, frame_num_offset: i64) -> PocTracker {
+	PocTracker::seeded_h264(frame_num, frame_num_offset, 0, 0, 0, false)
+}
+
 /// Checks the gap from `before` to `after` against [`walk_gap`], returning whether it fits.
-fn check_gap_walk(sps: &kodecs_h264::Sps, before: u32, after: u32, frame_num_offset: u32) -> bool {
-	let prev_ref = PrevReferencePicInfo {
-		frame_num: before,
-		..Default::default()
-	};
-	let prev = PrevPicInfo {
-		frame_num: before,
-		frame_num_offset,
-		has_mmco_5: false,
-	};
-	let full = walk_gap(&prev_ref, prev, after, sps);
-	let bounded = gap_pictures(&prev_ref, prev, after, sps).ok();
+fn check_gap_walk(sps: &kodecs_h264::Sps, before: u32, after: u32, frame_num_offset: i64) -> bool {
+	let tracker = after_frame(before, frame_num_offset);
+	let full = walk_gap(tracker, before, after, sps);
 	assert_eq!(
-		bounded.map(|pics| pics.iter().map(count).collect::<Vec<_>>()),
+		gap_pictures(&tracker, before, after, sps).ok(),
 		full,
 		"{:?} {before}+{frame_num_offset} to {after} of 2^{}",
 		sps.pic_order_cnt,
@@ -749,47 +717,46 @@ fn check_gap_walk(sps: &kodecs_h264::Sps, before: u32, after: u32, frame_num_off
 	full.is_some()
 }
 
-fn count(pic: &PictureData) -> [i64; 4] {
-	[
-		pic.frame_num.into(),
-		pic.frame_num_offset.into(),
-		pic.top_field_order_cnt.into(),
-		pic.bottom_field_order_cnt.into(),
-	]
-}
-
-/// The two references a gap leaves, visiting each of its frames, or `None` if any overflows.
+/// The [`ends`] of a gap and the state after it, visiting each of its frames, or `None` if any
+/// overflows.
 fn walk_gap(
-	prev_ref: &PrevReferencePicInfo,
-	mut prev: PrevPicInfo,
+	mut tracker: PocTracker,
+	before: u32,
 	after: u32,
 	sps: &kodecs_h264::Sps,
-) -> Option<Vec<[i64; 4]>> {
+) -> Option<(Vec<(u32, i32)>, PocTracker)> {
 	let modulus = 1 << sps.log2_max_frame_num;
 	let mut all = Vec::new();
-	let mut frame_num = (prev_ref.frame_num + 1) % modulus;
+	let mut frame_num = (before + 1) % modulus;
 	while frame_num != after {
-		let mut pic = PictureData::new_non_existing(frame_num);
-		if !matches!(sps.pic_order_cnt, PicOrderCnt::Lsb { .. }) {
-			derive_test_poc(prev_ref, &mut prev, &mut pic, sps).ok()?;
-			prev.fill(&pic);
-		}
-		all.push(count(&pic));
+		let offset = tracker.frame_num_offset(modulus, frame_num).ok()?;
+		let poc = PocTracker::inferred(&sps.pic_order_cnt, offset, frame_num).ok()?;
+		tracker.advance_gap(frame_num, offset);
+		all.push((frame_num, poc));
 		frame_num = (frame_num + 1) % modulus;
 	}
-	Some(all.split_off(all.len().saturating_sub(2)))
+	Some((ends(all), tracker))
+}
+
+/// The frames of a gap to infer with two references: the first push out every earlier one, and the
+/// last are those that stay.
+fn ends<T>(mut gap: Vec<T>) -> Vec<T> {
+	if gap.len() > 4 {
+		gap.drain(2..gap.len() - 2);
+	}
+	gap
 }
 
 /// A few bytes of slice header must not buy a walk of MaxFrameNum frames.
 #[test]
-fn a_gap_visits_at_most_two_cycles_and_the_references() {
+fn checking_a_gap_visits_at_most_two_cycles() {
 	let missing = u32::from(u16::MAX);
 	for (order, visited) in [
-		(LSB, 2),
-		(PicOrderCnt::Decode, 1 + 2),
-		(cycle(vec![]), 1 + 2),
+		(LSB, 0),
+		(PicOrderCnt::Decode, 2),
+		(cycle(vec![]), 2),
 		(cycle(vec![0; 255]), 2 * 256),
 	] {
-		assert_eq!(gap_steps(&order, missing, missing - 2).count(), visited, "{order:?}");
+		assert_eq!(gap_extremes(&order, missing).count(), visited, "{order:?}");
 	}
 }

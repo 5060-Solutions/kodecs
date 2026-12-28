@@ -1,0 +1,264 @@
+-- The decoded picture buffer as a list of frames, in decoding order.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, drop, eqb, take, false, leb, length, ltb, not, pos, true, ℕ, ℤ, ⊤, ◌&&◌, ◌+◌, ◌+ℤ◌, ◌-ℤ◌,
+    ◌<◌, ◌<ℤ◌, ◌≤◌, ◌≤ℤ◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.kodecs_h264.types use
+    dpb-Core as Core, dpb-Current as Current, dpb-Entry as Entry, dpb-Frame as Frame, dpb-Kind as Kind,
+    dpb-Modification as Modification, dpb-Mark as Mark, dpb-Which as Which, All, From, Index, Long, P, Before, Short, Slot, Unused, After
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- One frame
+
+abbrev pub is_reference : Frame → Bool
+is_reference frame = elim frame.mark [ Unused ↦ false | Short ↦ true | Long _ ↦ true ]
+
+abbrev pub is_short : Frame → Bool
+is_short frame = elim frame.mark [ Unused ↦ false | Short ↦ true | Long _ ↦ false ]
+
+abbrev pub has_index : (ℕ → Bool) → Mark → Bool
+has_index test Unused = false
+has_index test Short = false
+has_index test (Long index) = test index
+
+abbrev pub covers : Which → Frame → Bool
+covers All frame = true
+covers (From least) frame = has_index (leb least) frame.mark
+covers (Index only) frame = has_index (λ index. eqb index only) frame.mark
+covers (Slot slot) frame = eqb frame.slot slot
+
+abbrev pub mark_as : Mark → Frame → Frame
+mark_as to frame = record frame { mark = to }
+
+-- ---- All of them
+
+abbrev pub remark : Which → Mark → List Frame → List Frame
+remark _ _ [] = []
+remark which to (frame ∷ rest) = cond (covers which frame) (mark_as to frame) frame ∷ remark which to rest
+
+abbrev pub is_kept : Frame → Bool
+is_kept frame = frame.waiting || is_reference frame
+
+abbrev pub pruned : List Frame → List Frame
+pruned [] = []
+pruned (frame ∷ rest) = cond (is_kept frame) (frame ∷ pruned rest) (pruned rest)
+
+abbrev pub show : ℕ → Frame → Frame
+show slot frame = record frame { waiting = frame.waiting && not (eqb frame.slot slot) }
+
+abbrev pub shown : ℕ → List Frame → List Frame
+shown _ [] = []
+shown slot (frame ∷ rest) = show slot frame ∷ shown slot rest
+
+abbrev pub references : List Frame → ℕ
+references [] = 0
+references (frame ∷ rest) = cond (is_reference frame) 1 0 + references rest
+
+abbrev pub waiting : List Frame → ℕ
+waiting [] = 0
+waiting (frame ∷ rest) = cond frame.waiting 1 0 + waiting rest
+
+abbrev pub holds : ℕ → List Frame → Bool
+holds _ [] = false
+holds slot (frame ∷ rest) = eqb frame.slot slot || holds slot rest
+
+-- How many frames have a slot below this one.
+abbrev pub below : ℕ → List Frame → ℕ
+below _ [] = 0
+below slot (frame ∷ rest) = cond (ltb frame.slot slot) 1 0 + below slot rest
+
+-- ---- Picking one, the first of those that are equal
+
+abbrev pub sooner : Frame → Option Frame → Option Frame
+sooner frame None = Some frame
+sooner frame (Some other) = cond (ltb_ℤ frame.poc other.poc) (Some frame) (Some other)
+
+abbrev pub earliest : Option Frame → List Frame → Option Frame
+earliest best [] = best
+earliest best (frame ∷ rest) = earliest (cond frame.waiting (sooner frame best) best) rest
+
+abbrev pub wrap : (frame_num current max_frame_num : ℕ) → ℤ
+wrap frame_num current max_frame_num = cond (ltb current frame_num) (pos frame_num -ℤ pos max_frame_num) (pos frame_num)
+
+abbrev pub older : (current max_frame_num : ℕ) → Frame → Option Frame → Option Frame
+older current max_frame_num frame None = Some frame
+older current max_frame_num frame (Some other) =
+    cond (ltb_ℤ (wrap frame.frame_num current max_frame_num) (wrap other.frame_num current max_frame_num))
+      (Some frame) (Some other)
+
+abbrev pub oldest : (current max_frame_num : ℕ) → Option Frame → List Frame → Option Frame
+oldest _ _ best [] = best
+oldest current max_frame_num best (frame ∷ rest) =
+    oldest current max_frame_num (cond (is_short frame) (older current max_frame_num frame best) best) rest
+
+abbrev pub find_short : ℤ → (current max_frame_num : ℕ) → List Frame → Option Frame
+find_short _ _ _ [] = None
+find_short pic_num current max_frame_num (frame ∷ rest) =
+    cond (is_short frame && eqb_ℤ (wrap frame.frame_num current max_frame_num) pic_num) (Some frame)
+      (find_short pic_num current max_frame_num rest)
+
+abbrev pub find_long : ℕ → List Frame → Option Frame
+find_long _ [] = None
+find_long index (frame ∷ rest) = cond (covers (Index index) frame) (Some frame) (find_long index rest)
+
+-- ---- What always holds
+
+-- No two frames share a slot, and slots are below 17.
+abbrev pub Slots : List Frame → Type 0
+Slots [] = ⊤
+Slots (frame ∷ rest) = (frame.slot < 17) × (holds frame.slot rest ≡ false) × Slots rest
+
+abbrev pub Sole : ℕ → Mark → List Frame → Type 0
+Sole limit Unused rest = ⊤
+Sole limit Short rest = ⊤
+Sole limit (Long index) rest = (index < limit) × (find_long index rest ≡ None)
+
+-- No two frames share a LongTermFrameIdx, and those are below the limit that the stream set.
+abbrev pub Longs : ℕ → List Frame → Type 0
+Longs _ [] = ⊤
+Longs limit (frame ∷ rest) = Sole limit frame.mark rest × Longs limit rest
+
+-- A frame without samples never waits for output.
+abbrev pub Waits : List Frame → Type 0
+Waits [] = ⊤
+Waits (frame ∷ rest) = (frame.waiting ≡ true → frame.exists ≡ true) × Waits rest
+
+-- What waits doesn't precede what went out.
+abbrev pub Past : ℤ → List Frame → Type 0
+Past _ [] = ⊤
+Past poc (frame ∷ rest) = (frame.waiting ≡ true → poc ≤ℤ frame.poc) × Past poc rest
+
+abbrev pub Follows : Option ℤ → List Frame → Type 0
+Follows None _ = ⊤
+Follows (Some last) frames = Past last frames
+
+abbrev pub is_late : ℤ → Option ℤ → Bool
+is_late _ None = false
+is_late poc (Some last) = ltb_ℤ poc last
+
+abbrev pub later : ℤ → Option ℤ → ℤ
+later poc None = poc
+later poc (Some last) = cond (ltb_ℤ last poc) poc last
+
+abbrev pub Limited : Core → Type 0
+Limited it = (1 ≤ it.max_references) × (it.max_references ≤ it.size) × (it.size ≤ 16) × (it.reorder ≤ it.size) × (it.shortfall ≤ 16)
+
+abbrev pub Sound : Core → Type 0
+Sound it =
+    (length it.frames ≤ 16) × Slots it.frames × Longs it.long_limit it.frames × Waits it.frames
+      × (it.tolerant ≡ false → Follows it.last it.frames) × Limited it
+
+-- One frame goes out: the first of those that wait with the least order count.
+abbrev pub Bumps : (old : Core) → List ℕ → Bool → (new : Core) → List ℕ → Type 0
+Bumps old was false new out = (new ≡ old) × (out ≡ was) × (waiting old.frames ≡ 0)
+Bumps old was true new out =
+    (it : Frame) × (earliest None old.frames ≡ Some it) × (out ≡ was ++ [ it.slot ])
+      × (new ≡ record old { frames = pruned (shown it.slot old.frames); last = Some (later it.poc old.last) })
+      × (waiting new.frames + 1 ≡ waiting old.frames)
+      × (length new.frames ≤ length old.frames)
+
+-- Every slot and LongTermFrameIdx that the first list has, the second has too.
+abbrev pub Within : List Frame → List Frame → Type 0
+Within new old =
+    (length new ≤ length old)
+      × ((slot : ℕ) → holds slot old ≡ false → holds slot new ≡ false)
+      × ((index : ℕ) → find_long index old ≡ None → find_long index new ≡ None)
+
+abbrev pub Has : Frame → List Frame → Type 0
+Has it [] = ⊥
+Has it (frame ∷ rest) = (frame ≡ it) ⊎ Has it rest
+
+abbrev pub Due : ℤ → Option Frame → Type 0
+Due _ None = ⊥
+Due poc (Some frame) = frame.poc ≤ℤ poc
+
+-- ---- Reference picture lists
+
+-- Where a list has a frame, least first. No short-term frame ranks as high as 2 ^ 40, and in a B slice's list those on the
+-- first side of the current picture rank below 2 ^ 32, and the others above.
+abbrev pub beside : Kind → ℤ → ℤ → ℤ
+beside P poc _ = poc
+beside Before poc current = cond (ltb_ℤ poc current) (pos 0 -ℤ poc) (pos 17179869184 +ℤ poc)
+beside After poc current = cond (ltb_ℤ poc current) (pos 17179869184 -ℤ poc) poc
+
+abbrev pub short_rank : Kind → Current → ℕ → Frame → Option ℤ
+short_rank P current max_frame_num frame = Some (pos 0 -ℤ wrap frame.frame_num current.frame_num max_frame_num)
+short_rank Before current _ frame = cond (current.lsb && not frame.exists) None (Some (beside Before frame.poc current.poc))
+short_rank After current _ frame = cond (current.lsb && not frame.exists) None (Some (beside After frame.poc current.poc))
+
+abbrev pub mark_rank : Mark → Option ℤ → Option ℤ
+mark_rank Unused _ = None
+mark_rank Short short = short
+mark_rank (Long index) _ = Some (pos (1099511627776 + index))
+
+abbrev pub rank : Kind → Current → ℕ → Frame → Option ℤ
+rank kind current max_frame_num frame = mark_rank frame.mark (short_rank kind current max_frame_num frame)
+
+-- Behind those that don't rank after it.
+abbrev pub place : Entry → List Entry → List Entry
+place entry [] = [ entry ]
+place entry (first ∷ rest) = cond (leb_ℤ first.rank entry.rank) (first ∷ place entry rest) (entry ∷ first ∷ rest)
+
+abbrev pub placed : Option ℤ → ℕ → List Entry → List Entry
+placed None _ list = list
+placed (Some rank) slot list = place (record { rank = rank; slot = slot }) list
+
+abbrev pub ranked : Kind → Current → ℕ → List Entry → List Frame → List Entry
+ranked _ _ _ list [] = list
+ranked kind current max_frame_num list (frame ∷ rest) =
+    ranked kind current max_frame_num (placed (rank kind current max_frame_num frame) frame.slot list) rest
+
+abbrev pub slots_of : List Entry → List ℕ
+slots_of [] = []
+slots_of (entry ∷ rest) = entry.slot ∷ slots_of rest
+
+abbrev pub same : List ℕ → List ℕ → Bool
+same [] [] = true
+same [] (_ ∷ _) = false
+same (_ ∷ _) [] = false
+same (one ∷ ones) (other ∷ others) = eqb one other && same ones others
+
+abbrev pub swapped : List ℕ → List ℕ
+swapped [] = []
+swapped (one ∷ []) = [ one ]
+swapped (one ∷ other ∷ rest) = other ∷ one ∷ rest
+
+abbrev pub whole : Kind → Current → ℕ → List Frame → List ℕ
+whole kind current max_frame_num frames = slots_of (ranked kind current max_frame_num [] frames)
+
+abbrev pub initial : Kind → Current → ℕ → List Frame → List ℕ
+initial P current max_frame_num frames = whole P current max_frame_num frames
+initial Before current max_frame_num frames = whole Before current max_frame_num frames
+initial After current max_frame_num frames =
+    cond (same (whole After current max_frame_num frames) (whole Before current max_frame_num frames))
+      (swapped (whole After current max_frame_num frames)) (whole After current max_frame_num frames)
+
+abbrev pub without : ℕ → List ℕ → List ℕ
+without _ [] = []
+without slot (other ∷ rest) = cond (eqb other slot) (without slot rest) (other ∷ without slot rest)
+
+abbrev pub moved : ℕ → ℕ → List ℕ → List ℕ
+moved index slot list = take index list ++ slot ∷ without slot (drop index list)
+
+-- One command moves by abs_diff_pic_num_minus1 + 1, modulo MaxPicNum.
+abbrev pub Steps : ℤ → Modification → ℕ → ℤ → Type 0
+Steps from it max_frame_num next =
+    (pos 0 ≤ℤ next) × (next <ℤ pos max_frame_num)
+      × ((next ≡ from +ℤ cond (eqb it.idc 0) (pos 0 -ℤ pos (it.value + 1)) (pos (it.value + 1)))
+        ⊎ (next ≡ from +ℤ cond (eqb it.idc 0) (pos max_frame_num -ℤ pos (it.value + 1)) (pos (it.value + 1) -ℤ pos max_frame_num)))
+
+-- A reference frame that the buffer holds has this slot.
+abbrev pub refers : ℕ → List Frame → Bool
+refers _ [] = false
+refers slot (frame ∷ rest) = (eqb frame.slot slot && is_reference frame) || refers slot rest
+
+abbrev pub Refer : List ℕ → List Frame → Type 0
+Refer [] _ = ⊤
+Refer (slot ∷ rest) frames = (refers slot frames ≡ true) × Refer rest frames
+
+-- A list goes by rank.
+abbrev pub Rising : List Entry → Type 0
+Rising [] = ⊤
+Rising (_ ∷ []) = ⊤
+Rising (one ∷ other ∷ rest) = (one.rank ≤ℤ other.rank) × Rising (other ∷ rest)

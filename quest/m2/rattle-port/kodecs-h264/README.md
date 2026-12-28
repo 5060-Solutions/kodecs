@@ -52,4 +52,3 @@ Shared rules for every child:
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md)
 - [CABAC and motion compensation](/quest/m2/kodecs-h264-cabac-mc-rattle.md)
-- [shared H.264 DPB](/quest/m2/h264-shared-rattle-dpb.md)

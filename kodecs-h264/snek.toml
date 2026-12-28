@@ -1,0 +1,17 @@
+[rs]
+targets = ["host", "asan", "wasm32", "armv7"]
+exports = [
+  "kodecs_h264::dpb::impl-Core::new",
+  "kodecs_h264::dpb::impl-Core::copy",
+  "kodecs_h264::dpb::impl-Core::configure",
+  "kodecs_h264::dpb::impl-Core::clear",
+  "kodecs_h264::dpb::impl-Core::len",
+  "kodecs_h264::dpb::impl-Core::shortfall",
+  "kodecs_h264::dpb::impl-Core::frame",
+  "kodecs_h264::dpb::impl-Core::vacant",
+  "kodecs_h264::dpb::impl-Core::mark",
+  "kodecs_h264::dpb::impl-Core::slide",
+  "kodecs_h264::dpb::impl-Core::store",
+  "kodecs_h264::dpb::impl-Core::flush",
+  "kodecs_h264::dpb::impl-Core::list",
+]

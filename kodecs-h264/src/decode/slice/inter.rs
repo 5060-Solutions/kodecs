@@ -1,11 +1,10 @@
 //! Inter prediction: motion vectors from their predictors and differences (8.4.1), direct
 //! prediction (8.4.1.2), and the weighted samples of one or two references (8.4.2).
 
-use super::{Around, Motion, Shape, Slice, Weighting, blk_index, fill, part8, same};
+use super::{Around, Motion, Ref, Shape, Slice, Weighting, blk_index, fill, part8, same};
 use crate::decode::macroblock::{Kind, Mb, sub_partitions};
 use crate::decode::mc::{self, Block, PAD, Plane, Write};
 use crate::decode::picture::{self, Picture};
-use crate::decode::refs::Ref;
 use crate::syntax::{Error, Weight, WeightTable};
 use std::ops::Range;
 

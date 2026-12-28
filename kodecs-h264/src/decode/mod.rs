@@ -1,7 +1,7 @@
 //! The decoder for progressive 8-bit 4:2:0 streams up to High profile.
 //!
-//! Verus checks bounds in the CAVLC residual and macroblock parsers, reference picture management,
-//! and picture sizing. It also proves that luma `filter` and `blend` calls through `mc::interpolate`
+//! Reference picture management is [`crate::dpb`]'s, proven in Rattle. Verus checks bounds in the
+//! CAVLC residual and macroblock parsers and picture sizing. It also proves that luma `filter` and `blend` calls through `mc::interpolate`
 //! meet their memory contracts. Tests compare the kernels with scalar twins, including the
 //! `unsafe` SIMD paths outside Verus in `Kernels::chroma`, `mc::simd::weighted`, `deblock.rs`,
 //! `deblock/strength.rs`, `transform.rs`, and `transform/simd.rs`. Fuzzing checks for panics
@@ -16,7 +16,6 @@ pub(crate) mod cavlc;
 pub(crate) mod macroblock;
 pub(crate) mod mc;
 pub(crate) mod picture;
-mod refs;
 pub(crate) mod tables;
 
 #[cfg(not(verus_keep_ghost))]

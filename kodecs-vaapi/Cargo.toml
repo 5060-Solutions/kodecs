@@ -28,14 +28,14 @@ fuzz = []
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow = "1"
 bitflags = "2"
-kodecs-h264 = { path = "../kodecs-h264", version = "0.6.2", default-features = false }
+kodecs-h264 = { path = "../kodecs-h264", version = "0.6.2", default-features = false, features = ["dpb"] }
 kodecs-h265 = { path = "../kodecs-h265", version = "0.4.4" }
 # dlopen libva at runtime: the bindings' `Va` struct is built on libloading.
 libloading = "0.9"
 thiserror = "2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
-# Model-checks the H.264 and H.265 DPBs over every bounded picture-management history.
+# Model-checks the H.265 DPB over every bounded picture-management history.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 klaw = "0.8"
 # The ITU H.264 streams `just vaapi` decodes. Path-only, as it is unpublished.

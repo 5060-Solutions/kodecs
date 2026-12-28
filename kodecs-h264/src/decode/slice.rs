@@ -3,16 +3,30 @@
 mod cabac;
 pub(crate) mod inter;
 
+use std::sync::Arc;
+
 use super::cabac::{Engine, State as EngineState};
 use super::intra::{self, Edges};
 use super::macroblock::{self, Context, Kind, Mb};
 use super::mc::{Kernels, PAD, Plane};
 use super::picture::Picture;
-use super::refs::Ref;
 use super::state::{Mbs, Neighbour};
 use super::tables::chroma_qp;
 use super::transform::{self, Factors4x4, Factors8x8, Scaling};
 use crate::syntax::{BitReader, Error, Level, SliceType, WeightTable};
+
+/// One entry of a reference picture list: the picture and what prediction needs to know of it.
+#[derive(Debug, Clone)]
+pub struct Ref {
+	/// The samples.
+	pub pic: Arc<Picture>,
+	/// The frame's id, which the deblocking filter compares.
+	pub id: u64,
+	/// `PicOrderCnt`, for temporal direct and implicit weighted prediction.
+	pub poc: i32,
+	/// Marked "used for long-term reference".
+	pub long_term: bool,
+}
 
 /// How inter predictions are weighted (8.4.2.3).
 #[derive(Debug, Clone, Copy)]

@@ -1,0 +1,7 @@
+//! The proven parts of kodecs-h264. Written from ITU-T H.264.
+#![total]
+#![never_panics]
+
+pub mod dpb;
+
+fn main() {}

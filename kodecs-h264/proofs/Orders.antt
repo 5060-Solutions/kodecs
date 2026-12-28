@@ -1,0 +1,144 @@
+-- Reference picture lists: their order, and that each entry is a reference frame that the buffer holds.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, drop, eqb, false, inl, inr, length, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌&&◌, ◌+◌, ◌-◌,
+    ◌<◌, ◌≤◌, ◌≤ℤ◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.kodecs_h264.types use
+    dpb-Current as Current, dpb-Entry as Entry, dpb-Frame as Frame, dpb-Kind as Kind, dpb-Mark as Mark, After, Before, Index,
+    Long, P, Short, Unused
+from Rattle.kodecs_h264.specs use
+    Has, Refer, Rising, covers, find_long, find_short, initial, is_reference, is_short, moved, place, placed, rank, ranked,
+    refers, same, slots_of, swapped, whole, without
+from native.List use get_elem?, length-take, length-drop
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub length_place : (entry : Entry) (xs : List Entry) → length (place entry xs) ≡ length xs + 1
+length_place _ [] = refl
+length_place entry (x ∷ xs) = grind (length_place entry xs)
+
+pub length_slots : (xs : List Entry) → length (slots_of xs) ≡ length xs
+length_slots [] = refl
+length_slots (x ∷ xs) = grind (length_slots xs)
+
+pub length_same : (one other : List ℕ) → same one other ≡ true → length one ≡ length other
+length_same [] [] _ = refl
+length_same [] (_ ∷ _) is = grind
+length_same (_ ∷ _) [] is = grind
+length_same (x ∷ xs) (y ∷ ys) is = grind (length_same xs ys)
+
+pub rising_place : (entry : Entry) (xs : List Entry) → Rising xs → Rising (place entry xs)
+rising_place _ [] _ = tt
+rising_place entry (x ∷ []) _ = grind
+rising_place entry (x ∷ y ∷ xs) known = grind (rising_place entry (y ∷ xs) known.1)
+
+-- Whatever the frames are, the list that they are put into goes by rank.
+pub rising_ranked : (kind : Kind) (current : Current) (max_frame_num : ℕ) (list : List Entry) (frames : List Frame)
+    → Rising list → Rising (ranked kind current max_frame_num list frames)
+rising_ranked _ _ _ _ [] known = known
+rising_ranked kind current max_frame_num list (frame ∷ rest) known =
+    elim (choice (rank kind current max_frame_num frame)) [
+      | inl none ↦ grind (rising_ranked kind current max_frame_num list rest known)
+      | inr some ↦ grind (rising_ranked kind current max_frame_num (place (record { rank = some.0; slot = frame.slot }) list) rest
+          (rising_place (record { rank = some.0; slot = frame.slot }) list known))
+    ]
+  where
+    choice : (it : Option ℤ) → (it ≡ None) ⊎ ((value : ℤ) × (it ≡ Some value))
+    choice None = inl refl
+    choice (Some value) = inr (value, refl)
+
+-- ---- Whom the entries name
+
+pub refer_place : (entry : Entry) (xs : List Entry) (frames : List Frame) → refers entry.slot frames ≡ true → Refer (slots_of xs) frames
+    → Refer (slots_of (place entry xs)) frames
+refer_place entry [] _ named _ = (named, tt)
+refer_place entry (x ∷ xs) frames named known = grind (refer_place entry xs frames named known.1)
+
+pub rank_reference : (kind : Kind) (current : Current) (max_frame_num : ℕ) (frame : Frame) (value : ℤ)
+    → rank kind current max_frame_num frame ≡ Some value → is_reference frame ≡ true
+rank_reference kind current max_frame_num frame value is = grind
+
+pub has_refers : (it : Frame) (frames : List Frame) → Has it frames → is_reference it ≡ true → refers it.slot frames ≡ true
+has_refers it [] has _ = absurd has
+has_refers it (x ∷ xs) (inl same) is = grind
+has_refers it (x ∷ xs) (inr has) is = grind (has_refers it xs has is)
+
+pub refer_ranked : (kind : Kind) (current : Current) (max_frame_num : ℕ) (list : List Entry) (rest frames : List Frame)
+    → ((it : Frame) → Has it rest → Has it frames) → Refer (slots_of list) frames
+    → Refer (slots_of (ranked kind current max_frame_num list rest)) frames
+refer_ranked _ _ _ _ [] _ _ known = known
+refer_ranked kind current max_frame_num list (frame ∷ rest) frames all known =
+    refer_ranked kind current max_frame_num (placed (rank kind current max_frame_num frame) frame.slot list) rest frames
+      (λ it has. all it (inr has)) (next (rank kind current max_frame_num frame) refl)
+  where
+    next : (it : Option ℤ) → rank kind current max_frame_num frame ≡ it → Refer (slots_of (placed it frame.slot list)) frames
+    next None _ = known
+    next (Some value) is = refer_place (record { rank = value; slot = frame.slot }) list frames
+        (has_refers frame frames (all frame (inl refl)) (rank_reference kind current max_frame_num frame value is)) known
+
+pub refer_whole : (kind : Kind) (current : Current) (max_frame_num : ℕ) (frames : List Frame)
+    → Refer (whole kind current max_frame_num frames) frames
+refer_whole kind current max_frame_num frames = refer_ranked kind current max_frame_num [] frames frames (λ _ has. has) tt
+
+pub refer_swapped : (list : List ℕ) (frames : List Frame) → Refer list frames → Refer (swapped list) frames
+refer_swapped [] _ _ = tt
+refer_swapped (one ∷ []) _ known = known
+refer_swapped (one ∷ other ∷ rest) _ known = (known.1.0, (known.0, known.1.1))
+
+pub refer_initial : (kind : Kind) (current : Current) (max_frame_num : ℕ) (frames : List Frame)
+    → Refer (initial kind current max_frame_num frames) frames
+refer_initial P current max_frame_num frames = refer_whole P current max_frame_num frames
+refer_initial Before current max_frame_num frames = refer_whole Before current max_frame_num frames
+refer_initial After current max_frame_num frames =
+    grind (refer_whole After current max_frame_num frames, refer_swapped (whole After current max_frame_num frames) frames)
+
+pub refer_take : (count : ℕ) (list : List ℕ) (frames : List Frame) → Refer list frames → Refer (take count list) frames
+refer_take zero _ _ _ = tt
+refer_take (suc count) [] _ _ = tt
+refer_take (suc count) (x ∷ xs) frames known = (known.0, refer_take count xs frames known.1)
+
+pub refer_drop : (count : ℕ) (list : List ℕ) (frames : List Frame) → Refer list frames → Refer (drop count list) frames
+refer_drop zero _ _ known = known
+refer_drop (suc count) [] _ _ = tt
+refer_drop (suc count) (x ∷ xs) frames known = refer_drop count xs frames known.1
+
+pub refer_without : (slot : ℕ) (list : List ℕ) (frames : List Frame) → Refer list frames → Refer (without slot list) frames
+refer_without _ [] _ _ = tt
+refer_without slot (x ∷ xs) frames known = grind (refer_without slot xs frames known.1)
+
+pub refer_append : (one other : List ℕ) (frames : List Frame) → Refer one frames → Refer other frames → Refer (one ++ other) frames
+refer_append [] _ _ _ known = known
+refer_append (x ∷ xs) other frames first second = (first.0, refer_append xs other frames first.1 second)
+
+pub refer_moved : (index slot : ℕ) (list : List ℕ) (frames : List Frame) → refers slot frames ≡ true → Refer list frames
+    → Refer (moved index slot list) frames
+refer_moved index slot list frames named known =
+    refer_append (take index list) (slot ∷ without slot (drop index list)) frames (refer_take index list frames known)
+      (named, refer_without slot (drop index list) frames (refer_drop index list frames known))
+
+pub length_moved : (index slot : ℕ) (list : List ℕ) → index ≤ length list → index + 1 ≤ length (moved index slot list)
+length_moved zero slot list _ = omega
+length_moved (suc index) slot [] few = absurd omega
+length_moved (suc index) slot (x ∷ xs) few = grind (length_moved index slot xs)
+
+-- ---- What a command finds is a reference
+
+pub found_short : (pic_num : ℤ) (current max_frame_num : ℕ) (frames : List Frame) (it : Frame)
+    → find_short pic_num current max_frame_num frames ≡ Some it → refers it.slot frames ≡ true
+found_short _ _ _ [] it found = grind
+found_short pic_num current max_frame_num (x ∷ xs) it found = grind (found_short pic_num current max_frame_num xs it)
+
+pub found_long : (index : ℕ) (frames : List Frame) (it : Frame) → find_long index frames ≡ Some it → refers it.slot frames ≡ true
+found_long _ [] it found = grind
+found_long index (x ∷ xs) it found = grind (found_long index xs it)
+
+pub place_next : (entry : Entry) (list : List Entry) (at : ℕ) (it : Entry) → get_elem? list at ≡ Some it → it.rank ≤ℤ entry.rank
+    → take (at + 1) list ++ place entry (drop (at + 1) list) ≡ take at list ++ place entry (drop at list)
+place_next entry list at it is before =
+    let front : take (at + 1) list ≡ take at list ++ [ it ] = take_next list at is in
+    let back : drop at list ≡ it ∷ drop (at + 1) list = drop_next list at is in
+    let step : place entry (it ∷ drop (at + 1) list) ≡ it ∷ place entry (drop (at + 1) list) = grind only (before) in
+    ap (λ xs. xs ++ place entry (drop (at + 1) list)) front
+      ∙ append_assoc (take at list) [ it ] (place entry (drop (at + 1) list))
+      ∙ ap (λ xs. take at list ++ xs) (sym step ∙ sym (ap (place entry) back))

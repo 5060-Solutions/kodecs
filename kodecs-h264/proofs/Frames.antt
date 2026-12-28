@@ -1,0 +1,250 @@
+-- What each pass over the frames keeps.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, eqb, false, inl, inr, leb, length, ltb, not, pos, refl, true, ℕ, ℤ, ⊤, ◌&&◌, ◌+◌,
+    ◌<◌, ◌≤◌, ◌≤ℤ◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.kodecs_h264.types use
+    dpb-Frame as Frame, dpb-Mark as Mark, dpb-Which as Which, All, From, Index, Long, Short, Slot, Unused
+from Rattle.kodecs_h264.specs use
+    Past, Follows, Has, Longs, Slots, Sole, Waits, Within, below, covers, earliest, find_long, holds, is_kept, is_late,
+    is_reference, is_short, later, mark_as, oldest, older, pruned, references, remark, show, shown, sooner, waiting
+from RattleIntegers.Integer use ltb_ℤ
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- A change of marks
+
+pub length_remark : (which : Which) (to : Mark) (xs : List Frame) → length (remark which to xs) ≡ length xs
+length_remark _ _ [] = refl
+length_remark which to (x ∷ xs) = grind (length_remark which to xs)
+
+pub holds_remark : (slot : ℕ) (which : Which) (to : Mark) (xs : List Frame) → holds slot (remark which to xs) ≡ holds slot xs
+holds_remark _ _ _ [] = refl
+holds_remark slot which to (x ∷ xs) = grind (holds_remark slot which to xs)
+
+pub slots_remark : (which : Which) (to : Mark) (xs : List Frame) → Slots xs → Slots (remark which to xs)
+slots_remark _ _ [] _ = tt
+slots_remark which to (x ∷ xs) known = grind (slots_remark which to xs known.2, holds_remark x.slot which to xs)
+
+pub waits_remark : (which : Which) (to : Mark) (xs : List Frame) → Waits xs → Waits (remark which to xs)
+waits_remark _ _ [] _ = tt
+waits_remark which to (x ∷ xs) known = grind (waits_remark which to xs known.1)
+
+pub after_remark : (poc : ℤ) (which : Which) (to : Mark) (xs : List Frame) → Past poc xs → Past poc (remark which to xs)
+after_remark _ _ _ [] _ = tt
+after_remark poc which to (x ∷ xs) known = grind (after_remark poc which to xs known.1)
+
+pub follows_remark : (last : Option ℤ) (which : Which) (to : Mark) (xs : List Frame) → Follows last xs → Follows last (remark which to xs)
+follows_remark None _ _ _ _ = tt
+follows_remark (Some last) which to xs known = after_remark last which to xs known
+
+pub none_forgotten : (index : ℕ) (which : Which) (xs : List Frame) → find_long index xs ≡ None → find_long index (remark which Unused xs) ≡ None
+none_forgotten _ _ [] _ = refl
+none_forgotten index which (x ∷ xs) none = grind (none_forgotten index which xs)
+
+pub index_forgotten : (index : ℕ) (xs : List Frame) → find_long index (remark (Index index) Unused xs) ≡ None
+index_forgotten _ [] = refl
+index_forgotten index (x ∷ xs) = grind (index_forgotten index xs)
+
+pub longs_forgotten : (limit : ℕ) (which : Which) (xs : List Frame) → Longs limit xs → Longs limit (remark which Unused xs)
+longs_forgotten _ _ [] _ = tt
+longs_forgotten limit which (x ∷ xs) known = grind (longs_forgotten limit which xs known.1, none_forgotten)
+
+pub longs_from : (old limit : ℕ) (xs : List Frame) → Longs old xs → Longs limit (remark (From limit) Unused xs)
+longs_from _ _ [] _ = tt
+longs_from old limit (x ∷ xs) known = grind (longs_from old limit xs known.1, none_forgotten)
+
+pub longs_all : (old limit : ℕ) (xs : List Frame) → Longs limit (remark All Unused xs)
+longs_all _ _ [] = tt
+longs_all old limit (x ∷ xs) = grind (longs_all old limit xs)
+
+pub remark_absent : (slot : ℕ) (to : Mark) (xs : List Frame) → holds slot xs ≡ false → remark (Slot slot) to xs ≡ xs
+remark_absent _ _ [] _ = refl
+remark_absent slot to (x ∷ xs) free = grind (remark_absent slot to xs)
+
+pub none_given : (slot index other : ℕ) (xs : List Frame) → other ≢ index → find_long other xs ≡ None
+    → find_long other (remark (Slot slot) (Long index) xs) ≡ None
+none_given _ _ _ [] _ _ = refl
+none_given slot index other (x ∷ xs) apart none = grind (none_given slot index other xs apart)
+
+pub longs_given : (limit slot index : ℕ) (xs : List Frame) → index < limit → find_long index xs ≡ None → Slots xs → Longs limit xs
+    → Longs limit (remark (Slot slot) (Long index) xs)
+longs_given _ _ _ [] _ _ _ _ = tt
+longs_given limit slot index (x ∷ xs) under none slots known =
+    grind (longs_given limit slot index xs under, remark_absent slot (Long index) xs, none_given slot index)
+
+-- ---- What a frame that is in the list says of the list
+
+pub shown_absent : (slot : ℕ) (xs : List Frame) → holds slot xs ≡ false → shown slot xs ≡ xs
+shown_absent _ [] _ = refl
+shown_absent slot (x ∷ xs) free = grind (shown_absent slot xs)
+
+pub has_holds : (it : Frame) (xs : List Frame) → Has it xs → holds it.slot xs ≡ true
+has_holds it [] has = absurd has
+has_holds it (x ∷ xs) (inl same) = grind
+has_holds it (x ∷ xs) (inr has) = grind (has_holds it xs has)
+
+pub waiting_shown : (it : Frame) (xs : List Frame) → Slots xs → Has it xs → it.waiting ≡ true
+    → waiting (shown it.slot xs) + 1 ≡ waiting xs
+waiting_shown it [] _ has _ = absurd has
+waiting_shown it (x ∷ xs) slots (inl same) waits = grind (shown_absent it.slot xs)
+waiting_shown it (x ∷ xs) slots (inr has) waits = grind (waiting_shown it xs slots.2 has waits, has_holds it xs has)
+
+pub references_same : (which : Which) (xs : List Frame) → references (remark which Unused xs) ≤ references xs
+references_same _ [] = omega
+references_same which (x ∷ xs) = grind (references_same which xs)
+
+pub references_less : (it : Frame) (xs : List Frame) → Has it xs → is_short it ≡ true
+    → references (remark (Slot it.slot) Unused xs) < references xs
+references_less it [] has _ = absurd has
+references_less it (x ∷ xs) (inl same) short = grind (references_same (Slot it.slot) xs)
+references_less it (x ∷ xs) (inr has) short = grind (references_less it xs has short)
+
+-- ---- Dropping frames
+
+pub length_pruned : (xs : List Frame) → length (pruned xs) ≤ length xs
+length_pruned [] = omega
+length_pruned (x ∷ xs) = grind (length_pruned xs)
+
+pub waiting_pruned : (xs : List Frame) → waiting (pruned xs) ≡ waiting xs
+waiting_pruned [] = refl
+waiting_pruned (x ∷ xs) = grind (waiting_pruned xs)
+
+pub holds_pruned : (slot : ℕ) (xs : List Frame) → holds slot xs ≡ false → holds slot (pruned xs) ≡ false
+holds_pruned _ [] _ = refl
+holds_pruned slot (x ∷ xs) free = grind (holds_pruned slot xs)
+
+pub none_pruned : (index : ℕ) (xs : List Frame) → find_long index xs ≡ None → find_long index (pruned xs) ≡ None
+none_pruned _ [] _ = refl
+none_pruned index (x ∷ xs) none = grind (none_pruned index xs)
+
+pub slots_pruned : (xs : List Frame) → Slots xs → Slots (pruned xs)
+slots_pruned [] _ = tt
+slots_pruned (x ∷ xs) known = grind (slots_pruned xs known.2, holds_pruned x.slot xs)
+
+pub longs_pruned : (limit : ℕ) (xs : List Frame) → Longs limit xs → Longs limit (pruned xs)
+longs_pruned _ [] _ = tt
+longs_pruned limit (x ∷ xs) known = grind (longs_pruned limit xs known.1, none_pruned)
+
+pub waits_pruned : (xs : List Frame) → Waits xs → Waits (pruned xs)
+waits_pruned [] _ = tt
+waits_pruned (x ∷ xs) known = grind (waits_pruned xs known.1)
+
+pub after_pruned : (poc : ℤ) (xs : List Frame) → Past poc xs → Past poc (pruned xs)
+after_pruned _ [] _ = tt
+after_pruned poc (x ∷ xs) known = grind (after_pruned poc xs known.1)
+
+pub follows_pruned : (last : Option ℤ) (xs : List Frame) → Follows last xs → Follows last (pruned xs)
+follows_pruned None _ _ = tt
+follows_pruned (Some last) xs known = after_pruned last xs known
+
+-- ---- Output
+
+pub length_shown : (slot : ℕ) (xs : List Frame) → length (shown slot xs) ≡ length xs
+length_shown _ [] = refl
+length_shown slot (x ∷ xs) = grind (length_shown slot xs)
+
+pub holds_shown : (slot other : ℕ) (xs : List Frame) → holds other (shown slot xs) ≡ holds other xs
+holds_shown _ _ [] = refl
+holds_shown slot other (x ∷ xs) = grind (holds_shown slot other xs)
+
+pub none_shown : (slot index : ℕ) (xs : List Frame) → find_long index xs ≡ None → find_long index (shown slot xs) ≡ None
+none_shown _ _ [] _ = refl
+none_shown slot index (x ∷ xs) none = grind (none_shown slot index xs)
+
+pub slots_shown : (slot : ℕ) (xs : List Frame) → Slots xs → Slots (shown slot xs)
+slots_shown _ [] _ = tt
+slots_shown slot (x ∷ xs) known = grind (slots_shown slot xs known.2, holds_shown slot x.slot xs)
+
+pub longs_shown : (limit slot : ℕ) (xs : List Frame) → Longs limit xs → Longs limit (shown slot xs)
+longs_shown _ _ [] _ = tt
+longs_shown limit slot (x ∷ xs) known = grind (longs_shown limit slot xs known.1, none_shown)
+
+pub waits_shown : (slot : ℕ) (xs : List Frame) → Waits xs → Waits (shown slot xs)
+waits_shown _ [] _ = tt
+waits_shown slot (x ∷ xs) known = grind (waits_shown slot xs known.1)
+
+pub after_shown : (poc : ℤ) (slot : ℕ) (xs : List Frame) → Past poc xs → Past poc (shown slot xs)
+after_shown _ _ [] _ = tt
+after_shown poc slot (x ∷ xs) known = grind (after_shown poc slot xs known.1)
+
+-- ---- Picking a frame
+
+pub earliest_has : (best : Option Frame) (xs : List Frame) (it : Frame) → earliest best xs ≡ Some it
+    → (best ≡ Some it) ⊎ (Has it xs × (it.waiting ≡ true))
+earliest_has best [] it found = inl found
+earliest_has best (x ∷ xs) it found = grind (earliest_has (cond x.waiting (sooner x best) best) xs it found)
+
+pub earliest_least : (best : Option Frame) (xs : List Frame) (it : Frame) → earliest best xs ≡ Some it
+    → Past it.poc xs × ((other : Frame) → best ≡ Some other → it.poc ≤ℤ other.poc)
+earliest_least best [] it found = (tt, λ other is. grind)
+earliest_least best (x ∷ xs) it found = grind (earliest_least (cond x.waiting (sooner x best) best) xs it found)
+
+pub earliest_some : (best : Frame) (xs : List Frame) → earliest (Some best) xs ≢ None
+earliest_some best [] none = grind
+earliest_some best (x ∷ xs) none = grind (earliest_some best xs, earliest_some x xs)
+
+pub earliest_none : (xs : List Frame) → earliest None xs ≡ None → waiting xs ≡ 0
+earliest_none [] _ = refl
+earliest_none (x ∷ xs) none = grind (earliest_none xs, earliest_some x xs)
+
+pub after_has : (poc : ℤ) (it : Frame) (xs : List Frame) → Past poc xs → Has it xs → it.waiting ≡ true → poc ≤ℤ it.poc
+after_has _ _ [] _ has _ = absurd has
+after_has poc it (x ∷ xs) known (inl same) waits = grind
+after_has poc it (x ∷ xs) known (inr has) waits = after_has poc it xs known.1 has waits
+
+pub oldest_has : (current max_frame_num : ℕ) (best : Option Frame) (xs : List Frame) (it : Frame)
+    → oldest current max_frame_num best xs ≡ Some it → (best ≡ Some it) ⊎ (Has it xs × (is_short it ≡ true))
+oldest_has _ _ best [] it found = inl found
+oldest_has current max best (x ∷ xs) it found =
+    grind (oldest_has current max (cond (is_short x) (older current max x best) best) xs it found)
+
+pub after_least : (poc least : ℤ) (xs : List Frame) → poc ≤ℤ least → Past least xs → Past poc xs
+after_least _ _ [] _ _ = tt
+after_least poc least (x ∷ xs) less known = grind (after_least poc least xs less known.1)
+
+pub after_idle : (poc : ℤ) (xs : List Frame) → waiting xs ≡ 0 → Past poc xs
+after_idle _ [] _ = tt
+after_idle poc (x ∷ xs) none = grind (after_idle poc xs)
+
+-- ---- A new frame
+
+pub holds_append : (slot : ℕ) (xs : List Frame) (new : Frame) → holds slot (xs ++ [ new ]) ≡ holds slot xs || eqb new.slot slot
+holds_append slot [] new = grind
+holds_append slot (x ∷ xs) new = grind (holds_append slot xs new)
+
+pub none_append : (index : ℕ) (xs : List Frame) (new : Frame) → find_long index xs ≡ None → covers (Index index) new ≡ false
+    → find_long index (xs ++ [ new ]) ≡ None
+none_append index [] new _ apart = grind
+none_append index (x ∷ xs) new none apart = grind (none_append index xs new)
+
+pub slots_append : (xs : List Frame) (new : Frame) → Slots xs → new.slot < 17 → holds new.slot xs ≡ false → Slots (xs ++ [ new ])
+slots_append [] new _ under _ = grind
+slots_append (x ∷ xs) new known under free = grind (slots_append xs new known.2 under, holds_append x.slot xs new)
+
+pub longs_append : (limit : ℕ) (xs : List Frame) (new : Frame) → Longs limit xs → Sole limit new.mark xs → Longs limit (xs ++ [ new ])
+longs_append limit [] new _ sole = grind
+longs_append limit (x ∷ xs) new known sole = grind (longs_append limit xs new known.1, none_append)
+
+pub waits_append : (xs : List Frame) (new : Frame) → Waits xs → (new.waiting ≡ true → new.exists ≡ true) → Waits (xs ++ [ new ])
+waits_append [] new _ exists = (exists, tt)
+waits_append (x ∷ xs) new known exists = (known.0, waits_append xs new known.1 exists)
+
+pub after_append : (poc : ℤ) (xs : List Frame) (new : Frame) → Past poc xs → (new.waiting ≡ true → poc ≤ℤ new.poc)
+    → Past poc (xs ++ [ new ])
+after_append _ [] new _ late = (late, tt)
+after_append poc (x ∷ xs) new known late = (known.0, after_append poc xs new known.1 late)
+
+-- ---- A free slot
+
+pub below_length : (slot : ℕ) (xs : List Frame) → below slot xs ≤ length xs
+below_length _ [] = omega
+below_length slot (x ∷ xs) = grind (below_length slot xs)
+
+pub below_same : (slot : ℕ) (xs : List Frame) → below slot xs ≤ below (slot + 1) xs
+below_same _ [] = omega
+below_same slot (x ∷ xs) = grind (below_same slot xs)
+
+pub below_next : (slot : ℕ) (xs : List Frame) → holds slot xs ≡ true → below slot xs < below (slot + 1) xs
+below_next _ [] held = grind
+below_next slot (x ∷ xs) held = grind (below_next slot xs, below_same slot xs)

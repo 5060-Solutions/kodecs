@@ -247,14 +247,20 @@ clippy *crates:
 	# kodecs-h264's syntax alone, as kodecs-h265 takes it, which the workspace's feature
 	# unification would otherwise hide.
 	syntax=()
-	for crate in kodecs-h264 kodecs-h265 kodecs-mpegts kodecs-vaapi; do
+	for crate in kodecs-h264 kodecs-h265 kodecs-mpegts; do
 		if selected "$crate"; then syntax+=(--package="$crate"); fi
 	done
 	if [ ${#syntax[@]} -gt 0 ]; then
 		cargo clippy "${syntax[@]}" --no-default-features --locked -- -D warnings
 	fi
-	# Its decoder without the encoder, tests included, so neither reaches into `encode`.
+	# Apart, as it adds kodecs-h264's `dpb`.
+	if selected kodecs-vaapi; then
+		cargo clippy -p kodecs-vaapi --no-default-features --locked -- -D warnings
+	fi
+	# Its decoded picture buffer alone, and its decoder without the encoder, tests included, so
+	# neither reaches into what it leaves out.
 	if selected kodecs-h264; then
+		cargo clippy -p kodecs-h264 --all-targets --no-default-features --features dpb --locked -- -D warnings
 		cargo clippy -p kodecs-h264 --all-targets --no-default-features --features decode --locked -- -D warnings
 	fi
 	# kodecs-srt and kodecs-rtmp can join once /quest/m2/dep-trim/srt-and-rtmp-deps.md drops
@@ -508,10 +514,10 @@ miri-crates *crates:
 	done
 	exit "$failed"
 
-# Prove kodecs-h264's parsers, reference picture management, and kernel calls on Linux.
+# Prove kodecs-h264's parsers, picture sizes, and kernel calls on Linux.
 # Pass Verus flags directly, e.g. `just verify --verify-module decode::mc --time`.
 [positional-arguments]
-[doc("Prove H.264 parser, picture management and kernel contracts with Verus.")]
+[doc("Prove H.264 parser, picture size and kernel contracts with Verus.")]
 verify *args:
 	#!/usr/bin/env bash
 	set -euo pipefail
@@ -526,7 +532,7 @@ verify *args:
 	exec "${shell[@]}" verus --crate-type=lib --edition=2024 --cfg 'feature="decode"' \
 		--check-cfg 'cfg(verus_only)' --check-cfg 'cfg(verus_keep_ghost)' \
 		--check-cfg 'cfg(verus_keep_ghost_body)' --check-cfg 'cfg(fuzzing)' --check-cfg 'cfg(test)' \
-		--check-cfg 'cfg(feature, values("decode", "encode", "internals"))' \
+		--check-cfg 'cfg(feature, values("decode", "dpb", "encode", "internals"))' \
 		kodecs-h264/verify/lib.rs "$@"
 
 # Run before pushing. The queue passes --base at the merge base with origin/main, selecting

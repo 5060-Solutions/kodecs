@@ -204,8 +204,9 @@ fn an_h264_inter_slice_on_an_all_nonexisting_dpb_is_refused() {
 			};
 			let references: Vec<_> = inner
 				.dpb
-				.short_term_refs_iter()
-				.map(|entry| entry.pic.nonexisting)
+				.frames()
+				.filter(|frame| frame.mark == kodecs_h264::dpb::Mark::Short)
+				.map(|frame| frame.handle.is_none())
 				.collect();
 			assert_eq!(references, [true, true], "the gap evicted the IDR picture");
 
@@ -234,7 +235,7 @@ fn an_h264_slice_names_only_references_the_dpb_holds() {
 		&mut decoder,
 		&stream.unit(&header, 3),
 		1,
-		"no short-term reference with pic_num",
+		"missing or excess reference picture",
 	);
 
 	header.modification_l0 = None;
@@ -274,11 +275,22 @@ fn a_repeated_h264_frame_num_is_a_gap() {
 	refused(&mut decoder, &stream.inter(P, 1), 2, "P slice has no real reference");
 }
 
+/// `MaxLongTermFrameIdx + 1`, as the marking obeys it: how many indices a picture may take.
+fn long_term_limit(decoder: &crate::decode::H264) -> u32 {
+	use kodecs_h264::{Marking, Mmco};
+
+	let allowed = |index: &u32| {
+		let marking = Marking::Adaptive(vec![Mmco::CurrentToLong(*index)]);
+		decoder.dpb.clone().mark(0, &marking).is_ok()
+	};
+	(0..17).take_while(allowed).count() as u32
+}
+
 /// A picture that changes the sequence without an IDR derives its order count from a fresh start,
 /// not from the last pictures of the sequence before.
 #[test]
 fn an_sps_change_forgets_the_previous_order_count() {
-	use kodecs_h264::{PicOrderCnt, SliceType};
+	use kodecs_h264::{Marking, Mmco, PicOrderCnt, SliceType};
 
 	// Order count type 0 carries over the last reference's count, type 2 the last picture's
 	// frame_num.
@@ -290,7 +302,8 @@ fn an_sps_change_forgets_the_previous_order_count() {
 		let crate::decode::Inner::H264(inner) = &mut decoder.inner else {
 			unreachable!()
 		};
-		inner.max_long_term_frame_idx_plus1 = 1;
+		let limit = Marking::Adaptive(vec![Mmco::MaxLong(1)]);
+		inner.dpb.mark(2, &limit).unwrap();
 
 		let new = Synthetic::new(128, false, order);
 		decoder
@@ -299,16 +312,8 @@ fn an_sps_change_forgets_the_previous_order_count() {
 		let crate::decode::Inner::H264(inner) = &decoder.inner else {
 			unreachable!()
 		};
-		assert_eq!(
-			inner.max_long_term_frame_idx_plus1,
-			u32::from(new.sps.max_num_ref_frames)
-		);
-		let orders: Vec<_> = inner
-			.dpb
-			.entries()
-			.iter()
-			.map(|entry| entry.pic.pic_order_cnt)
-			.collect();
+		assert_eq!(long_term_limit(inner), u32::from(new.sps.max_num_ref_frames));
+		let orders: Vec<_> = inner.dpb.frames().map(|frame| frame.poc).collect();
 		assert_eq!(orders, [0], "only the new sequence is left, counted from zero");
 		assert_eq!(flushed(&mut decoder), [0, 1, 2]);
 	}
