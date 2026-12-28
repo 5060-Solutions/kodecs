@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/moq-dev/kodecs/compare/kodecs-mpegts-v0.4.0...kodecs-mpegts-v0.5.0) - 2026-12-28
+
+### Added
+
+- [**breaking**] graduate kodecs-h265 and rbsp from rattle2 as native Rattle ([#642](https://github.com/moq-dev/kodecs/pull/642))
+
+### Fixed
+
+- *(kodecs-h265)* keep the PPS across incompatible SPS updates ([#769](https://github.com/moq-dev/kodecs/pull/769))
+
+### Other
+
+- Port kodecs-mpegts demux and video timing to native Rattle ([#768](https://github.com/moq-dev/kodecs/pull/768))
+
 ## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-mpegts-v0.3.1...kodecs-mpegts-v0.4.0) - 2026-12-28
 
 ### Added

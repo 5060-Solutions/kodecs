@@ -354,7 +354,7 @@ version = "0.1.0"
 
 [[package]]
 name = "kodecs-h264"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "klaw",
 ]
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h265"
-version = "0.4.5"
+version = "0.5.0"
 
 [[package]]
 name = "kodecs-mp4"
@@ -392,7 +392,7 @@ version = "0.1.0"
 
 [[package]]
 name = "kodecs-mpegts"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "kodecs-h264",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-opus"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "kodecs-opus",
  "swole",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bytes",
  "klaw",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-srt"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aes",
  "aes-kw",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-vaapi"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "bitflags",

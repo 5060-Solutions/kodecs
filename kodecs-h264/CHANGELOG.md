@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.7.0...kodecs-h264-v0.8.0) - 2026-12-28
+
+### Added
+
+- [**breaking**] graduate kodecs-h265 and rbsp from rattle2 as native Rattle ([#642](https://github.com/moq-dev/kodecs/pull/642))
+
+### Other
+
+- Port kodecs-h264 CABAC and motion compensation to native Rattle ([#690](https://github.com/moq-dev/kodecs/pull/690))
+
 ## [0.7.0](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.6.2...kodecs-h264-v0.7.0) - 2026-12-28
 
 ### Added

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.8.0...kodecs-rtmp-v0.8.1) - 2026-12-28
+
+### Other
+
+- Port kodecs-rtmp sessions and sans-IO Io to native Rattle ([#750](https://github.com/moq-dev/kodecs/pull/750))
+
 ## [0.8.0](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.7.0...kodecs-rtmp-v0.8.0) - 2026-12-28
 
 ### Other

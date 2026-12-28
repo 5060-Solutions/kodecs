@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.3](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.8.2...kodecs-srt-v0.8.3) - 2026-12-28
+
+### Other
+
+- Port kodecs-srt's ARQ, TSBPD and connection engine to Rattle ([#747](https://github.com/moq-dev/kodecs/pull/747))
+
 ## [0.8.2](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.8.1...kodecs-srt-v0.8.2) - 2026-12-28
 
 ### Other

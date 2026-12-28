@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.4.5...kodecs-h265-v0.5.0) - 2026-12-28
+
+### Added
+
+- [**breaking**] graduate kodecs-h265 and rbsp from rattle2 as native Rattle ([#642](https://github.com/moq-dev/kodecs/pull/642))
+
+### Fixed
+
+- *(kodecs-h265)* keep the PPS across incompatible SPS updates ([#769](https://github.com/moq-dev/kodecs/pull/769))
+- *(h265)* enforce PCM coding block size bounds in Sps::parse ([#767](https://github.com/moq-dev/kodecs/pull/767))
+
 ## [0.4.5](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.4.4...kodecs-h265-v0.4.5) - 2026-12-28
 
 ### Other
