@@ -1,0 +1,230 @@
+//! A range coder running in either direction, for the steps libopus shares between its encoder and decoder behind an
+//! `encode` flag, and the state that a trial encode restores.
+
+use super::MAX_FRAME_BYTES;
+use crate::decoder::Decoder;
+use crate::encoder::{Checkpoint, EncodeError};
+use crate::silk::part;
+
+/// The range encoder of a frame, with the buffer that it writes to. A coder that shrinks keeps the whole buffer, of
+/// which it only uses the first `len` bytes.
+#[derive(Drop)]
+pub struct Writer<'a> {
+    pub state: Checkpoint,
+    pub buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> Writer<'a> {
+    pub fn new(buf: &'a mut [u8]) -> Writer<'a> {
+        let len = buf.len();
+        Writer { state: Checkpoint::new(len), buf, len }
+    }
+
+    /// The bytes that the frame may use.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The bytes that range coded symbols take so far.
+    #[inline]
+    pub fn range_bytes(&self) -> usize {
+        self.state.front()
+    }
+
+    #[inline]
+    pub fn range(&self) -> u32 {
+        self.state.range()
+    }
+
+    #[inline]
+    pub fn tell(&self) -> i32 {
+        self.state.tell().cast_signed()
+    }
+
+    #[inline]
+    pub fn tell_frac(&self) -> i32 {
+        self.state.tell_frac().cast_signed()
+    }
+
+    #[inline]
+    pub fn encode(&mut self, start: u32, end: u32, total: u32) {
+        self.state.encode(self.buf, start, end, total);
+    }
+
+    #[inline]
+    pub fn encode_bin(&mut self, start: u32, end: u32, bits: u32) {
+        self.state.encode_bin(self.buf, start, end, bits);
+    }
+
+    #[inline]
+    pub fn bit_logp(&mut self, bit: bool, logp: u32) {
+        self.state.bit_logp(self.buf, bit, logp);
+    }
+
+    #[inline]
+    pub fn icdf(&mut self, index: usize, table: &[u8], bits: u32) {
+        self.state.icdf(self.buf, index, table, bits);
+    }
+
+    #[inline]
+    pub fn uint(&mut self, value: u32, total: u32) {
+        self.state.uint(self.buf, value, total);
+    }
+
+    #[inline]
+    pub fn bits(&mut self, value: u32, count: u32) {
+        self.state.bits(self.buf, value, count);
+    }
+
+    /// Leaves only the first `len` bytes to the frame, if what is written fits.
+    pub fn shrink(&mut self, len: usize) {
+        let used = self.len.min(self.buf.len());
+        if self.state.shrink(self.buf.split_at_mut(used).0, len) {
+            self.len = len;
+        }
+    }
+
+    pub fn skip_to_end(&mut self) {
+        self.state.skip_to_end(self.len);
+    }
+
+    /// Writes what is left, and gives how many bytes the frame has.
+    pub fn finish(&mut self) -> Result<usize, EncodeError> {
+        let used = self.len.min(self.buf.len());
+        match self.state.finish(self.buf.split_at_mut(used).0) {
+            Ok(()) => Ok(used),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The bytes of one frame that a trial wrote, at the offsets that they have in the frame.
+pub type Trial = [u8; MAX_FRAME_BYTES];
+
+/// The state after a trial encode, whose bytes a second trial from the same start overwrites.
+#[derive(Clone, Copy, Drop)]
+pub struct Snapshot {
+    state: Checkpoint,
+    /// The range bytes before the trial, which it left alone.
+    from: usize,
+}
+
+impl Snapshot {
+    /// Saves `enc` and the bytes it wrote after a trial that started with `from` range bytes.
+    pub fn take(enc: &Writer<'_>, from: usize, bytes: &mut Trial) -> Snapshot {
+        copy_run(bytes, enc.buf, from, enc.state.front());
+        copy_run(bytes, enc.buf, enc.state.back(), enc.len);
+        Snapshot { state: enc.state, from }
+    }
+
+    /// Rewinds `enc` to the end of the saved trial, writing its bytes again.
+    pub fn restore(&self, enc: &mut Writer<'_>, bytes: &Trial) {
+        enc.state = self.state;
+        copy_run(enc.buf, bytes, self.from, enc.state.front());
+        copy_run(enc.buf, bytes, enc.state.back(), enc.len);
+    }
+}
+
+/// Copies the bytes from `start` until `end` to the same place, as far as both have them.
+fn copy_run(to: &mut [u8], from: &[u8], start: usize, end: usize)
+    ensures { length to.new ≡ length to.old }
+{
+    let end = end.min(to.len()).min(from.len());
+    let start = start.min(end);
+    to.split_at_mut(end).0.split_at_mut(start).1.copy_from_slice(part(from, start, end));
+}
+
+/// The range coder of a frame being encoded or decoded.
+#[derive(Drop)]
+pub enum Coder<'c, 'a> {
+    Encode(&'c mut Writer<'a>),
+    Decode(&'c mut Decoder<'a>),
+}
+
+impl<'c, 'a> Coder<'c, 'a> {
+    #[inline]
+    pub fn encoding(&self) -> bool {
+        match self {
+            Coder::Encode(_) => true,
+            Coder::Decode(_) => false,
+        }
+    }
+
+    #[inline]
+    pub fn tell_frac(&self) -> i32 {
+        match self {
+            Coder::Encode(enc) => enc.tell_frac(),
+            Coder::Decode(dec) => dec.tell_frac().cast_signed(),
+        }
+    }
+
+    /// Encodes `bit`, or decodes a bit, whose probability of being set is 2 to the power of `-logp`.
+    #[inline]
+    pub fn bit_logp(&mut self, bit: bool, logp: u32) -> bool {
+        match self {
+            Coder::Encode(enc) => {
+                enc.bit_logp(bit, logp);
+                bit
+            }
+            Coder::Decode(dec) => dec.bit_logp(logp),
+        }
+    }
+
+    /// Encodes `value`, or decodes a value, uniform below `total`.
+    #[inline]
+    pub fn uint(&mut self, value: u32, total: u32) -> u32 {
+        match self {
+            Coder::Encode(enc) => {
+                enc.uint(value, total);
+                value
+            }
+            Coder::Decode(dec) => dec.uint(total).unwrap_or(0),
+        }
+    }
+
+    /// Encodes `value`, or decodes a value, as `count` raw bits.
+    #[inline]
+    pub fn bits(&mut self, value: u32, count: u32) -> u32 {
+        match self {
+            Coder::Encode(enc) => {
+                enc.bits(value, count);
+                value
+            }
+            Coder::Decode(dec) => dec.bits(count).unwrap_or(0),
+        }
+    }
+}
+
+/// The encoder's search, which decoding never does.
+impl<'c, 'a> Coder<'c, 'a> {
+    pub fn state(&self) -> Checkpoint {
+        match self {
+            Coder::Encode(enc) => enc.state,
+            Coder::Decode(_) => Checkpoint::new(0),
+        }
+    }
+
+    /// Goes back to `state`, whatever is written over by then.
+    pub fn rewind(&mut self, state: Checkpoint) {
+        if let Coder::Encode(enc) = self {
+            enc.state = state;
+        }
+    }
+
+    /// As [`Snapshot::take`].
+    pub fn snapshot(&self, from: usize, bytes: &mut Trial) -> Snapshot {
+        match self {
+            Coder::Encode(enc) => Snapshot::take(enc, from, bytes),
+            Coder::Decode(_) => Snapshot { state: Checkpoint::new(0), from },
+        }
+    }
+
+    /// As [`Snapshot::restore`].
+    pub fn restore(&mut self, snapshot: Snapshot, bytes: &Trial) {
+        if let Coder::Encode(enc) = self {
+            snapshot.restore(enc, bytes);
+        }
+    }
+}

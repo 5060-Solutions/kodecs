@@ -1,0 +1,109 @@
+//! The tonality analysis's small neural network, from libopus 1.6.1's src/mlp.c.
+//! Copyright (c) 2008-2011 Octasic Inc. and 2012-2017 Jean-Marc Valin.
+
+use super::weights::{
+    LAYER0_BIAS, LAYER0_WEIGHTS, LAYER1_BIAS, LAYER1_RECUR_WEIGHTS, LAYER1_WEIGHTS, LAYER2_BIAS, LAYER2_WEIGHTS,
+};
+use crate::float::{ONE, Sample, ZERO, f, max_float, min_float, real};
+
+/// What the network reads.
+pub const FEATURES: usize = 25;
+/// The hidden layer's neurons.
+const HIDDEN: usize = 32;
+/// The recurrent layer's neurons.
+pub const RECURRENT: usize = 24;
+
+/// Weights are 8-bit integers in units of 1/128.
+const SCALE: Sample = f(0.0078125);
+
+/// A rational approximation of tanh, clamped to [-1, 1].
+#[inline]
+fn tansig(x: Sample) -> Sample {
+    let x2 = x * x;
+    let num = (f(0.608_630_42) * x2 + f(96.392_356_87)) * x2 + f(952.528_015_14);
+    let den = (f(11.886_009_22) * x2 + f(413.368_011_47)) * x2 + f(952.723_999_02);
+    let num = num * x / den;
+    max_float(f(-1.0), min_float(ONE, num))
+}
+
+#[inline]
+fn sigmoid(x: Sample) -> Sample {
+    f(0.5) + f(0.5) * tansig(f(0.5) * x)
+}
+
+/// Adds the product of `x` and the columns of `weights` from `first` on, whose rows are `stride` apart, to `out`.
+///
+/// Each output sums over `x` in order, as libopus's loop over outputs does. Looping over `x` outside makes the outputs
+/// independent, and summing in a local, which nothing else points to, lets them vectorize.
+pub fn gemm_accum<const N: usize>(out: &mut [Sample; N], weights: &[i8], first: usize, stride: usize, x: &[Sample])
+    requires { N ≤ length weights.now }
+{
+    let mut sums = *out;
+    for j in 0..x.len() {
+        // The clamp does nothing, as the weights have a row for each input.
+        let at = j.saturating_mul(stride).saturating_add(first).min(weights.len() - N);
+        let row = weights.split_at(at).1;
+        let x = x[j];
+        for i in 0..N {
+            sums[i] += real(row[i] as i32) * x;
+        }
+    }
+    *out = sums;
+}
+
+/// A fully connected layer, before its activation.
+fn dense<const N: usize>(bias: &[i8; N], weights: &[i8], input: &[Sample]) -> [Sample; N]
+    requires { N ≤ length weights.now }
+{
+    let mut out = [ZERO; N];
+    for i in 0..N {
+        out[i] = real(bias[i] as i32);
+    }
+    gemm_accum(&mut out, weights, 0, N, input);
+    for i in 0..N {
+        out[i] *= SCALE;
+    }
+    out
+}
+
+/// A gate of the recurrent layer, before its activation: the update gate (0), the reset gate (1), or the output (2).
+fn gate(which: usize, input: &[Sample; HIDDEN], recurrent: &[Sample; RECURRENT]) -> [Sample; RECURRENT]
+    requires { which < 3 }
+{
+    let first = which * RECURRENT;
+    let mut out = [ZERO; RECURRENT];
+    for i in 0..RECURRENT {
+        out[i] = real(LAYER1_BIAS[first + i] as i32);
+    }
+    gemm_accum(&mut out, &LAYER1_WEIGHTS, first, 3 * RECURRENT, input);
+    gemm_accum(&mut out, &LAYER1_RECUR_WEIGHTS, first, 3 * RECURRENT, recurrent);
+    out
+}
+
+/// Advances the recurrent layer by one step.
+fn recur(state: &mut [Sample; RECURRENT], input: &[Sample; HIDDEN]) {
+    let mut z = gate(0, input, state);
+    let mut r = gate(1, input, state);
+    for i in 0..RECURRENT {
+        z[i] = sigmoid(SCALE * z[i]);
+    }
+    for i in 0..RECURRENT {
+        r[i] = state[i] * sigmoid(SCALE * r[i]);
+    }
+    let h = gate(2, input, &r);
+    for i in 0..RECURRENT {
+        state[i] = z[i] * state[i] + (ONE - z[i]) * tansig(SCALE * h[i]);
+    }
+}
+
+/// Runs the network on a frame's features, and gives the probabilities of music, and of speech or music rather than
+/// noise.
+pub fn classify(features: &[Sample; FEATURES], state: &mut [Sample; RECURRENT]) -> (Sample, Sample) {
+    let mut hidden = dense(&LAYER0_BIAS, &LAYER0_WEIGHTS, features);
+    for i in 0..HIDDEN {
+        hidden[i] = tansig(hidden[i]);
+    }
+    recur(state, &hidden);
+    let out = dense(&LAYER2_BIAS, &LAYER2_WEIGHTS, state);
+    (sigmoid(out[0]), sigmoid(out[1]))
+}

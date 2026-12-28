@@ -1,0 +1,62 @@
+//! The Opus layer over SILK and CELT, from libopus 1.6.1's src/. See LICENSE.
+//! Copyright (c) 2010-2011 Xiph.Org Foundation and Skype Limited.
+//!
+//! Every index is proved to be in bounds, no operation to overflow or panic, and every function to end. That the samples
+//! and packets are libopus's is only tested.
+
+pub mod analysis;
+pub mod clip;
+pub mod encoder;
+pub mod filters;
+pub mod mlp;
+pub mod player;
+pub mod rates;
+pub mod repacketizer;
+pub mod stream;
+pub mod weights;
+
+use crate::celt::tables::WINDOW;
+use crate::config::{Mode, SampleRate};
+use crate::float::Sample;
+
+/// Samples per channel in 2.5 ms, the shortest frame.
+pub fn quarter(rate: SampleRate) -> usize
+    ensures { (20 ≤ result) × (result ≤ 120) }
+{
+    match rate {
+        SampleRate::Hz8000 => 20,
+        SampleRate::Hz12000 => 30,
+        SampleRate::Hz16000 => 40,
+        SampleRate::Hz24000 => 60,
+        SampleRate::Hz48000 => 120,
+    }
+}
+
+/// How many times the rate goes into 48 kHz.
+pub fn decimation(rate: SampleRate) -> usize
+    ensures { (0 < result) × (result ≤ 6) }
+{
+    match rate {
+        SampleRate::Hz8000 => 6,
+        SampleRate::Hz12000 => 4,
+        SampleRate::Hz16000 => 3,
+        SampleRate::Hz24000 => 2,
+        SampleRate::Hz48000 => 1,
+    }
+}
+
+/// Whether the last frame had this mode.
+pub fn was(previous: Option<Mode>, mode: Mode) -> bool {
+    match previous {
+        Some(previous) => previous == mode,
+        None => false,
+    }
+}
+
+/// The weight of what a crossfade goes to, `i` samples into it: CELT's window squared, which is `step` times as long as
+/// the overlap at this rate.
+#[inline]
+pub fn fade_weight(i: usize, step: usize) -> Sample {
+    let window = WINDOW[i.saturating_mul(step).min(119)];
+    window * window
+}

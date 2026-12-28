@@ -4,31 +4,16 @@
 
 pub mod decoder;
 pub mod encoder;
+pub mod float;
 pub mod comb;
 pub mod cases;
+pub mod celt;
 pub mod config;
+pub mod opus;
 pub mod packet;
+pub mod kernels;
 pub mod multistream;
 pub mod silk;
-
-/// Conceals a frame of silence, and decodes one from noise.
-fn silk_round_trip() -> bool {
-    let mut silk = silk::decoder::silk_decoder();
-    let mut pcm = [std::num::MaybeNan::<f32>::new(0.0); 960];
-    let control = silk::decoder::SilkControl {
-        api_channels: 1,
-        internal_channels: 1,
-        api_rate: 48000,
-        internal_rate: 16000,
-        payload_ms: 20,
-    };
-    if silk.decode(control, true, false, None, &mut pcm).is_err() { return false; }
-    let bytes = [90u8, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-    let mut range = decoder::Decoder::new(&bytes);
-    let decoded = silk.decode(control, true, false, Some(&mut range), &mut pcm).is_ok();
-    silk.reset();
-    decoded
-}
 
 /// Encodes a frame of a tone after some silence.
 fn silk_encodes() -> bool {
@@ -91,8 +76,61 @@ fn kernels_run() -> bool {
     pulses.is_some() && cases::fixed_case(4, 3, 5, 0) == 15
 }
 
+/// Encodes a tone in each mode, and decodes it to floats and integers.
+fn round_trip() -> bool {
+    let rate = config::SampleRate::Hz16000;
+    let zero = std::num::MaybeNan::<f32>::new(0.0);
+    let mut pcm = [zero; 160];
+    for i in 0..160 {
+        pcm[i] = float::count(i & 31) * std::num::MaybeNan::<f32>::new(0.01);
+    }
+    let mut encoder = opus::encoder::opus_encoder(rate, false, opus::encoder::OpusApplication::Voip);
+    encoder.set_inband_fec(opus::encoder::OpusFec::On);
+    encoder.set_packet_loss(5);
+    encoder.set_dtx(false);
+    encoder.set_signal(opus::encoder::OpusSignal::Voice);
+    let mut streams = [opus::stream::opus_stream(rate, false)];
+    streams[0].set_gain(-256);
+    let mut scratch = [zero; 1920];
+    let mut out = [zero; 160];
+    let mut integers = [0i16; 160];
+    for i in 0..2 {
+        encoder.set_bitrate(if i == 0 { 12000 } else { 90000 });
+        let mut packet = [0u8; 200];
+        let Ok(len) = encoder.encode(&pcm, &mut packet, 16) else { return false };
+        let packet = packet.split_at(len.min(200)).0;
+        if opus::player::decode_floats(&mut streams, rate, &[0], &mut scratch, packet, &mut out, false).is_err() {
+            return false;
+        }
+        if streams[0].final_range() != encoder.final_range() {
+            return false;
+        }
+        if opus::player::decode_integers(&mut streams, rate, &[0], &mut scratch, &[], &mut integers, false).is_err() {
+            return false;
+        }
+    }
+    let _ = (encoder.bitrate(), encoder.in_dtx(), encoder.lookahead());
+    encoder.reset();
+    streams[0].reset();
+    true
+}
+
+/// Runs the codec kernels that only benchmarks and tests use.
+fn codec_kernels_run() -> bool {
+    let up = std::num::MaybeNan::<f32>::new(0.25);
+    let mut transforms = kernels::transforms(&[up; 1080]);
+    let _ = (transforms.mdct_forward(), transforms.mdct_backward(), transforms.fft());
+    let mut out = [up; 4];
+    kernels::pitch_xcorr(&[up; 8], &[up; 12], &mut out);
+    let mut iy = [0; 4];
+    let mut y = [up; 4];
+    let _ = (kernels::pvq_search(&mut [up; 4], &mut iy, 3), kernels::place_pulses(&[up; 4], &mut y, &mut iy, 2));
+    let _ = kernels::gemm([up; 24], [up; 32]);
+    kernels::floor_int_case(up) == 0 && float::float2int(up) == 0
+}
+
 fn main() -> u8 {
-    if !silk_round_trip() || !silk_encodes() || !kernels_run() { return 1; }
+    if !round_trip() || !silk_encodes() || !kernels_run() || !codec_kernels_run() { return 1; }
     let Some(rate) = config::sample_rate(48000) else { return 1 };
     let _ = config::bandwidth(0);
     let _ = config::samples_per_frame(0, rate);

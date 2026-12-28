@@ -1,0 +1,502 @@
+//! The bit allocation shared by encoder and decoder, from libopus's celt/rate.c and celt/rate.h. See LICENSE.
+//! Copyright (c) 2007-2009 Xiph.Org Foundation.
+
+use super::coder::Coder;
+use super::tables::{ALLOC_VECTORS, CACHE_BITS, CACHE_CAPS, CACHE_INDEX, LOG_N};
+use super::{BANDS, Bits, MAX_FINE_BITS, band_start, band_width, w, whole};
+use std::num::Wrapping;
+
+const ALLOC_STEPS: usize = 6;
+const LOG_MAX_PSEUDO: usize = 6;
+/// The fine energy offset from a band's fair share, in eighth bits per log2(N)/2.
+const FINE_OFFSET: Bits = Wrapping(21);
+const ALLOC_VECTOR_COUNT: usize = 11;
+const NONE: Bits = Wrapping(0);
+
+static LOG2_FRAC_TABLE: [u8; 24] =
+    [0, 8, 13, 16, 19, 21, 23, 24, 26, 27, 28, 29, 30, 31, 32, 32, 33, 34, 34, 35, 36, 36, 37, 37];
+
+/// The width of band `band` in MDCT bins at 2.5 ms, as an amount of bits.
+#[inline]
+fn width(band: usize) -> Bits
+    requires { band < 21 }
+{
+    whole(band_width(band))
+}
+
+/// `celt_udiv`: unsigned division of values it treats as unsigned, here of bits by bins, of which there are some.
+#[inline]
+pub fn udiv(n: Bits, d: Bits) -> Bits {
+    Wrapping((n.0.cast_unsigned() / d.0.cast_unsigned().max(1)).cast_signed())
+}
+
+/// The eighth bits, less one, that each count of pseudo-pulses takes in one size of a band, after the most pseudo-pulses.
+#[derive(Clone, Copy, Drop)]
+struct PulseCache {
+    at: usize,
+}
+
+impl PulseCache {
+    /// The cache of `band` in a frame of 2^(`depth` - 1) short blocks, or split to that size.
+    #[inline]
+    fn new(band: usize, depth: usize) -> PulseCache
+        requires { (band < 21) × (depth ≤ 4) }
+    {
+        // Only bands that no split reaches have no cache.
+        PulseCache { at: CACHE_INDEX[depth * BANDS + band].max(0) as usize }
+    }
+
+    #[inline]
+    fn get(&self, pulses: usize) -> usize
+        ensures { result < 256 }
+    {
+        CACHE_BITS[self.at.saturating_add(pulses).min(CACHE_BITS.len() - 1)] as usize
+    }
+}
+
+/// The eighth bits that one codebook of the band takes at most.
+#[inline]
+pub fn most_bits(band: usize, depth: usize) -> Bits
+    requires { (band < 21) × (depth ≤ 4) }
+{
+    let cache = PulseCache::new(band, depth);
+    whole(cache.get(cache.get(0)))
+}
+
+/// The pulse count a pseudo-pulse index codes.
+#[inline]
+pub fn get_pulses(i: usize) -> usize {
+    if i < 8 { i } else { (8 + (i & 7)) << ((i >> 3).min(7) - 1) }
+}
+
+/// The pseudo-pulse count whose cost is nearest `bits` eighth bits.
+pub fn bits2pulses(band: usize, depth: usize, bits: Bits) -> usize
+    requires { (band < 21) × (depth ≤ 4) }
+    ensures { result < 256 }
+{
+    let cache = PulseCache::new(band, depth);
+    let mut lo = 0;
+    let mut hi = cache.get(0);
+    let bits = bits - w(1);
+    for _ in 0..LOG_MAX_PSEUDO {
+        let mid = ((lo & 255) + (hi & 255) + 1) >> 1;
+        if whole(cache.get(mid)) >= bits {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let below = if lo == 0 { w(-1) } else { whole(cache.get(lo)) };
+    (if bits - below <= whole(cache.get(hi)) - bits { lo } else { hi }) & 255
+}
+
+/// The cost in eighth bits of `pulses` pseudo-pulses.
+#[inline]
+pub fn pulses2bits(band: usize, depth: usize, pulses: usize) -> Bits
+    requires { (band < 21) × (depth ≤ 4) }
+{
+    if pulses == 0 { NONE } else { whole(PulseCache::new(band, depth).get(pulses)) + w(1) }
+}
+
+/// The most eighth bits each band can use.
+pub fn init_caps(lm: usize, channels: usize) -> [Bits; BANDS]
+    requires { (lm ≤ 3) × (1 ≤ channels) × (channels ≤ 2) }
+{
+    let mut caps = [NONE; BANDS];
+    for i in 0..BANDS {
+        let cap = whole(CACHE_CAPS[BANDS * (2 * lm + channels - 1) + i] as usize);
+        caps[i] = ((cap + w(64)) * whole(channels) * (width(i) << lm)) >> 2;
+    }
+    caps
+}
+
+/// The encoder's choices for the allocation's side information, which decoding ignores.
+#[derive(Clone, Copy, Drop)]
+pub struct Choices {
+    /// The previous frame's coded bands, from which skipping takes hysteresis.
+    pub prev_coded_bands: usize,
+    /// The last band with signal worth coding.
+    pub signal_bandwidth: usize,
+    /// The first band to code with intensity stereo.
+    pub intensity: usize,
+    pub dual_stereo: bool,
+}
+
+impl Choices {
+    /// What a decoder passes.
+    pub fn none() -> Choices {
+        Choices { prev_coded_bands: 0, signal_bandwidth: 0, intensity: 0, dual_stereo: false }
+    }
+}
+
+/// How a frame's bits divide between bands, as coded.
+#[derive(Drop)]
+pub struct Allocation {
+    /// One past the last band coded with PVQ.
+    pub coded_bands: usize,
+    /// The first band coded with intensity stereo.
+    pub intensity: usize,
+    pub dual_stereo: bool,
+    /// Bits over the caps, carried into the PVQ rebalancing.
+    pub balance: Bits,
+    /// Eighth bits for each band's PVQ.
+    pub pulses: [Bits; BANDS],
+    /// Fine energy bits per band.
+    pub fine_quant: [Bits; BANDS],
+    /// Which bands take a leftover fine energy bit first.
+    pub fine_priority: [bool; BANDS],
+}
+
+/// The bands and layout of the frame to allocate for.
+#[derive(Clone, Copy, Drop)]
+pub struct Frame {
+    pub start: usize,
+    pub end: usize,
+    pub channels: usize,
+    pub lm: usize,
+    ghost bounded: { (start < end) × (end ≤ 21) × (1 ≤ channels) × (channels ≤ 2) × (lm ≤ 3) },
+}
+
+/// The bits that a row of the allocation table gives a band.
+#[inline]
+fn vector_bits(frame: Frame, row: usize, j: usize) -> Bits
+    requires { (row < 11) × (j < 21) }
+{
+    ((whole(frame.channels) * width(j) * whole(ALLOC_VECTORS[row * BANDS + j] as usize)) << frame.lm) >> 2
+}
+
+/// Interpolates the allocation tables to `total` eighth bits, coding the skip, intensity, and dual stereo parameters.
+pub fn compute_allocation(
+    frame: Frame,
+    offsets: &[Bits; BANDS],
+    cap: &[Bits; BANDS],
+    alloc_trim: i32,
+    total: Bits,
+    choices: Choices,
+    coder: &mut Coder<'_, '_>,
+) -> Allocation {
+    let Frame { start, end, channels, lm, .. } = frame;
+    let c = whole(channels);
+    let bit = w(8);
+    let mut total = total.max(NONE);
+    let mut skip_start = start;
+    // Reserve a bit to signal the end of manually skipped bands.
+    let skip_rsv = if total >= bit { bit } else { NONE };
+    total -= skip_rsv;
+    // Reserve bits for the intensity and dual stereo parameters.
+    let mut intensity_rsv = NONE;
+    let mut dual_stereo_rsv = NONE;
+    if channels == 2 {
+        intensity_rsv = whole(LOG2_FRAC_TABLE[end - start] as usize);
+        if intensity_rsv > total {
+            intensity_rsv = NONE;
+        } else {
+            total -= intensity_rsv;
+            dual_stereo_rsv = if total >= bit { bit } else { NONE };
+            total -= dual_stereo_rsv;
+        }
+    }
+
+    let mut thresh = [NONE; BANDS];
+    let mut trim_offset = [NONE; BANDS];
+    let tilt = w(alloc_trim) - w(5) - whole(lm);
+    for j in start..end {
+        let n = width(j);
+        // Below this threshold, no PVQ bits are allocated.
+        thresh[j] = (c << 3).max((((w(3) * n) << lm) << 3) >> 4);
+        // Tilt of the allocation curve.
+        trim_offset[j] = (c * n * tilt * whole(end - j - 1) * (w(1) << (lm + 3))) >> 6;
+        // Single-coefficient bands get less, as one coarse value per coefficient serves them.
+        if n << lm == w(1) {
+            trim_offset[j] -= c << 3;
+        }
+    }
+
+    // The first row that takes more than the total, by bisection.
+    let mut lo = 1;
+    let mut hi = ALLOC_VECTOR_COUNT - 1;
+    for _ in 0..4 {
+        if lo > hi {
+            break;
+        }
+        let mid = ((lo & 15) + (hi & 15)) >> 1;
+        let mid = mid.min(ALLOC_VECTOR_COUNT - 1);
+        let mut done = false;
+        let mut psum = NONE;
+        for below in 0..end - start {
+            let j = end - 1 - below;
+            let mut bitsj = vector_bits(frame, mid, j);
+            if bitsj > NONE {
+                bitsj = (bitsj + trim_offset[j]).max(NONE);
+            }
+            bitsj += offsets[j];
+            if bitsj >= thresh[j] || done {
+                done = true;
+                psum += bitsj.min(cap[j]);
+            } else if bitsj >= c << 3 {
+                psum += c << 3;
+            }
+        }
+        if psum > total {
+            hi = mid.saturating_sub(1);
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let hi = lo.max(1).min(ALLOC_VECTOR_COUNT);
+    let lo = hi - 1;
+    let mut bits1 = [NONE; BANDS];
+    let mut bits2 = [NONE; BANDS];
+    for j in start..end {
+        let mut bits1j = vector_bits(frame, lo, j);
+        let mut bits2j = if hi >= ALLOC_VECTOR_COUNT { cap[j] } else { vector_bits(frame, hi, j) };
+        if bits1j > NONE {
+            bits1j = (bits1j + trim_offset[j]).max(NONE);
+        }
+        if bits2j > NONE {
+            bits2j = (bits2j + trim_offset[j]).max(NONE);
+        }
+        if lo > 0 {
+            bits1j += offsets[j];
+        }
+        bits2j += offsets[j];
+        if offsets[j] > NONE {
+            skip_start = j;
+        }
+        bits1[j] = bits1j;
+        bits2[j] = (bits2j - bits1j).max(NONE);
+    }
+
+    let interp = Interp {
+        frame,
+        skip_start,
+        bits1: &bits1,
+        bits2: &bits2,
+        thresh: &thresh,
+        cap,
+        total,
+        skip_rsv,
+        intensity_rsv,
+        dual_stereo_rsv,
+    };
+    interp.run(choices, coder)
+}
+
+/// The inputs of libopus's `interp_bits2pulses`.
+#[derive(Clone, Copy, Drop)]
+struct Interp<'a> {
+    frame: Frame,
+    skip_start: usize,
+    bits1: &'a [Bits; BANDS],
+    bits2: &'a [Bits; BANDS],
+    thresh: &'a [Bits; BANDS],
+    cap: &'a [Bits; BANDS],
+    total: Bits,
+    skip_rsv: Bits,
+    intensity_rsv: Bits,
+    dual_stereo_rsv: Bits,
+}
+
+impl<'a> Interp<'a> {
+    /// A band's bits `part` 64ths of the way between the two rows.
+    #[inline]
+    fn between(&self, j: usize, part: Bits) -> Bits
+        requires { j < 21 }
+    {
+        self.bits1[j] + ((part * self.bits2[j]) >> ALLOC_STEPS)
+    }
+
+    fn run(self, choices: Choices, coder: &mut Coder<'_, '_>) -> Allocation {
+        let Frame { start, end, channels, lm, .. } = self.frame;
+        let (thresh, cap) = (self.thresh, self.cap);
+        let mut total = self.total;
+        let c = whole(channels);
+        let bit = w(8);
+        let alloc_floor = c << 3;
+        let stereo = channels - 1;
+        let log_m = whole(lm) << 3;
+
+        let mut lo = NONE;
+        let mut hi = w(64);
+        for _ in 0..ALLOC_STEPS {
+            let mid = (lo + hi) >> 1;
+            let mut psum = NONE;
+            let mut done = false;
+            for below in 0..end - start {
+                let j = end - 1 - below;
+                let tmp = self.between(j, mid);
+                if tmp >= thresh[j] || done {
+                    done = true;
+                    // Never allocate more than a band can use.
+                    psum += tmp.min(cap[j]);
+                } else if tmp >= alloc_floor {
+                    psum += alloc_floor;
+                }
+            }
+            if psum > total {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let mut psum = NONE;
+        let mut done = false;
+        let mut bits = [NONE; BANDS];
+        for below in 0..end - start {
+            let j = end - 1 - below;
+            let mut tmp = self.between(j, lo);
+            if tmp < thresh[j] && !done {
+                tmp = if tmp >= alloc_floor { alloc_floor } else { NONE };
+            } else {
+                done = true;
+            }
+            tmp = tmp.min(cap[j]);
+            bits[j] = tmp;
+            psum += tmp;
+        }
+
+        // Decide which bands to skip, working backwards from the end.
+        let first = whole(band_start(start));
+        let mut intensity_rsv = self.intensity_rsv;
+        let mut coded_bands = end;
+        for skipped in 0..end - start {
+            let j = end - 1 - skipped;
+            // Never skip the first band, nor one dynalloc boosted.
+            if j <= self.skip_start {
+                // Give back the bit reserved to end skipping.
+                total += self.skip_rsv;
+                break;
+            }
+            // The left-over bits this band would get, including those taken back from higher, skipped bands.
+            let mut left = total - psum;
+            let coded_width = whole(band_start(j + 1)) - first;
+            let percoeff = udiv(left, coded_width);
+            left -= coded_width * percoeff;
+            let rem = (left - (whole(band_start(j)) - first)).max(NONE);
+            let mut band_bits = bits[j] + percoeff * width(j) + rem;
+            // Only a band above its threshold codes a skip decision; others are force-skipped, which guarantees bits for
+            // the flag.
+            if band_bits >= thresh[j].max(alloc_floor + bit) {
+                // The only choice here the bitstream doesn't dictate: hysteresis keeps bands from flickering in and
+                // out, short of folding too deep.
+                let depth_threshold =
+                    if j < 17 { NONE } else if j < choices.prev_coded_bands { w(7) } else { w(9) };
+                let keep = j < start + 2
+                    || (band_bits > (((depth_threshold * width(j)) << lm) << 3) >> 4
+                        && j <= choices.signal_bandwidth);
+                if coder.bit_logp(keep, 1) {
+                    break;
+                }
+                // A bit was spent to skip this band.
+                psum += bit;
+                band_bits -= bit;
+            }
+            // Reclaim the bits originally allocated to this band.
+            psum -= bits[j] + intensity_rsv;
+            if intensity_rsv > NONE {
+                intensity_rsv = whole(LOG2_FRAC_TABLE[j - start] as usize);
+            }
+            psum += intensity_rsv;
+            if band_bits >= alloc_floor {
+                // Enough for a fine energy bit per channel.
+                psum += alloc_floor;
+                bits[j] = alloc_floor;
+            } else {
+                bits[j] = NONE;
+            }
+            coded_bands = j;
+        }
+        let coded_bands = coded_bands.max(start + 1).min(end);
+
+        let intensity = if intensity_rsv > NONE {
+            let chosen = choices.intensity.min(coded_bands).max(start) - start;
+            start + (coder.uint(chosen as u32, (coded_bands + 1 - start) as u32) & 31) as usize
+        } else {
+            0
+        };
+        let mut dual_stereo_rsv = self.dual_stereo_rsv;
+        if intensity <= start {
+            total += dual_stereo_rsv;
+            dual_stereo_rsv = NONE;
+        }
+        let dual_stereo = dual_stereo_rsv > NONE && coder.bit_logp(choices.dual_stereo, 1);
+
+        // Allocate the remaining bits.
+        let mut left = total - psum;
+        let coded_width = whole(band_start(coded_bands)) - first;
+        let percoeff = udiv(left, coded_width);
+        left -= coded_width * percoeff;
+        for j in start..coded_bands {
+            bits[j] += percoeff * width(j);
+        }
+        for j in start..coded_bands {
+            let tmp = left.min(width(j));
+            bits[j] += tmp;
+            left -= tmp;
+        }
+
+        let mut fine_quant = [NONE; BANDS];
+        let mut fine_priority = [false; BANDS];
+        let mut balance = NONE;
+        for j in start..coded_bands {
+            let n = width(j) << lm;
+            let available = bits[j] + balance;
+            let mut excess;
+            if n > w(1) {
+                excess = (available - cap[j]).max(NONE);
+                bits[j] = available - excess;
+                // Compensate for the extra degree of freedom in stereo.
+                let extra = channels == 2 && n > w(2) && !dual_stereo && j < intensity;
+                let den = c * n + (if extra { w(1) } else { NONE });
+                let nc_log_n = den * (whole(LOG_N[j] as usize) + log_m);
+                // Offset the fine bits by log2(N)/2 + FINE_OFFSET from their fair share.
+                let mut offset = (nc_log_n >> 1) - den * FINE_OFFSET;
+                // N = 2 is the only point that doesn't match the curve.
+                if n == w(2) {
+                    offset += (den << 3) >> 2;
+                }
+                // Change the offset for the second and third fine energy bits.
+                if bits[j] + offset < (den * w(2)) << 3 {
+                    offset += nc_log_n >> 2;
+                } else if bits[j] + offset < (den * w(3)) << 3 {
+                    offset += nc_log_n >> 3;
+                }
+                // Divide with rounding.
+                let rounded = (bits[j] + offset + (den << 2)).max(NONE);
+                let mut fine = udiv(rounded, den) >> 3;
+                // Never bust the budget.
+                if c * fine > bits[j] >> 3 {
+                    fine = (bits[j] >> stereo) >> 3;
+                }
+                // More is useless; it is about as far as PVQ goes.
+                fine = fine.min(MAX_FINE_BITS);
+                fine_quant[j] = fine;
+                // A band rounded down or capped is a candidate for the final fine energy pass.
+                fine_priority[j] = fine * (den << 3) >= bits[j] + offset;
+                // The rest go to PVQ.
+                bits[j] -= (c * fine) << 3;
+            } else {
+                // A single bin spends everything but a sign bit on fine energy.
+                excess = (available - (c << 3)).max(NONE);
+                bits[j] = available - excess;
+                fine_priority[j] = true;
+            }
+            // Fine energy cannot use quant_all_bands' rebalancing, so rebalance it here.
+            if excess > NONE {
+                let extra_fine = (excess >> (stereo + 3)).min(MAX_FINE_BITS - fine_quant[j]);
+                fine_quant[j] += extra_fine;
+                let extra_bits = (extra_fine * c) << 3;
+                fine_priority[j] = extra_bits >= excess - balance;
+                excess -= extra_bits;
+            }
+            balance = excess;
+        }
+        // Skipped bands spend all their bits on fine energy.
+        for j in coded_bands..end {
+            fine_quant[j] = (bits[j] >> stereo) >> 3;
+            bits[j] = NONE;
+            fine_priority[j] = fine_quant[j] < w(1);
+        }
+        Allocation { coded_bands, intensity, dual_stereo, balance, pulses: bits, fine_quant, fine_priority }
+    }
+}

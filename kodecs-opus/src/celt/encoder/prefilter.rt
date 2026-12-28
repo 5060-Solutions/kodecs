@@ -1,0 +1,242 @@
+//! The pitch prefilter, a comb filter the decoder's postfilter undoes, from libopus's celt/celt_encoder.c. See LICENSE.
+//! Copyright (c) 2007-2008 CSIRO, 2007-2010 Xiph.Org Foundation, and 2008 Gregory Maxwell.
+
+use super::{CeltEncoder, Input};
+
+use crate::celt::pitch::{pitch_downsample, pitch_search, remove_doubling};
+use crate::celt::tables::WINDOW;
+use crate::celt::{Bits, COMBFILTER_MINPERIOD, MAX_FRAME, MAX_PERIOD, OVERLAP, w};
+use crate::comb::{Filter, Tapset, Window, comb, fade, filter, filter_into};
+use crate::float::{Sample, ZERO, count, d, f, floor_int, max_float, real, wide};
+use crate::silk::{part, part_mut};
+
+/// A comb filter's parameters.
+#[derive(Clone, Copy, Drop)]
+pub struct Pitch {
+    pub period: usize,
+    pub gain: Sample,
+    pub tapset: usize,
+}
+
+impl Pitch {
+    pub fn none() -> Pitch {
+        Pitch { period: 0, gain: ZERO, tapset: 0 }
+    }
+
+    /// The prefilter, which takes away what the postfilter adds.
+    fn prefilter(self) -> Filter {
+        let tapset = match self.tapset {
+            0 => Tapset::Wide,
+            1 => Tapset::Middle,
+            _ => Tapset::Narrow,
+        };
+        filter(self.period, -self.gain, tapset)
+    }
+}
+
+/// What the prefilter decided for a frame.
+#[derive(Clone, Copy, Drop)]
+pub struct Prefilter {
+    /// The comb filter's period, coded when `on`.
+    pub pitch: usize,
+    /// The comb filter's gain, zero when off.
+    pub gain: Sample,
+    /// The coded gain, `gain / 0.09375 - 1`.
+    pub qg: u32,
+    pub on: bool,
+}
+
+/// How the prefilter runs on a frame.
+#[derive(Clone, Copy, Drop)]
+pub struct Settings {
+    pub tapset: usize,
+    /// Whether the frame has the bits and signal for a prefilter at all.
+    pub enabled: bool,
+    pub tf_estimate: Sample,
+    pub available_bytes: Bits,
+    pub tone_freq: Sample,
+    pub toneishness: Sample,
+}
+
+/// Each channel's filter history, then the frame.
+type Past = [Sample; MAX_PERIOD + MAX_FRAME];
+
+/// Filters the first `n` samples of the frame in `past` into `out`.
+fn prefilter(past: &Past, out: &mut [Sample], n: usize, old: Pitch, new: Pitch)
+    ensures { length out.new ≡ length out.old }
+{
+    let window = match Window::try_from(part(&WINDOW, 0, OVERLAP)) {
+        Ok(window) => Some(window),
+        Err(()) => None,
+    };
+    if let Some(comb) = comb(fade(old.prefilter(), new.prefilter(), window), MAX_PERIOD, n) {
+        let _ = filter_into(past, comb, out);
+    }
+}
+
+fn sum_abs(x: &[Sample]) -> Sample {
+    let mut sum = ZERO;
+    for i in 0..x.len() {
+        sum += x[i].abs();
+    }
+    sum
+}
+
+/// The period of a pure tone that the postfilter can take.
+fn tone_period(tone_freq: Sample) -> usize
+    ensures { result ≤ 1022 }
+{
+    use std::num::casts::FloatCast;
+    // Above 24 kHz, use the postfilter's alias; the threshold is just above pi to spare 48 kHz.
+    let tone_freq = if tone_freq >= f(3.1416) { f(3.141593) - tone_freq } else { tone_freq };
+    if !(tone_freq > f(0.006148)) {
+        // A very low tone fares better with the filter's DC response at the shortest period.
+        return COMBFILTER_MINPERIOD;
+    }
+    // Double the pitch until the postfilter can take it.
+    let mut multiple = 1;
+    for more in 1..16 {
+        if !(tone_freq >= count(more) * f(0.39)) {
+            break;
+        }
+        multiple = more + 1;
+    }
+    let period = d(0.5) + d(2.0) * d(std::f64::consts::PI) * wide(count(multiple)) / wide(tone_freq);
+    let period: i32 = period.cast();
+    (period.max(0) as usize).min(MAX_PERIOD - 2)
+}
+
+impl CeltEncoder {
+    /// Finds the pitch period and gain of the `n` new samples after the overlap in each channel of `input`, and applies
+    /// the prefilter to them in place, keeping it only when it helps.
+    pub fn run_prefilter(&mut self, input: &mut Input, n: usize, settings: Settings) -> Prefilter
+        requires { (120 ≤ n) × (n ≤ 960) }
+    {
+        let Settings { tapset, enabled, tf_estimate, available_bytes, tone_freq, toneishness } = settings;
+        let channels = self.channels;
+        let mut pre = [[ZERO; MAX_PERIOD + MAX_FRAME]; 2];
+        for c in 0..channels {
+            let (past, frame) = pre[c].split_at_mut(MAX_PERIOD);
+            past.copy_from_slice(&self.prefilter_mem[c]);
+            frame.split_at_mut(n).0.copy_from_slice(part(&input[c], OVERLAP, OVERLAP + n));
+        }
+
+        let mut pitch_index = COMBFILTER_MINPERIOD;
+        let mut gain1 = ZERO;
+        if enabled && toneishness > f(0.99) {
+            // The pitch estimator is unreliable on a single tone, so filter at the tone itself.
+            pitch_index = tone_period(tone_freq);
+            gain1 = f(0.75);
+        } else if enabled && self.complexity >= 5 {
+            let mut pitch_buf = [ZERO; (MAX_PERIOD + MAX_FRAME) / 2];
+            let pitch_buf = pitch_buf.split_at_mut((MAX_PERIOD + n) / 2).0;
+            pitch_downsample(&pre[0], &pre[1], channels == 2, pitch_buf);
+            // Skip the last 1.5 octaves of the range, where short-term correlation gives too many false positives.
+            let found = pitch_search(
+                pitch_buf.split_at(MAX_PERIOD / 2).1,
+                pitch_buf,
+                n,
+                MAX_PERIOD - 3 * COMBFILTER_MINPERIOD,
+            );
+            let (period, gain) =
+                remove_doubling(pitch_buf, n, MAX_PERIOD - found, self.prefilter.period, self.prefilter.gain);
+            pitch_index = period.min(MAX_PERIOD - 2);
+            gain1 = f(0.7) * gain;
+            if self.loss_rate > 2 {
+                gain1 *= f(0.5);
+            }
+            if self.loss_rate > 4 {
+                gain1 *= f(0.5);
+            }
+            if self.loss_rate > 8 {
+                gain1 = ZERO;
+            }
+        }
+        if let Some(analysis) = &self.analysis {
+            gain1 *= analysis.max_pitch_ratio;
+        }
+
+        // The gain threshold, adjusted for rate and continuity.
+        let mut pf_threshold = f(0.2);
+        if pitch_index.abs_diff(self.prefilter.period.min(MAX_PERIOD)) * 10 > pitch_index {
+            pf_threshold += f(0.2);
+            // Strong transients without continuity get no prefilter at all.
+            if tf_estimate > f(0.98) {
+                gain1 = ZERO;
+            }
+        }
+        if available_bytes < w(25) {
+            pf_threshold += f(0.1);
+        }
+        if available_bytes < w(35) {
+            pf_threshold += f(0.1);
+        }
+        if self.prefilter.gain > f(0.4) {
+            pf_threshold -= f(0.1);
+        }
+        if self.prefilter.gain > f(0.55) {
+            pf_threshold -= f(0.1);
+        }
+        pf_threshold = max_float(pf_threshold, f(0.2));
+        let mut qg = 0;
+        let mut on = false;
+        if gain1 < pf_threshold {
+            gain1 = ZERO;
+        } else {
+            if (gain1 - self.prefilter.gain).abs() < f(0.1) {
+                gain1 = self.prefilter.gain;
+            }
+            let coded = floor_int(f(0.5) + gain1 * f(32.0) / f(3.0)).wrapping_sub(1).max(0).min(7);
+            qg = coded as u32;
+            gain1 = f(0.09375) * real(coded + 1);
+            on = true;
+        }
+
+        // libopus also filters the first `SHORT_MDCT_SIZE - OVERLAP` samples with the old filter alone; the standard
+        // mode has none.
+        self.prefilter.period = self.prefilter.period.max(COMBFILTER_MINPERIOD);
+        let old = self.prefilter;
+        let new = Pitch { period: pitch_index, gain: gain1, tapset };
+        let mut before = [ZERO; 2];
+        let mut after = [ZERO; 2];
+        for c in 0..channels {
+            let (overlap, frame) = input[c].split_at_mut(OVERLAP);
+            overlap.copy_from_slice(&self.in_mem[c]);
+            let frame = frame.split_at_mut(n).0;
+            before[c] = sum_abs(frame);
+            prefilter(&pre[c], frame, n, old, new);
+            after[c] = sum_abs(frame);
+        }
+
+        let cancel = if channels == 2 {
+            let thresh = [
+                f(0.25) * gain1 * before[0] + f(0.01) * before[1],
+                f(0.25) * gain1 * before[1] + f(0.01) * before[0],
+            ];
+            // Don't filter if one channel gets significantly worse, or neither gets significantly better.
+            after[0] - before[0] > thresh[0]
+                || after[1] - before[1] > thresh[1]
+                || (before[0] - after[0] < thresh[0] && before[1] - after[1] < thresh[1])
+        } else {
+            after[0] > before[0]
+        };
+        if cancel {
+            // Fade the old filter out over the overlap instead.
+            let new = Pitch { gain: ZERO, ..new };
+            for c in 0..channels {
+                let frame = part_mut(&mut input[c], OVERLAP, OVERLAP + n);
+                frame.copy_from_slice(part(&pre[c], MAX_PERIOD, MAX_PERIOD + n));
+                prefilter(&pre[c], frame.split_at_mut(OVERLAP).0, OVERLAP, old, new);
+            }
+            gain1 = ZERO;
+            on = false;
+            qg = 0;
+        }
+
+        for c in 0..channels {
+            self.in_mem[c].copy_from_slice(part(&input[c], n, n + OVERLAP));
+            self.prefilter_mem[c].copy_from_slice(part(&pre[c], n, n + MAX_PERIOD));
+        }
+        Prefilter { pitch: pitch_index, gain: gain1, qg, on }
+    }
+}

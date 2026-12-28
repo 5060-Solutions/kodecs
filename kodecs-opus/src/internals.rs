@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use crate::safe::{celt_internals as celt, encoder_internals as encoder, silk_internals as silk};
+use crate::safe::workloads as kernels;
 
 /// A kernel with the input it runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,14 +48,14 @@ impl Kernel {
 	/// product.
 	pub fn items(self) -> u64 {
 		let items = match self {
-			Self::MdctForward | Self::MdctBackward => celt::MDCT,
-			Self::Fft => celt::FFT,
-			Self::CombFilter => celt::COMB,
-			Self::PitchXcorr => celt::XCORR.1,
-			Self::PvqSearch => celt::PVQ.iter().map(|&(n, _)| n).sum(),
-			Self::NsqDelDec => silk::NSQ,
-			Self::Resampler => silk::RESAMPLE,
-			Self::GemmAccum => encoder::GEMM,
+			Self::MdctForward | Self::MdctBackward => kernels::MDCT,
+			Self::Fft => kernels::FFT,
+			Self::CombFilter => kernels::COMB,
+			Self::PitchXcorr => kernels::XCORR.1,
+			Self::PvqSearch => kernels::PVQ.iter().map(|&(n, _)| n).sum(),
+			Self::NsqDelDec => kernels::NSQ,
+			Self::Resampler => kernels::RESAMPLE,
+			Self::GemmAccum => kernels::GEMM,
 		};
 		items as u64
 	}
@@ -85,15 +85,15 @@ impl Workload {
 	/// `kernel`'s input.
 	pub fn new(kernel: Kernel) -> Self {
 		Self(match kernel {
-			Kernel::MdctForward => celt::mdct_forward(),
-			Kernel::MdctBackward => celt::mdct_backward(),
-			Kernel::Fft => celt::fft_forward(),
-			Kernel::CombFilter => celt::comb(),
-			Kernel::PitchXcorr => celt::xcorr(),
-			Kernel::PvqSearch => celt::pvq(),
-			Kernel::NsqDelDec => silk::nsq_del_dec(),
-			Kernel::Resampler => silk::resample(),
-			Kernel::GemmAccum => encoder::gemm(),
+			Kernel::MdctForward => kernels::mdct_forward(),
+			Kernel::MdctBackward => kernels::mdct_backward(),
+			Kernel::Fft => kernels::fft_forward(),
+			Kernel::CombFilter => kernels::comb(),
+			Kernel::PitchXcorr => kernels::xcorr(),
+			Kernel::PvqSearch => kernels::pvq(),
+			Kernel::NsqDelDec => kernels::nsq_del_dec(),
+			Kernel::Resampler => kernels::resample(),
+			Kernel::GemmAccum => kernels::gemm(),
 		})
 	}
 

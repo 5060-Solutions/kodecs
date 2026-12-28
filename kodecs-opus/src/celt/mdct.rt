@@ -1,0 +1,146 @@
+//! The forward MDCT and the inverse with windowed overlap-add, from libopus 1.6.1's celt/mdct.c. See LICENSE.
+//! Copyright (c) 2007-2008 CSIRO, 2007-2008 Xiph.Org Foundation.
+
+use super::OVERLAP;
+use super::fft::{Cpx, bitrev, fft_impl};
+use super::tables::{MDCT_TWIDDLES, WINDOW};
+use crate::float::{Sample, f};
+use crate::silk::{part, part_mut};
+
+/// The FFT buffer of the longest MDCT. Each transform overwrites every element that it reads, so one serves every call.
+pub type Scratch = [Cpx; 480];
+
+/// One size's plan: the points of its FFT, where its twiddles start, and its forward normalization.
+#[derive(Clone, Copy, Drop)]
+struct Plan {
+    points: usize,
+    twiddles: usize,
+    scale: f32,
+    ghost sized: {
+        ((points ≡ 480) × (twiddles ≡ 0)) ⊎ ((points ≡ 240) × (twiddles ≡ 960))
+        ⊎ ((points ≡ 120) × (twiddles ≡ 1440)) ⊎ ((points ≡ 60) × (twiddles ≡ 1680))
+    },
+}
+
+/// The plan for `960 >> shift` coefficients.
+fn plan(shift: usize) -> Plan
+    requires { shift ≤ 3 }
+    ensures { result.points ≡ 480 / 2 ^ shift }
+{
+    match shift {
+        0 => Plan { points: 480, twiddles: 0, scale: 0.0020833334 },
+        1 => Plan { points: 240, twiddles: 960, scale: 0.0041666669 },
+        2 => Plan { points: 120, twiddles: 1440, scale: 0.0083333338 },
+        _ => Plan { points: 60, twiddles: 1680, scale: 0.016666668 },
+    }
+}
+
+/// Inverse-transforms the `960 >> shift` coefficients `input[0], input[stride], ...` into `out`, mirroring the overlap
+/// for TDAC against the old `out[..60]`.
+///
+/// Writes `out[..60 + (960 >> shift)]`, as libopus's `clt_mdct_backward` does.
+pub fn backward(input: &[Sample], stride: usize, out: &mut [Sample], shift: usize, scratch: &mut Scratch)
+    requires {
+        (shift ≤ 3) × (0 < stride) × (stride * (960 / 2 ^ shift - 1) < length input.now)
+        × (60 + 960 / 2 ^ shift ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let Plan { points: n4, twiddles, .. } = plan(shift);
+    let n2 = 2 * n4;
+    let (t0, t1) = part(&MDCT_TWIDDLES, twiddles, twiddles + n2).split_at(n4);
+    let order = bitrev(n4);
+    let scratch = scratch.split_at_mut(n4).0;
+
+    // Pre-rotate, storing in bit-reversed order with real and imaginary swapped, since this runs a forward FFT where an
+    // inverse one belongs. The bit reversal is a permutation, so this overwrites every element the FFT reads.
+    for i in 0..n4 {
+        let x1 = input[stride * (2 * i)];
+        let x2 = input[stride * (n2 - 1 - 2 * i)];
+        let (c, s) = (f(t0[i]), f(t1[i]));
+        let yr = x2 * c + x1 * s;
+        let yi = x1 * c - x2 * s;
+        scratch[(order[i] as usize).min(n4 - 1)] = Cpx { r: yi, i: yr };
+    }
+    fft_impl(scratch);
+
+    // Post-rotate from both ends at once, in place.
+    for i in 0..n4 / 2 {
+        let last = n4 - 1 - i;
+        let Cpx { r: im, i: re } = scratch[i];
+        let (c, s) = (f(t0[i]), f(t1[i]));
+        let yr = re * c + im * s;
+        let yi = re * s - im * c;
+        let Cpx { r: im, i: re } = scratch[last];
+        let (c, s) = (f(t0[last]), f(t1[last]));
+        scratch[last] = Cpx { r: re * c + im * s, i: yi };
+        scratch[i] = Cpx { r: yr, i: re * s - im * c };
+    }
+    let pairs = part_mut(out, OVERLAP / 2, OVERLAP / 2 + n2);
+    for i in 0..n4 {
+        pairs[2 * i] = scratch[i].r;
+        pairs[2 * i + 1] = scratch[i].i;
+    }
+
+    // Mirror on both sides for TDAC.
+    for front in 0..OVERLAP / 2 {
+        let back = OVERLAP - 1 - front;
+        let (w1, w2) = (WINDOW[front], WINDOW[back]);
+        let x1 = out[back];
+        let x2 = out[front];
+        out[front] = x2 * w2 - x1 * w1;
+        out[back] = x2 * w1 + x1 * w2;
+    }
+}
+
+/// Windows and transforms the `(960 >> shift) + 120` samples of `input` into `960 >> shift` coefficients at
+/// `out[0], out[stride], ...`, scaled by `4 / N`, as libopus's `clt_mdct_forward` does.
+pub fn forward(input: &[Sample], out: &mut [Sample], shift: usize, stride: usize, scratch: &mut Scratch)
+    requires {
+        (shift ≤ 3) × (0 < stride) × (stride * (960 / 2 ^ shift) < length out.old + stride)
+        × (120 + 960 / 2 ^ shift ≤ length input.now)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    let Plan { points: n4, twiddles, scale } = plan(shift);
+    let scale = f(scale);
+    let n2 = 2 * n4;
+    let (t0, t1) = part(&MDCT_TWIDDLES, twiddles, twiddles + n2).split_at(n4);
+    let order = bitrev(n4);
+    let scratch = scratch.split_at_mut(n4).0;
+
+    // Consider the input as four blocks [a, b, c, d]: window, shuffle, and fold them, then pre-rotate and scale, in
+    // bit-reversed order for the FFT.
+    let edge = OVERLAP / 4;
+    for i in 0..n4 {
+        let x1 = OVERLAP / 2 + 2 * i;
+        let x2 = n2 - 1 + OVERLAP / 2 - 2 * i;
+        let (re, im) = if i < edge {
+            // The real part is -d-cR, the imaginary -b+aR.
+            let w1 = WINDOW[OVERLAP / 2 + 2 * i];
+            let w2 = WINDOW[OVERLAP / 2 - 1 - 2 * i];
+            (input[x1 + n2] * w2 + input[x2] * w1, input[x1] * w1 - input[x2 - n2] * w2)
+        } else if i < n4 - edge {
+            // The real part is a-bR, the imaginary -c-dR, unwindowed.
+            (input[x2], input[x1])
+        } else {
+            let k = i - (n4 - edge);
+            let w1 = WINDOW[2 * k];
+            let w2 = WINDOW[OVERLAP - 1 - 2 * k];
+            (-(input[x1 - n2] * w1) + input[x2] * w2, input[x1] * w2 + input[x2 + n2] * w1)
+        };
+        let (c, s) = (f(t0[i]), f(t1[i]));
+        let yr = re * c - im * s;
+        let yi = im * c + re * s;
+        scratch[(order[i] as usize).min(n4 - 1)] = Cpx { r: yr * scale, i: yi * scale };
+    }
+    fft_impl(scratch);
+
+    // Post-rotate, writing from both ends.
+    for i in 0..n4 {
+        let value = scratch[i];
+        let (c, s) = (f(t0[i]), f(t1[i]));
+        out[stride * (2 * i)] = value.i * s - value.r * c;
+        out[stride * (n2 - 1 - 2 * i)] = value.r * s + value.i * c;
+    }
+}

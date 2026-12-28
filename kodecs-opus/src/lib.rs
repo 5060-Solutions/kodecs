@@ -3,7 +3,8 @@
 //! [`Decoder`] supports mono, stereo, and multistream [`Mapping`]s, and [`Encoder`] mono and
 //! stereo. Both accept interleaved `f32` or signed `i16` PCM. The [`packet`] module reads packet framing.
 //!
-//! The handwritten modules forbid `unsafe`. Only the private Rattle translation uses it.
+//! The codec is a private translation of Rattle code, proven free of panics and out-of-bounds
+//! accesses. The handwritten Rust around it forbids `unsafe`, which only that translation uses.
 //!
 //! ```
 //! use kodecs_opus::{Application, Decoder, Encoder, Mapping};

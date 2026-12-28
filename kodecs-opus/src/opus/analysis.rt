@@ -1,0 +1,1041 @@
+//! The Opus encoder's tonality and music or speech analysis, from libopus 1.6.1's src/analysis.c and the float
+//! `downmix_float` from src/opus_encoder.c.
+//! Copyright (c) 2011 Xiph.Org Foundation.
+//!
+//! It runs on a 24 kHz downmix in 20 ms frames with 10 ms of lookahead, and keeps a ring of each frame's results that the
+//! encoder reads back frame by frame.
+
+use std::num::casts::FloatCast;
+
+use super::clip::clamp;
+use super::mlp::{FEATURES, RECURRENT, classify};
+use super::quarter;
+use crate::celt::encoder::Analysis;
+use crate::celt::fft::{Cpx, NONE, fft480};
+use crate::celt::math::sqrt;
+use crate::config::SampleRate;
+use crate::float::{Double, ONE, Sample, ZERO, count, d, f, float2int, max_float, min_float, narrow, real, wide};
+use crate::silk::{part, part_mut};
+
+/// The frames that stationarity compares.
+const NB_FRAMES: usize = 8;
+const NB_TBANDS: usize = 18;
+/// 30 ms at 24 kHz.
+const ANALYSIS_BUF_SIZE: usize = 720;
+/// Past this, the frame count no longer matters.
+const ANALYSIS_COUNT_MAX: usize = 10000;
+/// The frames in the ring.
+const DETECT_SIZE: usize = 100;
+const TRANSITION_PENALTY: Sample = f(10.0);
+const NB_TONAL_SKIP_BANDS: usize = 9;
+const LEAKAGE_OFFSET: Sample = f(2.5);
+const LEAKAGE_SLOPE: Sample = f(2.0);
+/// libopus's rounded log2(e), which differs from the exact constant.
+const LOG2_E: Sample = f(1.442695);
+/// The most samples one downmix produces before resampling: 20 ms at 48 kHz.
+const MAX_DOWNMIX: usize = 960;
+/// 1 / 32768 / 32768, from the energy of 16-bit samples.
+const ENERGY_SCALE: Sample = f(9.313225746154785e-10);
+const PI: Double = d(3.14159265358979323846);
+
+/// The first 8 rows of a 16-point DCT-II.
+static DCT_TABLE: [f32; 128] = [
+    0.250000, 0.250000, 0.250000, 0.250000, 0.250000, 0.250000, 0.250000, 0.250000, 0.250000, 0.250000, 0.250000,
+    0.250000, 0.250000, 0.250000, 0.250000, 0.250000, 0.351851, 0.338330, 0.311806, 0.273300, 0.224292, 0.166664,
+    0.102631, 0.034654, -0.034654, -0.102631, -0.166664, -0.224292, -0.273300, -0.311806, -0.338330, -0.351851,
+    0.346760, 0.293969, 0.196424, 0.068975, -0.068975, -0.196424, -0.293969, -0.346760, -0.346760, -0.293969,
+    -0.196424, -0.068975, 0.068975, 0.196424, 0.293969, 0.346760, 0.338330, 0.224292, 0.034654, -0.166664, -0.311806,
+    -0.351851, -0.273300, -0.102631, 0.102631, 0.273300, 0.351851, 0.311806, 0.166664, -0.034654, -0.224292, -0.338330,
+    0.326641, 0.135299, -0.135299, -0.326641, -0.326641, -0.135299, 0.135299, 0.326641, 0.326641, 0.135299, -0.135299,
+    -0.326641, -0.326641, -0.135299, 0.135299, 0.326641, 0.311806, 0.034654, -0.273300, -0.338330, -0.102631, 0.224292,
+    0.351851, 0.166664, -0.166664, -0.351851, -0.224292, 0.102631, 0.338330, 0.273300, -0.034654, -0.311806, 0.293969,
+    -0.068975, -0.346760, -0.196424, 0.196424, 0.346760, 0.068975, -0.293969, -0.293969, 0.068975, 0.346760, 0.196424,
+    -0.196424, -0.346760, -0.068975, 0.293969, 0.273300, -0.166664, -0.338330, 0.034654, 0.351851, 0.102631, -0.311806,
+    -0.224292, 0.224292, 0.311806, -0.102631, -0.351851, -0.034654, 0.338330, 0.166664, -0.273300,
+];
+
+/// The rising half of the 480-sample analysis window.
+static ANALYSIS_WINDOW: [f32; 240] = [
+    0.000043, 0.000171, 0.000385, 0.000685, 0.001071, 0.001541, 0.002098, 0.002739, 0.003466, 0.004278, 0.005174,
+    0.006156, 0.007222, 0.008373, 0.009607, 0.010926, 0.012329, 0.013815, 0.015385, 0.017037, 0.018772, 0.020590,
+    0.022490, 0.024472, 0.026535, 0.028679, 0.030904, 0.033210, 0.035595, 0.038060, 0.040604, 0.043227, 0.045928,
+    0.048707, 0.051564, 0.054497, 0.057506, 0.060591, 0.063752, 0.066987, 0.070297, 0.073680, 0.077136, 0.080665,
+    0.084265, 0.087937, 0.091679, 0.095492, 0.099373, 0.103323, 0.107342, 0.111427, 0.115579, 0.119797, 0.124080,
+    0.128428, 0.132839, 0.137313, 0.141849, 0.146447, 0.151105, 0.155823, 0.160600, 0.165435, 0.170327, 0.175276,
+    0.180280, 0.185340, 0.190453, 0.195619, 0.200838, 0.206107, 0.211427, 0.216797, 0.222215, 0.227680, 0.233193,
+    0.238751, 0.244353, 0.250000, 0.255689, 0.261421, 0.267193, 0.273005, 0.278856, 0.284744, 0.290670, 0.296632,
+    0.302628, 0.308658, 0.314721, 0.320816, 0.326941, 0.333097, 0.339280, 0.345492, 0.351729, 0.357992, 0.364280,
+    0.370590, 0.376923, 0.383277, 0.389651, 0.396044, 0.402455, 0.408882, 0.415325, 0.421783, 0.428254, 0.434737,
+    0.441231, 0.447736, 0.454249, 0.460770, 0.467298, 0.473832, 0.480370, 0.486912, 0.493455, 0.500000, 0.506545,
+    0.513088, 0.519630, 0.526168, 0.532702, 0.539230, 0.545751, 0.552264, 0.558769, 0.565263, 0.571746, 0.578217,
+    0.584675, 0.591118, 0.597545, 0.603956, 0.610349, 0.616723, 0.623077, 0.629410, 0.635720, 0.642008, 0.648271,
+    0.654508, 0.660720, 0.666903, 0.673059, 0.679184, 0.685279, 0.691342, 0.697372, 0.703368, 0.709330, 0.715256,
+    0.721144, 0.726995, 0.732807, 0.738579, 0.744311, 0.750000, 0.755647, 0.761249, 0.766807, 0.772320, 0.777785,
+    0.783203, 0.788573, 0.793893, 0.799162, 0.804381, 0.809547, 0.814660, 0.819720, 0.824724, 0.829673, 0.834565,
+    0.839400, 0.844177, 0.848895, 0.853553, 0.858151, 0.862687, 0.867161, 0.871572, 0.875920, 0.880203, 0.884421,
+    0.888573, 0.892658, 0.896677, 0.900627, 0.904508, 0.908321, 0.912063, 0.915735, 0.919335, 0.922864, 0.926320,
+    0.929703, 0.933013, 0.936248, 0.939409, 0.942494, 0.945503, 0.948436, 0.951293, 0.954072, 0.956773, 0.959396,
+    0.961940, 0.964405, 0.966790, 0.969096, 0.971321, 0.973465, 0.975528, 0.977510, 0.979410, 0.981228, 0.982963,
+    0.984615, 0.986185, 0.987671, 0.989074, 0.990393, 0.991627, 0.992778, 0.993844, 0.994826, 0.995722, 0.996534,
+    0.997261, 0.997902, 0.998459, 0.998929, 0.999315, 0.999615, 0.999829, 0.999957, 1.000000,
+];
+
+/// Band edges in 50 Hz bins of the 24 kHz spectrum.
+static TBANDS: [u8; 19] = [
+    4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 136, 160, 192, 240,
+];
+
+static STD_FEATURE_BIAS: [f32; 9] = [
+    5.684947, 3.475288, 1.770634, 1.599784, 3.773215, 2.163313, 1.260756, 1.116868, 1.918795,
+];
+
+/// libopus's `AnalysisInfo`: what the analysis found in one frame.
+#[derive(Clone, Copy, Drop)]
+pub struct Info {
+    pub valid: bool,
+    tonality: Sample,
+    tonality_slope: Sample,
+    activity: Sample,
+    pub music_prob: Sample,
+    pub music_prob_min: Sample,
+    pub music_prob_max: Sample,
+    /// The last of the 20 bands with signal worth coding, 0 for none.
+    pub bandwidth: usize,
+    pub activity_probability: Sample,
+    max_pitch_ratio: Sample,
+    leak_boost: [u8; NB_TBANDS + 1],
+}
+
+pub const NO_INFO: Info = Info {
+    valid: false,
+    tonality: ZERO,
+    tonality_slope: ZERO,
+    activity: ZERO,
+    music_prob: ZERO,
+    music_prob_min: ZERO,
+    music_prob_max: ZERO,
+    bandwidth: 0,
+    activity_probability: ZERO,
+    max_pitch_ratio: ZERO,
+    leak_boost: [0; NB_TBANDS + 1],
+};
+
+impl Info {
+    /// What the CELT encoder takes from a valid analysis.
+    pub fn celt(&self) -> Option<Analysis> {
+        if !self.valid {
+            return None;
+        }
+        Some(Analysis {
+            tonality: self.tonality,
+            tonality_slope: self.tonality_slope,
+            activity: self.activity,
+            bandwidth: self.bandwidth,
+            max_pitch_ratio: self.max_pitch_ratio,
+            leak_boost: self.leak_boost,
+        })
+    }
+}
+
+/// Something of each band.
+type Bands = [Sample; NB_TBANDS];
+
+/// libopus's `TonalityAnalysisState`.
+#[derive(Drop)]
+pub struct Tonality {
+    rate: SampleRate,
+    angle: [Sample; 240],
+    d_angle: [Sample; 240],
+    d2_angle: [Sample; 240],
+    inmem: [Sample; ANALYSIS_BUF_SIZE],
+    /// Usable samples in `inmem`.
+    mem_fill: usize,
+    prev_band_tonality: Bands,
+    prev_tonality: Sample,
+    prev_bandwidth: usize,
+    /// Each of the last frames' band energies, and their logarithms.
+    e: [Bands; NB_FRAMES],
+    log_e: [Bands; NB_FRAMES],
+    low_e: Bands,
+    high_e: Bands,
+    mean_e: [Sample; NB_TBANDS + 1],
+    /// The cepstra of the last four frames, newest first.
+    mem: [Sample; 32],
+    cmean: [Sample; 4],
+    std: [Sample; 9],
+    e_tracker: Sample,
+    low_e_count: Sample,
+    e_count: usize,
+    count: usize,
+    write_pos: usize,
+    read_pos: usize,
+    /// Where in its frame the reader is, in 2.5 ms.
+    read_subframe: usize,
+    hp_ener_accum: Sample,
+    rnn_state: [Sample; RECURRENT],
+    downmix_state: [Sample; 3],
+    info: [Info; DETECT_SIZE],
+    ghost in_ring: { (write_pos < 100) × (read_pos < 100) × (read_subframe < 8) × (e_count < 8) },
+    ghost in_buffer: { (mem_fill ≤ 720) × (count ≤ 10000) },
+}
+
+/// Where [`Tonality::get_info`] reads next, which the encoder rewinds to read a multi-frame packet's analysis one frame
+/// at a time.
+#[derive(Clone, Copy, Drop)]
+pub struct ReadPosition {
+    pos: usize,
+    subframe: usize,
+    ghost in_ring: { (pos < 100) × (subframe < 8) },
+}
+
+/// The analysis of input at `rate`.
+pub fn tonality(rate: SampleRate) -> Tonality {
+    Tonality {
+        rate,
+        angle: [ZERO; 240],
+        d_angle: [ZERO; 240],
+        d2_angle: [ZERO; 240],
+        inmem: [ZERO; ANALYSIS_BUF_SIZE],
+        mem_fill: 240,
+        prev_band_tonality: [ZERO; NB_TBANDS],
+        prev_tonality: ZERO,
+        prev_bandwidth: 0,
+        e: [[ZERO; NB_TBANDS]; NB_FRAMES],
+        log_e: [[ZERO; NB_TBANDS]; NB_FRAMES],
+        low_e: [ZERO; NB_TBANDS],
+        high_e: [ZERO; NB_TBANDS],
+        mean_e: [ZERO; NB_TBANDS + 1],
+        mem: [ZERO; 32],
+        cmean: [ZERO; 4],
+        std: [ZERO; 9],
+        e_tracker: ZERO,
+        low_e_count: ZERO,
+        e_count: 0,
+        count: 0,
+        write_pos: 0,
+        read_pos: 0,
+        read_subframe: 0,
+        hp_ener_accum: ZERO,
+        rnn_state: [ZERO; RECURRENT],
+        downmix_state: [ZERO; 3],
+        info: [NO_INFO; DETECT_SIZE],
+    }
+}
+
+/// The frame after one of the ring.
+#[inline]
+fn next(pos: usize) -> usize
+    requires { pos < 100 }
+    ensures { result < 100 }
+{
+    if pos + 1 == DETECT_SIZE { 0 } else { pos + 1 }
+}
+
+/// The frame before one of the ring.
+#[inline]
+fn before(pos: usize) -> usize
+    requires { pos < 100 }
+    ensures { result < 100 }
+{
+    if pos == 0 { DETECT_SIZE - 1 } else { pos - 1 }
+}
+
+/// The spectrum of the window, two real frames at once.
+type Spectrum = [Cpx; 480];
+
+/// The energy of a bin in both of the frames.
+#[inline]
+fn bin_energy(out: &Spectrum, i: usize) -> Sample
+    requires { (0 < i) × (i ≤ 240) }
+{
+    let (a, b) = (out[i], out[480 - i]);
+    a.r * a.r + b.r * b.r + a.i * a.i + b.i * b.i
+}
+
+/// The bins of a band.
+#[inline]
+fn band(b: usize) -> (usize, usize)
+    requires { b < 18 }
+    ensures { (0 < result.0) × (result.0 ≤ 240) × (result.1 ≤ 240) }
+{
+    ((TBANDS[b] as usize).max(1).min(240), (TBANDS[b + 1] as usize).min(240))
+}
+
+/// How many bins a band has.
+fn width(b: usize) -> Sample
+    requires { b < 18 }
+{
+    let (start, end) = band(b);
+    count(end.saturating_sub(start))
+}
+
+/// What the phases say of each bin.
+#[derive(Drop)]
+struct Bins {
+    tonality: [Sample; 240],
+    noisiness: [Sample; 240],
+}
+
+/// What the bands say of a frame.
+#[derive(Drop)]
+struct Frame {
+    noisiness: Sample,
+    stationarity: Sample,
+    tonality: Sample,
+    max_tonality: Sample,
+    relative_e: Sample,
+    loudness: Sample,
+    slope: Sample,
+    /// The first bins' and then each band's half base-2 logarithm.
+    band_log2: [Sample; NB_TBANDS + 1],
+    log_e: Bands,
+}
+
+impl Tonality {
+    /// `tonality_analysis_reset`: forgets everything, as at a discontinuity.
+    pub fn reset(&mut self) {
+        *self = tonality(self.rate);
+    }
+
+    /// Where the next [`Tonality::get_info`] reads.
+    pub fn read_position(&self) -> ReadPosition {
+        ReadPosition { pos: self.read_pos, subframe: self.read_subframe }
+    }
+
+    /// Rewinds to where [`Tonality::read_position`] was.
+    pub fn set_read_position(&mut self, position: ReadPosition) {
+        self.read_pos = position.pos;
+        self.read_subframe = position.subframe;
+    }
+
+    /// `run_analysis`: analyzes a packet of `ticks` times 2.5 ms of interleaved input, then gives the analysis of it.
+    pub fn run(&mut self, pcm: &[Sample], ticks: usize, channels: usize, lsb_depth: u32) -> Info
+        requires { (ticks ≤ 48) × (1 ≤ channels) × (channels ≤ 2) }
+    {
+        let quarter = quarter(self.rate);
+        let mut offset = 0;
+        for _ in 0..6 {
+            if offset >= ticks {
+                break;
+            }
+            let len = (ticks - offset).min(8);
+            self.analyze(pcm, channels, len * quarter, offset * quarter, lsb_depth);
+            offset = (offset + 8).min(48);
+        }
+        self.get_info(ticks)
+    }
+
+    /// `tonality_get_info`: the analysis of the next `ticks` times 2.5 ms, smoothed over its neighbors, with the music
+    /// probability thresholds for switching modes.
+    pub fn get_info(&mut self, ticks: usize) -> Info
+        requires { ticks ≤ 48 }
+    {
+        let write_pos = self.write_pos;
+        let mut pos = self.read_pos;
+        let lookahead = (write_pos + DETECT_SIZE - pos) % DETECT_SIZE;
+        let subframe = self.read_subframe + ticks;
+        self.read_pos = (pos + subframe / 8) % DETECT_SIZE;
+        self.read_subframe = subframe % 8;
+
+        // On long frames, look at the second analysis window rather than the first.
+        if ticks > 8 && pos != write_pos {
+            pos = next(pos);
+        }
+        if pos == write_pos {
+            pos = before(pos);
+        }
+        let mut info = self.info[pos];
+        if !info.valid {
+            return info;
+        }
+        self.smooth(&mut info, pos);
+        self.thresholds(&mut info, pos, lookahead);
+        info
+    }
+
+    /// Takes the tonality and bandwidth of the frames around `pos` into account.
+    fn smooth(&self, info: &mut Info, pos0: usize)
+        requires { pos0 < 100 }
+    {
+        let mut tonality_max = info.tonality;
+        let mut tonality_avg = info.tonality;
+        let mut frames = 1;
+        // Look ahead for a tone, if possible, to make up for the tone detector's delay.
+        let mut pos = pos0;
+        for i in 0..3 {
+            pos = next(pos.min(DETECT_SIZE - 1));
+            if pos == self.write_pos {
+                break;
+            }
+            let ahead = &self.info[pos];
+            tonality_max = max_float(tonality_max, ahead.tonality);
+            tonality_avg += ahead.tonality;
+            frames = i + 2;
+            info.bandwidth = info.bandwidth.max(ahead.bandwidth);
+        }
+        // Take the widest bandwidth of the neighboring frames, to be safe.
+        let mut pos = pos0;
+        for _ in 0..7usize.saturating_sub(frames) {
+            pos = before(pos.min(DETECT_SIZE - 1));
+            if pos == self.write_pos {
+                break;
+            }
+            info.bandwidth = info.bandwidth.max(self.info[pos].bandwidth);
+        }
+        info.tonality = max_float(tonality_avg / count(frames), tonality_max - f(0.2));
+    }
+
+    /// The thresholds at which switching now, rather than at any later frame in the lookahead, costs least: switching costs
+    /// TRANSITION_PENALTY times the activity at the switch, and each frame spent in the wrong mode its activity times its
+    /// distance from the threshold. `music_prob_min` is the threshold for switching from speech to music, and
+    /// `music_prob_max` the one for switching back.
+    fn thresholds(&self, info: &mut Info, pos0: usize, lookahead: usize)
+        requires { (pos0 < 100) × (lookahead < 100) }
+    {
+        let mut mpos = pos0;
+        let mut vpos = pos0;
+        // With enough lookahead, make up for the music probability's delay of about 5 frames and the activity probability's
+        // of 1.
+        if lookahead > 15 {
+            mpos = (pos0 + 5) % DETECT_SIZE;
+            vpos = next(pos0);
+        }
+        let mut prob_min = ONE;
+        let mut prob_max = ZERO;
+        let vad_prob = self.info[vpos].activity_probability;
+        let mut prob_count = max_float(f(0.1), vad_prob);
+        let mut prob_avg = max_float(f(0.1), vad_prob) * self.info[mpos].music_prob;
+        for _ in 0..DETECT_SIZE {
+            mpos = next(mpos.min(DETECT_SIZE - 1));
+            if mpos == self.write_pos {
+                break;
+            }
+            vpos = next(vpos.min(DETECT_SIZE - 1));
+            if vpos == self.write_pos {
+                break;
+            }
+            let pos_vad = self.info[vpos].activity_probability;
+            let penalty = TRANSITION_PENALTY * (vad_prob - pos_vad);
+            prob_min = min_float((prob_avg - penalty) / prob_count, prob_min);
+            prob_max = max_float((prob_avg + penalty) / prob_count, prob_max);
+            prob_count += max_float(f(0.1), pos_vad);
+            prob_avg += max_float(f(0.1), pos_vad) * self.info[mpos].music_prob;
+        }
+        info.music_prob = prob_avg / prob_count;
+        prob_min = min_float(prob_avg / prob_count, prob_min);
+        prob_max = max_float(prob_avg / prob_count, prob_max);
+        prob_min = max_float(prob_min, ZERO);
+        prob_max = min_float(prob_max, ONE);
+
+        // Without enough lookahead, look at the past too.
+        if lookahead < 10 {
+            let mut pmin = prob_min;
+            let mut pmax = prob_max;
+            let mut pos = pos0;
+            for _ in 0..self.count.saturating_sub(1).min(15) {
+                pos = before(pos.min(DETECT_SIZE - 1));
+                pmin = min_float(pmin, self.info[pos].music_prob);
+                pmax = max_float(pmax, self.info[pos].music_prob);
+            }
+            // Bias against switching on active audio.
+            pmin = max_float(ZERO, pmin - f(0.1) * vad_prob);
+            pmax = min_float(ONE, pmax + f(0.1) * vad_prob);
+            prob_min += (ONE - f(0.1) * count(lookahead)) * (pmin - prob_min);
+            prob_max += (ONE - f(0.1) * count(lookahead)) * (pmax - prob_max);
+        }
+        info.music_prob_min = prob_min;
+        info.music_prob_max = prob_max;
+    }
+
+    /// `tonality_analysis`: buffers `len` more samples from `offset` at the input rate, and analyzes a frame once 30 ms are
+    /// buffered.
+    fn analyze(&mut self, pcm: &[Sample], channels: usize, len: usize, offset: usize, lsb_depth: u32)
+        requires { (len ≤ 960) × (offset ≤ 5760) × (1 ≤ channels) × (channels ≤ 2) }
+    {
+        // To 24 kHz.
+        let (len, offset) = match self.rate {
+            SampleRate::Hz48000 => (len / 2, offset / 2),
+            SampleRate::Hz16000 => (3 * len / 2, 3 * offset / 2),
+            _ => (len, offset),
+        };
+        let len = len.min(480);
+        let mem_fill = self.mem_fill;
+        let fill = ANALYSIS_BUF_SIZE - mem_fill;
+        let taken = len.min(fill);
+        let room = part_mut(&mut self.inmem, mem_fill, mem_fill + taken);
+        self.hp_ener_accum += downmix_and_resample(pcm, channels, room, &mut self.downmix_state, offset, self.rate);
+        if len < fill {
+            // Not enough to analyze yet.
+            self.mem_fill = mem_fill + len;
+            return;
+        }
+        let hp_ener = self.hp_ener_accum;
+        let slot = self.write_pos;
+        self.write_pos = next(slot);
+
+        let silent = is_silence(&self.inmem, lsb_depth);
+        let mut windowed = [NONE; 480];
+        for i in 0..240 {
+            let w = f(ANALYSIS_WINDOW[i]);
+            windowed[i] = Cpx { r: w * self.inmem[i], i: w * self.inmem[240 + i] };
+            windowed[479 - i] = Cpx { r: w * self.inmem[479 - i], i: w * self.inmem[719 - i] };
+        }
+        for i in 0..240 {
+            self.inmem[i] = self.inmem[480 + i];
+        }
+        let remaining = len - fill;
+        let room = part_mut(&mut self.inmem, 240, 240 + remaining);
+        self.hp_ener_accum =
+            downmix_and_resample(pcm, channels, room, &mut self.downmix_state, offset + fill, self.rate);
+        self.mem_fill = 240 + remaining;
+        if silent {
+            // Repeat the last analysis.
+            self.info[slot] = self.info[before(slot)];
+            return;
+        }
+        let mut out = [NONE; 480];
+        fft480(&windowed, &mut out);
+        // NaN input makes the whole output NaN, so one value tells.
+        let dc = out[0].r;
+        if dc != dc {
+            self.info[slot].valid = false;
+            return;
+        }
+        match self.measure(&out, hp_ener, lsb_depth) {
+            Some(info) => self.info[slot] = info,
+            None => self.info[slot].valid = false,
+        }
+    }
+
+    /// Analyzes a frame's spectrum, unless its energy is extreme.
+    fn measure(&mut self, out: &Spectrum, hp_ener: Sample, lsb_depth: u32) -> Option<Info> {
+        let frames = self.count;
+        let bins = self.phases(out);
+        if frames == 0 {
+            self.low_e = [f(1e10); NB_TBANDS];
+            self.high_e = [f(-1e10); NB_TBANDS];
+        }
+        let frame = self.measure_bands(out, &bins)?;
+        let leak_boost = leakage(&frame.band_log2);
+        let spec_variability = self.variability();
+        let (bandwidth, max_pitch_ratio) = self.find_bandwidth(out, hp_ener, lsb_depth);
+
+        // C's log10 is a double's.
+        let loudness = f(20.0) * narrow(d(f64::from_bits(wide(frame.loudness).to_bits()).log10()));
+        let alpha_e = ONE / count((1 + frames).min(25));
+        self.e_tracker = max_float(self.e_tracker - f(0.003), loudness);
+        self.low_e_count *= ONE - alpha_e;
+        if loudness < self.e_tracker - f(30.0) {
+            self.low_e_count += alpha_e;
+        }
+
+        let bands = f(18.0);
+        let stationarity = frame.stationarity / bands;
+        let relative_e = if frames < 10 { f(0.5) } else { frame.relative_e / bands };
+        let noisiness = frame.noisiness / bands;
+        let activity = noisiness + (ONE - noisiness) * relative_e;
+        let tonality =
+            max_float(frame.max_tonality / f(9.0), self.prev_tonality * f(0.8));
+        self.prev_tonality = tonality;
+        let tonality_slope = frame.slope / f(64.0);
+
+        self.e_count = (self.e_count + 1) % NB_FRAMES;
+        self.count = (frames + 1).min(ANALYSIS_COUNT_MAX);
+
+        let mut features = self.cepstrum(&frame.log_e, frames);
+        features[18] = spec_variability - f(0.78);
+        features[20] = tonality - f(0.154723);
+        features[21] = activity - f(0.724643);
+        features[22] = stationarity - f(0.743717);
+        features[23] = tonality_slope + f(0.069216);
+        features[24] = self.low_e_count - f(0.067930);
+        let (music_prob, activity_probability) = classify(&features, &mut self.rnn_state);
+        self.prev_bandwidth = bandwidth;
+        Some(Info {
+            valid: true,
+            tonality,
+            tonality_slope,
+            activity,
+            music_prob,
+            music_prob_min: ZERO,
+            music_prob_max: ZERO,
+            bandwidth,
+            activity_probability,
+            max_pitch_ratio,
+            leak_boost,
+        })
+    }
+
+    /// How tonal and how noisy each bin is, from how steadily its phase advances.
+    fn phases(&mut self, out: &Spectrum) -> Bins {
+        // C computes these in double.
+        let pi4 = narrow(PI * PI * PI * PI);
+        let half_over_pi = narrow(d(0.5) / PI);
+        let mut tonality = [ZERO; 240];
+        let mut noisiness = [ZERO; 240];
+        let mut tonality2 = [ZERO; 240];
+        let angles = &mut self.angle;
+        let d_angles = &mut self.d_angle;
+        let d2_angles = &mut self.d2_angle;
+        for i in 1..240 {
+            let (a, b) = (out[i], out[480 - i]);
+            let angle = half_over_pi * fast_atan2f(a.i - b.i, a.r + b.r);
+            let d_angle = angle - angles[i];
+            let d2_angle = d_angle - d_angles[i];
+
+            let angle2 = half_over_pi * fast_atan2f(b.r - a.r, a.i + b.i);
+            let d_angle2 = angle2 - angle;
+            let d2_angle2 = d_angle2 - d_angle;
+
+            let mut mod1 = d2_angle - real(float2int(d2_angle));
+            let noise = mod1.abs();
+            mod1 *= mod1;
+            mod1 *= mod1;
+
+            let mut mod2 = d2_angle2 - real(float2int(d2_angle2));
+            noisiness[i] = noise + mod2.abs();
+            mod2 *= mod2;
+            mod2 *= mod2;
+
+            let avg_mod = f(0.25) * (d2_angles[i] + mod1 + f(2.0) * mod2);
+            // This adds 2 frames of delay to the detection.
+            tonality[i] = ONE / (ONE + f(640.0) * pi4 * avg_mod) - f(0.015);
+            // No delay, but less reliable.
+            tonality2[i] = ONE / (ONE + f(640.0) * pi4 * mod2) - f(0.015);
+
+            angles[i] = angle2;
+            d_angles[i] = d_angle2;
+            d2_angles[i] = mod2;
+        }
+        for i in 2..239 {
+            let tt = min_float(tonality2[i], max_float(tonality2[i - 1], tonality2[i + 1]));
+            tonality[i] = f(0.9) * max_float(tonality[i], tt - f(0.1));
+        }
+        Bins { tonality, noisiness }
+    }
+
+    /// Sums the bins of each band, and follows the bands' energies. Gives nothing if an energy is so extreme that it could
+    /// cause a NaN later.
+    fn measure_bands(&mut self, out: &Spectrum, bins: &Bins) -> Option<Frame> {
+        let mut frame = Frame {
+            noisiness: ZERO,
+            stationarity: ZERO,
+            tonality: ZERO,
+            max_tonality: ZERO,
+            relative_e: ZERO,
+            loudness: ZERO,
+            slope: ZERO,
+            band_log2: [ZERO; NB_TBANDS + 1],
+            log_e: [ZERO; NB_TBANDS],
+        };
+        // The first band's energy is special because of DC.
+        let x1r = f(2.0) * out[0].r;
+        let x2r = f(2.0) * out[0].i;
+        let mut e = x1r * x1r + x2r * x2r;
+        for i in 1..4 {
+            e += bin_energy(out, i);
+        }
+        frame.band_log2[0] = half_log2(ENERGY_SCALE * e);
+
+        let now = self.e_count;
+        let first = self.count == 0;
+        let mut band_tonality = [ZERO; NB_TBANDS];
+        for b in 0..NB_TBANDS {
+            let mut e = ZERO;
+            let mut te = ZERO;
+            let mut ne = ZERO;
+            let (start, end) = band(b);
+            for i in start..end {
+                let bin_e = ENERGY_SCALE * bin_energy(out, i);
+                e += bin_e;
+                te += bin_e * max_float(ZERO, bins.tonality[i]);
+                ne += bin_e * f(2.0) * (f(0.5) - bins.noisiness[i]);
+            }
+            if !(e < f(1e9)) {
+                return None;
+            }
+            self.e[now][b] = e;
+            frame.noisiness += ne / (f(1e-15) + e);
+            frame.loudness += sqrt(e + f(1e-10));
+            let log_e = ln(e + f(1e-10));
+            frame.log_e[b] = log_e;
+            frame.band_log2[b + 1] = half_log2(e);
+            self.log_e[now][b] = log_e;
+            let (low, high) = if first { (log_e, log_e) } else { (self.low_e[b], self.high_e[b]) };
+            let (low, high) = follow(low, high, log_e);
+            self.low_e[b] = low;
+            self.high_e[b] = high;
+            frame.relative_e += (log_e - low) / (f(1e-5) + (high - low));
+
+            let mut l1 = ZERO;
+            let mut l2 = ZERO;
+            for i in 0..NB_FRAMES {
+                l1 += sqrt(self.e[i][b]);
+                l2 += self.e[i][b];
+            }
+            // C's 1e-15 is a double, so the sum and its root are too.
+            let mut stationarity = min_float(f(0.99), l1 / narrow((d(1e-15) + wide(f(8.0) * l2)).sqrt()));
+            stationarity *= stationarity;
+            stationarity *= stationarity;
+            frame.stationarity += stationarity;
+            band_tonality[b] = max_float(te / (f(1e-15) + e), stationarity * self.prev_band_tonality[b]);
+            frame.tonality += band_tonality[b];
+            if b >= NB_TBANDS - NB_TONAL_SKIP_BANDS {
+                frame.tonality -= band_tonality[b + NB_TONAL_SKIP_BANDS - NB_TBANDS];
+            }
+            frame.max_tonality =
+                max_float(frame.max_tonality, (ONE + f(0.03) * real(b as i32 - 18)) * frame.tonality);
+            frame.slope += band_tonality[b] * real(b as i32 - 8);
+            self.prev_band_tonality[b] = band_tonality[b];
+        }
+        Some(frame)
+    }
+
+    /// How much the last frames' spectra differ from the one most like each.
+    fn variability(&self) -> Sample {
+        let mut sum = ZERO;
+        for i in 0..NB_FRAMES {
+            let mut nearest = f(1e15);
+            for j in 0..NB_FRAMES {
+                let mut dist = ZERO;
+                for k in 0..NB_TBANDS {
+                    let tmp = self.log_e[i][k] - self.log_e[j][k];
+                    dist += tmp * tmp;
+                }
+                if j != i {
+                    nearest = min_float(nearest, dist);
+                }
+            }
+            sum += nearest;
+        }
+        sqrt(sum / f(8.0) / f(18.0))
+    }
+
+    /// The last band with signal worth coding, and the energy ratio of the pitch's bands to those above.
+    fn find_bandwidth(&mut self, out: &Spectrum, hp_ener: Sample, lsb_depth: u32) -> (usize, Sample) {
+        // The noise floor's decay: -2.2 dB/second.
+        let alpha_e2 = if self.count <= 1 { ONE } else { ONE / count((1 + self.count).min(100)) };
+        let mut bandwidth_mask = ZERO;
+        let mut bandwidth: usize = 0;
+        let mut max_e = ZERO;
+        let mut noise_floor = f(5.7e-4) / power(lsb_depth.saturating_sub(8));
+        noise_floor *= noise_floor;
+        let mut below_max_pitch = ZERO;
+        let mut above_max_pitch = ZERO;
+        let mut is_masked = [false; NB_TBANDS + 1];
+        for b in 0..NB_TBANDS {
+            let (start, end) = band(b);
+            let mut e = ZERO;
+            for i in start..end {
+                e += bin_energy(out, i);
+            }
+            let e = ENERGY_SCALE * e;
+            max_e = max_float(max_e, e);
+            if start < 64 {
+                below_max_pitch += e;
+            } else {
+                above_max_pitch += e;
+            }
+            self.mean_e[b] = max_float((ONE - alpha_e2) * self.mean_e[b], e);
+            let em = max_float(e, self.mean_e[b]);
+            // A band is active when it's less than 90 dB below the peak band, the most masking possible, and above the PCM
+            // quantization noise. b + 1 because the bands skip the first CELT band.
+            let width = width(b);
+            if e * f(1e9) > max_e && (em > f(3.0) * noise_floor * width || e > noise_floor * width) {
+                bandwidth = b + 1;
+            }
+            let mask = if self.prev_bandwidth > b { f(0.01) } else { f(0.05) };
+            is_masked[b] = e < mask * bandwidth_mask;
+            // A simple follower with a 13 dB/Bark spreading slope.
+            bandwidth_mask = max_float(f(0.05) * bandwidth_mask, e);
+        }
+        // The last two bands have only the energy above 12 kHz, where the high-pass leaks some low frequencies, so raise the
+        // threshold without cutting off the band.
+        if quarter(self.rate) == 120 {
+            let e = hp_ener * (ONE / f(3600.0));
+            let was_full = self.prev_bandwidth == 20;
+            let noise_ratio = if was_full { f(10.0) } else { f(30.0) };
+            above_max_pitch += e;
+            self.mean_e[NB_TBANDS] = max_float((ONE - alpha_e2) * self.mean_e[NB_TBANDS], e);
+            let em = max_float(e, self.mean_e[NB_TBANDS]);
+            if em > f(3.0) * noise_ratio * noise_floor * f(160.0) || e > noise_ratio * noise_floor * f(160.0) {
+                bandwidth = 20;
+            }
+            let mask = if was_full { f(0.01) } else { f(0.05) };
+            is_masked[NB_TBANDS] = e < mask * bandwidth_mask;
+        }
+        let max_pitch_ratio =
+            if above_max_pitch > below_max_pitch { below_max_pitch / above_max_pitch } else { ONE };
+        // Resampling aliasing can leave a little energy in the first band cut, so a masked last band doesn't count.
+        if bandwidth == 20 {
+            if is_masked[NB_TBANDS] {
+                bandwidth = 18;
+            }
+        } else if bandwidth > 0 && bandwidth <= NB_TBANDS && is_masked[bandwidth - 1] {
+            bandwidth -= 1;
+        }
+        if self.count <= 2 {
+            bandwidth = 20;
+        }
+        (bandwidth, max_pitch_ratio)
+    }
+
+    /// The features from the bands' cepstra and how they change. `frames` came before this one.
+    fn cepstrum(&mut self, log_e: &Bands, frames: usize) -> [Sample; FEATURES] {
+        let mut bfcc = [ZERO; 8];
+        let mut mid_e = [ZERO; 8];
+        for i in 0..8 {
+            let mut sum = ZERO;
+            let mut mid = ZERO;
+            for b in 0..16 {
+                let weight = f(DCT_TABLE[i * 16 + b]);
+                sum += weight * log_e[b];
+                mid += weight * f(0.5) * (self.high_e[b] + self.low_e[b]);
+            }
+            bfcc[i] = sum;
+            mid_e[i] = mid;
+        }
+        let alpha = ONE / count(1 + frames.min(9));
+        let mem = &mut self.mem;
+        let mut features = [ZERO; FEATURES];
+        for i in 0..4 {
+            features[i] = f(-0.12299) * (bfcc[i] + mem[i + 24])
+                + f(0.49195) * (mem[i] + mem[i + 16])
+                + f(0.69693) * mem[i + 8]
+                - f(1.4349) * self.cmean[i];
+        }
+        for i in 0..4 {
+            self.cmean[i] = (ONE - alpha) * self.cmean[i] + alpha * bfcc[i];
+        }
+        for i in 0..4 {
+            features[4 + i] = f(0.63246) * (bfcc[i] - mem[i + 24]) + f(0.31623) * (mem[i] - mem[i + 16]);
+        }
+        for i in 0..3 {
+            features[8 + i] = f(0.53452) * (bfcc[i] + mem[i + 24])
+                - f(0.26726) * (mem[i] + mem[i + 16])
+                - f(0.53452) * mem[i + 8];
+        }
+        if frames >= 5 {
+            for i in 0..9 {
+                self.std[i] = (ONE - alpha) * self.std[i] + alpha * features[i] * features[i];
+            }
+        }
+        for i in 0..4 {
+            features[i] = bfcc[i] - mid_e[i];
+        }
+        for i in 0..8 {
+            mem[i + 24] = mem[i + 16];
+            mem[i + 16] = mem[i + 8];
+            mem[i + 8] = mem[i];
+            mem[i] = bfcc[i];
+        }
+        for i in 0..9 {
+            features[11 + i] = sqrt(self.std[i]) - f(STD_FEATURE_BIAS[i]);
+        }
+        features
+    }
+}
+
+/// Follows the lowest and highest log energy of a band.
+fn follow(low: Sample, high: Sample, log_e: Sample) -> (Sample, Sample) {
+    let mut low = low;
+    let mut high = high;
+    // C's 7.5 is a double.
+    if wide(high) > wide(low) + d(7.5) {
+        if high - log_e > log_e - low {
+            high -= f(0.01);
+        } else {
+            low += f(0.01);
+        }
+    }
+    if log_e > high {
+        high = log_e;
+        low = max_float(high - f(15.0), low);
+    } else if log_e < low {
+        low = log_e;
+        high = min_float(low + f(15.0), high);
+    }
+    (low, high)
+}
+
+/// The boost that each band needs in 1/64 of a log2 step: a weak one to overcome the analysis leakage from its louder
+/// neighbors, and a loud one for its quantization noise leaking into weaker neighbors.
+fn leakage(band_log2: &[Sample; NB_TBANDS + 1]) -> [u8; NB_TBANDS + 1] {
+    let mut from = [ZERO; NB_TBANDS + 1];
+    let mut to = [ZERO; NB_TBANDS + 1];
+    from[0] = band_log2[0];
+    to[0] = band_log2[0] - LEAKAGE_OFFSET;
+    for b in 1..NB_TBANDS + 1 {
+        let slope = LEAKAGE_SLOPE * width(b - 1) / f(4.0);
+        from[b] = min_float(from[b - 1] + slope, band_log2[b]);
+        to[b] = max_float(to[b - 1] - slope, band_log2[b] - LEAKAGE_OFFSET);
+    }
+    for i in 0..NB_TBANDS - 1 {
+        let b = NB_TBANDS - 2 - i;
+        let slope = LEAKAGE_SLOPE * width(b) / f(4.0);
+        from[b] = min_float(from[b + 1] + slope, from[b]);
+        to[b] = max_float(to[b + 1] - slope, to[b]);
+    }
+    let mut boosts = [0; NB_TBANDS + 1];
+    for b in 0..NB_TBANDS + 1 {
+        let boost = max_float(ZERO, to[b] - band_log2[b])
+            + max_float(ZERO, band_log2[b] - (from[b] + LEAKAGE_OFFSET));
+        // C's .5 is a double.
+        let steps: i32 = (d(0.5) + wide(f(64.0) * boost)).floor().cast();
+        boosts[b] = steps.max(0).min(255) as u8;
+    }
+    boosts
+}
+
+/// 2 to the power of `bits`.
+pub fn power(bits: u32) -> Sample {
+    real(1i32.wrapping_shl(bits.min(30)))
+}
+
+/// `(float)log(x)`, through double as C computes it.
+#[inline]
+fn ln(x: Sample) -> Sample {
+    narrow(d(f64::from_bits(wide(x).to_bits()).ln()))
+}
+
+/// Half of a band energy's base-2 logarithm.
+#[inline]
+fn half_log2(e: Sample) -> Sample {
+    f(0.5) * LOG2_E * ln(e + f(1e-10))
+}
+
+/// libopus's `fast_atan2f`, with a maximum error of about 1e-4 radians.
+#[inline]
+fn fast_atan2f(y: Sample, x: Sample) -> Sample {
+    const A: Sample = f(0.43157974);
+    const B: Sample = f(0.67848403);
+    const C: Sample = f(0.08595542);
+    let x2 = x * x;
+    let y2 = y * y;
+    // The answer doesn't matter for very small values.
+    if x2 + y2 < f(1e-18) {
+        ZERO
+    } else if x2 < y2 {
+        let den = (y2 + B * x2) * (y2 + C * x2);
+        -x * y * (y2 + A * x2) / den + quadrant(y)
+    } else {
+        let den = (x2 + B * y2) * (x2 + C * y2);
+        x * y * (x2 + A * y2) / den + quadrant(y) - quadrant(x * y)
+    }
+}
+
+/// C's `(float)PI/2` with a sign.
+#[inline(always)]
+fn quadrant(v: Sample) -> Sample {
+    if v < ZERO { f(-1.5707963705062866) } else { f(1.5707963705062866) }
+}
+
+/// Whether samples are digital silence at this depth.
+///
+/// libopus's own check of the analysis buffer has the threshold for samples up to 1, though these are up to 32768.
+pub fn is_silence(pcm: &[Sample], lsb_depth: u32) -> bool {
+    let mut high = ZERO;
+    let mut low = ZERO;
+    for i in 0..pcm.len() {
+        high = max_float(high, pcm[i]);
+        low = min_float(low, pcm[i]);
+    }
+    max_float(high, -low) <= ONE / power(lsb_depth)
+}
+
+/// `downmix_float`: mixes the channels of `y.len()` samples from `offset` on, at CELT's signal scale.
+fn downmix(pcm: &[Sample], channels: usize, y: &mut [Sample], offset: usize)
+    requires { (1 ≤ channels) × (channels ≤ 2) }
+    ensures { length y.new ≡ length y.old }
+{
+    let scale = f(32768.0);
+    let pcm = pcm.split_at(offset.saturating_mul(channels).min(pcm.len())).1;
+    for j in 0..y.len().min(pcm.len() / channels) {
+        let mut sum = pcm[j * channels] * scale;
+        if channels == 2 {
+            sum += pcm[j * channels + 1] * scale;
+        }
+        // Cap the signal at +6 dBFS to keep the analysis out of trouble.
+        let capped = clamp(sum, f(-65536.0), f(65536.0));
+        let sane = if capped != capped { ZERO } else { capped };
+        y[j] = if channels == 2 { sane * f(0.5) } else { sane };
+    }
+}
+
+/// libopus's `silk_resampler_down2_hp` in a float build: halves the rate of `input` into `out` with a pair of allpass
+/// sections, and gives the energy of the high band that they split off.
+fn resample_down2_hp(s: &mut [Sample; 3], out: &mut [Sample], input: &[Sample]) -> Sample
+    ensures { length out.new ≡ length out.old }
+{
+    let mut hp_ener = ZERO;
+    let [mut s0, mut s1, mut s2] = *s;
+    for k in 0..out.len().min(input.len() / 2) {
+        // The allpass section for the even sample.
+        let in32 = input[2 * k];
+        let x = f(0.6074371) * (in32 - s0);
+        let mut out32 = s0 + x;
+        s0 = in32 + x;
+        let mut out32_hp = out32;
+
+        // The allpass section for the odd sample, added to the even one's output.
+        let in32 = input[2 * k + 1];
+        let x = f(0.15063) * (in32 - s1);
+        out32 += s1;
+        out32 += x;
+        s1 = in32 + x;
+
+        let x = f(0.15063) * (-in32 - s2);
+        out32_hp += s2;
+        out32_hp += x;
+        s2 = -in32 + x;
+
+        hp_ener += out32_hp * out32_hp;
+        out[k] = f(0.5) * out32;
+    }
+    *s = [s0, s1, s2];
+    hp_ener
+}
+
+/// `downmix_and_resample`: mixes down as many samples as `y` holds from `offset`, both at 24 kHz, and gives the energy
+/// above 12 kHz.
+fn downmix_and_resample(
+    pcm: &[Sample],
+    channels: usize,
+    y: &mut [Sample],
+    s: &mut [Sample; 3],
+    offset: usize,
+    rate: SampleRate,
+) -> Sample
+    requires { (1 ≤ channels) × (channels ≤ 2) × (length y.old ≤ 480) × (offset ≤ 10000) }
+    ensures { length y.new ≡ length y.old }
+{
+    if y.is_empty() {
+        return ZERO;
+    }
+    let mut tmp = [ZERO; MAX_DOWNMIX];
+    match rate {
+        SampleRate::Hz48000 => {
+            let tmp = part_mut(&mut tmp, 0, 2 * y.len());
+            downmix(pcm, channels, tmp, 2 * offset);
+            resample_down2_hp(s, y, tmp) * ENERGY_SCALE
+        }
+        SampleRate::Hz16000 => {
+            // A terrible resampler, usable only because the analysis ignores the aliasing between 8 and 12 kHz.
+            let n = y.len() * 2 / 3;
+            let tmp = part_mut(&mut tmp, 0, n);
+            downmix(pcm, channels, tmp, offset * 2 / 3);
+            let mut tripled = [ZERO; MAX_DOWNMIX];
+            for i in 0..n {
+                tripled[3 * i] = tmp[i];
+                tripled[3 * i + 1] = tmp[i];
+                tripled[3 * i + 2] = tmp[i];
+            }
+            let _ = resample_down2_hp(s, y, part(&tripled, 0, 3 * n));
+            ZERO
+        }
+        _ => {
+            downmix(pcm, channels, y, offset);
+            ZERO
+        }
+    }
+}

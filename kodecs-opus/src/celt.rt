@@ -1,0 +1,102 @@
+//! CELT, RFC 6716's MDCT codec, from libopus 1.6.1's celt/ in its float build. See LICENSE.
+//! Copyright (c) 2007-2008 CSIRO, 2007-2010 Xiph.Org Foundation, and 2008 Gregory Maxwell.
+//!
+//! Only the standard 48 kHz mode with 2.5 ms short blocks exists here, as in libopus without custom modes. Every index
+//! is proved to be in bounds, no operation to overflow or panic, and every function to end. Where C may wrap, these
+//! wrap. That the samples are libopus's is only tested.
+
+pub mod bands;
+pub mod coder;
+pub mod cwrs;
+pub mod decoder;
+pub mod encoder;
+pub mod energy;
+pub mod fft;
+pub mod lpc;
+pub mod math;
+pub mod mdct;
+pub mod pitch;
+pub mod rate;
+pub mod tables;
+pub mod vq;
+
+use crate::float::Sample;
+use std::num::Wrapping;
+use tables::EBANDS;
+
+/// Bands in the standard mode.
+pub const BANDS: usize = 21;
+/// The MDCT window overlap in samples.
+pub const OVERLAP: usize = 120;
+/// Samples in a 2.5 ms block at 48 kHz.
+pub const SHORT_MDCT_SIZE: usize = 120;
+/// log2 of the most short blocks a frame holds.
+pub const MAX_LM: usize = 3;
+/// Samples in the longest, 20 ms, frame at 48 kHz.
+pub const MAX_FRAME: usize = 960;
+/// Bins in the widest band, at 20 ms.
+pub const MAX_BAND: usize = 176;
+/// The longest pitch period the postfilter and concealment use.
+pub const MAX_PERIOD: usize = 1024;
+/// Samples of history the decoder keeps per channel, before the overlap.
+pub const DECODE_BUFFER_SIZE: usize = 2048;
+/// The order of the concealment's linear predictor.
+pub const LPC_ORDER: usize = 24;
+/// The shortest comb filter period.
+pub const COMBFILTER_MINPERIOD: usize = 15;
+/// The most bytes an Opus frame codes.
+pub const MAX_FRAME_BYTES: usize = 1275;
+
+/// Spreading strength for the folded and quantized spectrum.
+pub const SPREAD_NONE: usize = 0;
+pub const SPREAD_LIGHT: usize = 1;
+pub const SPREAD_NORMAL: usize = 2;
+pub const SPREAD_AGGRESSIVE: usize = 3;
+
+/// The most fine energy bits a band takes.
+pub const MAX_FINE_BITS: Bits = Wrapping(8);
+
+/// Something of each band of both channels, the second's after the first's 21.
+pub type Energies = [Sample; 2 * BANDS];
+
+/// An amount of bits, or eighths of one, that wraps where C may overflow. Only a hostile packet's do.
+pub type Bits = Wrapping<i32>;
+
+#[inline(always)]
+pub fn w(bits: i32) -> Bits {
+    Wrapping(bits)
+}
+
+/// A count as an amount of bits.
+#[inline(always)]
+pub fn whole(count: usize) -> Bits {
+    Wrapping((count & 0x7fff_ffff) as i32)
+}
+
+/// Where `band` starts and ends, in MDCT bins at 2.5 ms.
+#[inline]
+pub fn band_edges(band: usize) -> (usize, usize)
+    requires { band < 21 }
+    ensures { (result.0 < result.1) × (result.1 ≤ 100) × (result.1 ≤ result.0 + 22) }
+{
+    (EBANDS[band] as usize, EBANDS[band + 1] as usize)
+}
+
+/// The MDCT bins below `band` at 2.5 ms.
+#[inline]
+pub fn band_start(band: usize) -> usize
+    requires { band ≤ 21 }
+    ensures { result ≤ 100 }
+{
+    EBANDS[band] as usize
+}
+
+/// The width of `band` in MDCT bins at 2.5 ms.
+#[inline]
+pub fn band_width(band: usize) -> usize
+    requires { band < 21 }
+    ensures { (0 < result) × (result ≤ 22) }
+{
+    let (start, end) = band_edges(band);
+    end - start
+}

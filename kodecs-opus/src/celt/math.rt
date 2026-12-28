@@ -1,0 +1,197 @@
+//! CELT's float and bit-exact integer helpers, from libopus's celt/mathops.h and celt/bands.c. See LICENSE.
+//! Copyright (c) 2002-2008 Jean-Marc Valin, 2007-2008 CSIRO, 2007-2009 Xiph.Org Foundation, and 2024 Arm Limited.
+
+use crate::float::{ONE, Sample, ZERO, d, f, floor_int, narrow, real, wide};
+use crate::silk::fixed::smulbb;
+
+/// `(float)sqrt(x)`, through double as C computes it.
+#[inline]
+pub fn sqrt(x: Sample) -> Sample {
+    narrow(wide(x).sqrt())
+}
+
+/// `1.f/celt_sqrt(x)`.
+#[inline]
+pub fn rsqrt(x: Sample) -> Sample {
+    ONE / sqrt(x)
+}
+
+/// `cos(pi/2 * x)` through double for `x` in [0, 1], as the float build's `celt_cos_norm` computes it.
+///
+/// These Taylor series are as exact as `f64::cos` there. That one multiplies and adds with one rounding, which targets
+/// without the instruction, such as wasm32, emulate slowly.
+pub fn cos_norm(x: Sample) -> Sample {
+    let quarter_turn = d(0.5) * d(3.14159265358979323846);
+    let angle = quarter_turn * wide(x);
+    if x < f(0.5) {
+        let z = angle * angle;
+        // 1/16!, 1/14!, and so on.
+        let tail = d(4.779477332387385e-14);
+        let tail = d(-1.1470745597729725e-11) + z * tail;
+        let tail = d(2.08767569878681e-9) + z * tail;
+        let tail = d(-2.755731922398589e-7) + z * tail;
+        let tail = d(2.48015873015873e-5) + z * tail;
+        let tail = d(-1.388888888888889e-3) + z * tail;
+        let tail = d(4.1666666666666664e-2) + z * tail;
+        narrow(d(1.0) - (d(0.5) * z - z * z * tail))
+    } else {
+        // The sine of what is left of the quarter turn, with the bits of pi/2 that a double drops.
+        let rest = (quarter_turn - angle) + d(6.123233995736766e-17);
+        let z = rest * rest;
+        // 1/17!, 1/15!, and so on.
+        let tail = d(2.8114572543455206e-15);
+        let tail = d(-7.647163731819816e-13) + z * tail;
+        let tail = d(1.6059043836821613e-10) + z * tail;
+        let tail = d(-2.505210838544172e-8) + z * tail;
+        let tail = d(2.7557319223985893e-6) + z * tail;
+        let tail = d(-1.984126984126984e-4) + z * tail;
+        let tail = d(8.333333333333333e-3) + z * tail;
+        let tail = d(-1.6666666666666666e-1) + z * tail;
+        narrow(rest + rest * z * tail)
+    }
+}
+
+/// libopus's `FLOAT_APPROX` base-2 exponential: a degree-5 polynomial on the fraction, with the integer part added to
+/// the exponent bits.
+pub fn exp2(x: Sample) -> Sample {
+    let integer = floor_int(x);
+    if integer < -50 {
+        return ZERO;
+    }
+    let frac = x - real(integer);
+    let poly = f(9.999_999_4e-1)
+        + frac
+            * (f(6.931_531e-1)
+                + frac
+                    * (f(2.401_536_1e-1)
+                        + frac * (f(5.582_631_8e-2) + frac * (f(8.989_34e-3) + frac * f(1.877_576_7e-3)))));
+    let bits = poly.to_bits().wrapping_add(integer.cast_unsigned().wrapping_shl(23)) & 0x7fff_ffff;
+    Sample::new(f32::from_bits(bits))
+}
+
+/// The base-2 logarithm of the middle of each eighth of [1, 2), and what scales it to 1.0625.
+static X_NORM: [f32; 8] = [
+    1.0,
+    8.88888895511627197265625e-01,
+    8.0e-01,
+    7.27272748947143554687500e-01,
+    6.66666686534881591796875e-01,
+    6.15384638309478759765625e-01,
+    5.71428596973419189453125e-01,
+    5.33333361148834228515625e-01,
+];
+static Y_NORM: [f32; 8] = [
+    0.0,
+    1.699250042438507080078125e-01,
+    3.219280838966369628906250e-01,
+    4.594316184520721435546875e-01,
+    5.849624872207641601562500e-01,
+    7.004396915435791015625000e-01,
+    8.073549270629882812500000e-01,
+    9.068905711174011230468750e-01,
+];
+
+/// libopus's `FLOAT_APPROX` base-2 logarithm: the exponent plus a degree-4 polynomial on the mantissa, normalized into
+/// one of eight subranges.
+pub fn log2(x: Sample) -> Sample {
+    let bits = x.to_bits();
+    let integer = (bits >> 23) as i32 - 127;
+    let bits = bits.wrapping_sub(integer.cast_unsigned().wrapping_shl(23));
+    let range = ((bits >> 20) & 7) as usize;
+    let m = Sample::new(f32::from_bits(bits)) * f(X_NORM[range]) - f(1.0625);
+    let poly = f(8.74628424644470214843750000e-02)
+        + m * (f(1.357829570770263671875)
+            + m * (f(-6.3897705078125e-01) + m * (f(4.01971250772476196289062500e-01) + m * f(-2.8415444493293762207031250e-01))));
+    real(integer) + poly + f(Y_NORM[range])
+}
+
+/// `atan(x) * 2/pi` for `x` in [0, 1], a degree-15 odd polynomial.
+fn atan_norm(x: Sample) -> Sample {
+    let x_sq = x * x;
+    f(0.636619772367581343)
+        * (x + x
+            * x_sq
+            * (f(-3.3331659436225891113281250000e-01)
+                + x_sq
+                    * (f(1.99627041816711425781250000000e-01)
+                        + x_sq
+                            * (f(-1.3976582884788513183593750000e-01)
+                                + x_sq
+                                    * (f(9.79423448443412780761718750000e-02)
+                                        + x_sq
+                                            * (f(-5.7773590087890625000000000000e-02)
+                                                + x_sq
+                                                    * (f(2.30401363223791122436523437500e-02)
+                                                        + x_sq * f(-4.3554059229791164398193359375e-03))))))))
+}
+
+/// `atan2(y, x) * 2/pi` for nonnegative `y` and `x`, zero when both are tiny.
+pub fn atan2p_norm(y: Sample, x: Sample) -> Sample {
+    if x * x + y * y < f(1e-18) {
+        ZERO
+    } else if y < x {
+        atan_norm(y / x)
+    } else {
+        ONE - atan_norm(x / y)
+    }
+}
+
+/// Multiplies two Q15 values with rounding, as the bit-exact `FRAC_MUL16`.
+pub fn frac_mul16(a: i32, b: i32) -> i32 {
+    smulbb(a, b).wrapping_add(16384) >> 15
+}
+
+/// A cos() approximation that is bit-exact on every platform, as the bit allocation needs.
+pub fn bitexact_cos(x: i32) -> i32 {
+    let x2 = smulbb(x, x).wrapping_add(4096) >> 13;
+    let tail = frac_mul16(x2, frac_mul16(-626, x2).wrapping_add(8277)).wrapping_sub(7651);
+    (32767i32.wrapping_sub(x2)).wrapping_add(frac_mul16(x2, tail)).wrapping_add(1)
+}
+
+/// A bit-exact log2(sin/cos) in Q11.
+pub fn bitexact_log2tan(isin: i32, icos: i32) -> i32 {
+    let lc = ilog(icos.cast_unsigned()).cast_signed();
+    let ls = ilog(isin.cast_unsigned()).cast_signed();
+    let icos = icos.wrapping_shl((15 - lc).cast_unsigned());
+    let isin = isin.wrapping_shl((15 - ls).cast_unsigned());
+    ((ls - lc) * 2048)
+        .wrapping_add(frac_mul16(isin, frac_mul16(isin, -2597).wrapping_add(7932)))
+        .wrapping_sub(frac_mul16(icos, frac_mul16(icos, -2597).wrapping_add(7932)))
+}
+
+/// The number of bits needed to represent `value`.
+#[inline]
+pub fn ilog(value: u32) -> u32
+    ensures { result ≤ 32 }
+{
+    32 - value.leading_zeros()
+}
+
+/// floor(sqrt(value)) with exact integer arithmetic.
+pub fn isqrt32(value: u32) -> u32 {
+    let mut value = value;
+    let mut root: u32 = 0;
+    let shifts = (ilog(value) + 1) / 2;
+    for i in 0..shifts {
+        let shift = shifts - 1 - i;
+        let bit = 1u32.wrapping_shl(shift);
+        let t = root.wrapping_mul(2).wrapping_add(bit).wrapping_shl(shift);
+        if t <= value {
+            root = root.wrapping_add(bit);
+            value -= t;
+        }
+    }
+    root
+}
+
+/// The linear congruential generator CELT folds and conceals with.
+#[inline]
+pub fn lcg_rand(seed: u32) -> u32 {
+    seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+}
+
+/// The generator's output as a signed sample, `(opus_int32)seed>>20`.
+#[inline]
+pub fn lcg_sample(seed: u32) -> Sample {
+    real(seed.cast_signed() >> 20)
+}

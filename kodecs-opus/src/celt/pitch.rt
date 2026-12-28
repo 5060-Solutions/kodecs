@@ -1,0 +1,365 @@
+//! Pitch search for the prefilter and packet loss concealment, and the correlation kernels it shares with linear
+//! prediction, from libopus's celt/pitch.c and celt/pitch.h. See LICENSE.
+//! Copyright (c) 2007-2008 CSIRO and 2007-2009 Xiph.Org Foundation.
+
+use super::lpc::{autocorr, lpc};
+use super::math::sqrt;
+use super::{COMBFILTER_MINPERIOD, DECODE_BUFFER_SIZE, MAX_PERIOD};
+use crate::float::{ONE, Sample, ZERO, count, f, max_float};
+use crate::silk::encoder::dsp::pitch_xcorr;
+use crate::silk::{part, part_mut};
+
+/// Adds four correlations of `x` with `y` at lags 0 to 3 to `sum`, each in order from the first sample.
+#[inline(always)]
+pub fn xcorr_kernel(x: &[Sample], y: &[Sample], sum: [Sample; 4]) -> [Sample; 4]
+    requires { length x.now + 3 ≤ length y.now }
+{
+    let mut sum = sum;
+    for j in 0..x.len() {
+        let y: [Sample; 4] = core::slice::copy_chunk_at::<Sample, 4>(y, j);
+        for lag in 0..4 {
+            sum[lag] += x[j] * y[lag];
+        }
+    }
+    sum
+}
+
+/// The inner product of `x` and the start of `y`, in order from the first sample.
+#[inline(always)]
+pub fn inner_prod(x: &[Sample], y: &[Sample]) -> Sample
+    requires { length x.now ≤ length y.now }
+{
+    let mut xy = ZERO;
+    for i in 0..x.len() {
+        xy += x[i] * y[i];
+    }
+    xy
+}
+
+/// The two lags with the best normalized correlation, best first.
+fn find_best_pitch(xcorr: &[Sample], y: &[Sample], len: usize) -> (usize, usize)
+    requires { (0 < length xcorr.now) × (length xcorr.now + len ≤ length y.now) }
+    ensures { (result.0 < length xcorr.now) × (result.1 < length xcorr.now) }
+{
+    let mut syy = ONE;
+    let mut best_num = [f(-1.0); 2];
+    let mut best_den = [ZERO; 2];
+    let mut best = (0, 1);
+    for i in 0..len {
+        syy += y[i] * y[i];
+    }
+    for i in 0..xcorr.len() {
+        if xcorr[i] > ZERO {
+            // Scaled so squaring neither underflows nor overflows.
+            let xcorr16 = xcorr[i] * f(1e-12);
+            let num = xcorr16 * xcorr16;
+            if num * best_den[1] > best_num[1] * syy {
+                if num * best_den[0] > best_num[0] * syy {
+                    best_num = [num, best_num[0]];
+                    best_den = [syy, best_den[0]];
+                    best = (i, best.0);
+                } else {
+                    best_num[1] = num;
+                    best_den[1] = syy;
+                    best.1 = i;
+                }
+            }
+        }
+        syy += y[i + len] * y[i + len] - y[i] * y[i];
+        syy = max_float(ONE, syy);
+    }
+    (best.0.min(xcorr.len() - 1), best.1.min(xcorr.len() - 1))
+}
+
+/// `input` plus each of `mem`, the newest first, times its tap.
+#[inline(always)]
+fn tap5(input: Sample, num: &[Sample; 5], mem: [Sample; 5]) -> Sample {
+    let mut sum = input;
+    for k in 0..5 {
+        sum += num[k] * mem[k];
+    }
+    sum
+}
+
+/// Five-tap FIR filter in place, `x[i] + num[0] * x[i - 1] + ... + num[4] * x[i - 5]` over the input, which starts from
+/// silence.
+///
+/// Each output reads only the inputs before it, so filtering from the end leaves them in place and lets outputs
+/// vectorize, each summed in the order of libopus's.
+fn fir5(x: &mut [Sample], num: &[Sample; 5])
+    ensures { length x.new ≡ length x.old }
+{
+    let len = x.len();
+    for done in 0..len.saturating_sub(5) {
+        let i = len - 1 - done;
+        x[i] = tap5(x[i], num, [x[i - 1], x[i - 2], x[i - 3], x[i - 4], x[i - 5]]);
+    }
+    // The silence before the input still adds its zero terms, which can flip a zero's sign.
+    let early = len.min(5);
+    for done in 0..early {
+        let i = early - 1 - done;
+        let mut mem = [ZERO; 5];
+        for k in 0..i {
+            mem[k] = x[i - 1 - k];
+        }
+        x[i] = tap5(x[i], num, mem);
+    }
+}
+
+/// Adds a channel at half its rate to `x_lp`.
+fn halve(x: &[Sample], x_lp: &mut [Sample], first: bool)
+    requires { (0 < length x_lp.old) × (2 * length x_lp.old ≤ length x.now) }
+    ensures { length x_lp.new ≡ length x_lp.old }
+{
+    let quarter = f(0.25);
+    let half = f(0.5);
+    let edge = quarter * x[1] + half * x[0];
+    if first {
+        for i in 1..x_lp.len() {
+            x_lp[i] = quarter * x[2 * i - 1] + quarter * x[2 * i + 1] + half * x[2 * i];
+        }
+        x_lp[0] = edge;
+    } else {
+        for i in 1..x_lp.len() {
+            x_lp[i] += quarter * x[2 * i - 1] + quarter * x[2 * i + 1] + half * x[2 * i];
+        }
+        x_lp[0] += edge;
+    }
+}
+
+/// Downsamples `left`, and `right` if `stereo`, by two into `x_lp`, mixed and whitened by a fourth order predictor with
+/// an added zero.
+pub fn pitch_downsample(left: &[Sample], right: &[Sample], stereo: bool, x_lp: &mut [Sample])
+    requires {
+        (5 ≤ length x_lp.old) × (2 * length x_lp.old ≤ length left.now) × (2 * length x_lp.old ≤ length right.now)
+    }
+    ensures { length x_lp.new ≡ length x_lp.old }
+{
+    halve(left, x_lp, true);
+    if stereo {
+        halve(right, x_lp, false);
+    }
+    let mut ac = [ZERO; 5];
+    autocorr(x_lp, &mut ac);
+    // A noise floor of -40 dB.
+    ac[0] *= f(1.0001);
+    // Lag windowing.
+    for i in 1..5 {
+        ac[i] -= ac[i] * (f(0.008) * count(i)) * (f(0.008) * count(i));
+    }
+    let mut a = [ZERO; 4];
+    lpc(&mut a, &ac);
+    let mut tmp = ONE;
+    for i in 0..4 {
+        tmp *= f(0.9);
+        a[i] *= tmp;
+    }
+    // Add a zero.
+    let c1 = f(0.8);
+    fir5(x_lp, &[a[0] + c1, a[1] + c1 * a[0], a[2] + c1 * a[1], a[3] + c1 * a[2], c1 * a[3]]);
+}
+
+/// The pitch period, in samples of `x_lp`'s rate times two, at which `y` best matches the `len / 2` samples of `x_lp`,
+/// searched up to `max_pitch`.
+pub fn pitch_search(x_lp: &[Sample], y: &[Sample], len: usize, max_pitch: usize) -> usize
+    requires {
+        (4 ≤ max_pitch) × (max_pitch ≤ 1024) × (len + max_pitch ≤ 2048)
+        × (len / 2 ≤ length x_lp.now) × ((len + max_pitch) / 2 ≤ length y.now)
+    }
+    ensures { result < max_pitch }
+{
+    let mut x_lp4 = [ZERO; DECODE_BUFFER_SIZE / 4];
+    let mut y_lp4 = [ZERO; DECODE_BUFFER_SIZE / 4];
+    let mut xcorr = [ZERO; MAX_PERIOD / 2];
+    let x_lp4 = x_lp4.split_at_mut(len / 4).0;
+    let y_lp4 = y_lp4.split_at_mut((len + max_pitch) / 4).0;
+    let xcorr = xcorr.split_at_mut(max_pitch / 2).0;
+    // Downsample by 2 again.
+    for j in 0..x_lp4.len() {
+        x_lp4[j] = x_lp[2 * j];
+    }
+    for j in 0..y_lp4.len() {
+        y_lp4[j] = y[2 * j];
+    }
+
+    // Coarse search with 4x decimation.
+    let coarse = xcorr.split_at_mut(max_pitch / 4).0;
+    pitch_xcorr(x_lp4, y_lp4, coarse);
+    let (first, second) = find_best_pitch(coarse, y_lp4, len / 4);
+
+    // Finer search with 2x decimation.
+    let target = x_lp.split_at(len / 2).0;
+    for i in 0..xcorr.len() {
+        xcorr[i] = if i.abs_diff(2 * first) > 2 && i.abs_diff(2 * second) > 2 {
+            ZERO
+        } else {
+            max_float(f(-1.0), inner_prod(target, y.split_at(i).1))
+        };
+    }
+    let (best, _) = find_best_pitch(xcorr, y, len / 2);
+
+    // Refine by pseudo-interpolation.
+    if best > 0 && best < max_pitch / 2 - 1 {
+        let (a, b, c) = (xcorr[best - 1], xcorr[best], xcorr[best + 1]);
+        if c - a > f(0.7) * (b - a) {
+            return 2 * best - 1;
+        }
+        if a - c > f(0.7) * (b - c) {
+            return 2 * best + 1;
+        }
+    }
+    2 * best
+}
+
+/// The normalized correlation of a lag with energy `yy` against a signal with energy `xx`.
+fn compute_pitch_gain(xy: Sample, xx: Sample, yy: Sample) -> Sample {
+    xy / sqrt(ONE + xx * yy)
+}
+
+static SECOND_CHECK: [usize; 16] = [0, 0, 3, 2, 3, 2, 5, 2, 3, 2, 3, 2, 5, 2, 3, 2];
+/// The longest period at half rate, and the history that `remove_doubling` takes.
+const HALF_PERIOD: usize = MAX_PERIOD / 2;
+
+/// Refines the pitch period `t0` that `pitch_search` found, checking whether a submultiple of it correlates almost as
+/// well, as when the search locked onto a multiple of the true period. `x` holds 512 samples of history and then `n / 2`
+/// of the frame, all at half rate, and periods are at full rate. Gives the period and its gain.
+pub fn remove_doubling(x: &[Sample], n: usize, t0: usize, prev_period: usize, prev_gain: Sample) -> (usize, Sample)
+    requires { 512 + n / 2 ≤ length x.now }
+    ensures { (15 ≤ result.0) × (result.0 ≤ 1025) }
+{
+    let min_period = COMBFILTER_MINPERIOD / 2;
+    let prev_period = prev_period / 2;
+    let n = n / 2;
+    let t0 = (t0 / 2).min(HALF_PERIOD - 1);
+
+    // Every lag the search below correlates depends on t0 alone, so correlate them all in one pass: the frame with
+    // itself, t0, then each k's t1 and t1b until t1 falls below the minimum.
+    let mut delays = [0usize; 32];
+    delays[1] = t0;
+    let mut used = 2;
+    for k in 2..16 {
+        let t1 = (2 * t0 + k) / (2 * k);
+        if t1 < min_period {
+            break;
+        }
+        delays[2 * k - 2] = t1;
+        delays[2 * k - 1] = if k == 2 {
+            if t1 + t0 > HALF_PERIOD { t0 } else { t0 + t1 }
+        } else {
+            (2 * SECOND_CHECK[k].min(5) * t0 + k) / (2 * k)
+        };
+        used = 2 * k;
+    }
+    let used = used.min(32);
+    let mut corrs = [ZERO; 32];
+    correlate_delays(x, n, part(&delays, 0, used), part_mut(&mut corrs, 0, used));
+    let xx = corrs[0];
+    let xy = corrs[1];
+    let mut yy_lookup = [ZERO; HALF_PERIOD + 1];
+    yy_lookup[0] = xx;
+    let mut yy = xx;
+    for i in 1..HALF_PERIOD + 1 {
+        let (enters, leaves) = (x[HALF_PERIOD - i], x[HALF_PERIOD + n - i]);
+        yy = yy + enters * enters - leaves * leaves;
+        yy_lookup[i] = max_float(ZERO, yy);
+    }
+    let yy = yy_lookup[t0];
+    let mut best_xy = xy;
+    let mut best_yy = yy;
+    let g0 = compute_pitch_gain(xy, xx, yy);
+    let mut g = g0;
+    let mut t = t0;
+    // Look for any pitch at t0/k.
+    for k in 2..16 {
+        if 2 * k > used {
+            break;
+        }
+        let (t1, t1b) = (delays[2 * k - 2].min(HALF_PERIOD), delays[2 * k - 1].min(HALF_PERIOD));
+        let xy = f(0.5) * (corrs[2 * k - 2] + corrs[2 * k - 1]);
+        let yy = f(0.5) * (yy_lookup[t1] + yy_lookup[t1b]);
+        let g1 = compute_pitch_gain(xy, xx, yy);
+        let cont = if t1.abs_diff(prev_period) <= 1 {
+            prev_gain
+        } else if t1.abs_diff(prev_period) <= 2 && 5 * k * k < t0 {
+            f(0.5) * prev_gain
+        } else {
+            ZERO
+        };
+        // Bias against very short periods, which short-term correlation fakes.
+        let thresh = if t1 < 3 * min_period {
+            max_float(f(0.4), f(0.85) * g0 - cont)
+        } else if t1 < 2 * min_period {
+            max_float(f(0.5), f(0.9) * g0 - cont)
+        } else {
+            max_float(f(0.3), f(0.7) * g0 - cont)
+        };
+        if g1 > thresh {
+            best_xy = xy;
+            best_yy = yy;
+            t = t1;
+            g = g1;
+        }
+    }
+    let best_xy = max_float(ZERO, best_xy);
+    let mut pg = if best_yy <= best_xy { ONE } else { best_xy / (best_yy + ONE) };
+
+    // A period is never this short, as every candidate is at least half the minimum.
+    let t = t.max(1).min(HALF_PERIOD - 1);
+    let mut xcorr = [ZERO; 3];
+    correlate_delays(x, n, &[t - 1, t, t + 1], &mut xcorr);
+    let period = if xcorr[2] - xcorr[0] > f(0.7) * (xcorr[1] - xcorr[0]) {
+        2 * t + 1
+    } else if xcorr[0] - xcorr[2] > f(0.7) * (xcorr[1] - xcorr[2]) {
+        2 * t - 1
+    } else {
+        2 * t
+    };
+    if pg > g {
+        pg = g;
+    }
+    (period.max(COMBFILTER_MINPERIOD), pg)
+}
+
+/// The `n` samples of `x` that are `delays[at]` before the frame, or the frame itself past the last delay.
+#[inline(always)]
+fn delayed<'a>(x: &'a [Sample], n: usize, delays: &[usize], at: usize) -> &'a [Sample]
+    requires { 512 + n ≤ length x.now }
+    ensures { length result.now ≡ n }
+{
+    let start = HALF_PERIOD - if at < delays.len() { delays[at].min(HALF_PERIOD) } else { 0 };
+    part(x, start, start + n)
+}
+
+/// Correlates the `n` samples of `x` from 512 on with themselves delayed by each of `delays`, into `out`.
+///
+/// Correlates eight delays at once, each summed in order from the first sample as [`inner_prod`] does, so batching them
+/// changes no result.
+fn correlate_delays(x: &[Sample], n: usize, delays: &[usize], out: &mut [Sample])
+    requires { (512 + n ≤ length x.now) × (length delays.now ≤ 32) × (length out.old ≡ length delays.now) }
+    ensures { length out.new ≡ length out.old }
+{
+    let frame = part(x, HALF_PERIOD, HALF_PERIOD + n);
+    for block in 0..(delays.len() + 7) / 8 {
+        let at = 8 * block;
+        let a = delayed(x, n, delays, at);
+        let b = delayed(x, n, delays, at + 1);
+        let c = delayed(x, n, delays, at + 2);
+        let d = delayed(x, n, delays, at + 3);
+        let e = delayed(x, n, delays, at + 4);
+        let g = delayed(x, n, delays, at + 5);
+        let h = delayed(x, n, delays, at + 6);
+        let i = delayed(x, n, delays, at + 7);
+        let mut sum = [ZERO; 8];
+        for j in 0..n {
+            let lanes = [a[j], b[j], c[j], d[j], e[j], g[j], h[j], i[j]];
+            for lane in 0..8 {
+                sum[lane] += frame[j] * lanes[lane];
+            }
+        }
+        for lane in 0..8 {
+            if at + lane < out.len() {
+                out[at + lane] = sum[lane];
+            }
+        }
+    }
+}

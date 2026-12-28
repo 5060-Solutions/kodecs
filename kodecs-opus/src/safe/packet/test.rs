@@ -11,11 +11,11 @@ fn self_delimited_streams_leave_the_next_toc_unread() {
 	] {
 		let next = [0xf8, 99];
 		let data = [packet, &next].concat();
-		let parsed = Packet::parse_self_delimited(&data).unwrap();
-		assert_eq!(parsed.payload.as_ptr(), data[start..].as_ptr());
-		assert_eq!(parsed.frames().map(<[u8]>::len).collect::<Vec<_>>(), sizes);
-		assert_eq!(&data[parsed.packet_bytes()..], next);
-		assert!(Packet::parse_self_delimited(&packet[..packet.len() - 1]).is_err());
+		let parsed = api::parse(&data, true).unwrap();
+		assert_eq!(parsed.start, start);
+		assert_eq!(parsed.sizes[..parsed.count], *sizes);
+		assert_eq!(&data[parsed.consumed..], next);
+		assert!(api::parse(&packet[..packet.len() - 1], true).is_none());
 	}
 }
 

@@ -60,6 +60,13 @@ pub fn filter(period: usize, gain: MaybeNan<f32>, tapset: Tapset) -> Filter {
     Filter { period: if period < MIN_PERIOD { MIN_PERIOD } else { period }, gain, tapset }
 }
 
+impl Filter {
+    /// The filter that takes back what this one adds, but for the samples it adds to itself.
+    pub fn inverse(self) -> Filter {
+        Filter { gain: -self.gain, ..self }
+    }
+}
+
 /// The 120 weights of a cross-fade.
 #[derive(Clone, Copy)]
 pub struct Window<'a> {

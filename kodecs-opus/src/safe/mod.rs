@@ -1,24 +1,17 @@
-//! Scalar, non-ML Opus core, ported from libopus 1.6.1.
+//! The public API over the codec in Rattle, which leaves allocation to it.
 
-mod celt;
-mod config;
 mod decoder;
 mod encoder;
 mod error;
-pub(crate) mod math;
-mod multistream;
 pub mod packet;
-pub(crate) mod range;
-mod silk;
-mod soft_clip;
+#[cfg(test)]
+mod test;
+#[cfg(feature = "internals")]
+pub(crate) mod workloads;
 
+pub use decoder::{Decoder, Mapping};
 pub use encoder::{Application, Encoder, InbandFec, Signal};
 pub use error::Error;
-pub use multistream::{Decoder, Mapping};
-#[cfg(feature = "internals")]
-pub(crate) use silk::internals as silk_internals;
-#[cfg(feature = "internals")]
-pub(crate) use {celt::internals as celt_internals, encoder::internals as encoder_internals};
 
 /// Build a fixed buffer one element at a time, without a full-size stack temporary.
 fn heap_array<T, const N: usize>(init: impl FnMut() -> T) -> Result<Box<[T; N]>, Error> {
@@ -28,11 +21,14 @@ fn heap_array<T, const N: usize>(init: impl FnMut() -> T) -> Result<Box<[T; N]>,
 	values.into_boxed_slice().try_into().map_err(|_| Error::Internal)
 }
 
-#[test]
-fn codec_state_stays_small() {
-	// Even optimized builds should catch a stereo 20 ms buffer moving back inline.
-	const STEREO_FRAME: usize = size_of::<[f32; 2 * 960]>();
-	assert!(size_of::<Encoder>() < STEREO_FRAME);
-	assert!(size_of::<decoder::Stream>() < STEREO_FRAME);
-	assert!(size_of::<Decoder>() < STEREO_FRAME);
+/// A deterministic pseudo-random sequence in [-1, 1), for kernels' tests and benchmarks.
+#[cfg(any(test, feature = "internals"))]
+fn noise(len: usize, seed: u32) -> Vec<f32> {
+	let mut state = seed;
+	(0..len)
+		.map(|_| {
+			state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+			(state >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+		})
+		.collect()
 }

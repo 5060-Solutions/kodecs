@@ -1,0 +1,192 @@
+//! How the Opus encoder divides its bits, from libopus 1.6.1's src/opus_encoder.c.
+//! Copyright (c) 2010-2011 Xiph.Org Foundation and Skype Limited.
+//!
+//! Frames count in ticks of 2.5 ms.
+
+use std::num::Wrapping;
+
+use crate::celt::{Bits, w};
+use crate::config::{Bandwidth, Mode};
+
+/// The complexity that the encoder runs at, libopus's default.
+pub const COMPLEXITY: i32 = 9;
+
+/// A bandwidth's rank, from narrowband's 0 to fullband's 4.
+pub fn rank(bandwidth: Bandwidth) -> usize
+    ensures { result ≤ 4 }
+{
+    match bandwidth {
+        Bandwidth::Narrow => 0,
+        Bandwidth::Medium => 1,
+        Bandwidth::Wide => 2,
+        Bandwidth::SuperWide => 3,
+        Bandwidth::Full => 4,
+    }
+}
+
+pub fn of_rank(rank: usize) -> Bandwidth {
+    match rank {
+        0 => Bandwidth::Narrow,
+        1 => Bandwidth::Medium,
+        2 => Bandwidth::Wide,
+        3 => Bandwidth::SuperWide,
+        _ => Bandwidth::Full,
+    }
+}
+
+pub fn narrower(a: Bandwidth, b: Bandwidth) -> Bandwidth {
+    if rank(b) < rank(a) { b } else { a }
+}
+
+pub fn wider(a: Bandwidth, b: Bandwidth) -> Bandwidth {
+    if rank(b) > rank(a) { b } else { a }
+}
+
+/// Frames per second.
+pub fn frame_rate(ticks: usize) -> usize
+    requires { (1 ≤ ticks) × (ticks ≤ 48) }
+    ensures { (8 ≤ result) × (result ≤ 400) }
+{
+    400 / ticks
+}
+
+pub fn bits_to_bitrate(bits: Bits, ticks: usize) -> Bits
+    requires { (1 ≤ ticks) × (ticks ≤ 48) }
+{
+    bits * Wrapping((2400 / ticks) as i32) / Wrapping(6)
+}
+
+pub fn bitrate_to_bits(bitrate: Bits, ticks: usize) -> Bits
+    requires { (1 ≤ ticks) × (ticks ≤ 48) }
+{
+    bitrate * w(6) / Wrapping((2400 / ticks) as i32)
+}
+
+/// What a frame costs at the least, by its channels.
+fn base_bits(channels: usize) -> Bits {
+    if channels == 2 { w(100) } else { w(60) }
+}
+
+/// The rate of 20 ms frames at complexity 10 VBR equivalent to the current settings.
+pub fn equivalent_rate(bitrate: Bits, channels: usize, ticks: usize, loss: usize, mode: Option<Mode>) -> Bits
+    requires { (1 ≤ ticks) × (ticks ≤ 48) × (loss ≤ 100) }
+{
+    let mut equiv = bitrate;
+    let frame_rate = frame_rate(ticks);
+    // Smaller frames' overhead.
+    if frame_rate > 50 {
+        equiv -= base_bits(channels) * w((frame_rate - 50) as i32);
+    }
+    // Complexity makes about 10% difference from 0 to 10.
+    equiv = equiv * w(90 + COMPLEXITY) / Wrapping(100);
+    let lost = equiv * w(loss as i32);
+    match mode {
+        None => equiv - lost / Wrapping((12 * loss + 20) as i32),
+        Some(Mode::Celt) => equiv,
+        Some(_) => equiv - lost / Wrapping((6 * loss + 10) as i32),
+    }
+}
+
+/// A total rate, and SILK's share at 10 and 20 ms, first without and then with FEC.
+static HYBRID_RATES: [[i32; 5]; 7] = [
+    [0, 0, 0, 0, 0],
+    [12000, 10000, 10000, 11000, 11000],
+    [16000, 13500, 13500, 15000, 15000],
+    [20000, 16000, 16000, 18000, 18000],
+    [24000, 18000, 18000, 21000, 21000],
+    [32000, 22000, 22000, 28000, 28000],
+    [64000, 38000, 38000, 50000, 50000],
+];
+
+/// The rate that SILK gets of a hybrid frame's total.
+pub fn silk_share(rate: Bits, bandwidth: Bandwidth, frame20ms: bool, fec: bool, channels: usize) -> Bits {
+    let rate = if channels == 2 { rate / Wrapping(2) } else { rate };
+    let entry = if fec { 3 } else { 1 } + if frame20ms { 1 } else { 0 };
+    let mut above = HYBRID_RATES.len();
+    for i in 1..HYBRID_RATES.len() {
+        if w(HYBRID_RATES[i][0]) > rate {
+            above = i;
+            break;
+        }
+    }
+    let mut share = if above >= 7 || above == 0 {
+        // Half the extra bits to SILK.
+        w(HYBRID_RATES[6][entry]) + (rate - w(HYBRID_RATES[6][0])) / Wrapping(2)
+    } else {
+        let (low, high) = (HYBRID_RATES[above - 1], HYBRID_RATES[above]);
+        let span = (w(high[0]) - w(low[0])).0.max(1);
+        (w(low[entry]) * (w(high[0]) - rate) + w(high[entry]) * (rate - w(low[0]))) / Wrapping(span)
+    };
+    if bandwidth == Bandwidth::SuperWide {
+        share += w(300);
+    }
+    // Calibrated at 32 kb/s stereo.
+    if channels == 2 {
+        share = share * w(2);
+        if rate >= w(12000) {
+            share -= w(1000);
+        }
+    }
+    share
+}
+
+static FEC_RATES: [i32; 5] = [12000, 14000, 16000, 20000, 22000];
+
+/// libopus's `decide_fec`: whether to code redundancy, with 1 kb/s of hysteresis and loss scaling in Q16. Above 5% loss,
+/// tries narrower bands before declining it.
+pub fn decide_fec(bandwidth: Bandwidth, rate: Bits, loss: usize, last: bool) -> Option<Bandwidth>
+    requires { loss ≤ 100 }
+{
+    let current = rank(bandwidth);
+    let bands = if loss > 5 { current + 1 } else { 1 };
+    let scale = w((125 - loss.min(25)) as i32);
+    for i in 0..bands {
+        let band = current - i.min(current);
+        let threshold = w(FEC_RATES[band]) + if last { w(-1000) } else { w(1000) };
+        if rate > (threshold * scale * w(655)) >> 16 {
+            return Some(of_rank(band));
+        }
+    }
+    None
+}
+
+/// Bytes for a redundant frame at a mode switch, or 0 when too few to be worth it.
+pub fn redundancy_size(max_data_bytes: usize, bitrate: Bits, ticks: usize, channels: usize) -> usize
+    requires { (max_data_bytes ≤ 1276) × (1 ≤ ticks) × (ticks ≤ 48) }
+    ensures { result ≤ 257 }
+{
+    let base = base_bits(channels);
+    let frame_rate = frame_rate(ticks);
+    // The equivalent rate for 5 ms frames, raised further since the frame is short.
+    let rate = bitrate + base * (w(200) - w(frame_rate as i32));
+    let bytes = w(3) * rate / Wrapping(2) / Wrapping(1600);
+    // The most the cap allows.
+    let available = w((max_data_bytes * 8) as i32) - w(2) * base;
+    let cap = (available * w(240) / Wrapping((240 + 48000 / frame_rate) as i32) + base) / Wrapping(8);
+    let bytes = bytes.min(cap);
+    if bytes > if channels == 2 { w(20) } else { w(12) } { bytes.0.max(0).min(257) as usize } else { 0 }
+}
+
+/// The TOC byte of a packet with a single frame.
+pub fn toc(mode: Mode, frame_rate: usize, bandwidth: Bandwidth, channels: usize) -> u8 {
+    let period = if frame_rate >= 400 {
+        0
+    } else if frame_rate >= 200 {
+        1
+    } else if frame_rate >= 100 {
+        2
+    } else if frame_rate >= 50 {
+        3
+    } else if frame_rate >= 25 {
+        4
+    } else {
+        5usize
+    };
+    let band = rank(bandwidth);
+    let config = match mode {
+        Mode::Silk => band << 5 | period.saturating_sub(2) << 3,
+        Mode::Celt => 0x80 | band.saturating_sub(1) << 5 | period << 3,
+        Mode::Hybrid => 0x60 | band.saturating_sub(3) << 4 | period.saturating_sub(2) << 3,
+    };
+    ((config | if channels == 2 { 4 } else { 0 }) & 0xff) as u8
+}

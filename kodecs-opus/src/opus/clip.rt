@@ -1,0 +1,119 @@
+//! Soft clipping, from libopus 1.6.1's src/opus.c.
+//! Copyright (c) 2011 Xiph.Org Foundation and 2024 Arm Limited.
+
+use crate::float::{ONE, Sample, ZERO, count, f};
+
+/// Keeps a sample within a limit, except for a NaN.
+#[inline(always)]
+pub fn clamp(x: Sample, low: Sample, high: Sample) -> Sample {
+    if x < low {
+        low
+    } else if x > high {
+        high
+    } else {
+        x
+    }
+}
+
+#[inline(always)]
+fn bend(x: Sample, curve: Sample) -> Sample {
+    x + curve * x * x
+}
+
+/// Soft clips interleaved PCM, carrying the last curve across the packet boundary.
+pub fn soft_clip(pcm: &mut [Sample], channels: usize, memory: &mut [Sample; 2])
+    requires { (1 ≤ channels) × (channels ≤ 2) }
+    ensures { length pcm.new ≡ length pcm.old }
+{
+    for i in 0..pcm.len() {
+        pcm[i] = clamp(pcm[i], f(-2.0), f(2.0));
+    }
+    let samples = pcm.len() / channels;
+    if samples > 0 {
+        for channel in 0..channels {
+            memory[channel] = clip_channel(pcm, channel, channels, samples, memory[channel]);
+        }
+    }
+}
+
+/// Clips one channel, and gives the curve that its next packet starts with.
+fn clip_channel(pcm: &mut [Sample], channel: usize, channels: usize, samples: usize, memory: Sample) -> Sample
+    requires { (channel < channels) × (0 < samples) × (samples * channels ≤ length pcm.old) }
+    ensures { length pcm.new ≡ length pcm.old }
+{
+    // The last curve goes on until the signal crosses zero.
+    let mut curve = memory;
+    for i in 0..samples {
+        let x = pcm[i * channels + channel];
+        if x * curve >= ZERO {
+            break;
+        }
+        pcm[i * channels + channel] = bend(x, curve);
+    }
+
+    let first = pcm[channel];
+    let mut cursor = 0;
+    // Every round but the last ends further on.
+    for _ in 0..samples {
+        let mut index = samples;
+        for i in cursor..samples {
+            if pcm[i * channels + channel].abs() > ONE {
+                index = i;
+                break;
+            }
+        }
+        if index >= samples {
+            curve = ZERO;
+            break;
+        }
+        let peak_sign = pcm[index * channels + channel];
+        // The zero crossings around the peak.
+        let mut start = index;
+        for back in 0..index {
+            let i = index - 1 - back;
+            if !(peak_sign * pcm[i * channels + channel] >= ZERO) {
+                break;
+            }
+            start = i;
+        }
+        let mut end = samples;
+        let mut peak = index;
+        let mut max = peak_sign.abs();
+        for i in index..samples {
+            let x = pcm[i * channels + channel];
+            if !(peak_sign * x >= ZERO) {
+                end = i;
+                break;
+            }
+            if x.abs() > max {
+                max = x.abs();
+                peak = i;
+            }
+        }
+        let crosses_boundary = start == 0 && peak_sign * pcm[channel] >= ZERO;
+
+        curve = (max - ONE) / (max * max);
+        // Bias the peak just below full scale, as the reference does.
+        curve += curve * f(2.4e-7);
+        if peak_sign > ZERO {
+            curve = -curve;
+        }
+        for i in start..end.min(samples) {
+            pcm[i * channels + channel] = bend(pcm[i * channels + channel], curve);
+        }
+        if crosses_boundary && peak >= 2 {
+            // Continue from where the last packet ended.
+            let mut offset = first - pcm[channel];
+            let delta = offset / count(peak);
+            for i in cursor..peak.min(samples) {
+                offset -= delta;
+                pcm[i * channels + channel] = clamp(pcm[i * channels + channel] + offset, f(-1.0), ONE);
+            }
+        }
+        cursor = end;
+        if cursor >= samples {
+            break;
+        }
+    }
+    curve
+}

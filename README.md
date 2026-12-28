@@ -3,7 +3,7 @@
 Rust codecs, media protocols and Linux device APIs. Each crate works independently of [MoQ](https://github.com/moq-dev/moq).
 
 - **H.264** — clean-room Rust under MIT or Apache-2.0. Decode as fragments of a NAL unit arrive, down to the last complete macroblock. Rattle proves the decoded picture buffer, the CABAC engine's register transitions, and the motion compensation kernels. Verus proves parser bounds. The decoder matches [99/99 in-scope ITU-T H.264.1 streams](kodecs-h264-harness/tests/conformance.rs) bit for bit. In the same harness, OpenH264 [fails 43 streams](kodecs-h264-reference/tests/conformance.rs) and differs from FFmpeg on [9 of 10 High-profile 1080p captures](kodecs-h264-reference/tests/clips.rs).
-- **Opus** — a Rust port of scalar libopus 1.6.1. Only the [private Rattle translation](kodecs-opus/README.md#verification-and-scope) uses `unsafe`. The decoder matches it bit for bit on [12/12 RFC 8251 vectors](kodecs-opus-harness/tests/vectors.rs).
+- **Opus** — a port of scalar libopus 1.6.1, all of it in Rattle, which proves that no input panics or reads out of bounds. Only the [private translation](kodecs-opus/README.md#verification-and-scope) uses `unsafe`. The decoder matches it bit for bit on [12/12 RFC 8251 vectors](kodecs-opus-harness/tests/vectors.rs).
 - **Linux hardware** — build without system development headers. ALSA, PipeWire, VA-API and NVIDIA libraries load at runtime with `dlopen`. V4L2 uses kernel ioctls directly.
 
 There is no software decoder here for AV1 (including dav1d), H.265 or VP9.
@@ -83,7 +83,7 @@ The table describes the workspace. Releases on crates.io are versioned independe
 | [kodecs-aac](kodecs-aac) (unreleased) | Decode AAC-LC and HE-AAC v1/v2, raw and ADTS, and encode raw AAC-LC, mono to 7.1 | Rust and WebAssembly | Rattle MIR proofs, reference and conformance tests | MIT and BSD-3-Clause |
 | [kodecs-h264](kodecs-h264) [↗](https://crates.io/crates/kodecs-h264 "crates.io") | Parse and write AVC, decode progressive 8-bit 4:2:0 through High, encode Constrained Baseline and Main | Rust | Rattle, Verus, conformance, SIMD vs scalar tests | MIT or Apache-2.0 |
 | [kodecs-h265](rattle/kodecs_h265) [↗](https://crates.io/crates/kodecs-h265 "crates.io") | Parse HEVC parameter sets and slice headers | Rust | Proven Rattle syntax, differential fuzzing | BSD-3-Clause and MIT |
-| [kodecs-opus](kodecs-opus) [↗](https://crates.io/crates/kodecs-opus "crates.io") | Encode mono/stereo, decode multistream, inspect packets | Rattle and Rust | Rattle-proven SILK, framing, and range coding, libopus comparisons | BSD-3-Clause |
+| [kodecs-opus](kodecs-opus) [↗](https://crates.io/crates/kodecs-opus "crates.io") | Encode mono/stereo, decode multistream, inspect packets | Rattle, Rust shell | Rattle-proven codec core, libopus comparisons | BSD-3-Clause |
 | [kodecs-flv](kodecs-flv) | Read and write FLV files and bare Enhanced RTMP messages | Rattle and Rust | Proven MIR, wire round trips | MIT or Apache-2.0 |
 | [kodecs-mp4](kodecs-mp4) (unreleased) | Stream fMP4/CMAF and index, record or repair MP4 files | Rattle and Rust | Proven MIR, wire fixtures and fuzz replay | MIT or Apache-2.0 |
 | [kodecs-mpegts](kodecs-mpegts) [↗](https://crates.io/crates/kodecs-mpegts "crates.io") | Demux, packetize, recover clocks and schedule transport streams | Rattle and Rust | Rattle MIR proofs, property tests and fuzz replay | MIT or Apache-2.0 |

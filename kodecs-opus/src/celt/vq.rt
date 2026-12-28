@@ -1,0 +1,318 @@
+//! Pyramid vector quantization and spreading, from libopus's celt/vq.c. See LICENSE.
+//! Copyright (c) 2007-2008 CSIRO and 2007-2009 Xiph.Org Foundation.
+
+use super::coder::Writer;
+use super::cwrs::{decode_pulses, encode_pulses};
+use super::math::{atan2p_norm, cos_norm, rsqrt, sqrt};
+use super::pitch::inner_prod;
+use super::{MAX_BAND, SPREAD_NONE};
+use crate::decoder::Decoder;
+use crate::float::{ONE, Sample, ZERO, count, f, floor_int, real};
+use crate::silk::part_mut;
+
+/// Rotates the pair at `i` and `stride` past it by the angle whose cosine and sine are `c` and `s`.
+#[inline(always)]
+fn rotate(x: &mut [Sample], i: usize, stride: usize, c: Sample, s: Sample)
+    requires { i + stride < length x.old }
+    ensures { length x.new ≡ length x.old }
+{
+    let ms = -s;
+    let x1 = x[i];
+    let x2 = x[i + stride];
+    x[i + stride] = c * x2 + s * x1;
+    x[i] = c * x1 + ms * x2;
+}
+
+/// Rotates pairs `stride` apart, forward then back, as one spreading pass.
+fn exp_rotation1(x: &mut [Sample], stride: usize, c: Sample, s: Sample)
+    ensures { length x.new ≡ length x.old }
+{
+    let len = x.len();
+    for i in 0..len.saturating_sub(stride) {
+        rotate(x, i, stride, c, s);
+    }
+    let back = len.saturating_sub(stride).saturating_sub(stride);
+    for done in 0..back {
+        rotate(x, back - 1 - done, stride, c, s);
+    }
+}
+
+static SPREAD_FACTOR: [usize; 4] = [0, 15, 10, 5];
+
+/// Spreads the energy of `k` pulses across `x`'s `stride` interleaved blocks, or takes the spreading `back`.
+pub fn exp_rotation(x: &mut [Sample], back: bool, stride: usize, k: usize, spread: usize)
+    requires { (length x.old ≤ 176) × (0 < stride) × (stride ≤ 16) }
+    ensures { length x.new ≡ length x.old }
+{
+    let len = x.len();
+    if k >= len || 2 * k >= len || spread == SPREAD_NONE {
+        return;
+    }
+    let factor = SPREAD_FACTOR[spread.min(3)];
+    let gain = (ONE * count(len)) / count(len + factor * k);
+    let theta = f(0.5) * (gain * gain);
+    let c = cos_norm(theta);
+    // sin(theta)
+    let s = cos_norm(ONE - theta);
+
+    let mut stride2 = 0;
+    if len >= 8 * stride {
+        stride2 = 1;
+        // sqrt(len/stride) with rounding: increment while (stride2+0.5)^2 < len/stride, which 16 never is.
+        for next in 1..16 {
+            if (next * next + next) * stride + (stride >> 2) >= len {
+                break;
+            }
+            stride2 = next + 1;
+        }
+    }
+    let block = len / stride;
+    for i in 0..stride {
+        let x = part_mut(x, i * block, i * block + block);
+        if back {
+            if stride2 != 0 {
+                exp_rotation1(x, stride2, s, c);
+            }
+            exp_rotation1(x, 1, c, s);
+        } else {
+            exp_rotation1(x, 1, c, -s);
+            if stride2 != 0 {
+                exp_rotation1(x, stride2, s, -c);
+            }
+        }
+    }
+}
+
+/// Which of `b` interleaved blocks hold a pulse.
+fn extract_collapse_mask(iy: &[i32], b: usize) -> u32
+    requires { (0 < b) × (b ≤ 16) }
+{
+    if b == 1 {
+        return 1;
+    }
+    let n0 = iy.len() / b;
+    let mut mask = 0;
+    for i in 0..b {
+        let mut any = 0;
+        for j in 0..n0 {
+            any |= iy[i * n0 + j];
+        }
+        if any != 0 {
+            mask |= 1 << i;
+        }
+    }
+    mask
+}
+
+/// Decodes `k` pulses into `x` with unit norm scaled by `gain`, giving the collapse mask of its `b` blocks.
+pub fn alg_unquant(x: &mut [Sample], k: usize, spread: usize, b: usize, dec: &mut Decoder<'_>, gain: Sample) -> u32
+    requires { (2 ≤ length x.old) × (length x.old ≤ 176) × (0 < b) × (b ≤ 16) }
+    ensures { length x.new ≡ length x.old }
+{
+    let mut iy = [0i32; MAX_BAND];
+    let iy = iy.split_at_mut(x.len()).0;
+    let ryy = decode_pulses(iy, k, dec);
+    normalise_residual(iy, x, ryy, gain);
+    exp_rotation(x, true, b, k, spread);
+    extract_collapse_mask(iy, b)
+}
+
+/// Encodes `x` as its nearest codeword of `k` pulses, giving the collapse mask of its `b` blocks. With `resynth`, `x`
+/// becomes the decoded codeword scaled to `gain`, as the decoder sees it.
+pub fn alg_quant(
+    x: &mut [Sample],
+    k: usize,
+    spread: usize,
+    b: usize,
+    enc: &mut Writer<'_>,
+    gain: Sample,
+    resynth: bool,
+) -> u32
+    requires { (2 ≤ length x.old) × (length x.old ≤ 176) × (0 < b) × (b ≤ 16) }
+    ensures { length x.new ≡ length x.old }
+{
+    let mut iy = [0i32; MAX_BAND];
+    let iy = iy.split_at_mut(x.len()).0;
+    exp_rotation(x, false, b, k, spread);
+    let yy = pvq_search(x, iy, k);
+    let collapse_mask = extract_collapse_mask(iy, b);
+    encode_pulses(iy, k, enc);
+    if resynth {
+        normalise_residual(iy, x, yy, gain);
+        exp_rotation(x, true, b, k, spread);
+    }
+    collapse_mask
+}
+
+/// Scales the integer codeword `iy`, of squared norm `ryy`, into `x` with norm `gain`.
+fn normalise_residual(iy: &[i32], x: &mut [Sample], ryy: Sample, gain: Sample)
+    requires { length iy.now ≡ length x.old }
+    ensures { length x.new ≡ length x.old }
+{
+    let g = rsqrt(ryy) * gain;
+    for i in 0..x.len() {
+        x[i] = real(iy[i]) * g;
+    }
+}
+
+/// Finds the codeword of `k` pulses in `iy` nearest `x` in angle, giving its squared norm. `x` is left holding its
+/// absolute values.
+pub fn pvq_search(x: &mut [Sample], iy: &mut [i32], k: usize) -> Sample
+    requires { (2 ≤ length x.old) × (length x.old ≤ 176) × (length iy.old ≡ length x.old) }
+    ensures { (length x.new ≡ length x.old) × (length iy.new ≡ length iy.old) }
+{
+    let n = x.len();
+    let mut y = [ZERO; MAX_BAND];
+    let y = y.split_at_mut(n).0;
+    let mut signx = [false; MAX_BAND];
+    // Get rid of the sign.
+    for j in 0..n {
+        signx[j] = x[j] < ZERO;
+        x[j] = x[j].abs();
+        iy[j] = 0;
+    }
+    let mut xy = ZERO;
+    let mut yy = ZERO;
+    let k = (k & 0xffff) as i32;
+    let mut pulses_left = k;
+
+    // Pre-search by projecting onto the pyramid.
+    if k > (n >> 1) as i32 {
+        let mut sum = ZERO;
+        for j in 0..n {
+            sum += x[j];
+        }
+        // As libopus has it, so that infinities and NaNs (64 approximating infinity) also fall back to a single pulse
+        // at 0 rather than allocating too many.
+        if !(sum > f(1e-15) && sum < f(64.0)) {
+            x.fill(ZERO);
+            x[0] = ONE;
+            sum = ONE;
+        }
+        // K plus less than one can never yield more than K pulses.
+        let rcp = (real(k) + f(0.8)) * (ONE / sum);
+        for j in 0..n {
+            let pulses = floor_int(rcp * x[j]);
+            let size = real(pulses);
+            iy[j] = pulses;
+            yy += size * size;
+            xy += x[j] * size;
+            y[j] = size * f(2.0);
+            pulses_left = pulses_left.wrapping_sub(pulses);
+        }
+    }
+
+    // This should never happen, but just in case (as on silence) fill the first bin.
+    if pulses_left > n as i32 + 3 {
+        let tmp = real(pulses_left);
+        yy += tmp * tmp;
+        yy += tmp * y[0];
+        iy[0] = iy[0].wrapping_add(pulses_left);
+        pulses_left = 0;
+    }
+
+    let yy = place_pulses(x, y, iy, xy, yy, pulses_left);
+
+    // Put the original sign back, without a branch on each sign.
+    for j in 0..n {
+        let flip = if signx[j] { -1 } else { 0 };
+        iy[j] = (iy[j] ^ flip).wrapping_sub(flip);
+    }
+    yy
+}
+
+/// Positions tested at once.
+const LANES: usize = 8;
+
+/// Whether any of eight positions from `start` beats the best score so far.
+#[inline(always)]
+fn beats(x: &[Sample; LANES], y: &[Sample; LANES], xy: Sample, yy: Sample, num: Sample, den: Sample) -> bool {
+    let mut any = false;
+    for lane in 0..LANES {
+        let rxy = xy + x[lane];
+        any |= den * (rxy * rxy) > (yy + y[lane]) * num;
+    }
+    any
+}
+
+/// Adds `pulses` pulses to the codeword `iy`, one at a time where each most improves its correlation `xy` with `x`
+/// against its energy `yy`, giving the final energy. `y` holds twice each pulse.
+///
+/// Each pulse's search tests blocks of positions at once against the best so far, and scans a block in order only when
+/// one beats it, so it picks what the scan in order does.
+pub fn place_pulses(x: &[Sample], y: &mut [Sample], iy: &mut [i32], xy: Sample, yy: Sample, pulses: i32) -> Sample
+    requires { (0 < length x.now) × (length y.old ≡ length x.now) × (length iy.old ≡ length x.now) }
+    ensures { (length y.new ≡ length y.old) × (length iy.new ≡ length iy.old) }
+{
+    let mut xy = xy;
+    let mut yy = yy;
+    let n = x.len();
+    for _ in 0..pulses {
+        // The squared magnitude term gets added anyway, so add it outside the loop.
+        yy += ONE;
+        // Maximize Rxy/sqrt(Ryy), comparing without division.
+        let rxy = xy + x[0];
+        let mut best_num = rxy * rxy;
+        let mut best_den = yy + y[0];
+        let mut best_id = 0;
+        for block in 0..(n + 6) / LANES {
+            let start = 1 + block * LANES;
+            if start + LANES <= n {
+                let xs = core::slice::copy_chunk_at::<Sample, LANES>(x, start);
+                let ys = core::slice::copy_chunk_at::<Sample, LANES>(y, start);
+                // A block where no position beats the best so far leaves it as the scan in order does.
+                if !beats(&xs, &ys, xy, yy, best_num, best_den) {
+                    continue;
+                }
+            }
+            for j in start..(start + LANES).min(n) {
+                let rxy = xy + x[j];
+                let num = rxy * rxy;
+                let den = yy + y[j];
+                if best_den * num > den * best_num {
+                    best_den = den;
+                    best_num = num;
+                    best_id = j;
+                }
+            }
+        }
+        let best_id = best_id.min(n - 1);
+        xy += x[best_id];
+        yy += y[best_id];
+        y[best_id] += f(2.0);
+        iy[best_id] = iy[best_id].wrapping_add(1);
+    }
+    yy
+}
+
+/// The angle between the mid and side of `x` and `y` (or between `x` and `y` themselves when not `stereo`), with a
+/// quarter turn at 2^30.
+pub fn stereo_itheta(x: &[Sample], y: &[Sample], stereo: bool) -> i32
+    requires { length x.now ≡ length y.now }
+{
+    let mut emid = ZERO;
+    let mut eside = ZERO;
+    if stereo {
+        for i in 0..x.len() {
+            let m = x[i] + y[i];
+            let s = x[i] - y[i];
+            emid += m * m;
+            eside += s * s;
+        }
+    } else {
+        emid = inner_prod(x, x);
+        eside = inner_prod(y, y);
+    }
+    floor_int(f(0.5) + f(65536.0) * f(16384.0) * atan2p_norm(sqrt(eside), sqrt(emid)))
+}
+
+/// Scales `x` to norm `gain`.
+pub fn renormalise(x: &mut [Sample], gain: Sample)
+    ensures { length x.new ≡ length x.old }
+{
+    let e = f(1e-15) + inner_prod(x, x);
+    let g = rsqrt(e) * gain;
+    for i in 0..x.len() {
+        x[i] *= g;
+    }
+}

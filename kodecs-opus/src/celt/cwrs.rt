@@ -1,0 +1,174 @@
+//! Coding PVQ codewords by their combinatorial index, from libopus's celt/cwrs.c. See LICENSE.
+//! Copyright (c) 2007-2008 CSIRO, 2007-2009 Xiph.Org Foundation, and 2007-2009 Timothy B. Terriberry.
+
+use super::coder::Writer;
+use crate::decoder::Decoder;
+use crate::float::{Sample, ZERO, real};
+
+/// Rows of U(N, K) that pulse caches can reach: a band's K never exceeds 14 once N > 14.
+const ROWS: usize = 15;
+/// The widest split band in the standard mode.
+const COLUMNS: usize = 177;
+
+/// U(N, K), the number of PVQ codewords of N dimensions and K pulses whose first coordinate is nonzero (plus one at
+/// N = K = 0). Entries past `u32` saturate, and no valid band reads them.
+static U: [[u32; COLUMNS]; ROWS] = counts();
+
+const fn counts() -> [[u32; COLUMNS]; ROWS] {
+    let mut table = [[0u32; COLUMNS]; ROWS];
+    table[0][0] = 1;
+    for n in 1..ROWS {
+        for k in 1..COLUMNS {
+            table[n][k] = table[n - 1][k].saturating_add(table[n][k - 1]).saturating_add(table[n - 1][k - 1]);
+        }
+    }
+    table
+}
+
+/// U(n, k), whose smaller argument is `n`.
+#[inline(always)]
+fn row(n: usize, k: usize) -> u32 {
+    U[n.min(ROWS - 1)][k.min(COLUMNS - 1)]
+}
+
+/// U(n, k) for any order of its symmetric arguments.
+#[inline]
+fn u(n: usize, k: usize) -> u32 {
+    row(n.min(k), n.max(k))
+}
+
+/// V(n, k), the number of PVQ codewords of `n` dimensions and `k` pulses.
+fn v(n: usize, k: usize) -> u32 {
+    u(n, k).wrapping_add(u(n, k.saturating_add(1)))
+}
+
+/// Encodes the codeword `y`, which holds `k` pulses.
+pub fn encode_pulses(y: &[i32], k: usize, enc: &mut Writer<'_>)
+    requires { 2 ≤ length y.now }
+{
+    enc.uint(icwrs(y), v(y.len(), k));
+}
+
+/// The index of codeword `y` among those of its dimensions and pulses.
+fn icwrs(y: &[i32]) -> u32
+    requires { 2 ≤ length y.now }
+{
+    let n = y.len();
+    let last = y[n - 1];
+    let mut index: u32 = if last < 0 { 1 } else { 0 };
+    let mut k = last.unsigned_abs();
+    for before in 2..n + 1 {
+        let y = y[n - before];
+        index = index.wrapping_add(u(before, k as usize));
+        k = k.wrapping_add(y.unsigned_abs());
+        if y < 0 {
+            index = index.wrapping_add(u(before, (k as usize).saturating_add(1)));
+        }
+    }
+    index
+}
+
+/// Decodes `y.len()` coordinates holding `k` pulses, giving their squared norm.
+pub fn decode_pulses(y: &mut [i32], k: usize, dec: &mut Decoder<'_>) -> Sample
+    requires { (2 ≤ length y.old) × (length y.old ≤ 176) }
+    ensures { length y.new ≡ length y.old }
+{
+    let index = dec.uint(v(y.len(), k)).unwrap_or(0);
+    cwrsi(y, (k & 0xffff) as u32, index)
+}
+
+/// The largest K below `k` whose U(K, n) isn't above `index`, and that U.
+#[inline]
+fn below(n: usize, k: u32, index: u32) -> (u32, u32)
+    requires { k < 65536 }
+    ensures { result.0 ≤ k }
+{
+    for fewer in 1..k + 1 {
+        let p = row((k - fewer) as usize, n);
+        if p <= index {
+            return (k - fewer, p);
+        }
+    }
+    (0, 0)
+}
+
+/// As [`below`], from `k` itself down and along row `n`.
+#[inline]
+fn along(n: usize, k: u32, index: u32) -> (u32, u32)
+    ensures { result.0 ≤ k }
+{
+    for fewer in 0..k {
+        let p = row(n, (k - fewer) as usize);
+        if p <= index {
+            return (k - fewer, p);
+        }
+    }
+    (0, row(n, 0))
+}
+
+/// The codeword at `index` among those of `y.len()` dimensions and `k` pulses.
+fn cwrsi(y: &mut [i32], k: u32, index: u32) -> Sample
+    requires { (2 ≤ length y.old) × (k < 65536) }
+    ensures { length y.new ≡ length y.old }
+{
+    let mut k = k;
+    let mut index = index;
+    let mut yy = ZERO;
+    let len = y.len();
+    for pos in 0..len - 2 {
+        let n = len - pos;
+        k = k.min(0xffff);
+        let before = k;
+        let negative;
+        let p;
+        if k as usize >= n {
+            // Lots of pulses.
+            let whole = row(n, k as usize + 1);
+            negative = index >= whole;
+            if negative {
+                index -= whole;
+            }
+            (k, p) = if row(n, n) > index { below(n, (n & 0xffff) as u32, index) } else { along(n, k, index) };
+        } else {
+            // Lots of dimensions.
+            let least = row(k as usize, n);
+            let whole = row(k as usize + 1, n);
+            if least <= index && index < whole {
+                index -= least;
+                y[pos] = 0;
+                continue;
+            }
+            negative = index >= whole;
+            if negative {
+                index -= whole;
+            }
+            (k, p) = below(n, k, index);
+        }
+        index = index.wrapping_sub(p);
+        yy += emit(&mut y[pos], before.wrapping_sub(k), negative);
+    }
+
+    // Two dimensions left.
+    let whole = k.wrapping_mul(2).wrapping_add(1);
+    let negative = index >= whole;
+    if negative {
+        index -= whole;
+    }
+    let before = k;
+    k = index.wrapping_add(1) >> 1;
+    if k != 0 {
+        index = index.wrapping_sub(2 * k - 1);
+    }
+    yy += emit(&mut y[len - 2], before.wrapping_sub(k), negative);
+    // One dimension left.
+    yy += emit(&mut y[len - 1], k, index != 0);
+    yy
+}
+
+/// Writes a coordinate of `size` pulses, and gives its square.
+#[inline]
+fn emit(to: &mut i32, size: u32, negative: bool) -> Sample {
+    let size = size.cast_signed();
+    *to = if negative { size.wrapping_neg() } else { size };
+    real(size) * real(size)
+}

@@ -1,0 +1,229 @@
+//! The mixed-radix FFT under the MDCT, from libopus 1.6.1's celt/kiss_fft.c. See LICENSE.
+//! Copyright (c) 2003-2004 Mark Borgerding, 2005-2007 Xiph.Org Foundation, and 2008 Gregory Maxwell.
+
+use super::tables::{BITREV120, BITREV240, BITREV480, BITREV60, FFT_TWIDDLES};
+use crate::float::{Sample, ZERO, f};
+use crate::silk::part_mut;
+
+/// A complex sample.
+#[derive(Clone, Copy, Drop)]
+pub struct Cpx {
+    pub r: Sample,
+    pub i: Sample,
+}
+
+pub const NONE: Cpx = Cpx { r: ZERO, i: ZERO };
+
+impl Cpx {
+    #[inline(always)]
+    fn add(self, other: Cpx) -> Cpx {
+        Cpx { r: self.r + other.r, i: self.i + other.i }
+    }
+
+    #[inline(always)]
+    fn sub(self, other: Cpx) -> Cpx {
+        Cpx { r: self.r - other.r, i: self.i - other.i }
+    }
+
+    #[inline(always)]
+    fn mul(self, other: Cpx) -> Cpx {
+        Cpx { r: self.r * other.r - self.i * other.i, i: self.r * other.i + self.i * other.r }
+    }
+}
+
+/// `e^(-2 pi i index / 480)`, which every size shares.
+#[inline(always)]
+fn twiddle(index: usize) -> Cpx
+    requires { index < 480 }
+{
+    let [r, i] = FFT_TWIDDLES[index];
+    Cpx { r: f(r), i: f(i) }
+}
+
+/// libopus's `opus_fft` at its longest: the forward transform of `input`, scaled by 1/480.
+pub fn fft480(input: &[Cpx; 480], output: &mut [Cpx; 480]) {
+    let scale = f(0.0020833334);
+    for i in 0..480 {
+        let x = input[i];
+        output[(BITREV480[i] as usize).min(479)] = Cpx { r: x.r * scale, i: x.i * scale };
+    }
+    fft_impl(output);
+}
+
+/// Where each point of a transform of 480, 240, 120, or 60 goes before it.
+pub fn bitrev(points: usize) -> &'static [u16]
+    requires { points ≤ 480 }
+    ensures { (points ≡ 480) ⊎ (points ≡ 240) ⊎ (points ≡ 120) ⊎ (points ≡ 60) → length result.now ≡ points }
+{
+    match points {
+        480 => &BITREV480,
+        240 => &BITREV240,
+        120 => &BITREV120,
+        _ => &BITREV60,
+    }
+}
+
+/// Transforms the 480, 240, 120, or 60 points of `data`, already in bit-reversed order, in place and unnormalized.
+pub fn fft_impl(data: &mut [Cpx])
+    ensures { length data.new ≡ length data.old }
+{
+    match data.len() {
+        480 => {
+            bfly4_first(data);
+            bfly2(data);
+            bfly4(data, 15, 8, 15);
+            bfly3(data, 5, 32, 5);
+            bfly5(data, 1, 96);
+        }
+        240 => {
+            bfly4_first(data);
+            bfly4(data, 30, 4, 15);
+            bfly3(data, 10, 16, 5);
+            bfly5(data, 2, 48);
+        }
+        120 => {
+            bfly4_first(data);
+            bfly2(data);
+            bfly3(data, 20, 8, 5);
+            bfly5(data, 4, 24);
+        }
+        60 => {
+            bfly4_first(data);
+            bfly3(data, 40, 4, 5);
+            bfly5(data, 8, 12);
+        }
+        _ => {}
+    }
+}
+
+/// The radix-2 stage, which always follows the first of radix 4.
+fn bfly2(data: &mut [Cpx])
+    ensures { length data.new ≡ length data.old }
+{
+    let tw = f(0.7071067812);
+    for block in 0..data.len() / 8 {
+        let it: &mut [Cpx; 8] = core::slice::chunk_at_mut::<Cpx, 8>(data, block * 8);
+        let t = it[4];
+        it[4] = it[0].sub(t);
+        it[0] = it[0].add(t);
+        let t = Cpx { r: (it[5].r + it[5].i) * tw, i: (it[5].i - it[5].r) * tw };
+        it[5] = it[1].sub(t);
+        it[1] = it[1].add(t);
+        let t = Cpx { r: it[6].i, i: -it[6].r };
+        it[6] = it[2].sub(t);
+        it[2] = it[2].add(t);
+        let t = Cpx { r: (it[7].i - it[7].r) * tw, i: -(it[7].i + it[7].r) * tw };
+        it[7] = it[3].sub(t);
+        it[3] = it[3].add(t);
+    }
+}
+
+/// The first stage, whose twiddles are all 1.
+fn bfly4_first(data: &mut [Cpx])
+    ensures { length data.new ≡ length data.old }
+{
+    for block in 0..data.len() / 4 {
+        let it: &mut [Cpx; 4] = core::slice::chunk_at_mut::<Cpx, 4>(data, block * 4);
+        let scratch0 = it[0].sub(it[2]);
+        it[0] = it[0].add(it[2]);
+        let scratch1 = it[1].add(it[3]);
+        it[2] = it[0].sub(scratch1);
+        it[0] = it[0].add(scratch1);
+        let scratch1 = it[1].sub(it[3]);
+        it[1] = Cpx { r: scratch0.r + scratch1.i, i: scratch0.i - scratch1.r };
+        it[3] = Cpx { r: scratch0.r - scratch1.i, i: scratch0.i + scratch1.r };
+    }
+}
+
+/// `n` butterflies of radix 4 over `m` points each, whose twiddles are `stride` apart.
+fn bfly4(data: &mut [Cpx], stride: usize, m: usize, n: usize)
+    requires { (length data.old ≡ n * (4 * m)) × (4 * m * stride ≤ 480) × (0 < m) }
+    ensures { length data.new ≡ length data.old }
+{
+    for block in 0..n {
+        let (a, rest) = part_mut(data, block * (4 * m), block * (4 * m) + 4 * m).split_at_mut(m);
+        let (b, rest) = rest.split_at_mut(m);
+        let (c, e) = rest.split_at_mut(m);
+        for k in 0..m {
+            let scratch0 = b[k].mul(twiddle(k * stride));
+            let scratch1 = c[k].mul(twiddle(2 * (k * stride)));
+            let scratch2 = e[k].mul(twiddle(3 * (k * stride)));
+            let scratch5 = a[k].sub(scratch1);
+            let sum = a[k].add(scratch1);
+            let scratch3 = scratch0.add(scratch2);
+            let scratch4 = scratch0.sub(scratch2);
+            c[k] = sum.sub(scratch3);
+            a[k] = sum.add(scratch3);
+            b[k] = Cpx { r: scratch5.r + scratch4.i, i: scratch5.i - scratch4.r };
+            e[k] = Cpx { r: scratch5.r - scratch4.i, i: scratch5.i + scratch4.r };
+        }
+    }
+}
+
+/// As [`bfly4`], of radix 3.
+fn bfly3(data: &mut [Cpx], stride: usize, m: usize, n: usize)
+    requires { (length data.old ≡ n * (3 * m)) × (3 * m * stride ≤ 480) × (0 < m) }
+    ensures { length data.new ≡ length data.old }
+{
+    let epi3 = twiddle(stride * m % 480).i;
+    for block in 0..n {
+        let (a, rest) = part_mut(data, block * (3 * m), block * (3 * m) + 3 * m).split_at_mut(m);
+        let (b, c) = rest.split_at_mut(m);
+        for k in 0..m {
+            let scratch1 = b[k].mul(twiddle(k * stride));
+            let scratch2 = c[k].mul(twiddle(2 * (k * stride)));
+            let scratch3 = scratch1.add(scratch2);
+            let scratch0 = scratch1.sub(scratch2);
+            let mid = Cpx { r: a[k].r - scratch3.r * f(0.5), i: a[k].i - scratch3.i * f(0.5) };
+            let turn = Cpx { r: scratch0.r * epi3, i: scratch0.i * epi3 };
+            a[k] = a[k].add(scratch3);
+            c[k] = Cpx { r: mid.r + turn.i, i: mid.i - turn.r };
+            b[k] = Cpx { r: mid.r - turn.i, i: mid.i + turn.r };
+        }
+    }
+}
+
+/// The last stage, one butterfly of radix 5 over `m` points.
+fn bfly5(data: &mut [Cpx], stride: usize, m: usize)
+    requires { (length data.old ≡ 5 * m) × (5 * m * stride ≡ 480) × (0 < m) }
+    ensures { length data.new ≡ length data.old }
+{
+    let ya = twiddle(96);
+    let yb = twiddle(192);
+    let (x0, rest) = data.split_at_mut(m);
+    let (x1, rest) = rest.split_at_mut(m);
+    let (x2, rest) = rest.split_at_mut(m);
+    let (x3, x4) = rest.split_at_mut(m);
+    for u in 0..m {
+        let scratch0 = x0[u];
+        let scratch1 = x1[u].mul(twiddle(u * stride));
+        let scratch2 = x2[u].mul(twiddle(2 * (u * stride)));
+        let scratch3 = x3[u].mul(twiddle(3 * (u * stride)));
+        let scratch4 = x4[u].mul(twiddle(4 * (u * stride)));
+        let scratch7 = scratch1.add(scratch4);
+        let scratch10 = scratch1.sub(scratch4);
+        let scratch8 = scratch2.add(scratch3);
+        let scratch9 = scratch2.sub(scratch3);
+        x0[u] = Cpx { r: scratch0.r + (scratch7.r + scratch8.r), i: scratch0.i + (scratch7.i + scratch8.i) };
+        let scratch5 = Cpx {
+            r: scratch0.r + (scratch7.r * ya.r + scratch8.r * yb.r),
+            i: scratch0.i + (scratch7.i * ya.r + scratch8.i * yb.r),
+        };
+        let scratch6 = Cpx {
+            r: scratch10.i * ya.i + scratch9.i * yb.i,
+            i: -(scratch10.r * ya.i + scratch9.r * yb.i),
+        };
+        x1[u] = scratch5.sub(scratch6);
+        x4[u] = scratch5.add(scratch6);
+        let scratch11 = Cpx {
+            r: scratch0.r + (scratch7.r * yb.r + scratch8.r * ya.r),
+            i: scratch0.i + (scratch7.i * yb.r + scratch8.i * ya.r),
+        };
+        let scratch12 = Cpx {
+            r: scratch9.i * ya.i - scratch10.i * yb.i,
+            i: scratch10.r * yb.i - scratch9.r * ya.i,
+        };
+        x2[u] = scratch11.add(scratch12);
+        x3[u] = scratch11.sub(scratch12);
+    }
+}

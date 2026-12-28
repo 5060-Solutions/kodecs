@@ -1,0 +1,87 @@
+//! Codec kernels by themselves, for benchmarks and tests. Each checks what the codec proves of its arguments.
+
+use crate::celt::fft::{Cpx, NONE, fft480};
+use crate::celt::{mdct, vq};
+use crate::float::{Sample, ZERO, floor_int};
+use crate::opus::mlp::gemm_accum;
+use crate::opus::weights::LAYER1_WEIGHTS;
+use crate::silk::encoder::dsp;
+use crate::silk::part_mut;
+
+/// What CELT's transforms of a 20 ms frame work on.
+#[derive(Drop)]
+pub struct Transforms {
+    /// The frame, after the overlap.
+    input: [Sample; 1080],
+    out: [Sample; 1080],
+    points: [Cpx; 480],
+    scratch: [Cpx; 480],
+}
+
+/// The transforms of these samples, as far as there are any.
+pub fn transforms(samples: &[Sample]) -> Transforms {
+    let mut input = [ZERO; 1080];
+    let mut points = [NONE; 480];
+    for i in 0..samples.len().min(1080) {
+        input[i] = samples[i];
+    }
+    for i in 0..480 {
+        points[i] = Cpx { r: input[2 * i], i: input[2 * i + 1] };
+    }
+    Transforms { input, out: [ZERO; 1080], points, scratch: [NONE; 480] }
+}
+
+impl Transforms {
+    /// The forward MDCT, giving a middle coefficient.
+    pub fn mdct_forward(&mut self) -> Sample {
+        mdct::forward(&self.input, &mut self.out, 0, 1, &mut self.scratch);
+        self.out[480]
+    }
+
+    /// The inverse MDCT with its overlap-add to silence, giving a middle sample.
+    pub fn mdct_backward(&mut self) -> Sample {
+        part_mut(&mut self.out, 0, 120).fill(ZERO);
+        mdct::backward(&self.input, 1, &mut self.out, 0, &mut self.scratch);
+        self.out[480]
+    }
+
+    /// The complex FFT inside them, giving a middle point's real part.
+    pub fn fft(&mut self) -> Sample {
+        fft480(&self.points, &mut self.scratch);
+        self.scratch[240].r
+    }
+}
+
+/// CELT's pitch correlation at each lag that `out` has. Does nothing if `y` is too short for one.
+pub fn pitch_xcorr(x: &[Sample], y: &[Sample], out: &mut [Sample]) {
+    if x.len() <= y.len() && out.len() <= y.len() - x.len() {
+        dsp::pitch_xcorr(x, y, out);
+    }
+}
+
+/// CELT's PVQ search for the `k` pulses in 2 to 176 bins nearest to `x`, and their energy.
+pub fn pvq_search(x: &mut [Sample], iy: &mut [i32], k: usize) -> Sample {
+    if x.len() < 2 || x.len() > 176 || iy.len() != x.len() {
+        return ZERO;
+    }
+    vq::pvq_search(x, iy, k)
+}
+
+/// The greedy end of that search, from no pulses on.
+pub fn place_pulses(x: &[Sample], y: &mut [Sample], iy: &mut [i32], k: i32) -> Sample {
+    if x.is_empty() || y.len() != x.len() || iy.len() != x.len() {
+        return ZERO;
+    }
+    vq::place_pulses(x, y, iy, ZERO, ZERO, k)
+}
+
+/// One input product of the tonality analysis's recurrent layer, added to `out`.
+pub fn gemm(out: [Sample; 24], x: [Sample; 32]) -> [Sample; 24] {
+    let mut out = out;
+    gemm_accum(&mut out, &LAYER1_WEIGHTS, 0, 72, &x);
+    out
+}
+
+pub fn floor_int_case(x: Sample) -> i32 {
+    floor_int(x)
+}

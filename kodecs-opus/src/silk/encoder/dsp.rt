@@ -6,76 +6,21 @@
 //!
 //! Every operation rounds as IEEE 754 says, in C's order, so the results are C's. A NaN only spreads.
 
-use std::num::MaybeNan;
-use std::num::casts::FloatCast;
-
 use super::MAX_SHAPE_LPC_ORDER;
+pub use crate::float::{Double, ONE, Sample, ZERO, d, f, float2int, max_float, min_float, narrow, real, truncate, wide};
 use crate::silk::fixed::sat16;
 use crate::silk::layout::Layout;
 use crate::silk::{LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR, part, part_mut};
 
-pub type Sample = MaybeNan<f32>;
-pub type Double = MaybeNan<f64>;
-
-pub const ZERO: Sample = Sample::new(0.0);
-pub const ONE: Sample = Sample::new(1.0);
 const NONE: Double = Double::new(0.0);
 
 /// `FIND_LPC_COND_FAC`: white noise added to Burg's correlations, relative to the energy.
 const FIND_LPC_COND_FAC: f32 = 1e-5;
 /// `LTP_CORR_INV_MAX`.
 const LTP_CORR_INV_MAX: f32 = 0.03;
-/// The smallest magnitude with no fractional bits: adding it to a smaller one rounds away the fraction.
-const INTEGRAL: Sample = Sample::new(8_388_608.0);
 
 /// Every subframe of a frame, each after the 16 samples before it.
 pub const MAX_LPC_INPUT: usize = MAX_FRAME_LENGTH + MAX_NB_SUBFR * MAX_LPC_ORDER;
-
-#[inline(always)]
-pub const fn f(value: f32) -> Sample {
-    Sample::new(value)
-}
-
-#[inline(always)]
-pub const fn d(value: f64) -> Double {
-    Double::new(value)
-}
-
-#[inline(always)]
-pub fn wide(value: Sample) -> Double {
-    value.cast()
-}
-
-/// Rounds to nearest, as C's cast does.
-#[inline(always)]
-pub fn narrow(value: Double) -> Sample {
-    value.cast()
-}
-
-/// Exact below 2^24.
-#[inline(always)]
-pub fn real(value: i32) -> Sample {
-    value.cast()
-}
-
-/// `silk_float2int`: round to nearest, ties to even, as `lrintf`.
-#[inline(always)]
-pub fn float2int(x: Sample) -> i32 {
-    let size = x.abs();
-    if size < INTEGRAL {
-        let rounded: i32 = ((size + INTEGRAL) - INTEGRAL).cast();
-        if x < ZERO { rounded.wrapping_neg() } else { rounded }
-    } else {
-        // Integral, infinite, or NaN, which `as` saturates or zeroes.
-        x.cast()
-    }
-}
-
-/// C's cast to an integer, saturating where that is undefined.
-#[inline(always)]
-pub fn truncate(x: Sample) -> i32 {
-    x.cast()
-}
 
 /// `silk_log2`: `3.32192809488736 * log10(x)`, in double precision, as a float.
 pub fn log2(x: Double) -> Sample {
@@ -217,18 +162,6 @@ pub fn warped_autocorrelation(input: &[Sample], order: usize, warping: Sample) -
 
 /// `silk_max_float`, on doubles.
 fn max_double(a: Double, b: Double) -> Double {
-    if a > b { a } else { b }
-}
-
-/// `silk_min_float`, C's conditional.
-#[inline(always)]
-pub fn min_float(a: Sample, b: Sample) -> Sample {
-    if a < b { a } else { b }
-}
-
-/// `silk_max_float`, C's conditional.
-#[inline(always)]
-pub fn max_float(a: Sample, b: Sample) -> Sample {
     if a > b { a } else { b }
 }
 

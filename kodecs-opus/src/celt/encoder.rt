@@ -1,0 +1,1071 @@
+//! The CELT frame encoder, from libopus's celt/celt_encoder.c. See LICENSE.
+//! Copyright (c) 2007-2008 CSIRO, 2007-2010 Xiph.Org Foundation, and 2008 Gregory Maxwell.
+
+pub mod analysis;
+pub mod prefilter;
+
+use super::bands::{
+    Coding, Spreading, compute_band_energies, normalise_bands, quant_all_bands, spreading_decision,
+};
+use super::coder::{Coder, Writer};
+use super::energy::{Coarse, amp2log2, quant_coarse, quant_finalise, quant_fine};
+use super::fft::Cpx;
+use super::math::ilog;
+use super::mdct::{Scratch, forward};
+use super::rate::{Choices, Frame, compute_allocation, init_caps};
+use super::tables::{PREEMPH, SPREAD_ICDF, TAPSET_ICDF, TF_SELECT_TABLE, TRIM_ICDF};
+use super::{
+    BANDS, Bits, Energies, MAX_FRAME, MAX_FRAME_BYTES, MAX_LM, MAX_PERIOD, OVERLAP, SHORT_MDCT_SIZE,
+    SPREAD_AGGRESSIVE, SPREAD_NONE, SPREAD_NORMAL, band_width, w, whole,
+};
+use crate::float::{ONE, Sample, ZERO, count, d, f, max_float, min_float, real, truncate, wide};
+use crate::silk::part;
+use analysis::{
+    Dynalloc, Vbr, alloc_trim_analysis, compute_vbr, dynalloc_analysis, intensity_decision,
+    patch_transient_decision, stereo_analysis, tf_analysis, tone_detect, transient_analysis,
+};
+use prefilter::{Pitch, Settings};
+use std::num::Wrapping;
+
+/// The bands the tonality analysis reports leakage for.
+pub const LEAK_BANDS: usize = 19;
+/// The most samples a frame transforms: its own and the overlap before them.
+pub const STRIDE: usize = MAX_FRAME + OVERLAP;
+/// Each channel's overlap from the last frame, then its frame.
+pub type Input = [[Sample; STRIDE]; 2];
+/// Each channel's spectrum.
+type Spectra = [[Sample; MAX_FRAME]; 2];
+
+/// The Opus layer's tonality analysis of a frame, which steers CELT's decisions.
+#[derive(Clone, Copy, Drop)]
+pub struct Analysis {
+    pub tonality: Sample,
+    pub tonality_slope: Sample,
+    pub activity: Sample,
+    /// The last band with signal worth coding.
+    pub bandwidth: usize,
+    /// How much of the pitch gain to keep, from 0 to 1.
+    pub max_pitch_ratio: Sample,
+    /// Each band's boost for leakage from its neighbors, in 1/64 of a log2 step.
+    pub leak_boost: [u8; LEAK_BANDS],
+}
+
+/// What SILK coded below a hybrid frame's CELT bands.
+#[derive(Clone, Copy, Drop)]
+pub struct SilkInfo {
+    /// SILK's signal type, 2 for voiced.
+    pub signal_type: i32,
+    /// SILK's quantization offset; tonal frames have small ones.
+    pub offset: i32,
+}
+
+/// The rate the encoder targets.
+#[derive(Clone, Copy, Drop)]
+pub enum Bitrate {
+    /// Fill each frame's buffer.
+    Max,
+    /// Bits per second.
+    Bits(i32),
+}
+
+/// What the Opus layer asks of the frames to come.
+#[derive(Clone, Copy, Drop)]
+pub struct CeltControl {
+    /// Channels to code, which can be one for stereo input.
+    pub stream_channels: usize,
+    /// The first band to code, as hybrid frames start above SILK's.
+    pub start: usize,
+    /// One past the last band to code, which limits the bandwidth.
+    pub end: usize,
+    pub bitrate: Bitrate,
+    pub vbr: bool,
+    /// Keep VBR within a bit reservoir of the bitrate.
+    pub constrained_vbr: bool,
+    /// No pitch prefilter.
+    pub disable_pf: bool,
+    /// Code every frame's energy without prediction.
+    pub force_intra: bool,
+    // libopus also takes 1 and 2, then reads before its band energies in dynamic allocation.
+    ghost in_mode: { (start < end) × (3 ≤ end) × (end ≤ 21) × (1 ≤ stream_channels) × (stream_channels ≤ 2) },
+}
+
+/// A CELT encoder for one or two channels in the standard 48 kHz mode.
+#[derive(Drop)]
+pub struct CeltEncoder {
+    channels: usize,
+    upsample: usize,
+    /// How hard to search for better coding, from 0 to 10.
+    pub complexity: usize,
+    /// Expected packet loss, in percent.
+    pub loss_rate: i32,
+    /// The input's resolution in bits, below which it counts as silence.
+    pub lsb_depth: i32,
+    pub disable_inv: bool,
+
+    // A reset clears everything below.
+    pub analysis: Option<Analysis>,
+    pub silk_info: SilkInfo,
+    rng: u32,
+    spread_decision: usize,
+    delayed_intra: Sample,
+    spreading: Spreading,
+    last_coded_bands: usize,
+    prefilter: Pitch,
+    consec_transient: usize,
+    preemph_mem: [Sample; 2],
+    vbr_reservoir: Bits,
+    vbr_drift: Bits,
+    vbr_offset: Bits,
+    vbr_count: usize,
+    overlap_max: Sample,
+    stereo_saving: Sample,
+    intensity: usize,
+    spec_avg: Sample,
+    /// The last overlap of each channel's pre-emphasized input.
+    in_mem: [[Sample; OVERLAP]; 2],
+    /// Each channel's input before the prefilter, for its pitch search and history.
+    prefilter_mem: [[Sample; MAX_PERIOD]; 2],
+    old_band_e: Energies,
+    old_log_e: Energies,
+    old_log_e2: Energies,
+    /// The last frame's fine energy quantization error, which biases the next.
+    energy_error: Energies,
+    ghost one_or_two: { (1 ≤ channels) × (channels ≤ 2) },
+    ghost at_a_rate: { (0 < upsample) × (upsample ≤ 6) },
+}
+
+fn silent() -> Energies {
+    [f(-28.0); 2 * BANDS]
+}
+
+fn first_spreading() -> Spreading {
+    Spreading { average: w(256), hf_average: w(0), tapset: 0 }
+}
+
+fn no_silk_info() -> SilkInfo {
+    SilkInfo { signal_type: 0, offset: 0 }
+}
+
+/// An encoder of one or two channels at 48 kHz over `upsample`.
+pub fn celt_encoder(channels: usize, upsample: usize) -> CeltEncoder
+    requires { (1 ≤ channels) × (channels ≤ 2) × (0 < upsample) × (upsample ≤ 6) }
+{
+    CeltEncoder {
+        channels,
+        upsample,
+        complexity: 5,
+        loss_rate: 0,
+        lsb_depth: 24,
+        disable_inv: false,
+        analysis: None,
+        silk_info: no_silk_info(),
+        rng: 0,
+        spread_decision: SPREAD_NORMAL,
+        delayed_intra: ONE,
+        spreading: first_spreading(),
+        last_coded_bands: 0,
+        prefilter: Pitch::none(),
+        consec_transient: 0,
+        preemph_mem: [ZERO; 2],
+        vbr_reservoir: w(0),
+        vbr_drift: w(0),
+        vbr_offset: w(0),
+        vbr_count: 0,
+        overlap_max: ZERO,
+        stereo_saving: ZERO,
+        intensity: 0,
+        spec_avg: ZERO,
+        in_mem: [[ZERO; OVERLAP]; 2],
+        prefilter_mem: [[ZERO; MAX_PERIOD]; 2],
+        old_band_e: [ZERO; 2 * BANDS],
+        old_log_e: silent(),
+        old_log_e2: silent(),
+        energy_error: [ZERO; 2 * BANDS],
+    }
+}
+
+/// `log2` of how many of the shortest frames `frame_size` samples take.
+fn frame_lm(frame_size: usize, upsample: usize) -> Option<usize>
+    requires { 0 < upsample }
+    ensures { (lm : _) → result ≡ Some lm → lm ≤ 3 }
+{
+    for lm in 0..4 {
+        if (SHORT_MDCT_SIZE << lm) / upsample == frame_size {
+            return Some(lm);
+        }
+    }
+    None
+}
+
+/// A frame's spectra and band energies.
+#[derive(Drop)]
+struct Spectrum {
+    freq: Spectra,
+    band_e: Energies,
+    band_log_e: Energies,
+}
+
+/// Which bands and transforms a frame has.
+#[derive(Clone, Copy, Drop)]
+struct Shape {
+    lm: usize,
+    end: usize,
+    /// The channels to code, of `channels` in the input.
+    coded: usize,
+    channels: usize,
+    upsample: usize,
+    ghost bounded: {
+        (lm ≤ 3) × (end ≤ 21) × (1 ≤ coded) × (coded ≤ 2) × (1 ≤ channels) × (channels ≤ 2) × (0 < upsample)
+    },
+}
+
+impl Spectrum {
+    /// Scales the bands of one channel to unit energy into `x`.
+    fn normalise(&self, x: &mut [Sample; MAX_FRAME], c: usize, end: usize, lm: usize)
+        requires { (c < 2) × (end ≤ 21) × (lm ≤ 3) }
+    {
+        normalise_bands(&self.freq[c], x, &self.band_e, c, end, lm);
+    }
+
+    fn new() -> Spectrum {
+        Spectrum { freq: [[ZERO; MAX_FRAME]; 2], band_e: [ZERO; 2 * BANDS], band_log_e: [ZERO; 2 * BANDS] }
+    }
+
+    /// Transforms `input` as one long MDCT, or as interleaved short ones, and measures its bands.
+    fn measure(&mut self, input: &Input, shape: Shape, short_blocks: bool) {
+        compute_mdcts(short_blocks, input, &mut self.freq, shape);
+        for c in 0..shape.coded {
+            compute_band_energies(&self.freq[c], &mut self.band_e, c, shape.end, shape.lm);
+        }
+        amp2log2(shape.end, shape.end, &self.band_e, &mut self.band_log_e, shape.coded);
+    }
+}
+
+/// Makes up for short blocks having less energy than long ones, by half a log2 step per LM.
+fn compensate(log_e: &mut Energies, shape: Shape) {
+    for c in 0..shape.coded {
+        for i in 0..shape.end {
+            log_e[c * BANDS + i] += f(0.5) * count(shape.lm);
+        }
+    }
+}
+
+/// The samples of input that `n` samples of each channel at 48 kHz come from.
+fn input_samples(channels: usize, n: usize, upsample: usize) -> usize
+    requires { (channels ≤ 2) × (n ≤ 960) × (0 < upsample) }
+    ensures { result ≤ 1920 }
+{
+    channels * n / upsample
+}
+
+/// A count of bytes, none if it is negative.
+#[inline]
+fn bytes(bits: Bits) -> usize {
+    bits.0.max(0) as usize
+}
+
+impl CeltEncoder {
+    /// The range coder's state after the last frame, as `OPUS_GET_FINAL_RANGE` reports it.
+    pub fn final_range(&self) -> u32 {
+        self.rng
+    }
+
+    /// Forgets all history.
+    pub fn reset(&mut self) {
+        self.analysis = None;
+        self.silk_info = no_silk_info();
+        self.rng = 0;
+        self.spread_decision = SPREAD_NORMAL;
+        self.delayed_intra = ONE;
+        self.spreading = first_spreading();
+        self.last_coded_bands = 0;
+        self.prefilter = Pitch::none();
+        self.consec_transient = 0;
+        self.preemph_mem = [ZERO; 2];
+        self.vbr_reservoir = w(0);
+        self.vbr_drift = w(0);
+        self.vbr_offset = w(0);
+        self.vbr_count = 0;
+        self.overlap_max = ZERO;
+        self.stereo_saving = ZERO;
+        self.intensity = 0;
+        self.spec_avg = ZERO;
+        for c in 0..2 {
+            self.in_mem[c].fill(ZERO);
+            self.prefilter_mem[c].fill(ZERO);
+        }
+        self.old_band_e = [ZERO; 2 * BANDS];
+        self.old_log_e = silent();
+        self.old_log_e2 = silent();
+        self.energy_error = [ZERO; 2 * BANDS];
+    }
+
+    /// Encodes `frame_size` samples per channel of interleaved `pcm` at the input rate into `enc`, after anything already
+    /// coded there, filling at most its buffer and 1275 bytes, and leaves it to be finished. Fails on a frame size that
+    /// CELT has not, and on less samples or room than it takes.
+    pub fn encode(
+        &mut self,
+        control: CeltControl,
+        pcm: &[Sample],
+        frame_size: usize,
+        enc: &mut Writer<'_>,
+    ) -> Result<(), ()> {
+        let Some(lm) = frame_lm(frame_size, self.upsample) else { return Err(()); };
+        if enc.len() < 2 || pcm.len() / self.channels < frame_size {
+            return Err(());
+        }
+        self.encode_frame(control, pcm, lm, enc);
+        Ok(())
+    }
+
+    fn encode_frame(&mut self, control: CeltControl, pcm: &[Sample], lm: usize, enc: &mut Writer<'_>)
+        requires { lm ≤ 3 }
+    {
+        let CeltControl { start, end, vbr, constrained_vbr, .. } = control;
+        let cc = self.channels;
+        let c = control.stream_channels.min(cc);
+        let ci = whole(c);
+        let hybrid = start != 0;
+        let upsample = self.upsample;
+        let shape = Shape { lm, end, coded: c, channels: cc, upsample };
+        let n = SHORT_MDCT_SIZE << lm;
+        if enc.len() > MAX_FRAME_BYTES {
+            enc.shrink(MAX_FRAME_BYTES);
+        }
+
+        let tell0_frac = w(enc.tell_frac());
+        let mut tell = w(enc.tell());
+        let nb_filled_bytes = (tell + w(4)) >> 3;
+        let mut nb_compressed_bytes = whole(enc.len());
+        let mut vbr_rate = w(0);
+        let mut effective_bytes = w(0);
+        match control.bitrate {
+            Bitrate::Bits(bitrate) if vbr => {
+                vbr_rate = w(bitrate) * w(6) / Wrapping((288000 / n) as i32) << 3;
+                effective_bytes = vbr_rate >> 6;
+            }
+            bitrate => {
+                if let Bitrate::Bits(bitrate) = bitrate {
+                    let mut tmp = w(bitrate) * whole(n);
+                    if tell > w(1) {
+                        tmp += tell * w(48000);
+                    }
+                    nb_compressed_bytes =
+                        w(2).max(nb_compressed_bytes.min((tmp + w(4 * 48000)) / Wrapping(8 * 48000)));
+                    enc.shrink(bytes(nb_compressed_bytes));
+                }
+                effective_bytes = nb_compressed_bytes - nb_filled_bytes;
+            }
+        }
+        let mut nb_available_bytes = nb_compressed_bytes - nb_filled_bytes;
+        let overhead = (w(40) * ci + w(20)) * (w(400 >> lm) - w(50));
+        let mut equiv_rate = ((nb_compressed_bytes * w(8 * 50)) << (3 - lm)) - overhead;
+        if let Bitrate::Bits(bitrate) = control.bitrate {
+            equiv_rate = equiv_rate.min(w(bitrate) - overhead);
+        }
+
+        // The most constrained VBR allows, set up front so bust prevention triggers right.
+        if vbr_rate > w(0) && constrained_vbr {
+            let vbr_bound = vbr_rate;
+            // At least two bytes for an empty encoder, but none for hybrid.
+            let max_allowed = (if tell.0 == 1 { w(2) } else { w(0) })
+                .max((vbr_rate + vbr_bound - self.vbr_reservoir) >> 6)
+                .min(nb_available_bytes);
+            if max_allowed < nb_available_bytes {
+                nb_compressed_bytes = nb_filled_bytes + max_allowed;
+                nb_available_bytes = max_allowed;
+                enc.shrink(bytes(nb_compressed_bytes));
+            }
+        }
+        let mut total_bits = nb_compressed_bytes << 3;
+
+        // Each channel's overlap from the last frame, then this frame, pre-emphasized.
+        let mut input: Input = [[ZERO; STRIDE]; 2];
+        let lead = input_samples(c, n - OVERLAP, upsample).min(pcm.len());
+        let tail = (lead + input_samples(c, OVERLAP, upsample)).min(pcm.len());
+        let mut sample_max = max_float(self.overlap_max, max_abs(part(pcm, 0, lead)));
+        self.overlap_max = max_abs(part(pcm, lead, tail));
+        sample_max = max_float(sample_max, self.overlap_max);
+        let quietest = ONE / real(1i32.wrapping_shl(self.lsb_depth.cast_unsigned()));
+        let mut silence = sample_max <= quietest;
+        if tell.0 == 1 {
+            enc.bit_logp(silence, 15);
+        } else {
+            silence = false;
+        }
+        if silence {
+            // VBR needs no more than the minimum.
+            if vbr_rate > w(0) {
+                nb_compressed_bytes = nb_compressed_bytes.min(nb_filled_bytes + w(2));
+                effective_bytes = nb_compressed_bytes;
+                total_bits = nb_compressed_bytes << 3;
+                nb_available_bytes = w(2);
+                enc.shrink(bytes(nb_compressed_bytes));
+            }
+            // Pretend the remaining bits were filled with zeros, as the buffer is.
+            tell = nb_compressed_bytes << 3;
+            enc.skip_to_end();
+        }
+        for ch in 0..cc {
+            let (overlap, frame) = input[ch].split_at_mut(OVERLAP);
+            let clip = sample_max > f(65536.0);
+            self.preemph_mem[ch] =
+                preemphasis(pcm, ch, cc, frame.split_at_mut(n).0, upsample, self.preemph_mem[ch], clip);
+            overlap.copy_from_slice(part(&self.prefilter_mem[ch], MAX_PERIOD - OVERLAP, MAX_PERIOD));
+        }
+
+        let stride = n + OVERLAP;
+        let (tone_freq, toneishness) = tone_detect(&input, cc, stride);
+        let mut transient = false;
+        let mut weak_transient = false;
+        let mut tf_estimate = ZERO;
+        let mut tf_chan = 0;
+        if self.complexity >= 1 {
+            // Keep fricatives' energy stable at low hybrid bitrates, while still coding real transients on vowels (small
+            // SILK quantization offsets).
+            let allow_weak = hybrid && effective_bytes < w(15) && self.silk_info.signal_type != 2;
+            let found = transient_analysis(&input, stride, cc, allow_weak, tone_freq, toneishness);
+            transient = found.transient;
+            weak_transient = found.weak;
+            tf_estimate = found.tf_estimate;
+            tf_chan = found.tf_chan;
+        }
+        let toneishness = min_float(toneishness, ONE - tf_estimate);
+
+        // The pitch period and gain.
+        let enabled = nb_available_bytes > w(12) * ci
+            && !hybrid
+            && !silence
+            && tell + w(16) <= total_bits
+            && !control.disable_pf;
+        let tapset = self.spreading.tapset;
+        let settings = Settings {
+            tapset,
+            enabled,
+            tf_estimate,
+            available_bytes: nb_available_bytes,
+            tone_freq,
+            toneishness,
+        };
+        let pf = self.run_prefilter(&mut input, n, settings);
+        let tonal = match &self.analysis {
+            Some(analysis) => wide(analysis.tonality) > d(0.3),
+            None => true,
+        };
+        let (pitch, last_pitch) = (wide(count(pf.pitch)), wide(count(self.prefilter.period)));
+        let pitch_change = (pf.gain > f(0.4) || self.prefilter.gain > f(0.4))
+            && tonal
+            && (pitch > d(1.26) * last_pitch || pitch < d(0.79) * last_pitch);
+        if !pf.on {
+            if !hybrid && tell + w(16) <= total_bits {
+                enc.bit_logp(false, 1);
+            }
+        } else {
+            enc.bit_logp(true, 1);
+            let pitch = (pf.pitch & 0xffff) as u32 + 1;
+            let octave = ilog(pitch).saturating_sub(5).min(5);
+            enc.uint(octave, 6);
+            enc.bits(pitch.wrapping_sub(16 << octave), 4 + octave);
+            enc.bits(pf.qg, 3);
+            enc.icdf(tapset, &TAPSET_ICDF, 2);
+        }
+
+        let mut short_blocks = false;
+        let mut transient_got_disabled = false;
+        if lm > 0 && w(enc.tell()) + w(3) <= total_bits {
+            short_blocks = transient;
+        } else {
+            transient = false;
+            transient_got_disabled = true;
+        }
+
+        let mut spectrum = Spectrum::new();
+        // From complexity 8, take dynamic allocation's energies from a long MDCT even for short blocks.
+        let second_mdct = short_blocks && self.complexity >= 8;
+        let mut band_log_e2 = [ZERO; 2 * BANDS];
+        if second_mdct {
+            spectrum.measure(&input, shape, false);
+            band_log_e2 = spectrum.band_log_e;
+            compensate(&mut band_log_e2, shape);
+        }
+        spectrum.measure(&input, shape, short_blocks);
+        if cc == 2 && c == 1 {
+            tf_chan = 0;
+        }
+
+        let temporal_vbr = self.temporal_vbr(&spectrum.band_log_e, control, short_blocks, lm, c);
+        if !second_mdct {
+            band_log_e2 = spectrum.band_log_e;
+        }
+
+        // A last chance to catch a transient the time-domain analysis missed.
+        let room = lm > 0 && w(enc.tell()) + w(3) <= total_bits;
+        if room
+            && !transient
+            && self.complexity >= 5
+            && !hybrid
+            && patch_transient_decision(&spectrum.band_log_e, &self.old_band_e, start, end, c)
+        {
+            transient = true;
+            short_blocks = true;
+            spectrum.measure(&input, shape, true);
+            compensate(&mut band_log_e2, shape);
+            tf_estimate = f(0.2);
+        }
+        if room {
+            enc.bit_logp(transient, 3);
+        }
+
+        // Band normalization.
+        let mut x = [ZERO; MAX_FRAME];
+        let mut y = [ZERO; MAX_FRAME];
+        spectrum.normalise(&mut x, 0, end, lm);
+        if c == 2 {
+            spectrum.normalise(&mut y, 1, end, lm);
+        }
+        let Spectrum { band_e, mut band_log_e, .. } = spectrum;
+
+        let boosts = dynalloc_analysis(Dynalloc {
+            band_log_e: &band_log_e,
+            band_log_e2: &band_log_e2,
+            old_band_e: &self.old_band_e,
+            start,
+            end,
+            channels: c,
+            lsb_depth: self.lsb_depth,
+            transient,
+            vbr,
+            constrained_vbr,
+            lm,
+            effective_bytes,
+            analysis: &self.analysis,
+            tone_freq,
+            toneishness,
+        });
+        let mut tf_res = [transient; BANDS];
+        let mut tf_select = false;
+        if effective_bytes >= w(15) * ci && !hybrid && self.complexity >= 2 && toneishness < f(0.98) {
+            let lambda = w(80).max(w(20480) / Wrapping(effective_bytes.0.max(1)) + w(2));
+            let x = if tf_chan == 1 { &y } else { &x };
+            tf_select = tf_analysis(end, transient, &mut tf_res, lambda, x, lm, tf_estimate, &boosts.importance);
+        } else if hybrid && weak_transient {
+            // Time-frequency changes on a long window improve time resolution imperfectly, which keeps weak transients'
+            // energy from collapsing at low bitrates.
+            tf_res = [true; BANDS];
+        } else if hybrid && effective_bytes < w(15) && self.silk_info.signal_type != 2 {
+            // Low bitrate hybrid frames get 5 ms time resolution rather than 2.5.
+            tf_res = [false; BANDS];
+            tf_select = transient;
+        }
+
+        // Bias stable energies towards the last frame's quantization error, as a constant offset sounds better than
+        // fluctuation.
+        for ch in 0..c {
+            for i in start..end {
+                let b = i + ch * BANDS;
+                if (band_log_e[b] - self.old_band_e[b]).abs() < f(2.0) {
+                    band_log_e[b] -= f(0.25) * self.energy_error[b];
+                }
+            }
+        }
+        let mut error = [ZERO; 2 * BANDS];
+        let coarse = Coarse {
+            start,
+            end,
+            eff_end: end,
+            band_log_e: &band_log_e,
+            budget: total_bits.0,
+            channels: c,
+            lm,
+            available_bytes: nb_available_bytes.0,
+            force_intra: control.force_intra,
+            two_pass: self.complexity >= 4,
+            loss_rate: self.loss_rate,
+        };
+        quant_coarse(&coarse, &mut self.old_band_e, &mut error, &mut self.delayed_intra, enc);
+        let tf_res = tf_encode(start, end, transient, &tf_res, lm, tf_select, enc);
+
+        if w(enc.tell()) + w(4) <= total_bits {
+            self.spread_decision = if hybrid {
+                if self.complexity == 0 {
+                    SPREAD_NONE
+                } else if transient {
+                    SPREAD_NORMAL
+                } else {
+                    SPREAD_AGGRESSIVE
+                }
+            } else if short_blocks || self.complexity < 3 || nb_available_bytes < w(10) * ci {
+                if self.complexity == 0 { SPREAD_NONE } else { SPREAD_NORMAL }
+            } else {
+                spreading_decision(
+                    &x,
+                    &y,
+                    &mut self.spreading,
+                    self.spread_decision,
+                    pf.on && !short_blocks,
+                    end,
+                    c,
+                    lm,
+                    &boosts.spread_weight,
+                )
+            };
+            enc.icdf(self.spread_decision, &SPREAD_ICDF, 5);
+        } else {
+            self.spread_decision = SPREAD_NORMAL;
+        }
+
+        // Dynamic allocation boosts.
+        let cap = init_caps(lm, c);
+        let total_bits = total_bits << 3;
+        let (offsets, total_boost) = code_boosts(&boosts.offsets, &cap, shape, start, total_bits, enc);
+        let mut tell = w(enc.tell_frac());
+
+        let mut dual_stereo = false;
+        if c == 2 {
+            // 2.5 ms frames always use mid and side, short of a better analysis.
+            if lm != 0 {
+                dual_stereo = stereo_analysis(&x, &y, lm);
+            }
+            let intensity = intensity_decision(equiv_rate / Wrapping(1000), self.intensity);
+            self.intensity = intensity.max(start).min(end);
+        }
+
+        let mut alloc_trim = 5;
+        if tell + w(48) <= total_bits - total_boost {
+            if start > 0 {
+                self.stereo_saving = ZERO;
+            } else {
+                alloc_trim = alloc_trim_analysis(
+                    &x,
+                    &y,
+                    &band_log_e,
+                    end,
+                    lm,
+                    c,
+                    &self.analysis,
+                    &mut self.stereo_saving,
+                    tf_estimate,
+                    self.intensity,
+                    equiv_rate,
+                );
+            }
+            enc.icdf(alloc_trim, &TRIM_ICDF, 7);
+            tell = w(enc.tell_frac());
+        }
+
+        // Never shrink a VBR frame so much that the encoder runs out of bits; the two bytes of margin keep the decoder's
+        // bust prevention from triggering so far.
+        let mut min_allowed = ((tell + total_boost + w(63)) >> 6) + w(2);
+        // Leave hybrid frames the 37 bits a redundant frame's signalling needs, as a shorter packet would desynchronize
+        // the range decoder.
+        if hybrid {
+            min_allowed = min_allowed.max((tell0_frac + w(37 * 8) + total_boost + w(63)) >> 6);
+        }
+
+        if vbr_rate > w(0) {
+            // Never more than 510 kb/s, even for short frames, as the allocator can't use it.
+            nb_compressed_bytes = nb_compressed_bytes.min(whole(MAX_FRAME_BYTES >> (3 - lm)));
+            let mut base_target = if hybrid {
+                w(0).max(vbr_rate - ((w(9) * ci + w(4)) << 3))
+            } else {
+                vbr_rate - ((w(40) * ci + w(20)) << 3)
+            };
+            if constrained_vbr {
+                base_target += self.vbr_offset >> (3 - lm);
+            }
+            let target = if hybrid {
+                self.hybrid_target(base_target, tf_estimate, lm)
+            } else {
+                compute_vbr(Vbr {
+                    analysis: &self.analysis,
+                    base_target,
+                    lm,
+                    bitrate: equiv_rate,
+                    last_coded_bands: self.last_coded_bands,
+                    channels: c,
+                    intensity: self.intensity,
+                    constrained_vbr,
+                    stereo_saving: self.stereo_saving,
+                    tot_boost: boosts.tot_boost,
+                    tf_estimate,
+                    pitch_change,
+                    max_depth: boosts.max_depth,
+                    temporal_vbr,
+                })
+            };
+            // Add the space used so far.
+            let target = target + tell;
+            let available = nb_compressed_bytes.min(min_allowed.max((target + w(32)) >> 6));
+            let available = self.track_rate(target, available, vbr_rate, constrained_vbr, silence, lm);
+            nb_compressed_bytes = nb_compressed_bytes.min(available);
+            // Move the raw bits to the new end.
+            enc.shrink(bytes(nb_compressed_bytes));
+        }
+
+        // Bit allocation: the packet, less where we are, less a bit of safety.
+        let mut bits = (nb_compressed_bytes << 6) - w(enc.tell_frac()) - w(1);
+        let anti_collapse_rsv =
+            if transient && lm >= 2 && bits >= whole(lm + 2) << 3 { w(8) } else { w(0) };
+        bits -= anti_collapse_rsv;
+        let mut signal_bandwidth = end - 1;
+        if let Some(analysis) = &self.analysis {
+            let min_bandwidth = if equiv_rate < w(32000) * ci {
+                13
+            } else if equiv_rate < w(48000) * ci {
+                16
+            } else if equiv_rate < w(60000) * ci {
+                18
+            } else if equiv_rate < w(80000) * ci {
+                19
+            } else {
+                20
+            };
+            signal_bandwidth = analysis.bandwidth.max(min_bandwidth);
+        }
+        let choices = Choices {
+            prev_coded_bands: self.last_coded_bands,
+            signal_bandwidth,
+            intensity: self.intensity,
+            dual_stereo,
+        };
+        let frame = Frame { start, end, channels: c, lm };
+        let trim = (alloc_trim & 15) as i32;
+        let alloc = compute_allocation(frame, &offsets, &cap, trim, bits, choices, &mut Coder::Encode(enc));
+        self.intensity = alloc.intensity;
+        let last = self.last_coded_bands.min(BANDS);
+        self.last_coded_bands =
+            if last != 0 { (last + 1).min((last - 1).max(alloc.coded_bands)) } else { alloc.coded_bands };
+
+        quant_fine(start, end, &mut self.old_band_e, &mut error, &alloc.fine_quant, enc, c);
+
+        // Residual quantization.
+        let coding = Coding {
+            start,
+            end,
+            short_blocks,
+            spread: self.spread_decision,
+            tf_res: &tf_res,
+            total_bits: (nb_compressed_bytes << 6) - anti_collapse_rsv,
+            lm,
+            disable_inv: self.disable_inv,
+            channels: c,
+            band_e: &band_e,
+            complexity: self.complexity,
+        };
+        quant_all_bands(coding, &alloc, &mut x, &mut y, Coder::Encode(enc), &mut self.rng);
+
+        if anti_collapse_rsv > w(0) {
+            enc.bits(if self.consec_transient < 2 { 1 } else { 0 }, 1);
+        }
+        let left = (nb_compressed_bytes << 3) - w(enc.tell());
+        quant_finalise(
+            start,
+            end,
+            &mut self.old_band_e,
+            &mut error,
+            &alloc.fine_quant,
+            &alloc.fine_priority,
+            left,
+            enc,
+            c,
+        );
+        self.energy_error = [ZERO; 2 * BANDS];
+        for ch in 0..c {
+            for i in start..end {
+                let b = i + ch * BANDS;
+                self.energy_error[b] = max_float(f(-0.5), min_float(f(0.5), error[b]));
+            }
+        }
+        self.prefilter = Pitch { period: pf.pitch, gain: pf.gain, tapset };
+        self.keep_energies(start, end, c, silence, transient);
+        self.consec_transient =
+            if transient || transient_got_disabled { self.consec_transient.saturating_add(1) } else { 0 };
+        self.rng = enc.range();
+    }
+
+    /// How far the frame's spectral envelope is above the average, for temporal VBR.
+    fn temporal_vbr(&mut self, log_e: &Energies, control: CeltControl, short: bool, lm: usize, c: usize) -> Sample
+        requires { lm ≤ 3 }
+    {
+        let mut follow = f(-10.0);
+        let mut frame_avg = ZERO;
+        let offset = if short { f(0.5) * count(lm) } else { ZERO };
+        for i in control.start..control.end {
+            follow = max_float(follow - ONE, log_e[i] - offset);
+            if c == 2 {
+                follow = max_float(follow, log_e[i + BANDS] - offset);
+            }
+            frame_avg += follow;
+        }
+        frame_avg /= count(control.end - control.start);
+        let temporal_vbr = min_float(f(3.0), max_float(f(-1.5), frame_avg - self.spec_avg));
+        self.spec_avg += f(0.02) * temporal_vbr;
+        temporal_vbr
+    }
+
+    /// The VBR target of a hybrid frame's CELT layer.
+    fn hybrid_target(&self, base_target: Bits, tf_estimate: Sample, lm: usize) -> Bits
+        requires { lm ≤ 3 }
+    {
+        let mut target = base_target;
+        // Tonal frames (offset below 100) need more bits than noisy ones.
+        if self.silk_info.offset < 100 {
+            target += w(12 * 8) >> (3 - lm);
+        }
+        if self.silk_info.offset > 100 {
+            target -= w(18 * 8) >> (3 - lm);
+        }
+        // Boost transients and vowels with large temporal spikes.
+        target += w(truncate((tf_estimate - f(0.25)) * f(400.0)));
+        // Give strong transients enough bits to fold the first two bands rather than code noise.
+        if tf_estimate > f(0.7) { target.max(w(50 * 8)) } else { target }
+    }
+
+    /// Follows how far VBR frames miss their target, giving how many bytes to spend on this one of `available`.
+    fn track_rate(
+        &mut self,
+        target: Bits,
+        available: Bits,
+        vbr_rate: Bits,
+        constrained: bool,
+        silence: bool,
+        lm: usize,
+    ) -> Bits
+        requires { lm ≤ 3 }
+    {
+        // Silence doesn't adjust the drift, which would shoot the rate up after it, but it lets the reservoir refill,
+        // undershooting the target on mostly silent input.
+        let (delta, spent, available) =
+            if silence { (w(0), w(128), w(2)) } else { (target - vbr_rate, available << 6, available) };
+        let mut alpha = f(0.001);
+        if self.vbr_count < 970 {
+            self.vbr_count += 1;
+            alpha = ONE / count(self.vbr_count + 20);
+        }
+        if !constrained {
+            return available;
+        }
+        // Bits used beyond the allowance.
+        self.vbr_reservoir += spent - vbr_rate;
+        // The offset that reaches the target.
+        let miss = (delta << (3 - lm)) - self.vbr_offset - self.vbr_drift;
+        self.vbr_drift += w(truncate(alpha * real(miss.0)));
+        self.vbr_offset = -self.vbr_drift;
+        if self.vbr_reservoir >= w(0) {
+            return available;
+        }
+        // Under the minimum: raise the rate, unless coding silence.
+        let adjust = -self.vbr_reservoir / Wrapping(64);
+        self.vbr_reservoir = w(0);
+        if silence { available } else { available + adjust }
+    }
+
+    /// Keeps the frame's band energies for the next ones to predict from.
+    fn keep_energies(&mut self, start: usize, end: usize, c: usize, silence: bool, transient: bool)
+        requires { c ≤ 2 }
+    {
+        if silence {
+            for i in 0..c * BANDS {
+                self.old_band_e[i] = f(-28.0);
+            }
+        }
+        if self.channels == 2 && c == 1 {
+            for i in 0..BANDS {
+                self.old_band_e[BANDS + i] = self.old_band_e[i];
+            }
+        }
+        for b in 0..self.channels * BANDS {
+            if transient {
+                self.old_log_e[b] = min_float(self.old_log_e[b], self.old_band_e[b]);
+            } else {
+                self.old_log_e2[b] = self.old_log_e[b];
+                self.old_log_e[b] = self.old_band_e[b];
+            }
+        }
+        // In case start or end were to change.
+        for ch in 0..self.channels {
+            for i in 0..BANDS {
+                if i < start || i >= end {
+                    self.old_band_e[ch * BANDS + i] = ZERO;
+                    self.old_log_e[ch * BANDS + i] = f(-28.0);
+                    self.old_log_e2[ch * BANDS + i] = f(-28.0);
+                }
+            }
+        }
+    }
+}
+
+/// Codes each band's boost of so many quanta, as far as they fit, giving how many eighth bits each and all take.
+fn code_boosts(
+    wanted: &[Bits; BANDS],
+    cap: &[Bits; BANDS],
+    shape: Shape,
+    start: usize,
+    total_bits: Bits,
+    enc: &mut Writer<'_>,
+) -> ([Bits; BANDS], Bits) {
+    let mut offsets = [w(0); BANDS];
+    let mut dynalloc_logp = 6;
+    let mut total_boost = w(0);
+    let mut tell = w(enc.tell_frac());
+    for i in start..shape.end {
+        let width = whole(shape.coded * band_width(i)) << shape.lm;
+        // Six bits a boost, but no more than one bit and no less than an eighth per sample.
+        let quanta = (width << 3).min(w(48).max(width));
+        let mut loop_logp = dynalloc_logp;
+        let mut boost = w(0);
+        // Each boost has eight eighths of a bit at least, which bounds how many fit below the cap.
+        for j in 0..4096 {
+            if tell + (w(loop_logp) << 3) >= total_bits - total_boost || boost >= cap[i] {
+                break;
+            }
+            let flag = w(j) < wanted[i];
+            enc.bit_logp(flag, loop_logp.cast_unsigned());
+            tell = w(enc.tell_frac());
+            if !flag {
+                break;
+            }
+            boost += quanta;
+            total_boost += quanta;
+            loop_logp = 1;
+        }
+        // Make further boosts more likely.
+        if boost > w(0) {
+            dynalloc_logp = dynalloc_logp.wrapping_sub(1).max(2);
+        }
+        offsets[i] = boost;
+    }
+    (offsets, total_boost)
+}
+
+/// The largest magnitude in `x`.
+fn max_abs(x: &[Sample]) -> Sample {
+    let mut max = ZERO;
+    let mut min = ZERO;
+    for i in 0..x.len() {
+        max = max_float(max, x[i]);
+        min = min_float(min, x[i]);
+    }
+    max_float(max, -min)
+}
+
+/// Pre-emphasizes channel `ch` of the `cc` interleaved channels of `pcm` into `out`, scaled to CELT's signal range,
+/// inserting zeros to upsample and clipping when `clip`. Gives the filter's memory after `mem`.
+fn preemphasis(
+    pcm: &[Sample],
+    ch: usize,
+    cc: usize,
+    out: &mut [Sample],
+    upsample: usize,
+    mem: Sample,
+    clip: bool,
+) -> Sample
+    requires { (0 < upsample) × (0 < cc) × (ch < cc) }
+    ensures { length out.new ≡ length out.old }
+{
+    // The caller checked that there is a sample for each.
+    let samples = (out.len() / upsample).min(pcm.len() / cc);
+    if upsample != 1 {
+        out.fill(ZERO);
+    }
+    for i in 0..samples {
+        let mut sample = f(32768.0) * pcm[i * cc + ch];
+        if clip {
+            // Clip to avoid encoding non-portable files.
+            sample = max_float(f(-65536.0), min_float(f(65536.0), sample));
+        }
+        out[i * upsample] = sample;
+    }
+    let mut m = mem;
+    for i in 0..out.len() {
+        let sample = out[i];
+        out[i] = sample - m;
+        m = f(PREEMPH) * sample;
+    }
+    m
+}
+
+/// Windows and transforms each channel of `input` into `freq`, as one long MDCT or interleaved short ones, downmixing to
+/// the coded channels and scaling for upsampling.
+fn compute_mdcts(short_blocks: bool, input: &Input, freq: &mut Spectra, shape: Shape) {
+    let Shape { lm, coded, channels, upsample, .. } = shape;
+    let frame = SHORT_MDCT_SIZE << lm;
+    let mut scratch: Scratch = [Cpx { r: ZERO, i: ZERO }; 480];
+    for ch in 0..channels {
+        if short_blocks {
+            let blocks = 1 << lm;
+            for b in 0..blocks {
+                let input = input[ch].split_at(b * SHORT_MDCT_SIZE).1;
+                forward(input, freq[ch].split_at_mut(b).1, MAX_LM, blocks, &mut scratch);
+            }
+        } else {
+            forward(&input[ch], &mut freq[ch], MAX_LM - lm, 1, &mut scratch);
+        }
+    }
+    if channels == 2 && coded == 1 {
+        for i in 0..frame {
+            freq[0][i] = f(0.5) * freq[0][i] + f(0.5) * freq[1][i];
+        }
+    }
+    if upsample != 1 {
+        let bound = frame / upsample;
+        for ch in 0..coded {
+            for i in 0..bound {
+                freq[ch][i] *= count(upsample);
+            }
+            for i in bound..frame {
+                freq[ch][i] = ZERO;
+            }
+        }
+    }
+}
+
+/// Codes each band's time-frequency resolution change, as changes from the last band, then maps them through the selected
+/// table.
+fn tf_encode(
+    start: usize,
+    end: usize,
+    transient: bool,
+    wanted: &[bool; BANDS],
+    lm: usize,
+    tf_select: bool,
+    enc: &mut Writer<'_>,
+) -> [i32; BANDS]
+    requires { (end ≤ 21) × (lm ≤ 3) }
+{
+    let mut flags = [0usize; BANDS];
+    let mut budget = whole(enc.len()) << 3;
+    let mut tell = w(enc.tell());
+    let mut logp = if transient { 2 } else { 4 };
+    // Reserve space for the selector.
+    let tf_select_rsv = lm > 0 && tell + w(logp) < budget;
+    if tf_select_rsv {
+        budget -= w(1);
+    }
+    let mut curr = false;
+    let mut changed = false;
+    for i in start..end {
+        if tell + w(logp) <= budget {
+            enc.bit_logp(wanted[i] != curr, logp.cast_unsigned());
+            tell = w(enc.tell());
+            curr = wanted[i];
+            changed = changed || curr;
+        }
+        flags[i] = if curr { 1 } else { 0 };
+        logp = if transient { 4 } else { 5 };
+    }
+    let row = &TF_SELECT_TABLE[lm];
+    let t = if transient { 4 } else { 0 };
+    let c = if changed { 1 } else { 0 };
+    // Code the selector only where it makes a difference.
+    let mut second = 0;
+    if tf_select_rsv && row[t + c] != row[t + 2 + c] {
+        enc.bit_logp(tf_select, 1);
+        second = if tf_select { 2 } else { 0 };
+    }
+    let mut tf_res = [0i32; BANDS];
+    for i in start..end {
+        tf_res[i] = row[t + second + flags[i].min(1)] as i32;
+    }
+    tf_res
+}

@@ -1,0 +1,106 @@
+//! Joins the frames of a long packet, from libopus 1.6.1's src/repacketizer.c.
+//! Copyright (c) 2011 Xiph.Org Foundation.
+//!
+//! Only what the encoder uses: up to six frames, as 120 ms codes in 20 ms frames, without padding, self-delimiting, or
+//! extensions.
+
+use crate::celt::MAX_FRAME_BYTES;
+use crate::silk::part;
+
+/// The most frames that the encoder joins.
+const MAX_FRAMES: usize = 6;
+
+/// Frames of one configuration, for a single packet.
+#[derive(Drop)]
+pub struct Repacketizer {
+    toc: u8,
+    /// The frames, back to back.
+    data: [u8; MAX_FRAMES * MAX_FRAME_BYTES],
+    used: usize,
+    sizes: [usize; MAX_FRAMES],
+    count: usize,
+    ghost fits: { (used ≤ 7650) × (count ≤ 6) },
+}
+
+pub fn repacketizer() -> Repacketizer {
+    Repacketizer { toc: 0, data: [0; MAX_FRAMES * MAX_FRAME_BYTES], used: 0, sizes: [0; MAX_FRAMES], count: 0 }
+}
+
+/// Writes a frame's size at `at`, and gives where it ends.
+fn write_size(out: &mut [u8], at: usize, size: usize) -> Option<usize>
+    ensures { length out.new ≡ length out.old }
+{
+    if size > MAX_FRAME_BYTES || at >= out.len() {
+        return None;
+    }
+    if size < 252 {
+        out[at] = size as u8;
+        return Some(at + 1);
+    }
+    if at + 1 >= out.len() {
+        return None;
+    }
+    let first = 252 + (size & 3);
+    out[at] = first as u8;
+    out[at + 1] = (size.saturating_sub(first) / 4) as u8;
+    Some(at + 2)
+}
+
+impl Repacketizer {
+    /// `opus_repacketizer_cat`: adds a frame with the TOC of its own packet. Fails if it doesn't fit, or differs from the
+    /// earlier frames in mode, bandwidth, or size.
+    pub fn add(&mut self, toc: u8, frame: &[u8]) -> bool {
+        if self.count == 0 {
+            self.toc = toc & 0xfc;
+        } else if self.toc != toc & 0xfc {
+            return false;
+        }
+        let used = self.used;
+        if self.count >= MAX_FRAMES || frame.len() > self.data.len() - used {
+            return false;
+        }
+        for i in 0..frame.len() {
+            self.data[used + i] = frame[i];
+        }
+        self.sizes[self.count] = frame.len();
+        self.used = used + frame.len();
+        self.count += 1;
+        true
+    }
+
+    /// `opus_repacketizer_out`: writes all of the frames as one packet, and gives its length.
+    pub fn write(&self, out: &mut [u8]) -> Option<usize> {
+        let count = self.count;
+        if count == 0 || out.is_empty() {
+            return None;
+        }
+        let mut cbr = true;
+        for i in 1..count {
+            if self.sizes[i] != self.sizes[0] {
+                cbr = false;
+            }
+        }
+        let mut at = 1;
+        if count <= 2 {
+            out[0] = self.toc | if count == 1 { 0 } else if cbr { 1 } else { 2 };
+        } else {
+            if out.len() < 2 {
+                return None;
+            }
+            out[0] = self.toc | 3;
+            out[1] = count as u8 | if cbr { 0 } else { 0x80 };
+            at = 2;
+        }
+        if !cbr {
+            for i in 0..count - 1 {
+                at = write_size(out, at, self.sizes[i])?;
+            }
+        }
+        if at > out.len() || self.used > out.len() - at {
+            return None;
+        }
+        let used = self.used;
+        out.split_at_mut(at).1.split_at_mut(used).0.copy_from_slice(part(&self.data, 0, used));
+        Some(at + used)
+    }
+}

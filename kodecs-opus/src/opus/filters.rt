@@ -1,0 +1,186 @@
+//! What the Opus encoder does to its input, from libopus 1.6.1's src/opus_encoder.c.
+//! Copyright (c) 2010-2011 Xiph.Org Foundation and Skype Limited.
+
+use std::num::Wrapping;
+
+use super::fade_weight;
+use crate::celt::math::sqrt;
+use crate::celt::w;
+use crate::float::{ONE, Sample, ZERO, count, f, max_float, min_float, real};
+use crate::silk::fixed::{smulbb, smulww};
+
+/// Keeps filter states out of the denormal range.
+const VERY_SMALL: Sample = f(1e-30);
+const EPSILON: Sample = f(1e-15);
+
+/// The sum of the samples' squares.
+pub fn energy(pcm: &[Sample]) -> Sample {
+    let mut sum = ZERO;
+    for i in 0..pcm.len() {
+        sum += pcm[i] * pcm[i];
+    }
+    sum
+}
+
+/// The mean energy per sample.
+pub fn mean_energy(pcm: &[Sample]) -> Sample {
+    energy(pcm) / count(pcm.len())
+}
+
+/// `StereoWidthState`.
+#[derive(Clone, Copy, Drop)]
+pub struct StereoWidth {
+    xx: Sample,
+    xy: Sample,
+    yy: Sample,
+    smoothed_width: Sample,
+    max_follower: Sample,
+}
+
+pub const NO_WIDTH: StereoWidth =
+    StereoWidth { xx: ZERO, xy: ZERO, yy: ZERO, smoothed_width: ZERO, max_follower: ZERO };
+
+/// How wide the stereo image is, from 0 to 1, followed over about a second. `frame_rate` is in frames per second.
+pub fn stereo_width(pcm: &[Sample], frame_rate: usize, mem: &mut StereoWidth) -> Sample {
+    let short_alpha = f(25.0) / count(frame_rate.max(50));
+    let (mut xx, mut xy, mut yy) = (ZERO, ZERO, ZERO);
+    // Four samples at a time. 2.5 ms at 12 kHz drops its last two.
+    for i in 0..pcm.len() / 8 {
+        let (x, y) = (pcm[8 * i], pcm[8 * i + 1]);
+        let (mut pxx, mut pxy, mut pyy) = (x * x, x * y, y * y);
+        for j in 1..4 {
+            let (x, y) = (pcm[8 * i + 2 * j], pcm[8 * i + 2 * j + 1]);
+            pxx += x * x;
+            pxy += x * y;
+            pyy += y * y;
+        }
+        xx += pxx;
+        xy += pxy;
+        yy += pyy;
+    }
+    if !(xx < f(1e9)) || !(yy < f(1e9)) {
+        (xx, xy, yy) = (ZERO, ZERO, ZERO);
+    }
+    mem.xx += short_alpha * (xx - mem.xx);
+    // Not `xy += alpha * (xy - mem.xy)`, which overflows on an abrupt sign change.
+    mem.xy = (ONE - short_alpha) * mem.xy + short_alpha * xy;
+    mem.yy += short_alpha * (yy - mem.yy);
+    mem.xx = max_float(ZERO, mem.xx);
+    mem.xy = max_float(ZERO, mem.xy);
+    mem.yy = max_float(ZERO, mem.yy);
+    if max_float(mem.xx, mem.yy) > f(8e-4) {
+        let sqrt_xx = sqrt(mem.xx);
+        let sqrt_yy = sqrt(mem.yy);
+        let qrrt_xx = sqrt(sqrt_xx);
+        let qrrt_yy = sqrt(sqrt_yy);
+        // Inter-channel correlation.
+        mem.xy = min_float(mem.xy, sqrt_xx * sqrt_yy);
+        let corr = mem.xy / (EPSILON + sqrt_xx * sqrt_yy);
+        // Approximate loudness difference.
+        let ldiff = (qrrt_xx - qrrt_yy).abs() / (EPSILON + qrrt_xx + qrrt_yy);
+        let width = min_float(ONE, sqrt(ONE - corr * corr)) * ldiff;
+        // Smoothed over a second, then peak-followed.
+        mem.smoothed_width += (width - mem.smoothed_width) / count(frame_rate);
+        mem.max_follower = max_float(mem.max_follower - f(0.02) / count(frame_rate), mem.smoothed_width);
+    }
+    min_float(ONE, f(20.0) * mem.max_follower)
+}
+
+/// SILK's variable high-pass filter at `cutoff_hz`, for VoIP.
+pub fn hp_cutoff(
+    input: &[Sample],
+    cutoff_hz: i32,
+    out: &mut [Sample],
+    mem: &mut [Sample; 4],
+    channels: usize,
+    khz: usize,
+)
+    requires { (1 ≤ channels) × (channels ≤ 2) × (0 < khz) × (khz ≤ 48) }
+    ensures { length out.new ≡ length out.old }
+{
+    // SILK_FIX_CONST(1.5 * 3.14159 / 1000, 19) and SILK_FIX_CONST(0.92, 9).
+    let fc_q19 = w(smulbb(2471, cutoff_hz)) / Wrapping(khz as i32);
+    let r_q28 = w(1 << 28) - w(471) * fc_q19;
+    // b = r * [1; -2; 1], a = [1; -2 * r * (1 - 0.5 * Fc^2); r^2].
+    let r_q22 = (r_q28 >> 6).0;
+    let a = [
+        q28(smulww(r_q22, (w(smulww(fc_q19.0, fc_q19.0)) - w(2 << 22)).0)),
+        q28(smulww(r_q22, r_q22)),
+    ];
+    let b = [q28(r_q28.0), q28((-r_q28 << 1).0)];
+    for c in 0..channels {
+        // A direct form II transposed biquad.
+        let (mut s0, mut s1) = (mem[2 * c], mem[2 * c + 1]);
+        for i in 0..input.len().min(out.len()) / channels {
+            let x = input[i * channels + c];
+            let y = s0 + b[0] * x;
+            s0 = s1 - y * a[0] + b[1] * x;
+            s1 = -y * a[1] + b[0] * x + VERY_SMALL;
+            out[i * channels + c] = y;
+        }
+        mem[2 * c] = s0;
+        mem[2 * c + 1] = s1;
+    }
+}
+
+fn q28(value: i32) -> Sample {
+    real(value) * f(3.725290298461914e-9)
+}
+
+/// A first-order DC blocker at 3 Hz, for audio.
+pub fn dc_reject(input: &[Sample], out: &mut [Sample], mem: &mut [Sample; 4], channels: usize, hz: usize)
+    requires { (1 ≤ channels) × (channels ≤ 2) }
+    ensures { length out.new ≡ length out.old }
+{
+    let coef = f(6.3) * f(3.0) / count(hz);
+    let coef2 = ONE - coef;
+    for c in 0..channels {
+        let mut m = mem[2 * c];
+        for i in 0..input.len().min(out.len()) / channels {
+            let x = input[i * channels + c];
+            out[i * channels + c] = x - m;
+            m = coef * x + VERY_SMALL + coef2 * m;
+        }
+        mem[2 * c] = m;
+    }
+}
+
+/// Narrows stereo from width `g1` to `g2` over the overlap, then holds `g2`.
+pub fn stereo_fade(pcm: &mut [Sample], g1: Sample, g2: Sample, step: usize)
+    requires { (0 < step) × (step ≤ 6) }
+    ensures { length pcm.new ≡ length pcm.old }
+{
+    let overlap = 120 / step;
+    let g1 = ONE - g1;
+    let g2 = ONE - g2;
+    for i in 0..pcm.len() / 2 {
+        let g = if i < overlap {
+            let weight = fade_weight(i, step);
+            weight * g2 + (ONE - weight) * g1
+        } else {
+            g2
+        };
+        let diff = g * (f(0.5) * (pcm[2 * i] - pcm[2 * i + 1]));
+        pcm[2 * i] -= diff;
+        pcm[2 * i + 1] += diff;
+    }
+}
+
+/// Fades the gain from `g1` to `g2` over the overlap, then holds `g2`.
+pub fn gain_fade(pcm: &mut [Sample], g1: Sample, g2: Sample, channels: usize, step: usize)
+    requires { (1 ≤ channels) × (channels ≤ 2) × (0 < step) × (step ≤ 6) }
+    ensures { length pcm.new ≡ length pcm.old }
+{
+    let overlap = 120 / step;
+    for i in 0..pcm.len() / channels {
+        let g = if i < overlap {
+            let weight = fade_weight(i, step);
+            weight * g2 + (ONE - weight) * g1
+        } else {
+            g2
+        };
+        for c in 0..channels {
+            pcm[i * channels + c] *= g;
+        }
+    }
+}

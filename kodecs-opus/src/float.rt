@@ -1,0 +1,89 @@
+//! Single and double precision arithmetic that both of Opus's codecs share, from libopus's celt/float_cast.h and
+//! silk/float/SigProc_FLP.h. See LICENSE.
+//! Copyright (c) 2001 Erik de Castro Lopo and 2006-2011 Skype Limited.
+//!
+//! Every operation rounds as IEEE 754 says, in C's order, so the results are C's. A NaN only spreads.
+
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+pub type Sample = MaybeNan<f32>;
+pub type Double = MaybeNan<f64>;
+
+pub const ZERO: Sample = Sample::new(0.0);
+pub const ONE: Sample = Sample::new(1.0);
+
+/// The smallest magnitude with no fractional bits: adding it to a smaller one rounds away the fraction.
+const INTEGRAL: Sample = Sample::new(8_388_608.0);
+
+#[inline(always)]
+pub const fn f(value: f32) -> Sample {
+    Sample::new(value)
+}
+
+#[inline(always)]
+pub const fn d(value: f64) -> Double {
+    Double::new(value)
+}
+
+#[inline(always)]
+pub fn wide(value: Sample) -> Double {
+    value.cast()
+}
+
+/// Rounds to nearest, as C's cast does.
+#[inline(always)]
+pub fn narrow(value: Double) -> Sample {
+    value.cast()
+}
+
+/// Exact below 2^24.
+#[inline(always)]
+pub fn real(value: i32) -> Sample {
+    value.cast()
+}
+
+/// As [`real`], for a count or an index.
+#[inline(always)]
+pub fn count(value: usize) -> Sample {
+    ((value & 0x7fff_ffff) as i32).cast()
+}
+
+/// `silk_float2int`: round to nearest, ties to even, as `lrintf`.
+#[inline(always)]
+pub fn float2int(x: Sample) -> i32 {
+    let size = x.abs();
+    if size < INTEGRAL {
+        let rounded: i32 = ((size + INTEGRAL) - INTEGRAL).cast();
+        if x < ZERO { rounded.wrapping_neg() } else { rounded }
+    } else {
+        // Integral, infinite, or NaN, which `as` saturates or zeroes.
+        x.cast()
+    }
+}
+
+/// C's cast to an integer, saturating where that is undefined.
+#[inline(always)]
+pub fn truncate(x: Sample) -> i32 {
+    x.cast()
+}
+
+/// `floor(x)` as an integer, saturating where C's cast is undefined.
+#[inline(always)]
+pub fn floor_int(x: Sample) -> i32 {
+    // Truncation is the floor but for negative fractions.
+    let truncated = truncate(x);
+    if real(truncated) > x && x.abs() < INTEGRAL { truncated.wrapping_sub(1) } else { truncated }
+}
+
+/// C's `MIN`, the first argument only if it compares less.
+#[inline(always)]
+pub fn min_float(a: Sample, b: Sample) -> Sample {
+    if a < b { a } else { b }
+}
+
+/// C's `MAX`, the first argument only if it compares greater.
+#[inline(always)]
+pub fn max_float(a: Sample, b: Sample) -> Sample {
+    if a > b { a } else { b }
+}

@@ -1,0 +1,846 @@
+//! The CELT frame decoder and its packet loss concealment, from libopus's celt/celt_decoder.c and celt/celt.c. See
+//! LICENSE.
+//! Copyright (c) 2007-2008 CSIRO, 2007-2010 Xiph.Org Foundation, and 2008 Gregory Maxwell.
+
+use super::bands::{Coding, Collapse, anti_collapse, bins, denormalise, quant_all_bands};
+use super::coder::Coder;
+use super::energy::{unquant_coarse, unquant_finalise, unquant_fine};
+use super::fft::Cpx;
+use super::lpc::{autocorr, fir, iir, lpc};
+use super::math::{lcg_rand, lcg_sample, sqrt};
+use super::mdct::{Scratch, backward};
+use super::pitch::{pitch_downsample, pitch_search};
+use super::rate::{Choices, Frame, compute_allocation, init_caps};
+use super::tables::{PREEMPH, SPREAD_ICDF, TAPSET_ICDF, TF_SELECT_TABLE, TRIM_ICDF, WINDOW};
+use super::vq::renormalise;
+use super::{
+    BANDS, Bits, DECODE_BUFFER_SIZE, Energies, LPC_ORDER, MAX_FRAME, MAX_FRAME_BYTES, MAX_LM, MAX_PERIOD, OVERLAP,
+    SHORT_MDCT_SIZE, SPREAD_NORMAL, band_width, w, whole,
+};
+use crate::comb::{Filter, Tapset, Window, comb, fade, filter, filter_in_place, filter_into};
+use crate::decoder::Decoder as Range;
+use crate::float::{ONE, Sample, ZERO, count, f, max_float, min_float, real};
+use crate::silk::{part, part_mut};
+
+/// The longest pitch lag concealment searches, a 66.67 Hz pitch.
+const PLC_PITCH_LAG_MAX: usize = 720;
+/// The shortest pitch lag concealment searches, a 480 Hz pitch.
+const PLC_PITCH_LAG_MIN: usize = 100;
+/// The samples each channel's history holds.
+const BUFFER: usize = DECODE_BUFFER_SIZE + OVERLAP;
+/// What libopus adds to keep filters out of denormals.
+const VERY_SMALL: f32 = 1e-30;
+/// The size of a full scale sample.
+const SIG_SCALE: f32 = 32768.0;
+
+/// Why a frame doesn't decode.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum CeltError {
+    BadArg,
+    BufferTooSmall,
+    /// The frame says that it has more bits than it does. What it decodes to is still written.
+    Overrun,
+}
+
+/// A CELT decoder for one or two channels in the standard 48 kHz mode.
+#[derive(Clone, Copy, Drop)]
+pub struct CeltDecoder {
+    channels: usize,
+    stream_channels: usize,
+    downsample: usize,
+    start: usize,
+    end: usize,
+    disable_inv: bool,
+
+    // A reset clears everything below.
+    rng: u32,
+    last_pitch_index: usize,
+    /// How long the last losses took, in 2.5 ms.
+    loss_duration: usize,
+    plc_duration: usize,
+    /// Whether the last frame was concealed by its pitch.
+    last_periodic: bool,
+    skip_plc: bool,
+    postfilter: Filter,
+    postfilter_old: Filter,
+    prefilter_and_fold: bool,
+    preemph_mem: [Sample; 2],
+    /// Each channel's output history, then the MDCT overlap.
+    history: [[Sample; BUFFER]; 2],
+    old_band_e: Energies,
+    old_log_e: Energies,
+    old_log_e2: Energies,
+    background_log_e: Energies,
+    lpc: [[Sample; LPC_ORDER]; 2],
+
+    // What follows holds nothing between calls.
+    /// The inverse MDCT's FFT buffer.
+    scratch: Scratch,
+    /// The frame's normalized spectra. Each frame writes the bins of the bands that synthesis reads.
+    x: [Sample; MAX_FRAME],
+    y: [Sample; MAX_FRAME],
+    /// Synthesis's denormalized spectra.
+    freq: [Sample; MAX_FRAME],
+    freq2: [Sample; MAX_FRAME],
+    ghost one_or_two: { (1 ≤ channels) × (channels ≤ 2) × (1 ≤ stream_channels) × (stream_channels ≤ 2) },
+    ghost in_mode: { (start < 21) × (1 ≤ end) × (end ≤ 21) },
+    ghost at_a_rate: { (0 < downsample) × (downsample ≤ 6) },
+}
+
+/// The postfilter of a frame without one.
+fn no_filter() -> Filter {
+    filter(0, ZERO, Tapset::Wide)
+}
+
+fn silent() -> Energies {
+    [f(-28.0); 2 * BANDS]
+}
+
+/// A decoder of one or two channels at 48 kHz over `downsample`.
+pub fn celt_decoder(channels: usize, downsample: usize) -> CeltDecoder
+    requires { (1 ≤ channels) × (channels ≤ 2) × (0 < downsample) × (downsample ≤ 6) }
+{
+    CeltDecoder {
+        channels,
+        stream_channels: channels,
+        downsample,
+        start: 0,
+        end: BANDS,
+        disable_inv: channels == 1,
+        rng: 0,
+        last_pitch_index: 0,
+        loss_duration: 0,
+        plc_duration: 0,
+        last_periodic: false,
+        skip_plc: true,
+        postfilter: no_filter(),
+        postfilter_old: no_filter(),
+        prefilter_and_fold: false,
+        preemph_mem: [ZERO; 2],
+        history: [[ZERO; BUFFER]; 2],
+        old_band_e: [ZERO; 2 * BANDS],
+        old_log_e: silent(),
+        old_log_e2: silent(),
+        background_log_e: [ZERO; 2 * BANDS],
+        lpc: [[ZERO; LPC_ORDER]; 2],
+        scratch: [Cpx { r: ZERO, i: ZERO }; 480],
+        x: [ZERO; MAX_FRAME],
+        y: [ZERO; MAX_FRAME],
+        freq: [ZERO; MAX_FRAME],
+        freq2: [ZERO; MAX_FRAME],
+    }
+}
+
+/// Filters the `n` samples from `at` on, fading from one filter to the next over the first 120.
+fn postfilter(buf: &mut [Sample; BUFFER], at: usize, n: usize, old: Filter, new: Filter) {
+    let window = match Window::try_from(part(&WINDOW, 0, OVERLAP)) {
+        Ok(window) => Some(window),
+        Err(()) => None,
+    };
+    if let Some(comb) = comb(fade(old, new, window), at, n) {
+        let _ = filter_in_place(buf, comb);
+    }
+}
+
+/// How many of the shortest frames `frame_size` samples take, as a power of two.
+fn frame_lm(frame_size: usize, downsample: usize) -> Option<usize>
+    requires { 0 < downsample }
+    ensures { (lm : _) → result ≡ Some lm → lm ≤ 3 }
+{
+    for lm in 0..4 {
+        if (SHORT_MDCT_SIZE << lm) / downsample == frame_size {
+            return Some(lm);
+        }
+    }
+    None
+}
+
+impl CeltDecoder {
+    /// The range coder's state after the last frame, as `OPUS_GET_FINAL_RANGE` reports it.
+    pub fn final_range(&self) -> u32 {
+        self.rng
+    }
+
+    /// Forgets all history.
+    pub fn reset(&mut self) {
+        self.rng = 0;
+        self.last_pitch_index = 0;
+        self.loss_duration = 0;
+        self.plc_duration = 0;
+        self.last_periodic = false;
+        self.skip_plc = true;
+        self.postfilter = no_filter();
+        self.postfilter_old = no_filter();
+        self.prefilter_and_fold = false;
+        self.preemph_mem = [ZERO; 2];
+        for ch in 0..2 {
+            self.history[ch].fill(ZERO);
+            self.lpc[ch].fill(ZERO);
+        }
+        self.old_band_e = [ZERO; 2 * BANDS];
+        self.old_log_e = silent();
+        self.old_log_e2 = silent();
+        self.background_log_e = [ZERO; 2 * BANDS];
+    }
+
+    /// Decodes bands from `start` on, as hybrid frames start above SILK's.
+    pub fn set_start_band(&mut self, start: usize)
+        requires { start < 21 }
+    {
+        self.start = start;
+    }
+
+    /// Decodes bands below `end`, as the packet's bandwidth limits.
+    pub fn set_end_band(&mut self, end: usize)
+        requires { (1 ≤ end) × (end ≤ 21) }
+    {
+        self.end = end;
+    }
+
+    /// The channels coded in the stream, which can differ from those output.
+    pub fn set_stream_channels(&mut self, channels: usize)
+        requires { (1 ≤ channels) × (channels ≤ 2) }
+    {
+        self.stream_channels = channels;
+    }
+
+    /// Decodes `frame_size` samples per channel at the output rate into interleaved `pcm`, adding to it when `accum`.
+    /// Conceals a lost frame if there is no range decoder, which is otherwise at the frame's CELT layer.
+    pub fn decode(
+        &mut self,
+        range: Option<&mut Range<'_>>,
+        pcm: &mut [Sample],
+        frame_size: usize,
+        accum: bool,
+    ) -> Result<(), CeltError>
+        ensures { length pcm.new ≡ length pcm.old }
+    {
+        let Some(lm) = frame_lm(frame_size, self.downsample) else { return Err(CeltError::BadArg); };
+        let n = SHORT_MDCT_SIZE << lm;
+        if pcm.len() < n / self.downsample * self.channels {
+            return Err(CeltError::BufferTooSmall);
+        }
+        match range {
+            Some(range) if range.len() > MAX_FRAME_BYTES => Err(CeltError::BadArg),
+            Some(range) if range.len() > 1 => {
+                self.decode_frame(range, lm);
+                self.deemphasis(pcm, n, accum);
+                self.loss_duration = 0;
+                self.plc_duration = 0;
+                self.last_periodic = false;
+                self.prefilter_and_fold = false;
+                if range.tell() as usize > range.len().saturating_mul(8) { Err(CeltError::Overrun) } else { Ok(()) }
+            }
+            _ => {
+                self.decode_lost(lm);
+                self.deemphasis(pcm, n, accum);
+                Ok(())
+            }
+        }
+    }
+
+    /// Reads a frame's postfilter, if it has one.
+    fn read_postfilter(range: &mut Range<'_>, total_bits: Bits) -> Filter {
+        if !range.bit_logp(1) {
+            return no_filter();
+        }
+        let octave = range.uint(6).unwrap_or(0).min(5);
+        let period = (16usize << octave) + (range.bits(4 + octave).unwrap_or(0) & 0xffff) as usize - 1;
+        let gain = f(0.09375) * real((range.bits(3).unwrap_or(0) & 7) as i32 + 1);
+        let mut tapset = Tapset::Wide;
+        if w(range.tell().cast_signed()) + w(2) <= total_bits {
+            tapset = match range.icdf(&TAPSET_ICDF, 2) {
+                Some(2) => Tapset::Narrow,
+                Some(1) => Tapset::Middle,
+                _ => Tapset::Wide,
+            };
+        }
+        filter(period, gain, tapset)
+    }
+
+    /// Decodes one coded frame into the history.
+    fn decode_frame(&mut self, range: &mut Range<'_>, lm: usize)
+        requires { lm ≤ 3 }
+    {
+        let c = self.stream_channels;
+        let start = self.start;
+        // Packets never limit the bandwidth to less than SILK's.
+        let end = self.end.max(start + 1);
+        let m = 1 << lm;
+        let n = SHORT_MDCT_SIZE << lm;
+
+        // Two packets in a row must arrive before concealment turns periodic.
+        if self.loss_duration == 0 {
+            self.skip_plc = false;
+        }
+
+        if c == 1 {
+            for i in 0..BANDS {
+                self.old_band_e[i] = max_float(self.old_band_e[i], self.old_band_e[BANDS + i]);
+            }
+        }
+
+        let frame_bits = whole(range.len()) << 3;
+        let mut tell = w(range.tell().cast_signed());
+        let silence = tell >= frame_bits || (tell.0 == 1 && range.bit_logp(15));
+        if silence {
+            // Pretend all the remaining bits were read.
+            tell = frame_bits;
+            range.skip_to_end();
+        }
+
+        let mut postfilter = no_filter();
+        if start == 0 && tell + w(16) <= frame_bits {
+            postfilter = CeltDecoder::read_postfilter(range, frame_bits);
+            tell = w(range.tell().cast_signed());
+        }
+
+        let mut transient = false;
+        if lm > 0 && tell + w(3) <= frame_bits {
+            transient = range.bit_logp(3);
+            tell = w(range.tell().cast_signed());
+        }
+
+        let intra = tell + w(3) <= frame_bits && range.bit_logp(3);
+        // Recovering from a loss, keep the energy prediction safe from loud artifacts.
+        if !intra && self.loss_duration != 0 {
+            self.limit_energy_after_loss(lm);
+        }
+        unquant_coarse(start, end, &mut self.old_band_e, intra, range, c, lm);
+
+        let tf_res = tf_decode(start, end, transient, lm, range);
+
+        let mut spread = SPREAD_NORMAL;
+        if w(range.tell().cast_signed()) + w(4) <= frame_bits {
+            spread = range.icdf(&SPREAD_ICDF, 5).unwrap_or(SPREAD_NORMAL);
+        }
+
+        let cap = init_caps(lm, c);
+        let mut offsets = [w(0); BANDS];
+        let mut dynalloc_logp = 6;
+        let mut total_bits = frame_bits << 3;
+        let mut tell = w(range.tell_frac().cast_signed());
+        for i in start..end {
+            let width = whole(c * band_width(i)) << lm;
+            // Six bits a boost, but no more than one bit and no less than an eighth per sample.
+            let quanta = (width << 3).min(w(48).max(width));
+            let mut loop_logp = dynalloc_logp;
+            let mut boost = w(0);
+            // Each boost has eight eighths of a bit at least, which bounds how many fit below the cap.
+            for _ in 0..4096 {
+                if tell + (w(loop_logp) << 3) >= total_bits || boost >= cap[i] {
+                    break;
+                }
+                let flag = range.bit_logp(loop_logp.cast_unsigned());
+                tell = w(range.tell_frac().cast_signed());
+                if !flag {
+                    break;
+                }
+                boost += quanta;
+                total_bits -= quanta;
+                loop_logp = 1;
+            }
+            offsets[i] = boost;
+            // Make further boosts more likely.
+            if boost > w(0) {
+                dynalloc_logp = dynalloc_logp.wrapping_sub(1).max(2);
+            }
+        }
+
+        let mut alloc_trim = 5;
+        if tell + w(48) <= total_bits {
+            alloc_trim = (range.icdf(&TRIM_ICDF, 7).unwrap_or(5) & 15) as i32;
+        }
+
+        let mut bits = (frame_bits << 3) - w(range.tell_frac().cast_signed()) - w(1);
+        let anti_collapse_rsv =
+            if transient && lm >= 2 && bits >= whole(lm + 2) << 3 { w(8) } else { w(0) };
+        bits -= anti_collapse_rsv;
+
+        let frame = Frame { start, end, channels: c, lm };
+        let alloc = compute_allocation(
+            frame,
+            &offsets,
+            &cap,
+            alloc_trim,
+            bits,
+            Choices::none(),
+            &mut Coder::Decode(range),
+        );
+        unquant_fine(start, end, &mut self.old_band_e, &alloc.fine_quant, range, c);
+
+        for ch in 0..self.channels {
+            self.history[ch].copy_within(n..BUFFER, 0);
+        }
+
+        // Decode the fixed codebook.
+        let none = [ZERO; 2 * BANDS];
+        let coding = Coding {
+            start,
+            end,
+            short_blocks: transient,
+            spread,
+            tf_res: &tf_res,
+            total_bits: (frame_bits << 3) - anti_collapse_rsv,
+            lm,
+            disable_inv: self.disable_inv,
+            channels: c,
+            band_e: &none,
+            complexity: 0,
+        };
+        let masks = quant_all_bands(coding, &alloc, &mut self.x, &mut self.y, Coder::Decode(range), &mut self.rng);
+
+        let anti_collapse_on = anti_collapse_rsv > w(0) && range.bits(1).unwrap_or(0) != 0;
+        let bits_left = frame_bits - w(range.tell().cast_signed());
+        unquant_finalise(
+            start,
+            end,
+            &mut self.old_band_e,
+            &alloc.fine_quant,
+            &alloc.fine_priority,
+            bits_left,
+            range,
+            c,
+        );
+        if anti_collapse_on {
+            let info = Collapse {
+                masks: &masks,
+                log_e: &self.old_band_e,
+                prev1_log_e: &self.old_log_e,
+                prev2_log_e: &self.old_log_e2,
+                pulses: &alloc.pulses,
+            };
+            anti_collapse(&mut self.x, &mut self.y, info, lm, c, start, end, self.rng);
+        }
+
+        if silence {
+            for i in 0..c * BANDS {
+                self.old_band_e[i] = f(-28.0);
+            }
+        }
+        if self.prefilter_and_fold {
+            self.fold_concealed(n);
+        }
+        self.synthesis(start, end, c, transient, lm, silence);
+
+        self.postfilter_frame(lm, postfilter);
+
+        if c == 1 {
+            for i in 0..BANDS {
+                self.old_band_e[BANDS + i] = self.old_band_e[i];
+            }
+        }
+        if transient {
+            for i in 0..2 * BANDS {
+                self.old_log_e[i] = min_float(self.old_log_e[i], self.old_band_e[i]);
+            }
+        } else {
+            self.old_log_e2 = self.old_log_e;
+            self.old_log_e = self.old_band_e;
+        }
+        // The noise floor normally rises at most 2.4 dB a second, but after a gap (as in DTX) the update packet gets the
+        // weight of every missing one.
+        let increase = count(self.loss_duration.saturating_add(m).min(160)) * f(0.001);
+        for i in 0..2 * BANDS {
+            self.background_log_e[i] = min_float(self.background_log_e[i] + increase, self.old_band_e[i]);
+        }
+        // In case start or end were to change.
+        for i in 0..BANDS {
+            if i < start || i >= end {
+                for ch in 0..2 {
+                    self.old_band_e[ch * BANDS + i] = ZERO;
+                    self.old_log_e[ch * BANDS + i] = f(-28.0);
+                    self.old_log_e2[ch * BANDS + i] = f(-28.0);
+                }
+            }
+        }
+        self.rng = range.range();
+    }
+
+    /// Pulls the predicted energy down after a loss, continuing a decaying trend.
+    fn limit_energy_after_loss(&mut self, lm: usize)
+        requires { lm ≤ 3 }
+    {
+        let missing = (self.loss_duration >> lm).min(10);
+        let safety = match lm {
+            0 => f(1.5),
+            1 => f(0.5),
+            _ => ZERO,
+        };
+        for c in 0..2 {
+            for i in self.start..self.end {
+                let k = c * BANDS + i;
+                let e0 = self.old_band_e[k];
+                let e1 = self.old_log_e[k];
+                let e2 = self.old_log_e2[k];
+                let limited = if e0 < max_float(e1, e2) {
+                    // Energy is already falling; continue the trend.
+                    let slope = min_float(max_float(e1 - e0, f(0.5) * (e2 - e0)), f(2.0));
+                    let e0 = e0 - max_float(ZERO, count(1 + missing) * slope);
+                    max_float(f(-20.0), e0)
+                } else {
+                    // Otherwise take the least of the last frames.
+                    min_float(min_float(e0, e1), e2)
+                };
+                // Shorter frames fluctuate more naturally, so play it safe.
+                self.old_band_e[k] = limited - safety;
+            }
+        }
+    }
+
+    /// Inverse-transforms the `c` coded channels' spectra into the end of the history of every output channel.
+    fn synthesis(&mut self, start: usize, end: usize, c: usize, transient: bool, lm: usize, silence: bool)
+        requires { (start ≤ 21) × (end ≤ 21) × (lm ≤ 3) }
+    {
+        let m = 1 << lm;
+        let downsample = self.downsample;
+        let mut first = [ZERO; BANDS];
+        let mut second = [ZERO; BANDS];
+        first.copy_from_slice(part(&self.old_band_e, 0, BANDS));
+        second.copy_from_slice(part(&self.old_band_e, BANDS, 2 * BANDS));
+        denormalise(&self.x, &mut self.freq, &first, start, end, m, downsample, silence);
+        let scratch = &mut self.scratch;
+        if self.channels == 2 && c == 1 {
+            // A mono stream copied to both channels.
+            imdct(&self.freq, &mut self.history[0], transient, lm, scratch);
+            imdct(&self.freq, &mut self.history[1], transient, lm, scratch);
+            return;
+        }
+        if c == 2 {
+            denormalise(&self.y, &mut self.freq2, &second, start, end, m, downsample, silence);
+        }
+        if self.channels == 1 && c == 2 {
+            // A stereo stream downmixed to mono.
+            for i in 0..SHORT_MDCT_SIZE << lm {
+                self.freq[i] = f(0.5) * self.freq[i] + f(0.5) * self.freq2[i];
+            }
+        }
+        imdct(&self.freq, &mut self.history[0], transient, lm, scratch);
+        if self.channels == 2 {
+            imdct(&self.freq2, &mut self.history[1], transient, lm, scratch);
+        }
+    }
+
+    /// Runs the pitch postfilter over the frame's new samples, cross-fading from the old parameters to the current ones in
+    /// the first block and to `next` in the rest.
+    fn postfilter_frame(&mut self, lm: usize, next: Filter)
+        requires { lm ≤ 3 }
+    {
+        let n = SHORT_MDCT_SIZE << lm;
+        let at = DECODE_BUFFER_SIZE - n;
+        for ch in 0..self.channels {
+            let buf = &mut self.history[ch];
+            postfilter(buf, at, SHORT_MDCT_SIZE, self.postfilter_old, self.postfilter);
+            if lm != 0 {
+                postfilter(buf, at + SHORT_MDCT_SIZE, n - SHORT_MDCT_SIZE, self.postfilter, next);
+            }
+        }
+        self.postfilter_old = if lm != 0 { next } else { self.postfilter };
+        self.postfilter = next;
+    }
+
+    /// Applies the postfilter to the overlap the next frame folds into, since the decoder re-applies it after the MDCT
+    /// overlap, and simulates TDAC on the concealed audio so it blends with the next frame's MDCT.
+    fn fold_concealed(&mut self, n: usize)
+        requires { (120 ≤ n) × (n ≤ 960) }
+    {
+        let at = DECODE_BUFFER_SIZE - n;
+        for ch in 0..self.channels {
+            let buf = &mut self.history[ch];
+            let mut etmp = [ZERO; OVERLAP];
+            let fade = fade(self.postfilter_old.inverse(), self.postfilter.inverse(), None);
+            if let Some(comb) = comb(fade, at, OVERLAP) {
+                let _ = filter_into(buf, comb, &mut etmp);
+            }
+            for i in 0..OVERLAP / 2 {
+                buf[at + i] = WINDOW[i] * etmp[OVERLAP - 1 - i] + WINDOW[OVERLAP - 1 - i] * etmp[i];
+            }
+        }
+    }
+
+    /// Conceals a lost frame: with noise at the last energies for long or repeated losses, otherwise by extending the last
+    /// pitch period through an LPC filter.
+    fn decode_lost(&mut self, lm: usize)
+        requires { lm ≤ 3 }
+    {
+        let n = SHORT_MDCT_SIZE << lm;
+        let periodic = self.plc_duration < 40 && self.start == 0 && !self.skip_plc;
+        if periodic {
+            self.conceal_periodic(n);
+            self.prefilter_and_fold = true;
+        } else {
+            self.conceal_noise(lm);
+            self.prefilter_and_fold = false;
+            // Skip periodic concealment until two packets arrive in a row.
+            self.skip_plc = true;
+        }
+        // Saturate to avoid wrap-around.
+        let m = 1 << lm;
+        self.loss_duration = self.loss_duration.saturating_add(m).min(10000);
+        self.plc_duration = self.plc_duration.saturating_add(m).min(10000);
+        self.last_periodic = periodic;
+    }
+
+    fn conceal_noise(&mut self, lm: usize)
+        requires { lm ≤ 3 }
+    {
+        let n = SHORT_MDCT_SIZE << lm;
+        let (start, end) = (self.start, self.end);
+        for ch in 0..self.channels {
+            self.history[ch].copy_within(n..BUFFER, 0);
+        }
+        if self.prefilter_and_fold {
+            self.fold_concealed(n);
+        }
+        // Decay the energy.
+        let decay = if self.loss_duration == 0 { f(1.5) } else { f(0.5) };
+        for ch in 0..self.channels {
+            for i in start..end {
+                let k = ch * BANDS + i;
+                self.old_band_e[k] = max_float(self.background_log_e[k], self.old_band_e[k] - decay);
+            }
+        }
+        for ch in 0..self.channels {
+            let x = if ch == 0 { &mut self.x } else { &mut self.y };
+            for i in start..end {
+                let (first, n) = bins(i, 1 << lm);
+                let band = part_mut(x, first, first + n);
+                for j in 0..n {
+                    self.rng = lcg_rand(self.rng);
+                    band[j] = lcg_sample(self.rng);
+                }
+                renormalise(band, ONE);
+            }
+        }
+        self.synthesis(start, start.max(end), self.channels, false, lm, false);
+        // Run the postfilter with the last parameters.
+        self.postfilter_frame(lm, self.postfilter);
+    }
+
+    /// Extends the excitation of the last pitch period, decaying, through each channel's LPC synthesis filter.
+    fn conceal_periodic(&mut self, n: usize)
+        requires { (120 ≤ n) × (n ≤ 960) }
+    {
+        let new_pitch = !self.last_periodic;
+        if new_pitch {
+            self.last_pitch_index = self.plc_pitch_search();
+        }
+        let fade = if new_pitch { ONE } else { f(0.8) };
+        let pitch_index = self.last_pitch_index.max(PLC_PITCH_LAG_MIN).min(PLC_PITCH_LAG_MAX);
+
+        // The excitation of two pitch periods, to detect a decaying signal, but no more than MAX_PERIOD.
+        let exc_length = (2 * pitch_index).min(MAX_PERIOD);
+        for ch in 0..self.channels {
+            let buf = &mut self.history[ch];
+            // The excitation, after LPC_ORDER samples of history.
+            let mut exc = [ZERO; MAX_PERIOD + LPC_ORDER];
+            exc.copy_from_slice(part(buf, DECODE_BUFFER_SIZE - MAX_PERIOD - LPC_ORDER, DECODE_BUFFER_SIZE));
+
+            if new_pitch {
+                // LPC of the last MAX_PERIOD samples before the first loss, to work in the excitation domain.
+                self.lpc[ch] = history_lpc(&exc);
+            }
+            let lpc = &self.lpc[ch];
+            // The excitation of the exc_length samples before the loss; the FIR filter can't run in place.
+            let mut fir_tmp = [ZERO; MAX_PERIOD];
+            let fir_tmp = fir_tmp.split_at_mut(exc_length).0;
+            fir(exc.split_at(MAX_PERIOD - exc_length).1, lpc, fir_tmp);
+            exc.split_at_mut(LPC_ORDER + MAX_PERIOD - exc_length).1.copy_from_slice(fir_tmp);
+            let exc = exc.split_at(LPC_ORDER).1;
+            let decay = decay_of(exc, exc_length / 2);
+
+            // Shift the history one frame left for the new frame, ignoring the overlap past the buffer's end, which goes
+            // unused.
+            buf.copy_within(n..DECODE_BUFFER_SIZE, 0);
+
+            // Extrapolate from the end of the excitation with period pitch_index, decaying each period, over a whole MDCT
+            // window including both half overlaps.
+            let from = MAX_PERIOD - pitch_index;
+            let len = n + OVERLAP;
+            let out = DECODE_BUFFER_SIZE - n;
+            let mut attenuation = fade * decay;
+            let mut s1 = ZERO;
+            let mut next = 0;
+            for i in 0..len {
+                let mut j = next;
+                if j >= pitch_index {
+                    j = 0;
+                    attenuation *= decay;
+                }
+                buf[out + i] = attenuation * exc[from + j];
+                // The energy of the decoded signal whose excitation is copied.
+                let tmp = buf[DECODE_BUFFER_SIZE - MAX_PERIOD - n + from + j];
+                s1 += tmp * tmp;
+                next = j + 1;
+            }
+
+            // The last decoded samples before the overlap seed the synthesis filter, for a continuous signal.
+            let mut lpc_mem = [ZERO; LPC_ORDER];
+            for i in 0..LPC_ORDER {
+                lpc_mem[i] = buf[out - 1 - i];
+            }
+            let extended = part_mut(buf, out, out + len);
+            iir(extended, lpc, &lpc_mem);
+            attenuate(extended, s1);
+        }
+    }
+
+    /// The pitch period of the history, for periodic concealment.
+    fn plc_pitch_search(&self) -> usize {
+        let mut lp_pitch_buf = [ZERO; DECODE_BUFFER_SIZE / 2];
+        pitch_downsample(&self.history[0], &self.history[1], self.channels == 2, &mut lp_pitch_buf);
+        PLC_PITCH_LAG_MAX
+            - pitch_search(
+                lp_pitch_buf.split_at(PLC_PITCH_LAG_MAX / 2).1,
+                &lp_pitch_buf,
+                DECODE_BUFFER_SIZE - PLC_PITCH_LAG_MAX,
+                PLC_PITCH_LAG_MAX - PLC_PITCH_LAG_MIN,
+            )
+    }
+
+    /// Undoes the encoder's pre-emphasis on the frame's `n` new samples, downsampling into interleaved `pcm`.
+    fn deemphasis(&mut self, pcm: &mut [Sample], n: usize, accum: bool)
+        requires { n ≤ 960 }
+        ensures { length pcm.new ≡ length pcm.old }
+    {
+        let (channels, downsample) = (self.channels, self.downsample);
+        let coef = f(PREEMPH);
+        let small = f(VERY_SMALL);
+        let scale = ONE / f(SIG_SCALE);
+        // The caller checked that all of them fit.
+        let samples = (n / downsample).min(pcm.len() / channels);
+        for ch in 0..channels {
+            let x = part(&self.history[ch], DECODE_BUFFER_SIZE - n, DECODE_BUFFER_SIZE);
+            let mut m = self.preemph_mem[ch];
+            for i in 0..samples {
+                let at = i * channels + ch;
+                if downsample == 1 && accum {
+                    let tmp = x[i] + m + small;
+                    m = coef * tmp;
+                    pcm[at] += scale * tmp;
+                } else {
+                    // Each group contributes its first sample, but every sample advances the filter.
+                    let tmp = x[i * downsample] + small + m;
+                    m = coef * tmp;
+                    pcm[at] = if accum { pcm[at] + scale * tmp } else { scale * tmp };
+                    for k in 1..downsample {
+                        m = coef * (x[i * downsample + k] + small + m);
+                    }
+                }
+            }
+            self.preemph_mem[ch] = m;
+        }
+    }
+}
+
+/// Inverse-transforms a spectrum into the end of the history, as short blocks if `transient`.
+fn imdct(freq: &[Sample; MAX_FRAME], out: &mut [Sample; BUFFER], transient: bool, lm: usize, scratch: &mut Scratch)
+    requires { lm ≤ 3 }
+{
+    let at = DECODE_BUFFER_SIZE - (SHORT_MDCT_SIZE << lm);
+    if transient {
+        let blocks = 1 << lm;
+        for b in 0..blocks {
+            let out = out.split_at_mut(at + SHORT_MDCT_SIZE * b).1;
+            backward(freq.split_at(b).1, blocks, out, MAX_LM, scratch);
+        }
+    } else {
+        backward(freq, 1, out.split_at_mut(at).1, MAX_LM - lm, scratch);
+    }
+}
+
+/// The linear prediction of the last MAX_PERIOD samples of `exc`.
+fn history_lpc(exc: &[Sample; MAX_PERIOD + LPC_ORDER]) -> [Sample; LPC_ORDER] {
+    let mut x = [ZERO; MAX_PERIOD];
+    x.copy_from_slice(exc.split_at(LPC_ORDER).1);
+    for i in 0..OVERLAP {
+        x[i] *= WINDOW[i];
+        x[MAX_PERIOD - 1 - i] *= WINDOW[i];
+    }
+    let mut ac = [ZERO; LPC_ORDER + 1];
+    autocorr(&x, &mut ac);
+    // A noise floor of -40 dB.
+    ac[0] *= f(1.0001);
+    // Lag windowing stabilizes the Levinson-Durbin recursion.
+    for i in 1..LPC_ORDER + 1 {
+        ac[i] -= ac[i] * (f(0.008) * f(0.008)) * count(i) * count(i);
+    }
+    let mut out = [ZERO; LPC_ORDER];
+    lpc(&mut out, &ac);
+    out
+}
+
+/// How fast the waveform decays over the two last runs of `n` samples of the excitation, so concealment never adds energy
+/// to a decaying segment.
+fn decay_of(exc: &[Sample], n: usize) -> Sample
+    requires { (1024 ≤ length exc.now) × (n ≤ 512) }
+{
+    let mut e1 = ONE;
+    let mut e2 = ONE;
+    for i in 0..n {
+        let e = exc[MAX_PERIOD - n + i];
+        e1 += e * e;
+        let e = exc[MAX_PERIOD - 2 * n + i];
+        e2 += e * e;
+    }
+    let e1 = min_float(e1, e2);
+    sqrt(e1 / e2)
+}
+
+/// Attenuates concealed samples if the synthesis came out louder than their source's energy `s1`, as when the signal
+/// changes within the window.
+fn attenuate(out: &mut [Sample], s1: Sample)
+    requires { 120 ≤ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    let mut s2 = ZERO;
+    for i in 0..out.len() {
+        s2 += out[i] * out[i];
+    }
+    // Written this way to catch a NaN from the IIR filter too.
+    if !(s1 > f(0.2) * s2) {
+        out.fill(ZERO);
+    } else if s1 < s2 {
+        let ratio = sqrt((s1 + ONE) / (s2 + ONE));
+        for i in 0..OVERLAP {
+            out[i] *= ONE - WINDOW[i] * (ONE - ratio);
+        }
+        for i in OVERLAP..out.len() {
+            out[i] *= ratio;
+        }
+    }
+}
+
+/// Decodes each band's time-frequency resolution change.
+fn tf_decode(start: usize, end: usize, transient: bool, lm: usize, range: &mut Range<'_>) -> [i32; BANDS]
+    requires { (end ≤ 21) × (lm ≤ 3) }
+{
+    let mut flags = [0usize; BANDS];
+    let mut budget = whole(range.len()) << 3;
+    let mut tell = w(range.tell().cast_signed());
+    let mut logp = if transient { 2 } else { 4 };
+    let tf_select_rsv = lm > 0 && tell + w(logp) < budget;
+    if tf_select_rsv {
+        budget -= w(1);
+    }
+    let mut changed = false;
+    let mut curr = false;
+    for i in start..end {
+        if tell + w(logp) <= budget {
+            curr = curr != range.bit_logp(logp.cast_unsigned());
+            tell = w(range.tell().cast_signed());
+            changed = changed || curr;
+        }
+        flags[i] = if curr { 1 } else { 0 };
+        logp = if transient { 4 } else { 5 };
+    }
+    let row = &TF_SELECT_TABLE[lm];
+    let t = if transient { 4 } else { 0 };
+    let c = if changed { 1 } else { 0 };
+    let tf_select = if tf_select_rsv && row[t + c] != row[t + 2 + c] && range.bit_logp(1) { 2 } else { 0 };
+    let mut tf_res = [0i32; BANDS];
+    for i in start..end {
+        tf_res[i] = row[t + tf_select + flags[i].min(1)] as i32;
+    }
+    tf_res
+}

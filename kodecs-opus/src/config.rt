@@ -29,11 +29,11 @@ impl SampleRate {
     }
 }
 
-#[derive(Clone, Copy, Drop)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum Mode { Silk, Hybrid, Celt }
 
 /// Ordered by increasing bandwidth.
-#[derive(Clone, Copy, Drop)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum Bandwidth { Narrow, Medium, Wide, SuperWide, Full }
 
 pub fn mode(toc: u8) -> Mode {
@@ -54,7 +54,9 @@ pub fn bandwidth(toc: u8) -> Bandwidth {
     }
 }
 
-pub fn channels(toc: u8) -> usize {
+pub fn channels(toc: u8) -> usize
+    ensures { (1 ≤ result) × (result ≤ 2) }
+{
     if toc & 4 == 0 { 1 } else { 2 }
 }
 

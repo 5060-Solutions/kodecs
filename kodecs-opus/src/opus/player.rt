@@ -1,0 +1,176 @@
+//! The multistream decoder, from libopus 1.6.1's src/opus_multistream_decoder.c.
+//! Copyright (c) 2011 Xiph.Org Foundation and Gregory Maxwell.
+
+use super::clip::{clamp, soft_clip};
+use super::stream::{DecodeError, OpusStream};
+use crate::config::SampleRate;
+use crate::float::{Sample, ZERO, f, float2int};
+use crate::multistream::{capacity, duration, output_samples};
+use crate::packet::parse;
+use crate::silk::part_mut;
+
+/// The samples per channel of the longest packet, 120 ms at 48 kHz.
+const MAX_SAMPLES: usize = 5760;
+
+/// Where the output goes.
+#[derive(Drop)]
+enum Output<'a> {
+    Float(&'a mut [Sample]),
+    Int(&'a mut [i16]),
+}
+
+/// Rounds to 16 bits, saturating.
+#[inline(always)]
+fn pcm16(sample: Sample) -> i16 {
+    float2int(clamp(sample * f(32768.0), f(-32768.0), f(32767.0))).max(-32768).min(32767) as i16
+}
+
+impl Output<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Output::Float(pcm) => pcm.len(),
+            Output::Int(pcm) => pcm.len(),
+        }
+    }
+
+    /// Prepares a stream's samples for the output. Only received packets advance or clear soft clipping.
+    fn received(&self, pcm: &mut [Sample], channels: usize, memory: &mut [Sample; 2])
+        requires { (1 ≤ channels) × (channels ≤ 2) }
+        ensures { length pcm.new ≡ length pcm.old }
+    {
+        match self {
+            Output::Float(_) => *memory = [ZERO; 2],
+            Output::Int(_) => soft_clip(pcm, channels, memory),
+        }
+    }
+
+    /// Writes one channel of `samples` from one of a stream's, or silence.
+    fn write(&mut self, samples: usize, channel: usize, channels: usize, from: Option<(&[Sample], usize, usize)>)
+        requires { (channel < channels) × (samples ≤ 5760) × (channels ≤ 255) }
+    {
+        match self {
+            Output::Float(pcm) => {
+                let samples = samples.min(pcm.len() / channels);
+                match from {
+                    Some((input, source, stride)) if stride > 0 && source < stride => {
+                        for i in 0..samples.min(input.len() / stride) {
+                            pcm[i * channels + channel] = input[i * stride + source];
+                        }
+                    }
+                    _ => {
+                        for i in 0..samples {
+                            pcm[i * channels + channel] = ZERO;
+                        }
+                    }
+                }
+            }
+            Output::Int(pcm) => {
+                let samples = samples.min(pcm.len() / channels);
+                match from {
+                    Some((input, source, stride)) if stride > 0 && source < stride => {
+                        for i in 0..samples.min(input.len() / stride) {
+                            pcm[i * channels + channel] = pcm16(input[i * stride + source]);
+                        }
+                    }
+                    _ => {
+                        for i in 0..samples {
+                            pcm[i * channels + channel] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Decodes a packet of all `streams`, or conceals its loss if it is empty, or with `fec` recovers what was lost before it.
+/// `table` has each output channel's decoded channel, or 255 for silence, and `scratch` holds one stream's samples of the
+/// longest packet. Gives the samples per channel.
+fn decode(
+    streams: &mut [OpusStream],
+    rate: SampleRate,
+    table: &[u8],
+    scratch: &mut [Sample],
+    packet: &[u8],
+    mut out: Output<'_>,
+    fec: bool,
+) -> Result<usize, DecodeError> {
+    let channels = table.len();
+    if channels == 0 || channels > 255 {
+        return Err(DecodeError::BadArg);
+    }
+    let Some(capacity) = capacity(rate, channels, out.len(), packet.len(), fec) else {
+        return Err(DecodeError::BadArg);
+    };
+    let lost = packet.is_empty();
+    let mut samples = capacity;
+    if !lost {
+        // Validate before advancing any stream. Parsing again below avoids keeping every stream's layout.
+        let Some(duration) = duration(packet, streams.len(), rate) else { return Err(DecodeError::InvalidPacket) };
+        samples = match output_samples(capacity, duration, streams.len(), fec) {
+            Some(samples) => samples,
+            None => return Err(DecodeError::BufferTooSmall),
+        };
+    }
+    let samples = samples.min(MAX_SAMPLES);
+    let mut rest = packet;
+    let mut first: usize = 0;
+    for n in 0..streams.len() {
+        let stream = &mut streams[n];
+        let coded = stream.channels();
+        if samples * coded > scratch.len() {
+            return Err(DecodeError::BufferTooSmall);
+        }
+        let pcm = part_mut(scratch, 0, samples * coded);
+        if lost {
+            stream.conceal(pcm)?;
+        } else {
+            let Some(layout) = parse(rest, n + 1 < streams.len()) else { return Err(DecodeError::InvalidPacket) };
+            let stream = &mut streams[n];
+            stream.decode(rest, &layout, pcm, fec)?;
+            if !fec {
+                out.received(pcm, coded, &mut stream.clip_memory);
+            }
+            rest = rest.split_at(layout.consumed.min(rest.len())).1;
+        }
+        for channel in 0..channels {
+            let source = table[channel] as usize;
+            if source >= first && source - first < coded && source != 255 {
+                out.write(samples, channel, channels, Some((pcm, source - first, coded)));
+            }
+        }
+        first = first.saturating_add(coded);
+    }
+    for channel in 0..channels {
+        if table[channel] == 255 {
+            out.write(samples, channel, channels, None);
+        }
+    }
+    Ok(samples)
+}
+
+/// As [`decode`], into floats that aren't clipped.
+pub fn decode_floats(
+    streams: &mut [OpusStream],
+    rate: SampleRate,
+    table: &[u8],
+    scratch: &mut [Sample],
+    packet: &[u8],
+    pcm: &mut [Sample],
+    fec: bool,
+) -> Result<usize, DecodeError> {
+    decode(streams, rate, table, scratch, packet, Output::Float(pcm), fec)
+}
+
+/// As [`decode`], into 16-bit integers, after soft clipping.
+pub fn decode_integers(
+    streams: &mut [OpusStream],
+    rate: SampleRate,
+    table: &[u8],
+    scratch: &mut [Sample],
+    packet: &[u8],
+    pcm: &mut [i16],
+    fec: bool,
+) -> Result<usize, DecodeError> {
+    decode(streams, rate, table, scratch, packet, Output::Int(pcm), fec)
+}

@@ -1,389 +1,199 @@
-//! The scalar float Opus stream decoder, from libopus 1.6.1's src/opus_decoder.c.
-//! Copyright (c) 2010-2011 Xiph.Org Foundation and Skype Limited.
+//! The decoder, whose streams are in Rattle, behind their allocations.
 
-use super::celt::{self, Frame, WINDOW};
-use super::packet::{Bandwidth, Mode, Packet, SampleRate, Toc};
-use super::{Error, range, silk};
+use super::Error;
+use crate::api::{self, DecodeError, OpusStream, SampleRate};
 
-const MAX_5_MS_STEREO: usize = 2 * 48_000 / 200;
-const MAX_10_MS_STEREO: usize = 2 * 48_000 / 100;
-const SILK_BANDS: usize = 17;
-
-/// A single mono or coupled stream inside a multistream decoder.
-pub(super) struct Stream {
-	pub(super) channels: usize,
-	pub(super) gain: f32,
-	/// Soft clipping follows the coded stream, before channel mapping.
-	pub(super) clip_memory: [f32; 2],
-	rate: SampleRate,
-	celt: celt::Decoder,
-	silk: silk::Decoder,
-	silk_control: silk::Control,
-	frame_size: usize,
-	stream_channels: usize,
-	/// libopus's `mode` follows received TOCs. PLC can change `previous_mode`
-	/// to CELT after transition redundancy without receiving a new packet.
-	packet_mode: Option<Mode>,
-	previous_mode: Option<Mode>,
-	/// The previous frame ended with SILK-to-CELT redundancy. CELT now owns the overlap.
-	previous_redundancy: bool,
-	/// The last frame's final range, or 0 when it was concealed.
-	final_range: u32,
+/// How a multistream packet's Opus streams map to output channels (RFC 7845 §5.1.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mapping {
+	/// Opus streams in each packet.
+	pub streams: u8,
+	/// How many of those streams are stereo; they come first.
+	pub coupled: u8,
+	/// For each output channel, the decoded channel it takes: the left and right
+	/// of each coupled stream, then each mono stream. 255 is silence.
+	pub table: Vec<u8>,
 }
 
-impl Stream {
-	pub(super) fn new(rate: SampleRate, channels: usize) -> Result<Self, Error> {
-		let celt = celt::Decoder::new(rate, channels)?;
+impl Mapping {
+	/// A mono or stereo stream (channel mapping family 0): one stream, coupled when stereo.
+	pub fn family0(channels: u8) -> Result<Self, Error> {
+		let Some((streams, coupled, table)) = api::family0(channels) else {
+			return Err(Error::BadArg);
+		};
 		Ok(Self {
-			channels,
-			gain: 1.0,
-			clip_memory: [0.0; 2],
+			streams,
+			coupled,
+			table: table[..usize::from(channels)].to_vec(),
+		})
+	}
+}
+
+/// An Opus decoder for any channel mapping, mono and stereo included.
+///
+/// ```
+/// use kodecs_opus::{Decoder, Mapping};
+/// let mapping = Mapping::family0(2)?;
+/// let mut decoder = Decoder::new(48_000, &mapping)?;
+/// decoder.set_gain(-3 * 256)?; // -3 dB in Q7.8.
+/// let mut pcm = [0.0; 5760 * 2];
+/// // Conceal just the missing 20 ms, even though the buffer holds 120 ms.
+/// let samples = decoder.decode_float(&[], &mut pcm[..960 * 2])?;
+/// assert_eq!(samples, 960);
+/// # Ok::<(), kodecs_opus::Error>(())
+/// ```
+pub struct Decoder {
+	rate: SampleRate,
+	streams: Vec<OpusStream>,
+	table: Vec<u8>,
+	/// One stream's PCM, sized for the longest packet.
+	scratch: Vec<f32>,
+}
+
+impl Decoder {
+	/// Decode `mapping` to its channels at `sample_rate`, which is 8, 12, 16, 24, or 48 kHz.
+	/// For mono or stereo, use `Mapping::family0(channels)?`. Returned counts are samples per
+	/// channel, so use `&pcm[..count * channels]` for the interleaved output.
+	pub fn new(sample_rate: u32, mapping: &Mapping) -> Result<Self, Error> {
+		let rate = api::sample_rate(sample_rate).ok_or(Error::BadArg)?;
+		let streams = usize::from(mapping.streams);
+		let coupled = usize::from(mapping.coupled);
+		if !api::valid_mapping(mapping.streams, mapping.coupled, &mapping.table) {
+			return Err(Error::BadArg);
+		}
+		let mut decoders = Vec::new();
+		decoders.try_reserve_exact(streams).map_err(|_| Error::AllocFail)?;
+		for index in 0..streams {
+			decoders.push(api::opus_stream(rate, index < coupled));
+		}
+		// One stream's samples of the longest packet, 120 ms, so no decode allocates.
+		let mut scratch = Vec::new();
+		let scratch_len = rate.hz() * 3 / 25 * if coupled > 0 { 2 } else { 1 };
+		scratch.try_reserve_exact(scratch_len).map_err(|_| Error::AllocFail)?;
+		scratch.resize(scratch_len, 0.0);
+		Ok(Self {
 			rate,
-			celt,
-			silk: silk::Decoder::new()?,
-			silk_control: silk::Control {
-				api_channels: channels,
-				api_rate: rate.hz() as i32,
-				internal_channels: 0,
-				internal_rate: 0,
-				payload_ms: 0,
-			},
-			frame_size: rate.hz() / 400,
-			stream_channels: channels,
-			packet_mode: None,
-			previous_mode: None,
-			previous_redundancy: false,
-			final_range: 0,
+			streams: decoders,
+			table: mapping.table.clone(),
+			scratch,
 		})
 	}
 
-	pub(super) fn reset(&mut self) {
-		self.clip_memory = [0.0; 2];
-		self.celt.reset();
-		self.silk.reset();
-		self.frame_size = self.rate.hz() / 400;
-		self.stream_channels = self.channels;
-		self.packet_mode = None;
-		self.previous_mode = None;
-		self.previous_redundancy = false;
-		self.final_range = 0;
-	}
-
-	/// The range coder's state after the last frame, as `OPUS_GET_FINAL_RANGE` reports it.
-	pub(super) fn final_range(&self) -> u32 {
-		self.final_range
-	}
-
-	/// Decode a validated packet, or fill `pcm` with concealment when the packet was lost.
-	pub(super) fn decode(&mut self, packet: Option<&Packet<'_>>, pcm: &mut [f32], fec: bool) -> Result<(), Error> {
-		let Some(packet) = packet else {
-			return self.conceal(pcm);
-		};
-		let toc = packet.toc();
-		let frame_size = toc.samples_per_frame(self.rate);
-		let pcm = if fec {
-			let Some(start) = pcm.len().checked_sub(frame_size * self.channels) else {
-				return self.conceal(pcm);
-			};
-			if toc.mode() == Mode::Celt || self.packet_mode == Some(Mode::Celt) {
-				return self.conceal(pcm);
-			}
-			// Only the first frame can cover the loss immediately before this packet.
-			let (prefix, last) = pcm.split_at_mut(start);
-			self.conceal(prefix)?;
-			last
-		} else {
-			pcm
-		};
-		self.packet_mode = Some(toc.mode());
-		self.frame_size = frame_size;
-		self.stream_channels = toc.channels();
-		for (frame, out) in packet
-			.frames()
-			.zip(pcm.chunks_exact_mut(self.frame_size * self.channels))
-		{
-			if frame.len() <= 1 {
-				// A zero- or one-byte payload triggers DTX using the previous mode. Still use
-				// the new TOC's frame size and channel count, as for any received packet.
-				self.conceal(out)?;
-			} else {
-				self.decode_frame(Some((toc, frame)), out, fec)?;
-			}
+	/// Scale the output by `gain` in Q7.8 dB (1/256 dB), as an OpusHead's output gain is.
+	/// Resets keep it.
+	pub fn set_gain(&mut self, gain: i16) -> Result<(), Error> {
+		for stream in &mut self.streams {
+			stream.set_gain(gain);
 		}
 		Ok(())
 	}
 
-	fn conceal(&mut self, pcm: &mut [f32]) -> Result<(), Error> {
-		let mut written = 0;
-		while written < pcm.len() {
-			written += self.decode_frame(None, &mut pcm[written..], false)? * self.channels;
+	/// Decode `packet` into interleaved `pcm` without soft clipping, returning samples per channel.
+	///
+	/// An empty `packet` was lost: the decoder conceals as many samples per channel
+	/// as `pcm` holds, a multiple of 2.5 ms, but at most 120 ms per call, so a longer
+	/// gap takes several calls, each advancing by the count returned. Otherwise
+	/// `pcm` must hold the whole packet, up to 120 ms.
+	///
+	/// `pcm` is room, not an exact size: samples past 120 ms, or short of one for every
+	/// channel, stay untouched. [`Self::decode_fec`] instead rejects such a buffer.
+	pub fn decode_float(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
+		self.floats(packet, pcm, false)
+	}
+
+	/// Decode to interleaved signed 16-bit PCM, returning samples per channel.
+	///
+	/// Packet loss and buffer sizes follow [`Self::decode_float`]. Soft clipping
+	/// carries across received packets until a reset or a received float decode.
+	pub fn decode(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
+		self.integers(packet, pcm, false)
+	}
+
+	/// Recover the missing interval immediately before `next_packet` into signed PCM.
+	/// Size the output to the gap (a multiple of 2.5 ms, up to 120 ms). Earlier
+	/// losses and unavailable redundancy use concealment. Decode the carrier normally next.
+	/// Like libopus, a multistream decoder requires room for the whole carrier.
+	/// Returns the number of samples written per channel.
+	///
+	/// Unlike [`Self::decode`], which takes any larger buffer and returns how much it
+	/// filled, this returns [`Error::BadArg`] when `pcm` is longer than 120 ms or ends
+	/// partway through a sample, even if `next_packet` is empty. Recovered audio goes at
+	/// the end of `pcm`, right before the carrier, so filling only part of a missized
+	/// buffer would put it at the wrong time.
+	///
+	/// ```
+	/// use kodecs_opus::{Application, Decoder, Encoder, InbandFec, Mapping};
+	///
+	/// let mut sender = Encoder::new(48_000, 1, Application::Voip)?;
+	/// sender.set_bitrate(32_000)?;
+	/// sender.set_inband_fec(InbandFec::On);
+	/// sender.set_packet_loss_perc(10)?;
+	/// let mut packet = [0; 4000];
+	/// // The first 20 ms packet is lost.
+	/// sender.encode(&[0; 960], &mut packet)?;
+	/// let len = sender.encode(&[0; 960], &mut packet)?;
+	/// let next = &packet[..len];
+	/// let mut receiver = Decoder::new(48_000, &Mapping::family0(1)?)?;
+	/// let mut audio = [0; 1920];
+	/// receiver.decode_fec(next, &mut audio[..960])?;
+	/// receiver.decode(next, &mut audio[960..])?;
+	/// # Ok::<(), kodecs_opus::Error>(())
+	/// ```
+	pub fn decode_fec(&mut self, next_packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
+		self.integers(next_packet, pcm, true)
+	}
+
+	/// Recover a missing interval as interleaved floats. See [`Self::decode_fec`].
+	pub fn decode_fec_float(&mut self, next_packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
+		self.floats(next_packet, pcm, true)
+	}
+
+	fn floats(&mut self, packet: &[u8], pcm: &mut [f32], fec: bool) -> Result<usize, Error> {
+		let Self {
+			rate,
+			streams,
+			table,
+			scratch,
+		} = self;
+		api::decode_floats(streams, *rate, table, scratch, packet, pcm, fec).map_err(error)
+	}
+
+	fn integers(&mut self, packet: &[u8], pcm: &mut [i16], fec: bool) -> Result<usize, Error> {
+		let Self {
+			rate,
+			streams,
+			table,
+			scratch,
+		} = self;
+		api::decode_integers(streams, *rate, table, scratch, packet, pcm, fec).map_err(error)
+	}
+
+	/// The XOR of the streams' final ranges. For normal decoding this matches
+	/// the encoder's `OPUS_GET_FINAL_RANGE`. A lost packet contributes zero.
+	/// Like libopus, an FEC decode can report a nonzero range even when the
+	/// carrier has no redundancy. Use [`super::packet::has_lbrr`] for inspection.
+	pub fn final_range(&self) -> u32 {
+		self.streams
+			.iter()
+			.fold(0, |range, stream| range ^ stream.final_range())
+	}
+
+	/// Forget all history, as if newly created, keeping the gain.
+	pub fn reset(&mut self) -> Result<(), Error> {
+		for stream in &mut self.streams {
+			stream.reset();
 		}
 		Ok(())
-	}
-
-	/// Decode one Opus frame, or conceal part of a loss. The caller fills any remaining gap.
-	fn decode_frame(&mut self, coded: Option<(Toc, &[u8])>, pcm: &mut [f32], fec: bool) -> Result<usize, Error> {
-		let f20 = self.rate.hz() / 50;
-		let (f10, f5, f2_5) = (f20 / 2, f20 / 4, f20 / 8);
-		let mut samples = (pcm.len() / self.channels).min(self.frame_size);
-		let mode = if let Some((toc, _)) = coded {
-			toc.mode()
-		} else {
-			let Some(previous) = self.previous_mode else {
-				pcm[..samples * self.channels].fill(0.0);
-				self.final_range = 0;
-				return Ok(samples);
-			};
-			let mode = if self.previous_redundancy { Mode::Celt } else { previous };
-			// Both codecs conceal at most 20 ms at once. CELT also rounds 7.5 ms down to
-			// 5 ms, whereas SILK can generate 10 ms and copy only the requested prefix.
-			samples = match samples {
-				n if n >= f20 => f20,
-				n if n > f10 => f10,
-				n if n < f10 && n > f5 && mode != Mode::Silk => f5,
-				n => n,
-			};
-			mode
-		};
-		let pcm = &mut pcm[..samples * self.channels];
-
-		let mut transition = coded.is_some()
-			&& self.previous_mode.is_some_and(|previous| {
-				if mode == Mode::Celt {
-					previous != Mode::Celt && !self.previous_redundancy
-				} else {
-					previous == Mode::Celt
-				}
-			});
-		// The previous mode's concealed audio to fade in from, when the mode changes.
-		let transition_len = f5.min(samples) * self.channels;
-		let mut transition_pcm = None;
-		if transition && mode == Mode::Celt {
-			let buf = transition_pcm.insert([0.0; MAX_5_MS_STEREO]);
-			self.decode_frame(None, &mut buf[..transition_len], false)?;
-		}
-
-		let mut range = coded.map(|(_, data)| range::Decoder::new(data));
-		if mode != Mode::Celt {
-			if self.previous_mode == Some(Mode::Celt) {
-				self.silk.reset();
-			}
-			if let Some((toc, _)) = coded {
-				self.silk_control.internal_channels = self.stream_channels;
-				self.silk_control.internal_rate = match toc.bandwidth() {
-					Bandwidth::Narrow => 8000,
-					Bandwidth::Medium => 12000,
-					_ => 16000,
-				};
-			}
-			self.decode_silk(range.as_mut(), pcm, samples, fec)?;
-		}
-
-		let mut celt_frame = Frame::Lost;
-		let mut redundancy = None;
-		// The shared range coder's state once SILK and the redundancy header are read.
-		let mut silk_range = 0;
-		// The main layers' bytes, without redundancy; libopus reports no final range for 1 or less.
-		let mut main_len = 0;
-		if let (Some((_, data)), Some(range)) = (coded, &mut range) {
-			main_len = data.len();
-			// FEC reads SILK flags even without LBRR. libopus reports that
-			// range for SILK and the concealed high band's range for Hybrid.
-			if !fec && let Some((celt_to_silk, bytes)) = redundancy_header(mode, range, data.len()) {
-				if let Some(len) = data
-					.len()
-					.checked_sub(bytes)
-					.filter(|&len| len * 8 >= range.tell() as usize)
-				{
-					range.truncate(len);
-					main_len = len;
-					redundancy = Some((celt_to_silk, &data[len..]));
-					transition = false;
-				} else {
-					// A malformed size is handled like an empty CELT layer in libopus.
-					range.truncate(0);
-					main_len = 0;
-				}
-			}
-			silk_range = range.range();
-			if !fec {
-				celt_frame = Frame::Coded(range);
-			}
-		}
-		if transition && mode != Mode::Celt {
-			let buf = transition_pcm.insert([0.0; MAX_5_MS_STEREO]);
-			self.decode_frame(None, &mut buf[..transition_len], false)?;
-		}
-
-		if let Some((toc, _)) = coded {
-			self.celt.set_end_band(match toc.bandwidth() {
-				Bandwidth::Narrow => 13,
-				Bandwidth::Medium | Bandwidth::Wide => 17,
-				Bandwidth::SuperWide => 19,
-				Bandwidth::Full => 21,
-			});
-		}
-		self.celt.set_stream_channels(self.stream_channels);
-
-		let split = f2_5 * self.channels;
-		let mut redundant_buf = redundancy.map(|_| [0.0; MAX_5_MS_STEREO]);
-		let mut redundant_range = 0;
-		if let (Some((true, data)), Some(buf)) = (redundancy, &mut redundant_buf) {
-			let redundant_pcm = &mut buf[..2 * split];
-			self.celt.set_start_band(0);
-			// Only the primary layer's error is reported by libopus. CELT still writes the
-			// redundancy audio when its bit budget is exhausted.
-			let _ = self
-				.celt
-				.decode(Frame::Coded(&mut range::Decoder::new(data)), redundant_pcm, f5, false);
-			redundant_range = self.celt.final_range();
-		}
-
-		self.celt
-			.set_start_band(if mode == Mode::Celt { 0 } else { SILK_BANDS });
-		let mut main_range = silk_range;
-		let celt_result = if mode != Mode::Silk {
-			if self.previous_mode.is_some_and(|previous| previous != mode) && !self.previous_redundancy {
-				self.celt.reset();
-			}
-			let result = self.celt.decode(celt_frame, pcm, samples.min(f20), mode != Mode::Celt);
-			main_range = self.celt.final_range();
-			result
-		} else {
-			// Let the CELT MDCT fade out the last hybrid frame's overlap.
-			if self.previous_mode == Some(Mode::Hybrid)
-				&& !(self.previous_redundancy && matches!(redundancy, Some((true, _))))
-			{
-				self.celt.set_start_band(0);
-				let _ = self
-					.celt
-					.decode(Frame::Coded(&mut range::Decoder::new(&[0xff; 2])), pcm, f2_5, true);
-			}
-			Ok(samples)
-		};
-
-		if let (Some((celt_to_silk, data)), Some(buf)) = (redundancy, &mut redundant_buf) {
-			let redundant_pcm = &mut buf[..2 * split];
-			if !celt_to_silk {
-				self.celt.reset();
-				self.celt.set_start_band(0);
-				let _ = self
-					.celt
-					.decode(Frame::Coded(&mut range::Decoder::new(data)), redundant_pcm, f5, false);
-				redundant_range = self.celt.final_range();
-				let tail = pcm.len() - split;
-				self.fade(&mut pcm[tail..], &redundant_pcm[split..], true);
-			} else if self.previous_mode != Some(Mode::Silk) || self.previous_redundancy {
-				pcm[..split].copy_from_slice(&redundant_pcm[..split]);
-				self.fade(&mut pcm[split..2 * split], &redundant_pcm[split..], false);
-			}
-		}
-		if let Some(buf) = &transition_pcm {
-			let transition_pcm = &buf[..transition_len];
-			if samples >= f5 {
-				pcm[..split].copy_from_slice(&transition_pcm[..split]);
-				self.fade(&mut pcm[split..2 * split], &transition_pcm[split..], false);
-			} else {
-				self.fade(&mut pcm[..split], transition_pcm, false);
-			}
-		}
-
-		if self.gain != 1.0 {
-			for sample in pcm {
-				*sample *= self.gain;
-			}
-		}
-		self.final_range = if main_len > 1 { main_range ^ redundant_range } else { 0 };
-		self.previous_mode = Some(mode);
-		self.previous_redundancy = matches!(redundancy, Some((false, _)));
-		celt_result.map(|_| samples)
-	}
-
-	fn decode_silk(
-		&mut self,
-		range: Option<&mut range::Decoder<'_>>,
-		pcm: &mut [f32],
-		samples: usize,
-		fec: bool,
-	) -> Result<(), Error> {
-		self.silk_control.payload_ms = (1000 * samples / self.rate.hz()).max(10) as u32;
-		if samples >= self.rate.hz() / 100 {
-			return self.decode_silk_into(range, pcm, samples, fec);
-		}
-		// SILK codes at least 10 ms, so a shorter concealment decodes that much aside.
-		let mut short = [0.0; MAX_10_MS_STEREO];
-		self.decode_silk_into(range, &mut short, samples, fec)?;
-		pcm.copy_from_slice(&short[..pcm.len()]);
-		Ok(())
-	}
-
-	/// Decode `samples` per channel, or at least 10 ms, into `out`.
-	fn decode_silk_into(
-		&mut self,
-		mut range: Option<&mut range::Decoder<'_>>,
-		out: &mut [f32],
-		samples: usize,
-		fec: bool,
-	) -> Result<(), Error> {
-		let mut done = 0;
-		while done < samples {
-			let offset = done * self.channels;
-			match self.silk.decode(
-				&self.silk_control,
-				done == 0,
-				fec,
-				range.as_deref_mut(),
-				&mut out[offset..],
-			) {
-				Ok(n) => done += n,
-				Err(_) if range.is_none() || fec => {
-					// A failure to conceal or recover a loss is silent, and never fatal.
-					out[offset..samples * self.channels].fill(0.0);
-					break;
-				}
-				Err(_) => return Err(Error::Internal),
-			}
-		}
-		Ok(())
-	}
-
-	fn fade(&self, pcm: &mut [f32], other: &[f32], toward_other: bool) {
-		let step = 48_000 / self.rate.hz();
-		for (index, (pcm, other)) in pcm
-			.chunks_exact_mut(self.channels)
-			.zip(other.chunks_exact(self.channels))
-			.enumerate()
-		{
-			let window = WINDOW[index * step];
-			let weight = window * window;
-			for (sample, &other) in pcm.iter_mut().zip(other) {
-				let (from, to) = if toward_other {
-					(*sample, other)
-				} else {
-					(other, *sample)
-				};
-				*sample = weight * to + (1.0 - weight) * from;
-			}
-		}
 	}
 }
 
-/// The direction and length of an optional redundant CELT frame at the end of the payload.
-fn redundancy_header(mode: Mode, range: &mut range::Decoder<'_>, len: usize) -> Option<(bool, usize)> {
-	let hybrid = mode == Mode::Hybrid;
-	if mode == Mode::Celt || range.tell() as usize + 17 + 20 * usize::from(hybrid) > len * 8 {
-		return None;
+fn error(error: DecodeError) -> Error {
+	match error {
+		DecodeError::BadArg => Error::BadArg,
+		DecodeError::BufferTooSmall => Error::BufferTooSmall,
+		DecodeError::Internal => Error::Internal,
+		DecodeError::InvalidPacket => Error::InvalidPacket,
 	}
-	if hybrid && !range.bit_logp(12) {
-		return None;
-	}
-	let celt_to_silk = range.bit_logp(1);
-	let bytes = if hybrid {
-		range.uint(256) as usize + 2
-	} else {
-		len - (range.tell() as usize).div_ceil(8)
-	};
-	Some((celt_to_silk, bytes))
 }
 
 #[cfg(test)]
